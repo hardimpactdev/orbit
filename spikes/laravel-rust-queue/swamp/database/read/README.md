@@ -27,3 +27,31 @@ swamp workflow run "phase1-database-$case-stock" --repo-dir "$repo" \
 ```
 
 The final job removes the resources named by its lease after setup or the contract check finishes. If the runner itself is terminated, wait for the fixture's outstanding Gateway Operations to settle and rerun `python3 "$helper" cleanup "$case"` with the original workflow input values in `BASE`, `CA`, `FIXTURE`, `GUEST`, `LEASE`, `NODE` and `PORT`. A successful cleanup reports `left=0`.
+
+## Paired candidate admission
+
+Install each `paired.yaml` as `workflow-phase2-database-<case>-paired.yaml`
+in the private Swamp repository. Keep the fixture inputs above and add
+`candidate_socket` with the absolute path to the disposable Rust Gateway Unix
+socket. Run `phase2-database-<case>-paired` as `orbit`. The socket must serve the
+database routes with the private Gateway ingress middleware and use the same
+nested Gateway SQLite database as PHP. The listener and Swamp runner must be
+able to access the private socket as `orbit`. With the three database modules
+registered in the spike runtime, start a separate listener from the private
+Swamp repository. `SPIKE_FIREWALL_SOCKET` enables the runtime's private peer and
+fingerprint middleware on the default route registry.
+
+```sh
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+DB_DATABASE="$HOME/.orbit/gateway.sqlite" SPIKE_NATIVE_DB="$repo/native.sqlite" \
+  SPIKE_FIREWALL_SOCKET="$repo/candidate.sock" /absolute/path/to/candidate serve
+```
+
+The workflow runs the stock request first and then sends a candidate request
+with a new idempotency key directly to the Rust ingress. It checks unknown-peer
+denial, repeats the authorized attempt, and verifies the Operation count,
+connection, Docker run and (for write) table rows. The expected candidate
+result is HTTP 409 `database.executor_unavailable` while the database executor
+contracts are missing. The same candidate also replays the exact PHP-created
+Operation for the stock key and returns HTTP 409 for conflicting input. Cleanup
+still runs after a failed candidate assertion.
