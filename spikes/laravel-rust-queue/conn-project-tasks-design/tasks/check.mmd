@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:check
+  %% kind: tasks.check
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: task:check TASK
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/check with Idempotency-Key. Use the baseline phase for the first candidate scope.
+  Note over GW: Capture the check intent
+  %%> Requirements:
+  %%> - An open external group owns a ready task copy and the current subtask. No unended turn or competing holder. Baseline precedes implementer work. Bind check row and Operation together.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - Follow the one admitted check ID and Operation.
+  EN->>N: Run the fixed local check
+  %%> How:
+  %%> - The Gateway selects a typed check from a declared catalogue for the exact copy and UID. The guest primitive reports durable process status and bounded evidence. Do not pass an arbitrary Operation program to a host primitive.
+  EN->>N: Read checked checkout
+  %%> How:
+  %%> - Read the candidate checkout and exact Git snapshot facts under the guest identity. Compare them to the bound check receipt and phase policy.
+  Note over GW: Project Task evidence
+  %%> Result:
+  %%> - Keep the check, candidate, Operation and subtask transitions in the same projection. Cancel requests settle the exact process before the group can be reused.
+  GH-->>GW: Report hosted CI later
+  %%> When:
+  %%> - Stock handoff can stay running after the initial receipt. Scheduled results must match check, commit, head, tree, repo, branch, check name, group, subtask and phase. A recorded cancel supersedes pending CI.
