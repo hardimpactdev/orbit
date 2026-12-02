@@ -57,6 +57,9 @@ struct RestartInput {
     enabled: Option<bool>,
     #[serde(default)]
     expect_invocation: Option<String>,
+    /// Exact process IDs from the caller's guest cgroup observation.
+    #[serde(default)]
+    expect_members: Option<Vec<u32>>,
     #[serde(default)]
     call_ms: Option<u64>,
     #[serde(default)]
@@ -309,12 +312,18 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     let (input, nested) = crate::at::take_nested(input)?;
     let (input, at) = crate::at::take(&input)?;
     let input: RestartInput = parse(&input)?;
+    if input.expect_members.as_ref().is_some_and(|members| {
+        parity || input.expect_invocation.is_none() || members.is_empty() || members.len() > 256
+            || members.contains(&0) || members.windows(2).any(|pair| pair[0] >= pair[1])
+    }) {
+        return Err(invalid("expect_members"));
+    }
     let mut unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
     if !parity {
         if let Some(expected) = &input.expect_invocation {
             let at = at.as_ref().filter(|_| nested.is_none() && !input.reset_failed).ok_or_else(|| invalid("a guarded restart requires a local guest"))?;
             unit.local_guest = true;
-            return crate::guest_task::restart(&unit, at, expected, attempt, note);
+            return crate::guest_task::restart(&unit, at, expected, input.expect_members.as_deref(), attempt, note);
         }
     }
     // The inner Incus's root is opened once and kept for the status, the restart and every read-back.

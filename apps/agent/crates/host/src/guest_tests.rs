@@ -455,7 +455,13 @@ fn leaf_mounts_in_a_namespace() {
 #[test]
 fn guarded_guest_restart_requires_the_active_invocation_and_recovers_without_restarting_twice() {
     fn systemctl(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        let stdout = if argv.iter().any(|arg| arg == "show") {
+        let stdout = if argv.iter().any(|arg| arg == "--property=ControlGroup") {
+            "/system.slice/test.service\n".to_owned()
+        } else if argv.ends_with(&strings(&["/usr/bin/cat", "--",
+            "/sys/fs/cgroup/system.slice/test.service/cgroup.stat",
+            "/sys/fs/cgroup/system.slice/test.service/cgroup.procs"])) {
+            "nr_descendants 0\nnr_dying_descendants 0\n4\n5\n".to_owned()
+        } else if argv.iter().any(|arg| arg == "show") {
             format!("LoadState=loaded\nActiveState=active\nInvocationID={:032x}\nActiveEnterTimestampMonotonic=50\nMainPID=4\n", guest.invocation.get())
         } else if argv.ends_with(&strings(&["/usr/bin/systemctl", "try-restart", "--no-block", "--", "test.service"])) {
             guest.invocation.set(guest.invocation.get() + 1);
@@ -485,6 +491,11 @@ fn guarded_guest_restart_requires_the_active_invocation_and_recovers_without_res
     assert_eq!(crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &before_commit).err().map(|error| error.code), Some("unit.invocation_changed"));
 
     guest.invocation.set(1);
+    input["expect_members"] = json!([4]);
+    let busy = crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &store);
+    assert_eq!(busy.err().map(|error| error.code), Some("unit.members_changed"));
+    assert_eq!(guest.invocation.get(), 1);
+    input["expect_members"] = json!([4, 5]);
     let result = crate::unit_restart(&guest, &input, crate::Attempt::Fresh, &store).expect("restart");
     assert_eq!(serde_json::from_str::<Value>(&result).expect("JSON")["state"], "restarted");
     let result = crate::unit_restart(&guest, &input, crate::Attempt::Recovered(note.borrow().as_ref()), &|_| Err("no new note".to_owned())).expect("recover");

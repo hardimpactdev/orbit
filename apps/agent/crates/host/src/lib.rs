@@ -747,7 +747,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
         // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
         // unit branch of `process.restart`, once per order with its journaled note.
-        (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard"]),
+        (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard", "systemd.unit.restart_guest_members"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.

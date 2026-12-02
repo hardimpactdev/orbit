@@ -90,7 +90,7 @@ A Docker-enabled executor that supports guarded removal lists `docker.container.
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-The executor can issue a local guest server session with a recipient-bound receipt and restart a local guest unit guarded by its active invocation. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
+The executor can issue a local guest server session with a recipient-bound receipt and restart a local guest unit guarded by its active invocation. A signed restart can require the cgroup membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs
 

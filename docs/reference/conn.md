@@ -2,7 +2,7 @@
 title: "Conn layer"
 description: "How the Gateway authenticates Conn devices as Nodes, shares settings through profiles, manages T3 server admin sessions and pairings, creates clones, and tracks durable launches."
 covers:
-  - apps/gateway/extensions/conn/**
+  - '{apps/gateway/extensions/conn/**,spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/*.json}'
   - swamp/extensions/behaviors/operations/conn-*/**
   - swamp/workflows/workflow-operation-conn-*.yaml
   - swamp/ansible/conn-*.yml
@@ -110,6 +110,18 @@ When a container Instance's presented machine name changes, `POST /api/v1/conn/i
 ## Pairing and revocation
 
 Devices pair with non-container T3 servers by requesting a pairing link through `POST /api/v1/conn/environments/{environment}/pairings` (minted via the server's stored admin session) and revoke pairings via `POST /api/v1/conn/environments/{environment}/pairings/revoke` (passing `pairing_id` in the body for one pairing, and optional `node_id` to target another Node instead of the caller).
+
+### Provider failures
+
+Read the terminal Operation for the outcome of an issued pairing, held session, or revocation.
+
+| Operation error | Effect |
+| --- | --- |
+| `conn.session_rejected` | The provider rejected the Gateway's admin session. The Operation stores no new credential. |
+| `conn.pairing_outcome_unknown` | Conn may have issued a link. The Gateway received no verified receipt and stores no credential for that attempt. |
+| `conn.session_outcome_unknown` | Conn may have issued or redeemed a link. The Gateway withdraws the hold and queues its revocation. |
+| `conn.revocation_unmatched` | The Operation could confirm no matching session revoked. It preserves the pairing. |
+| `conn.revocation_failed` | The Operation could not confirm all required revocations. A failed Gateway session cleanup leaves its revision outstanding. |
 
 ### Held sessions
 

@@ -4,7 +4,8 @@
   "operations": {
     "conn.environment_renew": {
       "blockers": [
-        "Integrate the guest primitive committed in cee8d0673f with Gateway admission, signed attempt recovery, and terminal projection. Qualify an actual guest on both legs."
+        "cee8d0673f supplies guest issuance and a recipient-bound receipt. Gateway admission still needs to pin the trusted resolved binary, guest account, environment and attempt identity.",
+        "Bind the signed attempt and recovery, authenticate the new session, and project the new credential and cleanup revision through the normal Gateway path. Run paired real-guest proofs."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -19,9 +20,7 @@
       "family": "conn",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Typed guest-scoped provider admin-session issuance with a recipient-bound private result and uncertain-issue recovery."
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -44,7 +43,8 @@
     },
     "conn.environment_restart": {
       "blockers": [
-        "Integrate the guest primitive committed in cee8d0673f with Gateway admission, signed attempt recovery, and terminal projection. Qualify an actual guest on both legs."
+        "Bind the signed guest machine-info and process reads, guarded restart and attempt recovery to the admitted Instance lock.",
+        "Project the busy or skipped result and poll for the admitted label after restart. Run paired real-guest proofs."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -60,7 +60,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Typed guest machine-info read and guest-scoped systemd restart guarded by the unit invocation and safe process membership, with a journaled attempt."
+          "Signed guest unit process facts for Gateway classification, tied to the same unit invocation."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -84,7 +84,7 @@
     },
     "conn.gateway_sessions_revoke": {
       "blockers": [
-        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
+        "Uncertain per-session revocation or mixed receipts remain open."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -112,7 +112,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.gateway_sessions_revoke",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-gateway-sessions-revoke-php-baseline",
@@ -182,6 +182,26 @@
           "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
           "verdict": "passed",
           "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-wireguard.json",
+          "notes": "Observed durable success parity over authorized WireGuard ingress with separate disposable Conn Server 0.7.0 stores.",
+          "php_vs_rust_parity": true,
+          "run_id": "70110901-ffaa-47d5-b717-cca0b459e500",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:50:17.994Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard-provider-failures",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-provider-failures.json",
+          "notes": "Live selection of the stale Gateway session, completed revision, and failed inventory leaving a revision outstanding.",
+          "php_vs_rust_parity": true,
+          "run_id": "ad402b82-de1d-4438-b807-e308308191ec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:07:46.925Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
@@ -322,7 +342,7 @@
     },
     "conn.pairing_create": {
       "blockers": [
-        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
+        "Cross-caller reveal isolation and live renew-after-revoke coverage remain open."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -349,7 +369,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_create",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-create-php-baseline",
@@ -410,12 +430,32 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:26:22.449Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-wireguard.json",
+          "notes": "Observed durable success parity over authorized WireGuard ingress with separate disposable Conn Server 0.7.0 stores.",
+          "php_vs_rust_parity": true,
+          "run_id": "70110901-ffaa-47d5-b717-cca0b459e500",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:50:17.994Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard-provider-failures",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-provider-failures.json",
+          "notes": "Issue, single reveal, answered rejection, and one real issue with an unknown outcome after reply loss.",
+          "php_vs_rust_parity": true,
+          "run_id": "ad402b82-de1d-4438-b807-e308308191ec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:07:46.925Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     },
     "conn.pairing_revoke": {
       "blockers": [
-        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
+        "Partial revocation and its durable receipt projection remain open."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -443,7 +483,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.pairing_revoke",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-pairing-revoke-php-baseline",
@@ -514,12 +554,32 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:26:22.449Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-wireguard.json",
+          "notes": "Observed durable success parity over authorized WireGuard ingress with separate disposable Conn Server 0.7.0 stores.",
+          "php_vs_rust_parity": true,
+          "run_id": "70110901-ffaa-47d5-b717-cca0b459e500",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:50:17.994Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard-provider-failures",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-provider-failures.json",
+          "notes": "Live session and link revocation and preservation of an unmatched undelivered pairing.",
+          "php_vs_rust_parity": true,
+          "run_id": "ad402b82-de1d-4438-b807-e308308191ec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:07:46.925Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]
     },
     "conn.session_hold": {
       "blockers": [
-        "Run the remaining chart cases against disposable Conn Server 0.7.0, including WireGuard ingress and additional failure and uncertain-provider cases."
+        "Verify terminal settlement and provider effects of the owed revoke, plus concurrent first reads and alternate caller isolation."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
@@ -546,7 +606,7 @@
         "uses_orbit_nats": false
       },
       "kind": "conn.session_hold",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-session-hold-php-baseline",
@@ -606,6 +666,26 @@
           "run_id": "10fc9694-2a39-4512-9d8e-ad3b8488b4e9",
           "verdict": "passed",
           "verified_at": "2026-12-02T16:26:22.449Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-wireguard.json",
+          "notes": "Observed durable success parity over authorized WireGuard ingress with separate disposable Conn Server 0.7.0 stores.",
+          "php_vs_rust_parity": true,
+          "run_id": "70110901-ffaa-47d5-b717-cca0b459e500",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:50:17.994Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
+        },
+        {
+          "case_id": "conn-0.7.0-wireguard-provider-failures",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/conn-0.7.0-provider-failures.json",
+          "notes": "Live hold, answered refusal preserving the earlier session, and uncertain redemption that withdrew the hold and admitted one owed revoke.",
+          "php_vs_rust_parity": true,
+          "run_id": "ad402b82-de1d-4438-b807-e308308191ec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:07:46.925Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/gateway-parity/public-pair.yaml"
         }
       ]

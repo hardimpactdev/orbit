@@ -5,6 +5,7 @@ export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
 fixture=$1
+
 export APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_URL=
 export CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
 export NO_PROXY=127.0.0.1,127.0.0.2,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,swamp.orbit
@@ -34,8 +35,39 @@ for owner in stock rust; do
     cd "$fixture/$owner/apps/gateway"
     touch "$DB_DATABASE"
     php artisan migrate --force --no-interaction >"$leg/migrate.log" 2>&1
-    deno run --no-config --allow-net=127.0.0.1 "$fixture/provider.ts" >"$leg/port" 2>"$leg/provider.log" &
-    pids+=("$!")
+    if [[ -x "$fixture/conn-server" ]]; then
+        provider_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        printf '%s\n' "$provider_port" >"$leg/port"
+        for session in old admin; do
+            "$fixture/conn-server" auth session issue --base-dir "$leg/conn" \
+                --label 'Orbit Gateway' --ttl 1h --json >"$leg/$session.json" 2>>"$leg/provider.log"
+        done
+        CONN_SERVER_INERT=1 "$fixture/conn-server" serve --base-dir "$leg/conn" \
+            --host 127.0.0.1 --port "$provider_port" --no-browser >"$leg/provider.log" 2>&1 &
+        pids+=("$!")
+        for ((attempt=0; attempt<100; attempt++)); do
+            curl -fsS "http://127.0.0.1:$provider_port/.well-known/t3/environment" >/dev/null 2>&1 && break
+            kill -0 "${pids[-1]}"
+            sleep .05
+        done
+        curl -fsS "http://127.0.0.1:$provider_port/.well-known/t3/environment" >/dev/null
+        for mode in issue redeem; do
+            drop_path=/api/auth/pairing-token
+            [[ $mode == issue ]] || drop_path=/oauth/token
+            python3 "$fixture/drop-pairing-reply.py" "$provider_port" "$leg/dropped-$mode" "$drop_path" \
+                >"$leg/drop-$mode-port" 2>"$leg/drop-$mode.log" &
+            pids+=("$!")
+            for ((attempt=0; attempt<100; attempt++)); do
+                [[ -s "$leg/drop-$mode-port" ]] && break
+                kill -0 "${pids[-1]}"
+                sleep .05
+            done
+            test -s "$leg/drop-$mode-port"
+        done
+    else
+        deno run --no-config --allow-net=127.0.0.1 "$fixture/provider.ts" >"$leg/port" 2>"$leg/provider.log" &
+        pids+=("$!")
+    fi
     if [[ $owner == stock ]]; then
         serve="$fixture/serve"
         export SWAMP_SERVER_TOKEN_FILE="$leg/token" ORBIT_SWAMP_CA_PATH="$leg/ca.pem" SWAMP_CA_CERT="$leg/ca.pem"
@@ -54,7 +86,7 @@ for owner in stock rust; do
         pids+=("$!")
         for ((attempt=0; attempt<100; attempt++)); do
             curl -fsS --cacert "$leg/ca.pem" https://127.0.0.1/ready >/dev/null 2>&1 && break
-            kill -0 "${pids[-1]}" || { tail -12 "$leg/serve.log" >&2; exit 1; }
+            kill -0 "${pids[-1]}" || { echo "Disposable Swamp serve exited before readiness" >&2; exit 1; }
             sleep .1
         done
         curl -fsS --cacert "$leg/ca.pem" https://127.0.0.1/ready >/dev/null
@@ -86,11 +118,17 @@ for owner in stock rust; do
     pids+=("$!")
     gateway_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     gateway="http://127.0.0.1:$gateway_port"
+    gateway_bind=127.0.0.1
+    ingress=()
+    if [[ -n ${CONN_PROOF_CALLER_PID:-} ]]; then
+        gateway_bind=0.0.0.0
+        ingress=("$leg" "$CONN_PROOF_CALLER_PID" "http://192.0.2.1:$gateway_port")
+    fi
     if [[ $owner == stock ]]; then
         ORBIT_SWAMP_RUN_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") ORBIT_SWAMP_READ_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") \
-            php -S "127.0.0.1:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+            php -S "$gateway_bind:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
     else
-        php -S "127.0.0.1:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+        php -S "$gateway_bind:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
     fi
     pids+=("$!")
     for ((attempt=0; attempt<100; attempt++)); do
@@ -101,7 +139,7 @@ for owner in stock rust; do
     curl -fsS "$gateway/up" >/dev/null
     port=$(head -1 "$leg/port")
     [[ "$port" =~ ^[0-9]+$ ]]
-    php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" "$gateway" >"$leg/result.json"
+    php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" "$gateway" "${ingress[@]}" >"$leg/result.json"
     stop
 done
 python3 - "$fixture" <<'PYTHON'

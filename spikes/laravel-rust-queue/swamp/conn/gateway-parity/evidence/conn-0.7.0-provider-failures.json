@@ -1,0 +1,122 @@
+{
+  "assert_step": "verify",
+  "candidate_binary_sha256": "0ba97c01e318d8914b8cb496691ff8a59e24ea92457c26c260fd3afb14bebefb",
+  "candidate_gateway_commit": "65385ba925e3a7492685eeddcf02bcbe84d8f9d1",
+  "case_id": "conn-0.7.0-wireguard-provider-failures",
+  "cleanup": {
+    "fixture_removed": true,
+    "leftovers": 0,
+    "step": "remove-runtime"
+  },
+  "conn_server_version": "0.7.0",
+  "custody": {
+    "held_session_read": true,
+    "one_time_pairing_reveal": true,
+    "second_reveal_conflict": true,
+    "secret_response_no_store": true
+  },
+  "duration_ms": 80831,
+  "failure_assertions": [
+    "Unmatched revoke preserved the undelivered pairing and its provider link.",
+    "Cleanup failure left revision 2 outstanding.",
+    "Answered hold refusal preserved the earlier working session.",
+    "Pairing refusal stored no credential.",
+    "Conn accepted exactly one issue and lost its reply. The Gateway stored no link or credential and projected an unknown outcome.",
+    "Conn accepted exactly one redemption and lost its reply. The Gateway stored no session, withdrew the hold, and admitted exactly one owed revoke."
+  ],
+  "ingress": {
+    "authorized_peer_admitted": true,
+    "transport": "WireGuard",
+    "unregistered_address_denied": true
+  },
+  "job": "case",
+  "observed": {
+    "live_sessions_verified": true,
+    "operations": {
+      "cleanup_refused": {
+        "result": {
+          "error_code": "conn.revocation_failed"
+        },
+        "status": "failed"
+      },
+      "conn.gateway_sessions_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_create": {
+        "result": {
+          "backend": "issued",
+          "pairing_id": 1,
+          "pairing_link_id": "observed"
+        },
+        "status": "succeeded"
+      },
+      "conn.pairing_revoke": {
+        "result": {
+          "backend": "revoked",
+          "revoked_sessions": 1
+        },
+        "status": "succeeded"
+      },
+      "conn.session_hold": {
+        "result": {
+          "backend": "held",
+          "pairing_id": 2,
+          "pairing_link_id": "observed"
+        },
+        "status": "succeeded"
+      },
+      "pairing_create_refused": {
+        "result": {
+          "error_code": "conn.session_rejected"
+        },
+        "status": "failed"
+      },
+      "pairing_create_reply_lost": {
+        "result": {
+          "error_code": "conn.pairing_outcome_unknown"
+        },
+        "status": "failed"
+      },
+      "pairing_revoke_unmatched": {
+        "result": {
+          "error_code": "conn.revocation_unmatched"
+        },
+        "status": "failed"
+      },
+      "session_hold_refused": {
+        "result": {
+          "error_code": "conn.session_rejected"
+        },
+        "status": "failed"
+      },
+      "session_hold_reply_lost": {
+        "result": {
+          "error_code": "conn.session_outcome_unknown"
+        },
+        "status": "failed"
+      },
+      "undelivered_pairing": {
+        "result": {
+          "backend": "issued",
+          "pairing_id": 3,
+          "pairing_link_id": "observed"
+        },
+        "status": "succeeded"
+      }
+    }
+  },
+  "run_id": "ad402b82-de1d-4438-b807-e308308191ec",
+  "runner": {
+    "instance": "nested-gateway",
+    "user": "orbit"
+  },
+  "scope": "Both owners used distinct Conn Server stores and authorized WireGuard ingress. The run compared normalized durable terminal outcomes and directly checked provider effects.",
+  "stock_gateway_commit": "7fa88fd8b2f9a85d4b614b9bb5cf59859a454c95",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T17:07:46.925Z",
+  "workflow_id": "a28032b3-aad7-45dc-853d-eacd4914e00e"
+}
