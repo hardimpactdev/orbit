@@ -1,0 +1,22 @@
+id: 913cbb83-5db9-4add-ac15-56f88d6eb8ca
+name: doctor-inspect-r3-pair
+version: 1
+description: Compare one ordinary CLI Doctor role report per backend on an isolated WireGuard Gateway.
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-cli-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: doctor-inspect-r3-pair
+      methodName: execute
+      inputs:
+        run: '/home/orbit/doctor-inspect-r3-727ee2/tools/pair'
+  - name: verified-and-disposed
+    dependsOn: [{step: ordinary-cli-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-cli-pair"].outputs.stdout.contains("fixture_disposed=yes listener_gone=yes caller_profile_removed=yes")'
+      message: Both ordinary CLI reports matched and the isolated Gateway and caller profile were removed.
+      severity: high
