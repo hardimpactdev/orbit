@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ReleaseToolProjection;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -62,6 +63,18 @@ final readonly class RustReceiptSettlement
 
     public function apply(int $id): void
     {
+        $operation = Operation::query()->findOrFail($id);
+        $engine = $operation->state['engine'] ?? null;
+        if ($operation->status->terminal() || ! RustReceiptPlan::owns($operation) || ! is_array($engine) || ! isset($engine['receipt_outcome'])) {
+            return;
+        }
+        $projection = $this->direct->projection($operation);
+        if ($projection instanceof DirectOperationReceiptProjection) {
+            $projection->applyReceipt($operation);
+
+            return;
+        }
+
         DB::transaction(function () use ($id): void {
             $operation = Operation::query()->lockForUpdate()->findOrFail($id);
             if ($operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {

@@ -103,6 +103,10 @@ The Gateway stores each server's encrypted admin session to mint and revoke pair
 
 The hourly `conn:environments:renew` command renews expiring admin sessions on container Instance T3 servers within a 7-day margin (up to 5 renewals per tick, at most 1 per Node) using `conn/environment-renew.mmd`.
 
+The Gateway verifies the replacement session against the registered environment before storing it. A failed or cancelled renewal keeps the previous credential. A successful renewal records a new cleanup revision, then admits revocation of the older Gateway sessions.
+
+With [signed renewal](/reference/gateway-engine#receipt-bound-tool-and-router-plans) enabled, the server can report that it already issued a session for this revision. The Gateway keeps the previous credential while it lacks a verified replacement.
+
 ### Restart for the machine name
 
 When a container Instance's presented machine name changes, `POST /api/v1/conn/instances/{instance}/t3-restart` and `POST /api/v1/conn/nodes/{node}/t3-restart` restart T3 cleanly once no active turn is running so the new machine label takes effect.

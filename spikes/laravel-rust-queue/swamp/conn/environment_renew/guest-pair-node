@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+tag=${here##*/}
+project=orbit-instances
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+server=/opt/orbit-agent/proof/conn-server
+url=http://127.0.0.1:3800
+name=
+trap 'printf "guest proof failed at line %s (status %s)\n" "$LINENO" "$?" >>"$here/driver-phase"' ERR
+inc() { incus "$@" --project "$project"; }
+guest() {
+    local status
+    incus exec --project "$project" "$name" -- "$@" || {
+        status=$?
+        printf 'guest command %s failed (status %s)\n' "$1" "$status" >>"$here/driver-phase"
+        return "$status"
+    }
+}
+ph() { php "$here/guest-pair-wire.php" "$1" "$here" "${@:2}"; }
+
+clear_guests() {
+    local leg
+    for leg in stock signed; do
+        name="$tag-$leg"
+        if inc info "$name" >/dev/null 2>&1; then
+            [[ $(inc config get "$name" user.orbit.conn-renew-proof) == "$tag" ]] || return 1
+            inc delete "$name" --force >/dev/null
+        fi
+        ! inc info "$name" >/dev/null 2>&1 || return 1
+    done
+    printf 'guest_leftovers=0\n'
+}
+
+if [[ ${1:-} == cleanup && -z ${SSH_ORIGINAL_COMMAND:-} ]]; then clear_guests; exit; fi
+if [[ ${1:-} == relay ]]; then
+    mount --make-rprivate /
+    mount --bind "$here/etc" /etc/orbit
+    mount --bind "$here/data" /var/lib/orbit
+    mount --bind "$here/run" /run
+    mount --bind "$here/passwd" /etc/passwd
+    "$here/executor" serve >"$here/executor.log" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    for _ in {1..100}; do test -S /run/orbit-executor.sock && break; kill -0 "$pid"; sleep .05; done
+    test -S /run/orbit-executor.sock
+    for receipt in receipt replay; do
+        ph order "$2" | timeout 55 setpriv --reuid=61890 --regid=61890 --clear-groups "$here/executor" relay >"$here/signed/$receipt"
+    done
+    exit
+fi
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    ping) printf 'ready\n'; exit ;;
+    pair) ;;
+    *) exit 2 ;;
+esac
+trap 'status=$?; clear_guests || exit 1; exit "$status"' EXIT
+trap 'exit 143' TERM
+mkdir -p "$here"/{etc/executor,data/executor,run,stock,signed}
+chmod 755 "$here/run"
+cp /etc/passwd "$here/passwd"
+printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$here/passwd"
+ph key
+printf 'host\n' >"$here/etc/executor/enabled"
+printf '7\n' >"$here/etc/executor/node"
+printf '16\n' >"$here/etc/executor/restore-threads"
+for leg in stock signed; do
+    name="$tag-$leg"
+    ! inc info "$name" >/dev/null 2>&1
+    inc init "$image" "$name" --no-profiles --storage orbit-instances \
+        -c security.idmap.isolated=true -c limits.memory=256MiB -c "user.orbit.conn-renew-proof=$tag" >"$here/$leg/incus.log" 2>&1
+    inc config device add "$name" conn-release disk source="$here/release" path=/opt/orbit-agent/proof readonly=true shift=false >>"$here/$leg/incus.log" 2>&1
+    inc start "$name" >>"$here/$leg/incus.log" 2>&1
+    guest groupadd -g 2750 agent
+    guest useradd -m -d /home/agent -u 2750 -g 2750 agent
+    guest systemd-run --quiet --collect --unit conn-renew-proof --uid 2750 --gid 2750 --working-directory /home/agent \
+        "$server" serve --host 127.0.0.1 --port 3800 --no-browser --base-dir /home/agent/.t3
+    for _ in {1..60}; do
+        if guest curl -fsS "$url/.well-known/t3/environment" >"$here/$leg/descriptor" 2>/dev/null; then break; fi
+        sleep .2
+    done
+    test -s "$here/$leg/descriptor"
+    guest test -f /home/agent/.t3/userdata/environment-id
+    issue() { guest runuser -u agent -- env HOME=/home/agent "$server" auth session issue --label 'Orbit Gateway' --ttl "$1" --json; }
+    issue 1h >"$here/$leg/old"
+    if [[ $leg == stock ]]; then
+        issue 3650d >"$here/$leg/new"
+    else
+        timeout -k 2 120 unshare --mount --fork --kill-child "$here/guest-pair-node" relay "$name"
+        ph receipt
+    fi
+    ph header "$here/$leg/new" | guest curl -fsS -H @- "$url/api/auth/session" >"$here/$leg/session"
+    old=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["sessionId"];' "$here/$leg/old")
+    guest runuser -u agent -- env HOME=/home/agent "$server" auth session revoke "$old" >"$here/$leg/revoke"
+    guest runuser -u agent -- env HOME=/home/agent "$server" auth session list --json >"$here/$leg/sessions"
+    ph verify "$leg"
+    inc delete "$name" --force >/dev/null
+done
+printf 'guest_pair=passed\n'

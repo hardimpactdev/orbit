@@ -32,6 +32,8 @@ The worker settles the stored readback. A cancel recorded before the deadline wi
 
 The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
 
+The `conn.environment_renew` plan binds the Instance's recorded server program, guest account and environment ID to one signed session issue. The worker recovers a lost reply using the same step identity and executor journal. The Gateway verifies the sealed credential against the admitted server, replaces the stored session for the admitted revision, and then admits cleanup of the older Gateway sessions.
+
 | Step code | Meaning |
 | --- | --- |
 | `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |

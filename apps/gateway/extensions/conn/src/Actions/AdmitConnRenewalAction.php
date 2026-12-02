@@ -9,6 +9,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Integrations\IntegrationAvailability;
 use App\Domain\Nodes\NodeAccessAuthorizer;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -16,6 +17,7 @@ use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
+use Orbit\Extensions\Conn\Domain\ConnRenewalPlan;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
 /**
@@ -33,6 +35,9 @@ final readonly class AdmitConnRenewalAction
     public function execute(ConnEnvironment $environment, ?Node $caller = null): Operation
     {
         IntegrationAvailability::assertKind(self::Kind);
+        if (($existing = app(OperationIdempotency::class)->replay(self::Kind)) !== null) {
+            return $existing;
+        }
         $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'Renewal needs one active Gateway Node.', 409);
 
         return DB::transaction(function () use ($environment, $gateway, $caller): Operation {
@@ -47,14 +52,22 @@ final readonly class AdmitConnRenewalAction
             }
             $node = Node::query()->findOrFail($runtime->node_id);
 
-            return $this->operations->execute(self::Kind, 'conn_environment', $environment->id, $gateway, [
+            $renewal = app(ConnRenewalPlan::class);
+            $step = $renewal->step($runtime, $node, $environment);
+            $operation = $this->operations->execute(self::Kind, 'conn_environment', $environment->id, $step === null ? $gateway : $node->id, [
                 'conn_environment_id' => $environment->id, 'instance_id' => $instance->id, 'caller_node_id' => $caller?->id,
+                ...($step === null ? [] : ['cleanup_version' => $environment->cleanup_version]),
                 'intent' => ['instance_id' => $instance->id, 'environment_id' => $environment->environment_id, 'url' => $environment->url,
                     // The program of the container's recorded server, whose store holds its sessions (docs/reference/development-containers.md#container-server).
-                    't3' => $runtime->server()->program(),
+                    't3' => $step['input']['binary'] ?? $runtime->server()->program(),
                     'container' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name],
-                    'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($node)],
-            ], $caller === null ? 'schedule' : 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id));
+                    ...($step === null ? ['ssh_execution' => app(SwampSshExecutionInput::class)->forNode($node)] : [])],
+            ], $caller === null ? 'schedule' : 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id), start: $step === null);
+            if ($step !== null) {
+                $renewal->bind($operation, $step);
+            }
+
+            return $operation;
         });
     }
 }
