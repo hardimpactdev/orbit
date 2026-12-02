@@ -92,10 +92,7 @@
       ]
     },
     "conn.environment_restart": {
-      "blockers": [
-        "Exercise public admission and projection with the Rust worker, authenticated JetStream and real guests in one paired run.",
-        "Conn 0.7.0 did not read the fixture machine-info label by default. The guest pair supplies the label through the fixture unit."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:50Z",
         "approved_by": "delegated-parent",
@@ -119,7 +116,7 @@
         "uses_orbit_nats": true
       },
       "kind": "conn.environment_restart",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-environment-restart-php-baseline",
@@ -157,8 +154,18 @@
           "php_vs_rust_parity": false,
           "run_id": "45616572-334b-42e7-8e44-daa3565715d2",
           "verdict": "passed",
-          "verified_at": "2026-12-02T21:44:00Z",
+          "verified_at": "2026-12-02T21:44:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/guest-pair.yaml"
+        },
+        {
+          "case_id": "conn-environment-live-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_restart/evidence/shark-live-pair.json",
+          "notes": "Ordinary Gateway admission on Conn 0.7.0. Native stock Swamp and the Rust worker with authenticated JetStream restart order and receipt both projected restarted, served the written label for the same environment, and returned current on the repeated request. Each guest changed its systemd invocation. Disposable guests, services, files, firewall rule and link were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "b0ab6427-729c-4496-9d88-2156a5a03682",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:01:24.991Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment-live/live-pair.yaml"
         }
       ]
     },
@@ -288,7 +295,8 @@
     },
     "conn.launch": {
       "blockers": [
-        "Typed inspect, first-message send, and authoritative readback under the exact guest-local incarnation witness."
+        "Typed inspect, first-message send, and authoritative readback under the exact guest-local incarnation witness.",
+        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -342,7 +350,8 @@
     },
     "conn.launch_dispatch": {
       "blockers": [
-        "Typed Conn send and authoritative readback with guest-equivalent authority"
+        "Typed Conn send and authoritative readback with guest-equivalent authority",
+        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -382,7 +391,8 @@
     },
     "conn.launch_inspect": {
       "blockers": [
-        "Typed Conn preparation with guest-equivalent authority"
+        "Typed Conn preparation with guest-equivalent authority",
+        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -773,5 +783,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:56:24.067Z"
+  "updated_at": "2026-12-02T22:01:24.991Z"
 }

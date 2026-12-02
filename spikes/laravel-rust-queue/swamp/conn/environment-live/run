@@ -186,7 +186,7 @@ if ! gw timeout -k 5 400 bash -euc '
         timeout 10 bash -c '"'"'"'"'"'"'"'"'until test -f "$1/network-ready"; do sleep .1; done'"'"'"'"'"'"'"'"' _ "$bundle"
         cd /home/orbit
         setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
-            env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+            env HOME=/home/orbit USER=orbit LOGNAME=orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
             swamp workflow run conn-environment-live-pair --repo-dir "$bundle/proof" --input "fixture=$bundle" --timeout 365s --skip-reports --json
     '"'"' _ "$base" &
     outside=$!

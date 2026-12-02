@@ -3,6 +3,8 @@ set -Eeuo pipefail
 umask 077
 bundle=$1
 source "$bundle/fixture"
+export HOME=/home/orbit USER=orbit LOGNAME=orbit
+export ANSIBLE_HOME="$bundle/ansible-home"
 export DENO_DIR="$bundle/deno"
 export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
