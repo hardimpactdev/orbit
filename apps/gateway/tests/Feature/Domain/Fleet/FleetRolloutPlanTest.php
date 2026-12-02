@@ -32,6 +32,8 @@ use App\Domain\Nodes\CiRunnerStateFiles;
 use App\Domain\Nodes\NativeNodeRoleRuntimeInput;
 use App\Domain\Nodes\NodeRoleRuntimeInput;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Problems\ProblemRecovery;
 use App\Domain\Problems\ProblemSource;
 use App\Domain\Projects\ProjectSourceReader;
@@ -1158,4 +1160,29 @@ it('bounds the admission job by time, so a pass of full Node converges never run
     // Each poll while a converge runs is one attempt: 360 attempts of 10 s ended a pass after an hour.
     expect(property_exists($job, 'tries'))->toBeFalse()
         ->and($job->retryUntil()->getTimestamp())->toBe(now()->addHours(AdmitFleetRollout::RetryHours)->getTimestamp());
+});
+
+it('holds the same publication lease across native rollout, CLI convergence and Node convergence', function (): void {
+    $store = app(OperationStore::class);
+    $node = $this->nodes['dev'];
+    $rollout = $store->create('fleet.rollout', 'fleet', $node, $node, ['nodes' => [['node_id' => $node]]], null, null);
+    $cli = ['nodes' => [['node_id' => $node, 'release' => ['version' => '1.0.0']]]];
+    $startCli = fn () => $store->create('fleet.cli_converge', 'fleet', $node, $node, $cli, null, null);
+    $startConverge = fn () => $store->create('node.converge', 'node', $node, $node, [], null, null);
+
+    expect($startCli)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+    expect($startConverge)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+    expect(DB::table('fleet_publication_leases')->where('node_id', $node)->value('operation_id'))->toBe($rollout->id);
+
+    $store->change($rollout, ['status' => OperationStatus::Failed,
+        'error_code' => 'operation.timed_out', 'state' => ['native_timeout' => []]]);
+    expect($startCli)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+
+    $store->change($rollout, ['state' => ['native_timeout' => ['native_terminal_status' => 'failed']]]);
+    $cliOperation = $startCli();
+    expect($startConverge)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+
+    $store->change($cliOperation, ['status' => OperationStatus::Succeeded]);
+    $converge = $startConverge();
+    expect(DB::table('fleet_publication_leases')->where('node_id', $node)->value('operation_id'))->toBe($converge->id);
 });

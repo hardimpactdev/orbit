@@ -174,8 +174,7 @@
     },
     "fleet.rollout": {
       "blockers": [
-        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver.",
-        "Running executable digest and digest-checked artifact replacement landed in a528afbab4. PHP admission and settlement, Rust worker and live paired proof remain outstanding."
+        "Paired live proof is pending in the nested fleet. It requires the pinned NATS archive and disposable signed executor fixtures."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -189,22 +188,22 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Cross-writer publication lease"
+        "commit": "9442004aa2e02e460b04ddd388b9e5fc520c331f",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/fleet/rollout.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "fleet.rollout",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "observer-delivery-in-order",
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "notes": "Persistent paired fixture committed. Live stock PHP and Rust execution and sanitized evidence are pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -216,5 +215,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:49:27Z"
+  "updated_at": "2026-12-02T22:05:52Z"
 }

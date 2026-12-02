@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::fleet::rollout;
 
 use crate::{
     activity_http::gateway_db,
@@ -148,6 +149,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     .any(|step| step.status == "failed" && step.optional == 0);
             let conn_restart = row.kind == restart::KIND;
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
+            let fleet_rollout = row.kind == rollout::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
@@ -183,7 +185,22 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         }
                 }),
             };
+            if fleet_rollout {
+                let ending = waiting.is_none() && stop;
+                let by = if ending && timed_out {
+                    Some("operation.timed_out")
+                } else if ending && row.cancel_requested_at.is_some() {
+                    Some("operation.cancelled")
+                } else {
+                    None
+                };
+                rollout::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+            }
             let work = if let Some(step) = next {
+                if fleet_rollout && !rollout::admit_node(&mut tx, &row, step).await? {
+                    tx.commit().await?;
+                    continue;
+                }
                 let spec = spec(step);
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
@@ -217,6 +234,33 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
+                if fleet_rollout {
+                    match rollout::prepare(&mut spec, step, &steps) {
+                        Some(true) => {}
+                        Some(false) => {
+                            engine::step_update(
+                                &mut tx,
+                                step.id,
+                                "status='skipped', done_ms=?",
+                                vec![json!(now)],
+                            )
+                            .await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                        None => {
+                            engine::step_update(
+                                &mut tx,
+                                step.id,
+                                "status='failed', done_ms=?, error_code='engine.evidence_mismatch'",
+                                vec![json!(now)],
+                            )
+                            .await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                    }
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -260,7 +304,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         || spec(step)["only_before"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed");
+                    let failed = steps.iter().find(|step| {
+                        step.status == "failed" && (!fleet_rollout || step.optional == 0)
+                    });
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
@@ -438,7 +484,11 @@ fn mutation_result(
         identity,
         if output { "output" } else { "applied" },
         |stdout| {
-            if spec["receipt_expect"]["restart_receipt"] == true {
+            if spec["fleet_rollout"] == true {
+                (step.action == "systemd.unit.restart"
+                    || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
+                    && rollout::mutation_evidence(step, steps, stdout)
+            } else if spec["receipt_expect"]["restart_receipt"] == true {
                 restart::guard(steps).is_ok_and(|guard| {
                     restart::restart_evidence(stdout, &guard["expect_invocation"])
                 })
