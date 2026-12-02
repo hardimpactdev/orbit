@@ -44,6 +44,8 @@ The private worker advertises Metrics role receipt plans as `metrics.enable.r1` 
 
 The `analytics.update.r1` receipt plan covers an already-applied Plausible container. PHP takes the Process fence, and the worker verifies the container identity and health before PHP projects the Analytics version.
 
+The `analytics.enable.r1` plan covers one private tracking host on a stable Router with an existing Plausible site. The worker verifies the site and Stats access, signs the admitted certificate request, and applies the Route publication before checking private TLS. PHP projects the published tracking host while the Operation still owns the Route publication hold.
+
 The local `metrics.credentials_reset` plan uses the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
 
 | Step code | Meaning |
