@@ -14,6 +14,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskPullRequest;
 use App\Domain\Tasks\TaskPullRequestEvidence;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
@@ -58,9 +59,16 @@ final readonly class StartProjectPullRequestMergeAction
             $operation = $this->operations->execute(OperationKinds::ProjectPrMerge, 'project', $project->id, $node, [
                 'project_id' => $project->id, 'repository' => $target->repository->owner.'/'.$target->repository->name,
                 'pr_number' => $number, 'head_sha' => $head, 'node_id' => $node, 'execution_secrets' => $secrets,
-            ], $caller, $request, lockKey: OperationStore::lockKey('project', $project->id), start: ! $provider);
-            if ($provider) {
-                app(ProjectRustSettlement::class)->startProvider($operation, $target->pull->baseRef);
+            ], $caller, $request, lockKey: OperationStore::lockKey('project', $project->id), start: false);
+            if ($operation->wasRecentlyCreated) {
+                app(OperationStore::class)->change($operation, ['state' => [
+                    ...($operation->state ?? []), 'project_merge_base' => $target->pull->baseRef,
+                ]]);
+                if ($provider) {
+                    app(ProjectRustSettlement::class)->startProvider($operation);
+                } else {
+                    app(SwampDispatch::class)->start($operation);
+                }
             }
 
             return $operation;

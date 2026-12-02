@@ -57,6 +57,16 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
                 }
             }
 
+            if ($ambiguous !== null) {
+                $data['status'] = 'succeeded';
+                $data['failure'] = null;
+                $result = $this->stock->succeeded($operation, [
+                    'merged' => true, 'sha' => $ambiguous['readback']['merge_commit_sha'],
+                ]);
+
+                return app(DirectOperation::class)->project($operation, $data, $result);
+            }
+
             return $this->stock->apply($operation, $data);
         });
     }
@@ -70,14 +80,16 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
 
     /**
      * The native timeout can lose the response to a PUT that committed. Read the original target using a
-     * repository read grant after the run has revoked the write token. The read never issues another PUT.
+     * repository read grant after token cleanup has completed. The read never issues another PUT.
      *
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>|null
      */
     private function ambiguousSquash(Operation $operation, array $data): ?array
     {
-        if (! $this->ownsProvider($operation) || ($data['status'] ?? null) !== 'failed') {
+        if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)
+            || $operation->lock_key !== OperationStore::lockKey('project', $operation->target_id)
+            || ($data['status'] ?? null) !== 'failed') {
             return null;
         }
         $result = ValidatedData::object($data['result'] ?? []);
@@ -86,8 +98,9 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
             return null;
         }
         app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
+        $base = $operation->state['project_merge_base'] ?? null;
         $repository = GitHubRepository::fromOrigin('https://github.com/'.$operation->input['repository']);
-        if ($repository === null) {
+        if ($repository === null || ! is_string($base)) {
             return null;
         }
         $number = $operation->input['pr_number'];
@@ -97,8 +110,7 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
         } catch (GitHubApiException) {
             return null;
         }
-        $base = $operation->state['project_merge_base'] ?? null;
-        if (! is_string($base) || $pull->baseRef !== $base || $pull->fromFork || $pull->headSha !== $operation->input['head_sha'] || $pull->state !== GitHubPullRequestState::Merged
+        if ($pull->baseRef !== $base || $pull->fromFork || $pull->headSha !== $operation->input['head_sha'] || $pull->state !== GitHubPullRequestState::Merged
             || ! is_string($pull->mergeCommitSha) || preg_match('/\A[0-9a-f]{40}\z/D', $pull->mergeCommitSha) !== 1) {
             return null;
         }
