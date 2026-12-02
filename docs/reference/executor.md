@@ -210,8 +210,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
-| `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
+| `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
@@ -584,7 +584,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
 | `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
-| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Takes the peer writer lock and checks for pending recovery before editing the single managed hook in the configuration’s interface section. The action preserves the remaining file bytes and metadata. |
+| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |

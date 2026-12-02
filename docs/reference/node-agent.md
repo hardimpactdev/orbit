@@ -104,6 +104,8 @@ The executor can issue a local guest server session with a recipient-bound recei
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.
 
+Gateway-initiated WireGuard peer DNS repairs take the peer configuration fence before calling the native command. See [Repair one peer](/reference/private-dns#repair-one-peer).
+
 macOS Nodes have no observer service, agent secret, or LaunchAgent; macOS releases ship command-mode binaries only (`macos-aarch64`, `macos-x86_64`).
 
 ## What it observes

@@ -63,7 +63,7 @@ else
 fi
 progress unregister-rust-node-report
 wait_for test -S "$guest/run/orbit-executor.sock"
-wait_for as_orbit php "$base/rust.php" report "$base"
+wait_for as_orbit php "$base/rust.php" report "$base" "$case_name"
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/

@@ -9,6 +9,7 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Support\Facades\DB;
 
@@ -36,12 +37,12 @@ final readonly class PeerConfigurationFence
             }
             $operations = Operation::query()->whereIn('kind', self::Kinds)
                 ->where(static fn ($query) => $query->whereNotIn('status', OperationStatus::terminalValues())
-                    ->orWhere(static fn ($timeout) => $timeout->where('error_code', 'operation.timed_out')->whereNotNull('lock_key')))
+                    ->orWhere(static fn ($timeout) => $timeout->whereNotNull('state->native_timeout')->whereNotNull('lock_key')))
                 ->get();
 
             foreach ($operations as $operation) {
                 if (! $operation->status->terminal() || ExpireOperationAction::awaitsSettlement($operation)) {
-                    $held = $operation->input['peer_configuration_nodes'] ?? self::previousScope($operation);
+                    $held = ValidatedData::integerList($operation->input['peer_configuration_nodes'] ?? self::previousScope($operation));
                     if (array_intersect($nodes, $held) !== []) {
                         throw new ResourceOperationException('vpn.peer_dns_busy', 'Another Operation owns the WireGuard peer configuration.', 409);
                     }
@@ -56,7 +57,7 @@ final readonly class PeerConfigurationFence
     private static function previousScope(Operation $operation): array
     {
         return match ($operation->kind) {
-            'node.remove' => $operation->input['participant_node_ids'] ?? [$operation->node_id],
+            'node.remove' => ValidatedData::integerList($operation->input['participant_node_ids'] ?? [$operation->node_id]),
             'node.converge' => data_get($operation->input, '_converge.network.base') === true ? [] : [$operation->node_id],
             default => [$operation->node_id],
         };

@@ -53,7 +53,7 @@ final readonly class RustPeerDnsAdmission
                 'public_key' => $key, 'from_sha256' => $digest, 'server' => $server, 'domains' => $domains,
             ]],
             'dns-marker' => ['action' => 'file.ensure', 'input' => [
-                'path' => self::Marker, 'state' => 'present',
+                'path' => self::Marker, 'state' => 'file',
                 'content' => ['blob' => ['base64' => base64_encode($marker)]],
                 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600'],
             ]],

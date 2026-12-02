@@ -386,6 +386,8 @@ While a [Gateway engine run](/reference/gateway-engine#processstart-and-processs
 
 Pass `--force` to shed mutable roles; pass `--offline --force` to remove an unreachable Node's Gateway records and hub peer while leaving the machine untouched (listing retained artifacts in `retained_on_node`). Online removal sheds roles via `node-role-remove`, restores public SSH, removes `orbit-agent` and management SSH keys, withdraws the WireGuard hub peer, and deletes the Gateway record only after native completion confirms `removed: true`.
 
+A network converge holds its peer configuration through settlement. Node removal also holds the peers whose split DNS policy it updates. See [Repair one peer](/reference/private-dns#repair-one-peer).
+
 ## Why it works this way
 
 ### Removal retains user data

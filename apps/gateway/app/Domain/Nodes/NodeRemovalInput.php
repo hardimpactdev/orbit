@@ -23,7 +23,7 @@ use App\Support\ValidatedData;
 final readonly class NodeRemovalInput
 {
     /** @param array<string,mixed> $snapshot
-     * @return array<string,mixed>
+     * @return array{snapshot:array<string,mixed>,peer_configuration_nodes:list<int>,participant_node_ids:list<int>,intent:array<string,mixed>}
      */
     public function capture(array $snapshot): array
     {

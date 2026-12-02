@@ -33,7 +33,7 @@ switch ($argv[1]) {
     case 'report':
         $bus = app(EngineBus::class);
         $required = ['file.ensure', 'file.read'];
-        if (getenv('PROOF_SCENARIO') === 'peer_dns') {
+        if (($argv[3] ?? null) === 'peer_dns-rust') {
             array_push($required, 'wireguard.link.read', 'wireguard.dns_hook.ensure', 'resolved.link.ensure', 'resolved.query.read');
         }
         exit(array_diff($required, $bus->nodeTargetActions(1)) === [] && array_diff($required, $bus->nodeActions(1)) === [] ? 0 : 1);

@@ -118,11 +118,12 @@ final readonly class ExpireOperationAction
     {
         $freed = 0;
         $stale = Operation::query()->where('status', OperationStatus::Failed)->where('error_code', 'operation.timed_out')->whereNotNull('lock_key')
-            ->whereNotIn('kind', PeerConfigurationFence::Kinds)->whereNull('state->conn_launch_owner')->where('finished_at', '<', now()->subMinutes(self::HoldMinutes))->pluck('id');
+            ->where(static fn ($query) => $query->whereNotIn('kind', PeerConfigurationFence::Kinds)->orWhereJsonLength('input->peer_configuration_nodes', 0))
+            ->whereNull('state->conn_launch_owner')->where('finished_at', '<', now()->subMinutes(self::HoldMinutes))->pluck('id');
         foreach ($stale as $id) {
             DB::transaction(function () use ($id, &$freed): void {
                 $current = Operation::query()->lockForUpdate()->whereKey($id)->firstOrFail();
-                if (! self::awaitsSettlement($current) || in_array($current->kind, PeerConfigurationFence::Kinds, true) || isset($current->state['conn_launch_owner'])) {
+                if (! self::awaitsSettlement($current) || (in_array($current->kind, PeerConfigurationFence::Kinds, true) && ($current->input['peer_configuration_nodes'] ?? null) !== []) || isset($current->state['conn_launch_owner'])) {
                     return;
                 }
                 $timeout = $current->state['native_timeout'] ?? [];

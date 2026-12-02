@@ -16,7 +16,7 @@ use App\Infrastructure\WireGuard\PeerDnsPolicy;
 use App\Models\Node;
 use App\Models\Operation;
 
-/** Records policy intent without contacting a Node. */
+/** Binds one managed peer’s policy and chooses the supported writer at admission. */
 final readonly class AdmitPeerDnsAction
 {
     public function __construct(private PeerDnsPolicy $policy, private StartOperationAction $start) {}
