@@ -979,7 +979,9 @@ class CiPolicyTest(unittest.TestCase):
         output = io.StringIO()
         with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
             check['main'](['--only', 'fixtures,pest,fixture-population,ci-policy,swamp-shape'])
-        self.assertEqual(order, ['pest', 'swamp-shape', 'ci-policy', 'fixture-population', 'fixtures'])
+        self.assertEqual(order, ['pest', 'swamp-shape', 'fixture-population', 'ci-policy', 'fixtures'])
+        self.assertLess(check['PARTS'].index('fixture-population'), check['PARTS'].index('ci-policy'))
+        self.assertEqual(check['DEFAULT_BUDGET'], 420)
         # The run starts by naming CI's per-unit time caps.
         self.assertEqual(output.getvalue().splitlines()[1], check['ci_caps']())
 
