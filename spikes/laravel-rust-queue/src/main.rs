@@ -36,7 +36,7 @@ mod route_ingress;
 mod route_update;
 mod route_engine;
 mod sanitizer;
-mod websocket_sync;
+mod websocket_admission;
 
 use std::io::Read as _;
 use std::process::ExitCode;
@@ -435,9 +435,9 @@ fn main() -> ExitCode {
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
-    let private_websocket_sync = serving && websocket_sync_socket.is_some();
-    if private_websocket_sync && std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_none_or(|path| path.is_empty()) {
-        eprintln!("WebSocket Sync requires the PHP notice relay configuration");
+    let private_websocket = serving && websocket_sync_socket.is_some();
+    if private_websocket && std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_none_or(|path| path.is_empty()) {
+        eprintln!("WebSocket admission requires the PHP notice relay configuration");
         return ExitCode::FAILURE;
     }
     let app = Application::configure()
@@ -468,6 +468,11 @@ fn main() -> ExitCode {
             config.server.host = http_host;
             config.server.port = http_port;
         })
+        .booted(move |_| async move {
+            if private_websocket && std::env::var_os("SPIKE_TRACE_WEBSOCKET_ATTACHMENTS").is_some() {
+                websocket_admission::trace_attachment_queries();
+            }
+        })
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
@@ -484,9 +489,10 @@ fn main() -> ExitCode {
                 });
                 return;
             }
-            if private_websocket_sync {
+            if private_websocket {
                 routing.api(|route| {
-                    route.post("/v1/websocket-sync", websocket_sync::admit);
+                    route.post("/v1/websocket-sync", websocket_admission::sync);
+                    route.delete("/v1/websocket-apps/{name}", websocket_admission::destroy);
                 });
                 return;
             }
