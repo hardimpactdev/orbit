@@ -84,6 +84,8 @@ PHP
         source "$base/candidate/launch"
         launch worker "${worker[@]}"
         wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        actual=$(sha256sum "/proc/$(cat "$D/worker.pid")/exe" | cut -d' ' -f1)
+        [[ $actual == "$ME3_WORKER_SHA256" ]]
         fixture_exe worker
     fi
     launch consumer php -d "auto_prepend_file=$tools/observe.php" artisan orbit:engine-consume
@@ -99,7 +101,14 @@ before|after)
     host >"$D/host-$action"
     python3 "$tools/probe.py" "$D" "$owner" "$action"
     ;;
-act|collect)
+act)
+    python3 "$tools/probe.py" "$D" "$owner" "$action"
+    ;;
+collect)
+    if [[ $owner == rust ]]; then
+        wait_for grep -q '"status":"succeeded"' "$D/notices.jsonl"
+        curl --noproxy '*' -fsS --max-time 2 'http://127.0.0.1:18222/jsz?accounts=true&streams=true&consumers=true' > "$D/nats-jsz.json"
+    fi
     python3 "$tools/probe.py" "$D" "$owner" "$action"
     ;;
 restore)

@@ -1,0 +1,44 @@
+{
+  "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+  "workflowName": "metrics-exporter-enable-r3-pair",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'compare' in job 'parity' (${{ \"me3-parity-\" + inputs.candidate }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

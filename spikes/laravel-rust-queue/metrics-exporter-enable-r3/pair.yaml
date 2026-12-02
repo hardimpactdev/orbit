@@ -1,0 +1,28 @@
+id: 55ea2bce-7916-4f20-a23b-adfe7e5df835
+name: metrics-exporter-enable-r3-pair
+version: 1
+description: Compare the already captured stock and candidate public projections and cleanup.
+inputs:
+  type: object
+  properties:
+    candidate: {type: string, pattern: '^me3-rust[a-z0-9-]{1,15}$'}
+  required: [candidate]
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "me3-parity-" + inputs.candidate }}'
+      methodName: execute
+      inputs:
+        env: {CANDIDATE: '${{ inputs.candidate }}'}
+        run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$CANDIDATE" rust paired'
+  - name: public-parity
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes")'
+      message: The two disposable Gateway runs agree on canonical inputs and the same preference-only result.
+      severity: high

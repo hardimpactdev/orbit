@@ -27,6 +27,11 @@ inside() {
     sudo -n nsenter -t "$(holder)" --net --mount --pid -- runuser -u orbit --         env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin "$tools/runtime" "$D" "$release" "$owner" "$1"
 }
 case "$action" in
+paired)
+    [[ $name == me3-rust* && $owner == rust && ! -e $D ]]
+    ! systemctl is-active --quiet "$unit"
+    exec python3 "$tools/probe.py" "$E" "$owner" "$action"
+    ;;
 retained-stock)
     [[ $name == me3-stock02 && $owner == stock && ! -e $D ]]
     ! systemctl is-active --quiet "$unit"
@@ -61,6 +66,8 @@ setup)
         sha256sum "$D/product-repo/workflows/workflow-operation-metrics-exporter-enable.yaml" >"$E/product-workflow.sha256"
     else
         cp "$base/candidate/ready.json" "$E/release.json"
+        cp "$base/candidate/source.json" "$E/source.json"
+        (cd "$release"; sha256sum --quiet -c ../source.sha256)
         sha256sum "$release/apps/gateway/public/index.php" >"$E/gateway-front.sha256"
     fi
     setsid sudo -n systemd-run --quiet --scope --collect --unit="$unit"         unshare --net --pid --fork --mount-proc --kill-child "$tools/namespace" "$D"         </dev/null >"$E/scope.log" 2>&1 &
@@ -88,7 +95,7 @@ cleanup)
         fi
     fi
     if [[ -d $D ]]; then
-        for file in accepted.json after.json before.json bus.jsonl bus.log comparison.json consumer.log follow.log             gateway-row.json host-after host-before ingress.jsonl migrate.log native-history.json native-list.json             notices.jsonl polls.json php.log queue.log replay.json serve.log swamp-wire.jsonl target/sshd.log worker.log; do
+        for file in accepted.json after.json before.json bus.jsonl bus.log comparison.json consumer.log follow.log             gateway-row.json gateway-outbound.jsonl host-after host-before ingress.jsonl migrate.log nats-jsz.json native-history.json native-list.json             notices.jsonl polls.json php.log queue.log replay.json serve.log swamp-wire.jsonl target/sshd.log worker.log; do
             if sudo -n test -f "$D/$file"; then
                 sudo -n cat "$D/$file" >"$E/${file//\//-}"
             fi

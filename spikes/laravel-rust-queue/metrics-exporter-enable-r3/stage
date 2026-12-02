@@ -77,10 +77,11 @@ with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
     ' _ "$base"
     ;;
 tools)
-    tar -cf - namespace run-step runtime probe.py observe.php native.yaml correlation.yaml |
+    tar -cf - namespace run-step runtime probe.py observe.php native.yaml correlation.yaml pair.yaml |
         remote tar -xf - -C "$base/tools"
     remote cp "$base/tools/native.yaml" "$base/repo/workflows/workflow-metrics-exporter-enable-r3.yaml"
     remote cp "$base/tools/correlation.yaml" "$base/repo/workflows/workflow-metrics-exporter-enable-r3-correlation.yaml"
+    remote cp "$base/tools/pair.yaml" "$base/repo/workflows/workflow-metrics-exporter-enable-r3-pair.yaml"
     ;;
 *) exit 2 ;;
 esac

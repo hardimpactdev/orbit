@@ -77,6 +77,23 @@ final class FixtureObserver extends ServiceProvider
                 fixtureAppend('notices', ['channel' => $event->broadcastOn()[0]->name, 'envelope' => $event->broadcastWith()]);
             }
         });
+        \Illuminate\Support\Facades\Http::globalMiddleware(
+            static fn (callable $handler): Closure => static function (
+                \Psr\Http\Message\RequestInterface $request, array $options,
+            ) use ($handler): \GuzzleHttp\Promise\PromiseInterface {
+                $path = $request->getUri()->getPath();
+                $sent = (int) (microtime(true) * 1000);
+
+                return $handler($request, $options)->then(
+                    static function (\Psr\Http\Message\ResponseInterface $response) use ($request, $path, $sent) {
+                        fixtureAppend('gateway-outbound', ['method' => $request->getMethod(), 'path' => $path,
+                            'sent_at_ms' => $sent, 'http' => $response->getStatusCode()]);
+
+                        return $response;
+                    },
+                );
+            },
+        );
         if (PHP_SAPI === 'cli-server') {
             $front = realpath($_SERVER['SCRIPT_FILENAME']);
             if ($front !== base_path('public/index.php')) {

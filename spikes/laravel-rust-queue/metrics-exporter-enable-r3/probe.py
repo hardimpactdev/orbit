@@ -275,18 +275,36 @@ def collect():
         print("native_starts=1 native_terminal_assert=yes native_host_steps=0 engine_starts=0 private_deliveries=0")
     else:
         require(not wire and not sends and operation["dispatched_at"] is None, operation)
+        engine = operation["state"]["engine"]
         require(operation["state"]["swamp_run_id"] == f"engine-{operation_id}"
-                and operation["state"]["engine"]["owner"] == "rust", operation)
-        require(terminal["sequence"] == 2 and terminal["steps"] == [] and terminal["current_step"] is None, terminal)
+                and "swamp_start" not in operation["state"]
+                and engine["owner"] == "rust" and engine["observed_preference"] == "enabled"
+                and engine["budget_seconds"] == 600 and engine["start_pending"] is False, operation)
+        require(terminal_notice_sequence == terminal["sequence"] == 2 and terminal["steps"] == []
+                and terminal["current_step"] is None and terminal["current_step_started_at"] is None
+                and terminal["current_step_observed_at"] is None, terminal)
         starts = [line for line in bus if line["subject"] == "orbit.engine.start" and line["reply"] is None]
         deliveries = [line for line in bus if line["reply"]]
         require(len(starts) == 1 and starts[0]["body"] == {"operation": operation_id}
                 and f"start-{operation_id}" in starts[0]["header"], bus)
-        require(len(deliveries) == 1 and deliveries[0]["body"] == {"operation": operation_id}, bus)
+        require(len(deliveries) == 1 and deliveries[0]["body"] == {"operation": operation_id}
+                and deliveries[0]["reply"].rsplit(".", 5)[1] == "1", bus)
+        require(len(bus) == 2, bus)
         private = [json.loads(line.split(" ", 1)[1]) for line in (root / "worker.log").read_text().splitlines()
                    if line.startswith("engine-delivery ")]
-        require(len(private) == 1 and private[0]["status"] == 204, private)
-        record.update(native_calls=0, engine_starts=1, private_deliveries=private, private_status=204)
+        require(private == [["orbit.engine.start", operation_id, 204]], private)
+        outbound = rows("gateway-outbound.jsonl")
+        require([(row["method"], row["path"], row["http"]) for row in outbound] ==
+                [("GET", "/engine/local-plans", 200), ("POST", "/engine/event", 204)], outbound)
+        engine_stream = next(stream for item in load("nats-jsz.json")["account_details"] for stream in item.get("stream_detail", [])
+                             if stream["name"] == "ENGINE")
+        [durable] = engine_stream["consumer_detail"]
+        require(durable["name"] == "gateway-engine" and durable["delivered"]["consumer_seq"] == 1
+                and durable["ack_floor"]["consumer_seq"] == 1 and durable["num_redelivered"] == 0
+                and durable["num_ack_pending"] == 0, durable)
+        record.update(native_calls=0, engine_starts=1, engine_publications=1, jetstream_redeliveries=0,
+                      jetstream_consumer_ack=durable["ack_floor"], private_deliveries=private, private_status=204,
+                      local_plans_preflight=outbound[0], private_event_post=outbound[1])
         print("native_calls=0 engine_starts=1 private_deliveries=1 private_status=204")
     if retained:
         print(json.dumps(record))
@@ -295,12 +313,37 @@ def collect():
     print("notice_channels=2 notices_redacted=yes signed_orders=0 receipts=0")
 
 
+def compare():
+    stock = root.parent / "me3-stock02"
+    with (stock / "accepted.json").open() as stream:
+        stock_accepted = json.load(stream)["body"]["data"]
+    rust_accepted = load("accepted.json")["body"]["data"]
+    for field in ("id", "kind", "target_id", "target_type", "status", "sequence", "attempts", "result"):
+        require(stock_accepted[field] == rust_accepted[field], field)
+    for recipe in (stock_accepted["input"], rust_accepted["input"]):
+        recipe["ssh_execution"].pop("public_key")
+        recipe["ssh_execution"]["target"].pop("host_keys")
+    require(stock_accepted["input"] == rust_accepted["input"], "Canonical input differs after excluding fixture SSH enrollment material.")
+    with (stock / "polls.json").open() as stream:
+        stock_terminal = json.load(stream)["reads"][-1]["body"]["data"]
+    rust_terminal = load("polls.json")["reads"][-1]["body"]["data"]
+    require(stock_terminal["input"] == rust_terminal["input"], "Compact public input differs.")
+    require(stock_terminal["result"] == rust_terminal["result"] == success, "Preference-only result differs.")
+    require((stock / "namespace").read_text() != (root / "namespace").read_text(), "Namespace was reused.")
+    for leg in (stock, root):
+        require((leg / "cleanup").read_text().strip() ==
+                "fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=disabled", str(leg))
+    print("full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes")
+
+
 if action in {"before", "after"}:
     before_after()
 elif action == "act":
     act()
 elif action in {"collect", "retained-stock"}:
     collect()
+elif action == "paired":
+    compare()
 elif action == "namespace-gone":
     namespace = (root / "namespace").read_text().strip()
     if any((path / "ns/net").is_symlink() and os.path.realpath(path / "ns/net").endswith("/" + namespace)
