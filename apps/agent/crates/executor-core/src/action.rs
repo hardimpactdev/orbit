@@ -193,6 +193,8 @@ actions! {
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;
+    /// Check one A or AAAA answer from an explicit private resolver.
+    DnsPrivateQuery = "dns.private.query", Host, Node, read_only;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -215,9 +217,13 @@ actions! {
     FileEnsure = "file.ensure", Host, Node, fenced;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
+    /// Compare one private file to a digest and answer only a boolean.
+    FilePrivateMatch = "file.private.match", Host, Node, read_only;
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
     /// target is the Node.
     FileRead = "file.read", Host, Node, read_only;
+    /// Ensure one private file from a sealed order.
+    FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
     /// Its target is the Node.
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
@@ -342,6 +348,8 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// Read host OS release and machine architecture.
+    PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
@@ -360,6 +368,10 @@ actions! {
     ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Ensure one entry in an SSH authorized keys file.
+    SshAuthorizedKeyEnsure = "ssh.authorized_key.ensure", Host, Node, fenced;
+    /// Verify a link against the digest of its admitted target file.
+    SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
     /// Publish one symlink at a vacant name. Its target is the Node.
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
@@ -389,6 +401,12 @@ actions! {
     UserTtyRead = "user.tty.read", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
+    /// Derive the public key of one `WireGuard` private key file.
+    WireguardKeyRead = "wireguard.key.read", Host, Node, read_only;
+    /// Converge one `WireGuard` interface public peer set.
+    WireguardPeersEnsure = "wireguard.peers.ensure", Host, Node, fenced;
+    /// Read one `WireGuard` interface public peer set.
+    WireguardPeersRead = "wireguard.peers.read", Host, Node, read_only;
 }
 
 /// How the executor proves that an action's target exists on this Node.

@@ -200,14 +200,14 @@ pub fn symlink_publish_if_absent(
     Ok(u32::from(changed))
 }
 
-struct Entry {
-    folder: File,
-    folder_path: PathBuf,
-    path: PathBuf,
+pub(crate) struct Entry {
+    pub(crate) folder: File,
+    pub(crate) folder_path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl Entry {
-    fn open(system: &impl System, path: &str) -> io::Result<Self> {
+    pub(crate) fn open(system: &impl System, path: &str) -> io::Result<Self> {
         let path = system.path(path);
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
         let leaf = path.file_name().ok_or(ErrorKind::InvalidInput)?;
@@ -227,7 +227,7 @@ impl Entry {
         })
     }
 
-    fn publish(&self, temporary: &Path) -> io::Result<bool> {
+    pub(crate) fn publish(&self, temporary: &Path) -> io::Result<bool> {
         match renameat_with(CWD, temporary, CWD, &self.path, RenameFlags::NOREPLACE) {
             Ok(()) => self.folder.sync_all().map(|()| true),
             Err(Errno::EXIST) => Ok(false),
@@ -236,7 +236,7 @@ impl Entry {
     }
 }
 
-fn cleanup(result: io::Result<bool>, temporary: &Path) -> io::Result<bool> {
+pub(crate) fn cleanup(result: io::Result<bool>, temporary: &Path) -> io::Result<bool> {
     if !matches!(result, Ok(true)) {
         match fs::remove_file(temporary) {
             Ok(()) => {}
@@ -247,7 +247,7 @@ fn cleanup(result: io::Result<bool>, temporary: &Path) -> io::Result<bool> {
     result
 }
 
-fn regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
+pub(crate) fn regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
     let before = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Err(io::Error::other("expected a plain file")),
@@ -265,7 +265,7 @@ fn regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
     Ok(Some((file, opened)))
 }
 
-fn same_revision(before: &fs::Metadata, live: &fs::Metadata) -> bool {
+pub(crate) fn same_revision(before: &fs::Metadata, live: &fs::Metadata) -> bool {
     live.is_file()
         && (before.dev(), before.ino(), before.len()) == (live.dev(), live.ino(), live.len())
         && (before.ctime(), before.ctime_nsec()) == (live.ctime(), live.ctime_nsec())
@@ -278,14 +278,14 @@ fn digest(mut file: impl io::Read) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn conflict() -> Failure {
+pub(crate) fn conflict() -> Failure {
     Failure::new(
         "owned_revision_conflict",
         "the entry differs from its expected state",
     )
 }
 
-fn object<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T, Failure> {
+pub(crate) fn object<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T, Failure> {
     if !input.is_object() {
         return Err(invalid("input"));
     }

@@ -46,7 +46,7 @@
     },
     "node.agent_rekey": {
       "blockers": [
-        "Private handoff and independent recovery need proof before candidate selection.",
+        "Provision an independent executor seal recipient, qualify the private handoff and prove independent recovery before candidate selection.",
         "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
       ],
       "chart": {
@@ -62,10 +62,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "Sealed operation-bound input for one private host file ensure.",
-          "Match-only read for one private host file against an admitted digest."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
@@ -159,10 +156,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "Typed host OS release and machine architecture evidence.",
-          "Bounded link resolution with a digest tied to the same resolved file, or equivalent proven resource fencing."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
@@ -188,10 +182,7 @@
     },
     "node.remove": {
       "blockers": [
-        "Read WireGuard Hub key readiness without exporting private material.",
-        "Apply the admitted peer set to one live WireGuard interface using the existing node-local key and independently read its public peer set.",
-        "Guard deletion of one managed peer file against the admitted revision.",
-        "Query an explicit private DNS server for an admitted name and verify the answer.",
+        "Qualify the full admitted peer set within the signed order size, the installed Hub key and interface settings, and the independent private DNS check on a disposable fleet.",
         "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
       ],
       "chart": {
@@ -207,12 +198,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "Read WireGuard Hub key readiness without exporting private material.",
-          "Apply the admitted peer set to one live WireGuard interface using the existing node-local key and independently read its public peer set.",
-          "Guard deletion of one managed peer file against the admitted revision.",
-          "Query an explicit private DNS server for an admitted name and verify the answer."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
@@ -348,7 +334,6 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "Query an explicit private DNS server and verify the admitted answer where DNS publication needs an independent query.",
         "Freeze and qualify target preparation and source cleanup manifests against the shared Route publisher.",
         "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
       ],
@@ -365,9 +350,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "Query an explicit private DNS server and verify the admitted answer where DNS publication needs an independent query."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
@@ -470,9 +453,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "One host authorized_keys entry ensure by parsed public-key type and body, with append and metadata preservation."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
@@ -591,5 +572,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:19:58Z"
+  "updated_at": "2026-12-02T15:04:59Z"
 }
