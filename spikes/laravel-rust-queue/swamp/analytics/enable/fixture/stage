@@ -58,7 +58,7 @@ if [[ $mode == paired ]]; then
 fi
 tar -C "$assets" -cf - analytics-images analytics-clickhouse | remote tar -xf - -C "$base/bundle"
 remote tar -xzf - -C "$base/bundle" <"$assets/docker-29.1.3.tgz"
-git -C "$root" archive "$stock" swamp/workflows swamp/extensions swamp/config | remote tar -xf - -C "$base/bundle"
+git -C "$root" archive "$stock" swamp/workflows swamp/extensions swamp/config swamp/ansible | remote tar -xf - -C "$base/bundle"
 git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock-php"
 
 remote bash -ec '

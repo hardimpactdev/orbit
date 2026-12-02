@@ -18,7 +18,7 @@ if [[ $owner == stock-php ]]; then
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     export DENO_DIR="$SWAMP_HOME/deno-cache"
     cp "$bundle/swamp/workflows/"workflow-*.yaml workflows/
-    cp -a "$bundle/swamp/extensions" .
+    cp -a "$bundle/swamp/extensions" "$bundle/swamp/ansible" .
     cp "$bundle/grants/"*.yaml grants/
     printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
     swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1

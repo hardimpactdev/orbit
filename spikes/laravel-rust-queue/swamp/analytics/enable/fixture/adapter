@@ -49,6 +49,30 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     )
     if safe:
         diagnostics[path.name] = sorted(set(safe))
+
+workflows = {
+    "38e1a160-f17b-4d31-b77c-36dfd78ed570": "analytics.enable",
+    "500bf0af-8b95-5538-8293-286e9666ddf9": "route-create-csr",
+    "71347678-030a-595a-9509-d8309edc5420": "route-create-sign",
+    "e845a696-f34b-55d0-b8c1-e1fc26f83820": "route-target-retire",
+    "eeaaf23d-8fd2-5f7e-92c5-5619f1752423": "route-create-site",
+}
+for workflow_id, label in workflows.items():
+    directory = base / "repo/.swamp/workflow-runs" / workflow_id
+    for path in directory.glob("workflow-run-*.yaml"):
+        contents = path.read_text(errors="replace")
+        statuses = re.findall(r"^\s*status: (pending|running|succeeded|failed|skipped|cancelled|interrupted)$", contents, re.MULTILINE)
+        errors = re.findall(
+            r"ansible/requirements\.(?:txt|yml)|no such file or directory|permission denied|"
+            r"unreachable|certificate\.(?:request_invalid|intent_mismatch|sign_failed)|"
+            r"app-dev\.certificate_sign_failed: (?:[1-5][0-9]{2}|missing)|"
+            r"not found|exit code [0-9]+|validation failed|unknown issuer",
+            contents, re.IGNORECASE,
+        )
+        diagnostics.setdefault("native_workflows", {}).setdefault(label, []).append({
+            "statuses": statuses,
+            "allowed_errors": sorted(set(errors)),
+        })
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
