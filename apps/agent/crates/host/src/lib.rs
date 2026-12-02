@@ -787,7 +787,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
         // that invocation. The command itself is not conditional on it, and a stopped unit stays stopped.
-        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart", "systemd.unit.ensure_try_restart_at"]),
         // `file.read` takes `filesystem: true`: the type of the file system that holds the path (`fstatfs`), also inside one
         // running Incus instance under its init's root.
         (5, "file.read", &["file.read_filesystem"]),

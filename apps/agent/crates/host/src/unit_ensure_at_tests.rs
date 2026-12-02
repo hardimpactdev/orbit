@@ -16,6 +16,7 @@ struct Guest {
     root: tempfile::TempDir,
     status: Option<&'static str>,
     active: RefCell<&'static str>,
+    invocation: RefCell<&'static str>,
     file: RefCell<&'static str>,
     need_reload: RefCell<&'static str>,
     reload_fails: bool,
@@ -30,6 +31,7 @@ impl Guest {
             root: tempfile::tempdir().expect("a scratch root"),
             status: Some("Running"),
             active: RefCell::new(active),
+            invocation: RefCell::new("before"),
             file: RefCell::new(file),
             need_reload: RefCell::new(need_reload),
             reload_fails: false,
@@ -93,7 +95,13 @@ impl System for Guest {
             }
             ["/usr/bin/systemctl", "show", .., "--", "web.service"] => {
                 let reload = if inner.contains(&"--property=NeedDaemonReload") && *self.need_reload.borrow() != "omitted" { format!("NeedDaemonReload={}\n", self.need_reload.borrow()) } else { String::new() };
-                done(format!("LoadState=loaded\nActiveState={}\nSubState=x\nUnitFileState={}\nNextElapseUSecRealtime=\n{reload}", self.active.borrow(), self.file.borrow()))
+                done(format!("LoadState=loaded\nActiveState={}\nSubState=x\nUnitFileState={}\nNextElapseUSecRealtime=\nInvocationID={}\n{reload}", self.active.borrow(), self.file.borrow(), self.invocation.borrow()))
+            }
+            ["/usr/bin/systemctl", "try-restart", "--", "web.service"] => {
+                if *self.active.borrow() == "active" {
+                    self.invocation.replace("after");
+                }
+                done(String::new())
             }
             ["/usr/bin/systemctl", "enable", "--", "web.service"] => {
                 *self.file.borrow_mut() = "enabled";
@@ -227,4 +235,36 @@ fn ensure_at_requires_a_recognised_need_daemon_reload_and_a_final_no() {
     guest.reload_sticks = true;
     assert_eq!(unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code), Err("unit.state_mismatch"));
     assert_eq!(guest.argvs(), [query(), show(), inside(&["daemon-reload"]), show(), show()]);
+}
+
+#[test]
+fn try_restart_in_the_guest_replaces_only_the_pinned_active_run() {
+    let order = json!({
+        "unit": "web.service",
+        "enabled": true,
+        "budget_ms": 20000,
+        "try_restart": true,
+        "from_invocation": "before",
+        "at": at(),
+    });
+    let active = Guest::new("active", "disabled", "no");
+    assert_eq!(unit_ensure(&active, &order).expect("restart"), 1);
+    assert_eq!(unit_ensure(&active, &order).expect("replay"), 0);
+    assert_eq!(*active.invocation.borrow(), "after");
+    let argv = inside(&["try-restart", "--", "web.service"]);
+    assert_eq!(active.argvs().iter().filter(|call| **call == argv).count(), 1);
+    assert_eq!(*active.file.borrow(), "disabled");
+
+    let inactive = Guest::new("inactive", "disabled", "no");
+    assert_eq!(unit_ensure(&inactive, &order).expect("inactive unit"), 0);
+    assert!(!inactive.argvs().contains(&argv));
+    assert_eq!(*inactive.active.borrow(), "inactive");
+
+    let mut stopped = Guest::new("inactive", "disabled", "no");
+    stopped.status = Some("Stopped");
+    assert_eq!(
+        unit_ensure(&stopped, &order).expect_err("stopped guest").code,
+        "unit.apply_failed"
+    );
+    assert_eq!(stopped.argvs(), [strings(&["/usr/bin/incus", "query", QUERY])]);
 }

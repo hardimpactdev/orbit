@@ -1173,7 +1173,7 @@ A loaded unit follows the same final rule. Whenever `reset_failed` is `true`, th
 
 ##### Try-restart of one run
 
-`try_restart` (feature `systemd.unit.ensure_try_restart`) is `true` together with `from_invocation`, the `InvocationID` of the run to replace. One without the other, `strict`, `at`, `state`, `report` or `final_stop` fails `host.input_invalid`. `enabled` stays on the order and is left as it is: this order does not change the boot policy. The read asks `LoadState`, `ActiveState` and `InvocationID`.
+`try_restart` (feature `systemd.unit.ensure_try_restart`) is `true` together with `from_invocation`, the `InvocationID` of the run to replace. One without the other, `strict`, `state`, `report` or `final_stop` fails `host.input_invalid`. With `at` (feature `systemd.unit.ensure_try_restart_at`), the executor first checks that the specified Incus instance is running, then runs the same systemctl calls inside it. `enabled` stays on the order and is left as it is: this order does not change the boot policy. The read asks `LoadState`, `ActiveState` and `InvocationID`.
 
 `systemctl try-restart` takes the unit name only. It cannot be conditional on `InvocationID`, so this order does not claim a pin across that command. When the unit is loaded and `active` with `from_invocation`, the handler reads the run again immediately before the command. A different invocation fails `unit.state_mismatch`, `try-restart` does not run, and the order does not report success.
 
@@ -1608,6 +1608,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
 | `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
+| `systemd.unit.ensure_try_restart_at` | `systemd.unit.ensure` | `try_restart` with `from_invocation` for one unit inside a running Incus instance |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |

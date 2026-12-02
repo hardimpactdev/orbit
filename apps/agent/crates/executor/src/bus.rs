@@ -744,6 +744,7 @@ mod tests {
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_reset_failed",
             "systemd.unit.ensure_try_restart",
+            "systemd.unit.ensure_try_restart_at",
             "file.read_filesystem",
             "file.read_sealed",
             "file.read_sealed_guard",
