@@ -13,6 +13,7 @@ use App\Domain\GitHub\GitHubTokenGrant;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\GitHub\HttpGitHubApi;
 use App\Models\Operation;
@@ -23,7 +24,7 @@ use Illuminate\Support\Facades\DB;
 /** Binds the local forge plan and grants its worker access to only the admitted repository. */
 final readonly class TaskRustForge
 {
-    private const array Kinds = [OperationKinds::TasksPrReady, OperationKinds::TasksPrMerge];
+    private const array Kinds = [OperationKinds::TasksPrReady, OperationKinds::TasksPrMerge, TaskRustDependencyMerge::Kind];
 
     public function __construct(
         private RustEngineWorker $worker,
@@ -67,6 +68,7 @@ final readonly class TaskRustForge
         return in_array($operation->kind, self::Kinds, true) && $operation->operation_version === 1
             && $operation->target_type === OperationKinds::TaskGroupTarget
             && ($operation->input['group_id'] ?? null) === $operation->target_id
+            && ($operation->kind !== TaskRustDependencyMerge::Kind || is_string($operation->state['dependency_policy_run_id'] ?? null))
             && ($engine['local_plan'] ?? null) === $operation->kind.'.r1'
             && is_string($engine['base_ref'] ?? null) && $engine['base_ref'] !== ''
             && ($operation->status->terminal() || $operation->lock_key === OperationStore::lockKey(OperationKinds::TaskGroupTarget, $operation->target_id));
@@ -98,9 +100,11 @@ final readonly class TaskRustForge
             || $group->project_id !== ($operation->input['project_id'] ?? null) || $group->project->default_branch !== $engine['base_ref']
             || $group->watched_pr_number !== ($operation->input['pr_number'] ?? null)) {
             $engine['forge_grant_refused'] = true;
+        } elseif ($operation->kind === TaskRustDependencyMerge::Kind && ! $this->dependencyLineage($operation, $group)) {
+            $engine['forge_grant_refused'] = true;
         } else {
             $permissions = ['pull_requests' => 'write'];
-            if ($operation->kind === OperationKinds::TasksPrMerge) {
+            if ($operation->kind !== OperationKinds::TasksPrReady) {
                 $permissions['contents'] = 'write';
             }
             try {
@@ -121,5 +125,16 @@ final readonly class TaskRustForge
             $state['engine'] = [...$state['engine'], ...array_intersect_key($engine, array_flip(['forge_grant', 'forge_grant_refused']))];
             $this->store->change($current, ['state' => $state], onlyWhileOpen: true);
         });
+    }
+
+    private function dependencyLineage(Operation $operation, Task $group): bool
+    {
+        try {
+            $current = app(DependencyBatchMergeGuard::class)->lineage($group, $operation->input['publish_operation_id'], $operation->input['head_sha']);
+        } catch (ResourceOperationException) {
+            return false;
+        }
+
+        return array_intersect_key($operation->input, $current) === $current;
     }
 }

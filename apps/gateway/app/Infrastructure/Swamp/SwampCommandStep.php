@@ -36,6 +36,20 @@ final readonly class SwampCommandStep
 {
     public function __construct(private SwampVaultExecutionCopy $copies, private WebSocketClient $socket) {}
 
+    /** Check the identity actually published by serve before opting into an alternate workflow. */
+    public function hasWorkflow(string $id, string $name): bool
+    {
+        try {
+            $reply = $this->read('workflow.get', ['workflowIdOrName' => $id]);
+        } catch (ResourceOperationException|SwampTerminalReadUnavailable) {
+            return false;
+        }
+        $workflow = $reply['workflow'] ?? $reply['data'] ?? $reply;
+        $workflow = is_array($workflow) ? ($workflow['workflow'] ?? $workflow) : [];
+
+        return is_array($workflow) && ($workflow['id'] ?? null) === $id && ($workflow['name'] ?? null) === $name;
+    }
+
     /** Bind this descriptor with a whole task.inputs.env vault.get expression, never run/argv.
      * @return array{vault:string,key:string}
      */

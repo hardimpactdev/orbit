@@ -11,6 +11,7 @@ use App\Domain\Tasks\TaskPublishProjection;
 use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Domain\Tasks\TaskPullRequestReadyProjection;
 use App\Domain\Tasks\TaskSyncProjection;
+use App\Domain\Tasks\TaskRustDependencyMerge;
 use App\Domain\Tasks\TaskTurnProjection;
 
 return ['tasks.maintenance_finish' => ['workflow' => 'operation-task-cancel', 'projection' => TaskCancelProjection::class, 'workflow_inputs' => true, 'terminal_result' => ['job' => 'check', 'step' => 'Check the end', 'native' => true]], 'tasks.cancel' => ['workflow' => 'operation-task-cancel', 'projection' => TaskCancelProjection::class, 'workflow_inputs' => true, 'terminal_result' => ['job' => 'check', 'step' => 'Check the end', 'native' => true]], 'tasks.provision' => [
@@ -24,6 +25,9 @@ return ['tasks.maintenance_finish' => ['workflow' => 'operation-task-cancel', 'p
     'scheduled_result' => ['workflow' => 'task-check-ci', 'workflow_id' => '4a2d9dd5-9f83-41d4-b8df-8e46367ed230',
         'terminal_result' => ['job' => 'checks', 'step' => 'collect', 'data' => 'task-check-ci-data'], 'rows' => 'checks'], 'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^task-check-write-[a-f0-9-]{36}$'], ['vault' => 'orbit-control-inputs', 'key_pattern' => '^task-check-read-[a-f0-9-]{36}$'], ['vault' => 'orbit-control-inputs', 'key_pattern' => '^task-check-git-[a-f0-9-]{36}$'], ['vault' => 'orbit-control-inputs', 'key_pattern' => '^task-sync-token-[a-f0-9-]{36}$']]], 'tasks.copy_turn' => ['workflow' => 'operation-task-copy-turn', 'projection' => TaskTurnProjection::class, 'workflow_inputs' => true,
             'terminal_result' => ['job' => 'turn', 'step' => 'outcome', 'native' => true, 'captures' => ['turn' => ['job' => 'turn', 'step' => 'result', 'field' => 'turn']]]], 'tasks.dependency_merge' => [
+                'alternate_workflows' => [TaskRustDependencyMerge::Workflow],
+                'alternate_results' => [TaskRustDependencyMerge::Workflow => ['job' => 'cleanup', 'step' => 'Confirm the approved plan', 'native' => true,
+                    'captures' => ['dependency_identity' => ['job' => 'squash', 'step' => 'Capture the approved identity', 'field' => 'stdout', 'artifact' => 'output']]]],
                 'workflow' => 'operation-dependency-merge', 'github_token_issuer' => TaskGitHubTokens::class, 'projection' => DependencyMergeProjection::class,
                 'workflow_inputs' => true,
                 'terminal_result' => ['job' => 'cleanup', 'step' => 'Confirm the merge', 'native' => true, 'captures' => ['merge_receipt' => ['job' => 'squash', 'step' => 'Read merge result', 'field' => 'stdout', 'artifact' => 'output']]],

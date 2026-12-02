@@ -187,6 +187,9 @@ final readonly class TaskGitHubTokens implements NativeGitHubTokenIssuer
                 'write_token' => $write],
             default => throw $this->forbidden(),
         };
+        if (TaskRustDependencyMerge::ownsProvider($operation)) {
+            unset($grants['write_token']);
+        }
         $name = $operation->input['repository'] ?? null;
         $repository = GitHubRepository::fromOrigin($project->repositoryUrl());
         $references = ValidatedData::object($operation->input['execution_secrets'] ?? []);

@@ -12,7 +12,11 @@ use crate::{
     engine::{TERMINAL, WRITER, claim, fail, now_ms, operation, state_of},
 };
 
-pub(crate) const LOCAL_PLANS: &[&str] = &["tasks.pr_ready.r1", "tasks.pr_merge.r1"];
+pub(crate) const LOCAL_PLANS: &[&str] = &[
+    "tasks.pr_ready.r1",
+    "tasks.pr_merge.r1",
+    "tasks.dependency_merge.r1",
+];
 
 pub(super) const ENGINE_HANDLER: super::super::EngineHandler = super::super::EngineHandler {
     supports: |kind| Step::from_kind(kind).is_some(),
@@ -26,6 +30,7 @@ static FORGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 enum Step {
     Ready,
     Merge,
+    Dependency,
 }
 
 impl Step {
@@ -33,6 +38,7 @@ impl Step {
         match value {
             "tasks.pr_ready" => Some(Self::Ready),
             "tasks.pr_merge" => Some(Self::Merge),
+            "tasks.dependency_merge" => Some(Self::Dependency),
             _ => None,
         }
     }
@@ -41,6 +47,7 @@ impl Step {
         match self {
             Self::Ready => "tasks_pr.ready_refused",
             Self::Merge => "tasks_pr.merge_refused",
+            Self::Dependency => "dependency_merge.merge_refused",
         }
     }
 }
@@ -139,8 +146,11 @@ impl Pull {
                         .collect::<Vec<_>>()
                 );
             }
-            Step::Merge if self.state == "closed" && self.merged => {
+            Step::Merge | Step::Dependency if self.state == "closed" && self.merged => {
                 let commit = self.merge_commit_sha.filter(|sha_value| sha(sha_value))?;
+                if step == Step::Dependency {
+                    result.as_object_mut()?.remove("pull_request_number");
+                }
                 result["merged"] = json!(true);
                 result["merge_sha"] = json!(commit);
             }
@@ -214,7 +224,7 @@ impl<'a> GitHub<'a> {
                 "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
                 "variables": {"id": node},
             })),
-            (Step::Merge, _) => self.request(Method::PUT, &format!("{}/merge", self.path)).json(&json!({
+            (Step::Merge | Step::Dependency, _) => self.request(Method::PUT, &format!("{}/merge", self.path)).json(&json!({
                 "merge_method": "squash", "sha": intent.head_sha,
             })),
             _ => return,
@@ -327,6 +337,20 @@ async fn advance(id: i64) -> laravel::Result<()> {
     }
     let base = engine["base_ref"].as_str().ok_or_else(mismatch)?;
     let deadline = engine["deadline_ms"].as_i64().ok_or_else(mismatch)?;
+    let dependency_base = if step == Step::Dependency {
+        state["dependency_policy_run_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(mismatch)?;
+        Some(
+            engine["base_commit"]
+                .as_str()
+                .filter(|value| sha(value))
+                .ok_or_else(mismatch)?,
+        )
+    } else {
+        None
+    };
     let already_claimed = engine["forge_write_claimed"] == true;
     let token = engine["forge_grant"]
         .as_str()
@@ -371,6 +395,29 @@ async fn advance(id: i64) -> laravel::Result<()> {
                     }
                 }
                 Some(pull) => Outcome::from_readback(Some(pull), step, &intent, base),
+                None => Outcome::refused(step),
+            },
+            Step::Dependency => match github.read().await {
+                Some(pull) if pull.matches(&intent, base) && pull.merged => {
+                    Outcome::from_readback(Some(pull), step, &intent, base)
+                }
+                Some(pull)
+                    if pull.matches(&intent, base)
+                        && pull.state == "open"
+                        && !pull.draft
+                        && Some(pull.base.sha.as_str()) == dependency_base
+                        && pull.head.name == format!("task-{}", intent.group_id) =>
+                {
+                    if claim_write(id).await? {
+                        github.write(step, &intent, None).await;
+                        Outcome::from_readback(github.read().await, step, &intent, base)
+                    } else {
+                        Outcome::Cancelled
+                    }
+                }
+                Some(_) => Outcome::Failed {
+                    code: "dependency_merge.pr_changed".into(),
+                },
                 None => Outcome::refused(step),
             },
             Step::Merge => {

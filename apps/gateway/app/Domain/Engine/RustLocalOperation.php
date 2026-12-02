@@ -81,7 +81,7 @@ final readonly class RustLocalOperation
         $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
             self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation, $engine['source'] ?? null),
-            'tasks.pr_ready.r1', 'tasks.pr_merge.r1' => TaskRustForge::binds($operation, $engine),
+            'tasks.pr_ready.r1', 'tasks.pr_merge.r1', 'tasks.dependency_merge.r1' => TaskRustForge::binds($operation, $engine),
             'vault.setup.r1', 'vault.sync.r1' => self::ownsVault($operation, $engine),
             default => false,
         };
