@@ -423,18 +423,18 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
     Ok(sends)
 }
 
-async fn rust_kind(id: i64) -> laravel::Result<Option<String>> {
+async fn rust_kind(id: i64, allow_php: bool) -> laravel::Result<Option<String>> {
     let row = gateway_db()?.query(LOAD_OPERATION)
         .bind(id).select_one_as::<OpRow>().await?;
     let Some(row) = row else { return Ok(None) };
     if state_of(&row)["engine"]["owner"] != "rust" {
-        return Err(fail("engine.owner_mismatch"));
+        return if allow_php { Ok(None) } else { Err(fail("engine.owner_mismatch")) };
     }
     Ok(Some(row.kind))
 }
 
 pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
-    if let Some(kind) = rust_kind(id).await? {
+    if let Some(kind) = rust_kind(id, false).await? {
         crate::families::advance(&kind, id, deadline).await?;
     }
     Ok(())
@@ -449,8 +449,17 @@ fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)>> {
 }
 
 pub async fn on_receipt(node: i64, line: Value, message_id: Option<String>) -> laravel::Result<()> {
-    let Some((id, _)) = receipt_step(&line)? else { return Ok(()) };
-    if let Some(kind) = rust_kind(id).await? {
+    let step = receipt_step(&line)?;
+    let id = step.as_ref().map(|(id, _)| *id).or_else(|| {
+        let identity = line["operation"].as_str()?;
+        let id = identity.parse::<i64>().ok().filter(|id| *id > 0)?;
+        (identity == id.to_string()).then_some(id)
+    });
+    let Some(id) = id else { return Ok(()) };
+    if let Some(kind) = rust_kind(id, step.is_none()).await? {
+        if step.is_none() && kind != "instance.wake" {
+            return Ok(());
+        }
         let delivery = if matches!(kind.as_str(), "instance.sleep" | "instance.wake") {
             json!({"line": line, "message_id": message_id})
         } else {

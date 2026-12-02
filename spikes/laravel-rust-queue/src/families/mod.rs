@@ -8,7 +8,7 @@ pub(crate) mod core_ops;
 mod database;
 mod node_tool;
 mod conn_tasks;
-mod instance_fleet;
+pub(crate) mod instance_fleet;
 
 pub(crate) fn register(routing: &mut Routing) {
     core_ops::register(routing);

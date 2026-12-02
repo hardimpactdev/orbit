@@ -4,14 +4,24 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\EngineBus;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Throwable;
 
 /** Binds worker ownership within stock Instance admission, before the queued intent can dispatch. */
@@ -21,32 +31,137 @@ final readonly class RustInstanceAdmission
 
     public static function keepsPhpAdmission(Request $request, Route $route): bool
     {
-        if (! $route->named('instance:setup')) {
+        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister')) {
             return false;
         }
-        $request->attributes->set(self::Selected, true);
+        $request->attributes->set(self::Selected, $route->getName());
 
         return true;
     }
 
-    public static function selected(): bool
+    public static function selected(string $route): bool
     {
-        return request()->attributes->get(self::Selected) === true;
+        return request()->attributes->get(self::Selected) === $route;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function power(string $action, Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): ?Operation
+    {
+        if (! self::selected('instance:'.$action) || $runtime->incus_project !== 'orbit-instances'
+            || $runtime->container_name !== 'instance-'.$instance->id || ! ($input['route'] ?? $instance->routes()->where('sites_published', true)->exists())
+            || ($action === 'wake' && (! is_array($input['container']['web_config'] ?? null)
+                || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null))) {
+            return null;
+        }
+        $binding = ['schema' => 1, 'operation_version' => 1, 'node_id' => $instance->node_id,
+            'instance_id' => $instance->id, 'runtime_id' => $runtime->id, 'project' => $runtime->incus_project,
+            'container' => $runtime->container_name, 'marker' => $input['marker'], 't3_server' => $runtime->t3_port !== null];
+        $socket = config()->string('orbit.rust_family_sockets.instance');
+        try {
+            $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(3)
+                ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
+                ->withHeaders(['X-Orbit-Ingress-Peer' => request()->server->getString('REMOTE_ADDR')])
+                ->acceptJson()->post('http://127.0.0.1/api/v1/private/instance-power/'.$action.'/admit', $binding);
+        } catch (ConnectionException) {
+            throw self::unavailable();
+        }
+        if ($reply->status() === 412) {
+            return null;
+        }
+        if ($reply->status() !== 204) {
+            throw self::unavailable();
+        }
+        $operation = app(StartOperationAction::class)->execute('instance.'.$action, 'instance', $instance->id, $instance->node_id,
+            [...$input, 'route' => true, 'signed_power' => true, 'rust_'.$action => $binding], $caller, $requestId,
+            lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+        if ($operation->wasRecentlyCreated) {
+            OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $action, 'node_id' => $instance->node_id,
+                'action' => $action, 'target' => (string) $instance->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
+                'budget_ms' => $action === 'wake' ? 36_000 : 90_000, 'resend_ms' => 1000, 'on_failure' => false, 'optional' => false]);
+            $this->bind($operation, [], wakeBoot: $action === 'wake');
+        }
+
+        return $operation;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function complete(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller, ?string $requestId): ?Operation
+    {
+        if (! self::selected('instance:complete') || $caller !== 'node:'.$instance->node_id || $instance->name === 'default'
+            || $instance->task_workspace_owner_id !== null || isset($create->state['conn_launch_owner'])
+            || $runtime->incus_project !== 'orbit-instances' || $runtime->power_state !== InstanceRuntimePowerState::Running
+            || $runtime->fleet_start_pending || InstanceFleetOperation::open($instance->id)
+            || ($create->result['fleet_start'] ?? null) === 'background'
+            || $input['route_id'] !== null || ! $instance->placedOnAppDev()) {
+            return null;
+        }
+        $draft = (new Operation)->forceFill(['kind' => 'instance.complete', 'target_type' => 'instance',
+            'target_id' => $instance->id, 'node_id' => $instance->node_id, 'input' => $input]);
+        if (! app(EngineKinds::class)->routes($draft)) {
+            return null;
+        }
+        $operation = app(StartOperationAction::class)->execute('instance.complete', 'instance', $instance->id, $instance->node_id, $input,
+            $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+        $this->bind($operation, ['instance_plan' => 'instance.complete.r5']);
+
+        return $operation;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function unregister(Instance $instance, array $input, ?string $caller, ?string $requestId): ?Operation
+    {
+        if (! self::selected('instance:unregister')) {
+            return null;
+        }
+        $detail = $input['direct_destroy'];
+        $runtime = $input['native_destroy']['native_runtime'];
+        $database = $detail['database'];
+        $members = $input['members'];
+        if (count($members) !== 1 || ($members[0]['route_id'] ?? null) !== null || $members[0]['run_teardown'] !== false
+            || $input['additional_route_ids'] !== [] || ($input['after_operation_id'] ?? null) !== null
+            || $runtime['processes'] !== [] || $runtime['schedules'] !== []
+            || $detail['runtime']['processes'] !== [] || $detail['runtime']['schedules'] !== []
+            || $detail['routes'] !== [] || count($detail['teardown']) !== 1 || $detail['teardown'][0]['steps'] !== []
+            || $database['connection_ids'] !== [] || $database['servers'] !== [] || $database['sqlite'] !== []) {
+            return null;
+        }
+        $bus = app(EngineBus::class);
+        $required = ['file.ensure', 'file.read'];
+        if (array_diff($required, $bus->nodeTargetActions($instance->node_id)) !== []
+            || array_diff($required, $bus->nodeActions($instance->node_id)) !== []) {
+            return null;
+        }
+        $operation = app(StartOperationAction::class)->execute('instance.unregister', 'instance', $instance->id, $instance->node_id,
+            $input, $caller, $requestId, start: false);
+        $this->bind($operation, ['instance_plan' => 'instance.unregister.host']);
+
+        return $operation;
+    }
+
+    private static function unavailable(): ResourceOperationException
+    {
+        return new ResourceOperationException('instance.gateway_unavailable', 'The Gateway could not reach the handler for this family.', 503);
     }
 
     /** @param array<string, mixed> $plan */
-    public function bind(Operation $operation, array $plan): void
+    public function bind(Operation $operation, array $plan, bool $wakeBoot = false): void
     {
         if (! $operation->wasRecentlyCreated) {
             return;
         }
 
+        if (config()->string('orbit.rust_engine_socket') === '') {
+            throw self::unavailable();
+        }
         $now = now()->getTimestampMs();
         $state = [
             ...($operation->state ?? []),
             'swamp_run_id' => EngineRun::runIdOf($operation->id),
             'engine' => ['owner' => 'rust', 'admitted_ms' => $now, 'start_pending' => true, ...$plan],
         ];
+        if ($wakeBoot) {
+            $state['executor_native_swamp_start'] = $state['swamp_start'];
+        }
         unset($state['swamp_start']);
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);

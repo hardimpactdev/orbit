@@ -9,6 +9,7 @@ use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -83,6 +84,10 @@ final readonly class StartInstanceCompleteAction
             // it is, and the run holds no Node.
             $input = [...$input, ...app(NativeRouteAdmission::class)->capture('route.create', $route, ['mode' => 'converge'], $instance->node_id,
                 preserveEnvironment: true, preparedWorkloads: true)];
+        }
+
+        if (($rust = app(RustInstanceAdmission::class)->complete($instance, $runtime, $create, $input, $caller, $requestId)) !== null) {
+            return $rust;
         }
 
         return $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,

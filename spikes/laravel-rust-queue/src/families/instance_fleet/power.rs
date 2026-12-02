@@ -85,12 +85,13 @@ pub(super) async fn deliver(power: Power, node: i64, mut delivery: Value) -> lar
             line,
         )
     };
-    let Some(id) = line["operation"]
-        .as_str()
-        .and_then(|identity| identity.split_once(':'))
-        .filter(|(_, step)| *step == power.step())
-        .and_then(|(id, _)| id.parse().ok())
-    else {
+    let Some(id) = line["operation"].as_str().and_then(|identity| {
+        let id = match power {
+            Power::Sleep => identity.strip_suffix(":sleep")?,
+            Power::Wake => identity,
+        };
+        id.parse::<i64>().ok().filter(|id| *id > 0)
+    }) else {
         return Ok(());
     };
     receive(power, id, node, message_id.as_deref(), line).await
@@ -274,7 +275,10 @@ impl PowerRun {
     }
 
     fn identity(&self) -> String {
-        format!("{}:{}", self.id, self.power.step())
+        match self.power {
+            Power::Sleep => format!("{}:sleep", self.id),
+            Power::Wake => self.id.to_string(),
+        }
     }
 
     async fn runtime_matches(&self, tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
@@ -416,6 +420,7 @@ async fn issue(
     });
     sleep.state["engine"][sleep.power.nonce_key()] = nonce.to_string().into();
     sleep.state["engine"]["started_ms"] = now.into();
+    sleep.state["engine"]["start_pending"] = false.into();
     tx.query("update operation_engine_steps set status='sent', sends=1, first_sent_ms=?, first_order_expires_ms=?, resend_at_ms=?, updated_at=?
               where operation_id=? and name=?")
         .bind(now).bind(expires).bind(due).bind(&at).bind(sleep.id).bind(sleep.power.step()).statement().await?;

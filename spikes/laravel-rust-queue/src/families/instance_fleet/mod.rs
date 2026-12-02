@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::{activity_http::gateway_db, engine::now_ms};
 
-pub(super) fn register(routing: &mut Routing) {
+pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/private/instance-power/sleep/admit", power::admit);
         route.post("/v1/private/instance-power/wake/admit", wake::admit);
@@ -110,11 +110,9 @@ async fn claim(
     state: &mut Value,
 ) -> laravel::Result<()> {
     if row.status == "queued" {
-        if row.cancel_requested_at.is_some() {
-            return Err(incompatible());
-        }
         let at = timestamp();
         state["engine"]["started_ms"] = json!(now_ms());
+        state["engine"]["start_pending"] = false.into();
         tx.query(
             "update operations set status = 'running', started_at = ?, dispatched_at = ?,
             sequence = sequence + 1, updated_at = ?, state = ? where id = ?",

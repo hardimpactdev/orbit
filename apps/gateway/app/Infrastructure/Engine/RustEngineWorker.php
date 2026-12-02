@@ -23,9 +23,10 @@ final readonly class RustEngineWorker
     }
 
     /** @param array<string, mixed> $payload */
-    public function deliverIfOwned(int $operationId, string $endpoint, array $payload): bool
+    public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?string $kind = null): bool
     {
-        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->first(['id', 'kind']);
+        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)
+            ->when($kind !== null, static fn ($query) => $query->where('kind', $kind))->first(['id', 'kind']);
         if ($operation === null) {
             return false;
         }
@@ -34,6 +35,9 @@ final readonly class RustEngineWorker
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
+            app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
         }
         try {
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(10)

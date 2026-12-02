@@ -15,6 +15,7 @@ use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceDestroyWorktrees;
 use App\Domain\Instances\InstanceLifecycleInput;
 use App\Domain\Instances\InstanceRemovalKind;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\InstanceRemovalStatus;
 use App\Domain\Instances\InstanceSourceLayout;
 use App\Domain\Instances\InstanceState;
@@ -151,6 +152,11 @@ final readonly class StartInstanceDestroyAction
             }
         }
         $input['run_budget_seconds'] = $this->budget($input);
+
+        if ($kind === StartInstanceUnregisterAction::Kind
+            && ($rust = app(RustInstanceAdmission::class)->unregister($instance, $input, $caller, $requestId)) !== null) {
+            return $rust;
+        }
 
         return $this->operations->execute($kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId);
     }
