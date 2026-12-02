@@ -205,7 +205,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.release",
-      "stage": "proven",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "release-tool-fresh-pinned-archive",
@@ -340,5 +340,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:16:27Z"
+  "updated_at": "2026-12-02T22:28:57Z"
 }
