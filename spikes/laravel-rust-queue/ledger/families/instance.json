@@ -951,8 +951,8 @@
     },
     "instance.sync_environment": {
       "blockers": [
-        "Complete Rust admission, receipt projection and registration for the scoped host case.",
-        "Run the matching Rust leg and verify private content custody and cleanup."
+        "Register the handler and advertise its plan in the tracked Rust worker.",
+        "Rebuild orbit-agent and run the paired proof from the branch registration."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -966,12 +966,14 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "dc53c3d03d",
         "missing_primitives": [],
-        "rust_modules": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/instance_sync_environment.rs"
+        ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.sync_environment",
       "stage": "in_progress",
@@ -984,6 +986,16 @@
           "run_id": "ae0f6d10-c9a0-4eec-871c-b8441d28b901",
           "verdict": "passed",
           "verified_at": "2026-12-02T21:42:53Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sync_environment/proof.yaml"
+        },
+        {
+          "case_id": "development-host-sync-publishes-exact-env-overlay-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/sync_environment/evidence/overlay-pair.json",
+          "notes": "Live PHP and Rust returned identical public results with zero leftovers. PHP run ff7ded72-a0da-4216-b551-9710768f8992. The Rust worker required temporary registration and used the standalone orbit-executor entry point.",
+          "php_vs_rust_parity": true,
+          "run_id": "3f8c64df-4937-42db-86a7-88b6207c469f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:54:20Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sync_environment/proof.yaml"
         }
       ]
@@ -1133,5 +1145,5 @@
   },
   "owner_instance": "mig-instance-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:42:53Z"
+  "updated_at": "2026-12-02T21:54:20Z"
 }
