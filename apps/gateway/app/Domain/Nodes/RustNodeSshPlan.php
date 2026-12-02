@@ -7,12 +7,15 @@ namespace App\Domain\Nodes;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -21,9 +24,13 @@ use Throwable;
 final readonly class RustNodeSshPlan
 {
     public const string Inventory = 'node.base_inventory';
+
     public const string Access = 'node.ssh_access_converge';
+
     private const array Plans = [self::Inventory => 'node.base_inventory.services.v1', self::Access => 'node.ssh_access_converge.linux.v1'];
+
     private const string Source = '602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417';
+
     private const string Append = 'ssh.authorized_key.ensure';
 
     public static function owns(Operation $operation): bool
@@ -37,9 +44,24 @@ final readonly class RustNodeSshPlan
         return OperationStore::lockKey('node_authorized_keys', $node->id);
     }
 
+    /** Both admissions hold the Node row while checking the other writer. */
+    public static function assertAccountFree(Node $node, string $competingKind): void
+    {
+        if (Operation::query()->where('kind', $competingKind)->where('target_type', 'node')->where('target_id', $node->id)
+            ->where(static fn (Builder $query) => $query->whereIn('status', OperationStatus::openValues())
+                ->orWhereNotNull('lock_key')
+                ->orWhere(static fn (Builder $timeout) => $timeout->where('error_code', 'operation.timed_out')
+                    ->whereNotNull('state->swamp_start')->whereNull('state->native_cancel_confirmed_at')
+                    ->where(static fn (Builder $state) => $state->whereNull('state->native_timeout->native_terminal_status')
+                        ->orWhere('state->native_timeout->native_terminal_status', 'unproven'))))
+            ->exists()) {
+            throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this account file.', 409);
+        }
+    }
+
     /** @param array<string,mixed> $input
-     *  @param array<string,mixed> $ssh
-     *  @param array<string,mixed> $inventory
+     * @param  array<string,mixed>  $ssh
+     * @param  array<string,mixed>  $inventory
      */
     public function admit(string $kind, Node $node, array $input, array $ssh, ?string $requestId, array $inventory = [], ?string $verifier = null): ?Operation
     {
@@ -63,9 +85,7 @@ final readonly class RustNodeSshPlan
                 || ! is_string($secret) || strlen($secret) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES
                 || ! in_array(self::Append, app(EngineBus::class)->nodeTargetActions($node->id), true)
                 || ! in_array(self::Append, app(EngineBus::class)->nodeActions($node->id), true)
-                || ! app(ManagedNodeEligibility::class)->allows($node)
-                || Operation::query()->where('kind', self::Access)->where('target_id', $node->id)
-                    ->whereIn('status', ['queued', 'waiting', 'running'])->whereNull('lock_key')->exists()) {
+                || ! app(ManagedNodeEligibility::class)->allows($node)) {
                 return null;
             }
         } elseif ($node->id !== 17 || ($inventory['profile'] ?? null) !== 'services'

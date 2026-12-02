@@ -7,8 +7,8 @@ namespace App\Domain\Engine;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
-use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Nodes\RustNodeSshPlan;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -264,6 +264,11 @@ final readonly class Engine
     public function nudgeIfStalled(Operation $operation): void
     {
         $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        if (RustNodeSshPlan::owns($operation) && isset($engine['finished_ms']) && ! $operation->status->terminal()) {
+            $this->finishRustProjection($operation->id);
+
+            return;
+        }
         if (RustEngineWorker::owns($operation) && ($engine['start_pending'] ?? null) === true
             && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
             try {

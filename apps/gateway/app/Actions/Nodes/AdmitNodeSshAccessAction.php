@@ -6,8 +6,8 @@ namespace App\Actions\Nodes;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Nodes\NodeSshAccessProjection;
-use App\Domain\Nodes\SwampNode;
 use App\Domain\Nodes\RustNodeSshPlan;
+use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -34,6 +34,8 @@ final readonly class AdmitNodeSshAccessAction
             if (($existing = $this->existing($node, $intent)) !== null) {
                 return $existing;
             }
+            RustNodeSshPlan::assertAccountFree($node, 'node.remove');
+            RustNodeSshPlan::assertAccountFree($node, RustNodeSshPlan::Access);
             $input = ['intent' => $intent, 'execution_secrets' => [],
                 'participant_node_ids' => array_values(array_unique([SwampNode::id(), $node->id]))];
 

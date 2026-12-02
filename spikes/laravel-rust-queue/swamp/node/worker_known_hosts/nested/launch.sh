@@ -23,9 +23,14 @@ fi
 if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
     mkdir -p "$SWAMP_HOME" .swamp
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
-    cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
     sed -i '/^trustedCollectives:/d' .swamp.yaml
     printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+    if [[ $owner == stock-php ]]; then
+        swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
+        if [[ $proof == ssh_access_converge ]]; then
+            swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+        fi
+    fi
     if [[ $proof == base_inventory && $owner == stock-php ]]; then
         cp -a "$base/product/"{extensions,ansible,scripts} .
         swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
