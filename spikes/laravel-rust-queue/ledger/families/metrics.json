@@ -109,7 +109,7 @@
     },
     "metrics.enable": {
       "blockers": [
-        "Complete the stock native container readiness probes, then run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient. Record authenticated login, scrapes, HTTPS and cleanup."
+        "Verify the isolated fixture's proxy bypass for the stock native Grafana login probe and complete the native workflow. Run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient, then record authenticated login, scrapes, HTTPS and cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -181,6 +181,16 @@
           "run_id": "a48c266b-17f9-438c-80a4-a85a6ff805db",
           "verdict": "failed",
           "verified_at": "2026-12-02T22:57:09Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-grafana-probe",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-grafana-probe.json",
+          "notes": "Both containers stayed running, Prometheus readiness passed, and independent Grafana authentication returned 200. The native Grafana SSH probe failed. A separate exact shell probe reproduced the inherited proxy timeout and passed with no proxy. Cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "cc694b53-9851-43be-b2c8-7a2ffdbaad36",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T23:06:49Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]

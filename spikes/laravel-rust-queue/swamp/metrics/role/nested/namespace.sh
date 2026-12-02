@@ -22,6 +22,30 @@ ip link set lo up
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
 printf '127.0.0.1 localhost\n10.44.0.1 gateway.orbit metrics.orbit\n127.0.0.4 swamp.orbit\n' >"$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
+# PAM gives stock SSH commands the host proxy configuration. These private
+# addresses exist only inside this namespace and must reach its local listeners.
+python3 - <<'PYTHON'
+from pathlib import Path
+
+environment = Path("/etc/environment")
+local = ("10.44.0.1", "gateway.orbit", "metrics.orbit", "swamp.orbit")
+names = {"NO_PROXY", "no_proxy"}
+seen = set()
+updated = []
+for line in environment.read_text().splitlines():
+    name, separator, value = line.partition("=")
+    if not separator or name.strip() not in names:
+        updated.append(line)
+        continue
+    name = name.strip()
+    seen.add(name)
+    hosts = (host.strip() for host in value.strip().strip("\"'").split(","))
+    merged = dict.fromkeys((*filter(None, hosts), *local))
+    updated.append(f'{name}="{",".join(merged)}"')
+for name in sorted(names - seen):
+    updated.append(f'{name}="{",".join(local)}"')
+environment.write_text("\n".join(updated) + "\n")
+PYTHON
 
 cat >/usr/sbin/policy-rc.d <<'POLICY'
 #!/bin/sh
