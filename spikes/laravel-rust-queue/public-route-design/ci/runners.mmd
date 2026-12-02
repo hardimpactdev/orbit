@@ -1,42 +1,58 @@
 sequenceDiagram
-  %% Target design: CI runner view with the stock data sources and Gateway read contract.
+  %% Target design: CI Runners R2. PHP owns collectors and Rust owns the private aggregation.
   %% status: draft
   %% command: ci:runners · HTTP read
   %% kind: ci.runners
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane M icon=server pill=target tone=amber
+  %% lane PHP icon=gateway pill=intent tone=blue
   %% lane GH icon=server pill=target tone=purple
+  %% lane G icon=server pill=target tone=amber
+  %% lane R icon=server pill=executes tone=green
   participant CLI as Web / API<br/>runner view
-  participant GW as Gateway<br/>CI runner snapshot
-  participant M as Prometheus<br/>runner metrics
+  participant PHP as PHP Gateway<br/>CI collectors
   participant GH as GitHub<br/>Actions API
-  CLI->>GW: Read CI runner view<br/>GET /ci/runners
+  participant G as Grafana<br/>Prometheus proxy
+  participant R as Rust Gateway<br/>private aggregate
+  CLI->>PHP: Read CI runner view<br/>GET /ci/runners
   %%> Command:
   %%> - GET /api/v1/ci/runners
   %%> Requirements:
-  %%> - Active peer with Gateway authority.
+  %%> - Authenticate the active peer and enforce Gateway access.
   alt Gateway access granted
-    Note over GW: Select active CI Nodes
+    Note over PHP: Select active CI Nodes
     %%> How:
-    %%> - Record the request time and select Nodes with the active CI role.
-    GW->>GH: Read self-hosted jobs<br/>48-hour window
-    %%> How:
-    %%> - The Gateway source can serve cached jobs. It retains per-repository errors and unfinished refresh markers.
-    opt Active CI Nodes
-      GW->>M: Read runner state<br/>one fleet query on cache miss
-      %%> Result:
-      %%> - Usable samples retain capture time and stale state. Missing sources retain their inline error.
+    %%> - Capture the request time and choose Nodes with the active CI role.
+    opt Jobs cache miss with eligible repositories
+      PHP->>GH: Read self-hosted jobs<br/>48-hour window
+      %%> How:
+      %%> - A repository token resolves the installation and mints a scoped token. Read Actions pages and any required workflow files.
+      %%> - Keep repository errors and truncation in the existing cache path.
     end
-    Note over GW: Assemble the runner view
+    opt Active CI Nodes and runner cache miss
+      opt Datasource UID not known
+        PHP->>G: Resolve datasource UID<br/>GET /api/datasources
+        %%> How:
+        %%> - Use the stored Grafana credential on the Metrics Node's WireGuard address.
+      end
+      PHP->>G: Query runner state<br/>one proxied Prometheus query
+      %%> Result:
+      %%> - Keep capture time and stale state, or the inline error for unavailable runner data.
+    end
+    Note over PHP: Read recorded capacity
     %%> How:
-    %%> - Read current proof copy occupancy and stored host metrics. Join runners to jobs and apply the Proof capacity rule.
-    GW-->>CLI: Return snapshot<br/>200 with no-store
+    %%> - Resolve proof-copy occupancy and the existing places policy. Read stored metrics and apply the local agent liveness view.
+    PHP->>R: Aggregate runner view<br/>typed collector snapshots
+    %%> Input:
+    %%> - Send the admitted request clock, provider results, resource metrics, copy occupancy and places.
+    R-->>PHP: Return ordered snapshot
     %%> Result:
-    %%> - Return both available sources and the field-level errors for sources that failed.
+    %%> - Join runners to jobs and compute the result statistics. Keep source errors and truncation.
+    PHP-->>CLI: Return snapshot<br/>200 with no-store
+    %%> Result:
+    %%> - PHP keeps the public envelope and its request ID.
   else Gateway access refused
-    GW--xCLI: Return access error
+    PHP--xCLI: Return access error
     %%> Result:
-    %%> - No provider reads after failed admission.
+    %%> - Failed admission reaches neither a collector nor Rust.
   end
