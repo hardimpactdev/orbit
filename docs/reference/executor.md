@@ -5,7 +5,7 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
-  - spikes/laravel-rust-queue/src/families/instance_fleet/wake.rs
+  - spikes/laravel-rust-queue/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
 ---
@@ -2983,6 +2983,8 @@ Every frozen Instance remembers which engine froze it (`signed_power` on the sle
 ## The proof Operation
 
 `executor.proof` runs a no-op `proof.noop` diagnostic directly from the Gateway without Swamp. Operators with target Node access and Gateway authority can trigger one via `POST /api/v1/nodes/{node}/executor/proof` (empty body and query), which waits up to `ORBIT_EXECUTOR_WAIT_MS` and returns the terminal Operation with HTTP 200.
+
+The Gateway records `executor.proof_not_accepted` when the no-op has a `done` result without an acceptance. The no-op and managed power proof both record `executor.proof_timeout` when the wait reaches its bound.
 
 ## Proof key
 
