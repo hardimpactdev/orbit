@@ -203,7 +203,7 @@ it('compares Project maintenance from the native forge reads', function (string 
     $inspection = ProjectInspection::query()->create([
         'project_id' => 32, 'source_commit' => $previous,
         'manifests' => ['[".","composer","composer"]' => ['composer.json' => $previous, 'composer.lock' => $previous],
-            '[".","npm","bun"]' => ['package.json' => $previous, 'bun.lock' => $previous]],
+            '[".","npm","bun"]' => ['bun.lock' => $previous, 'package.json' => $previous]],
         'sources' => [], 'targets' => [], 'blocked' => [], 'inspected_at' => now(), 'registry_checked_at' => now(),
     ]);
     $group = Task::topLevel()->create([
@@ -281,6 +281,9 @@ it('compares Project maintenance from the native forge reads', function (string 
                 base_path('../../swamp/forge-captures.ts'), $kind], input: json_encode($args, JSON_THROW_ON_ERROR), timeout: 15);
             $capture->mustRun();
             $result = json_decode($capture->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+            if ($kind === 'project.detect') {
+                expect($result['changed'])->toBe([])->and($result['fetch'])->toBe('');
+            }
             $jobs = $kind === 'project.detect'
                 ? [['name' => 'inspect', 'steps' => [
                     ['name' => 'Read the manifest SHAs', 'status' => 'succeeded'],
