@@ -57,7 +57,7 @@ run() (
                 fi
                 if test -f accepted.status; then grep -xE "[0-5][0-9]{2}" accepted.status || true; fi
                 for file in runtime.log provision.log driver.log; do
-                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|Node fixture [a-z-]+ failed at line [0-9]+|Fixture [a-z-]+ failed: [A-Za-z\\\\]+ at line [0-9]+" "$file" | head -8 || true; fi
+                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|Node fixture [a-z-]+ failed at line [0-9]+|Fixture [a-z-]+ failed: [A-Za-z\\\\]+ at line [0-9]+|^Connection fixture exact .env mismatch: untouched=(True|False) expected_value_present=(True|False) lines=[0-9]+$" "$file" | head -8 || true; fi
                 done
                 if test -f swamp.log; then
                     grep -oE "Permission denied|Address already in use|address in use|PermissionDenied|EACCES" swamp.log | head -8 || true

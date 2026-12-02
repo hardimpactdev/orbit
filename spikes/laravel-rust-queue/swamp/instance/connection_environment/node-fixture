@@ -138,8 +138,16 @@ UNIT
         ;;
     observe|observe-refresh)
         if [[ $1 == observe ]]; then
-            expected=$(cat "$base/value")
-            printf 'PROOF_CONNECTION="%s"\nHAND_WRITTEN="preserve exactly"\n' "$expected" | cmp -s <(inside cat /srv/workspace/.env)
+            inside cat /srv/workspace/.env | python3 -c '
+import pathlib, sys
+value = pathlib.Path(sys.argv[1]).read_bytes().strip()
+actual = sys.stdin.buffer.read()
+expected = b"PROOF_CONNECTION=\"" + value + b"\"\nHAND_WRITTEN=\"preserve exactly\"\n"
+if actual != expected:
+    print("Connection fixture exact .env mismatch: untouched=%s expected_value_present=%s lines=%d" % (
+        b"PROOF_CONNECTION=\"before\"\n" in actual, value in actual, len(actual.splitlines())), file=sys.stderr)
+    sys.exit(1)
+' "$base/value"
         fi
         inside stat -c '%u:%g:%a:%Y' /srv/workspace/.env | cmp -s "$base/file-metadata"
         inside test ! -e /srv/workspace/bootstrap/cache/config.php
