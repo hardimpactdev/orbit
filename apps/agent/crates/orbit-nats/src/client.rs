@@ -444,7 +444,7 @@ mod tests {
         writer.flush().await.expect("flush info");
 
         let mut subscriptions: Vec<(String, String)> = Vec::new();
-        let mut active_scope = String::new();
+        let mut active_consumer: Option<(String, String)> = None;
         let mut line = String::new();
 
         loop {
@@ -488,7 +488,7 @@ mod tests {
 
                 if let Some(rest_open) = topic.strip_prefix("nats.open.PROFILE_NOTICES.") {
                     if let Some((name, scope)) = rest_open.split_once('.') {
-                        active_scope = scope.to_owned();
+                        active_consumer = Some((name.to_owned(), scope.to_owned()));
                         if let Some(sid) = sid {
                             let payload = format!("{{\"name\":\"{name}\"}}");
                             let msg = format!(
@@ -499,23 +499,25 @@ mod tests {
                             writer.flush().await.expect("flush open");
                         }
                     }
-                } else if topic.starts_with("nats.MSG.NEXT.PROFILE_NOTICES.") {
-                    if active_scope == old_scope {
-                        if let Some(tx) = old_pull_tx.take() {
-                            let _ = tx.send(());
-                        }
-                    } else if active_scope == new_scope {
-                        if let Some(sid) = sid {
-                            let payload = r#"{"profile_id":1,"version":2}"#;
-                            let msg = format!(
-                                "MSG {reply_to} {sid} {}\r\n{payload}\r\n",
-                                payload.len()
-                            );
-                            writer
-                                .write_all(msg.as_bytes())
-                                .await
-                                .expect("write notice");
-                            writer.flush().await.expect("flush notice");
+                } else if let Some((opened_name, active_scope)) = &active_consumer {
+                    if topic == format!("nats.MSG.NEXT.PROFILE_NOTICES.{opened_name}") {
+                        if *active_scope == old_scope {
+                            if let Some(tx) = old_pull_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        } else if *active_scope == new_scope {
+                            if let Some(sid) = sid {
+                                let payload = r#"{"profile_id":1,"version":2}"#;
+                                let msg = format!(
+                                    "MSG {reply_to} {sid} {}\r\n{payload}\r\n",
+                                    payload.len()
+                                );
+                                writer
+                                    .write_all(msg.as_bytes())
+                                    .await
+                                    .expect("write notice");
+                                writer.flush().await.expect("flush notice");
+                            }
                         }
                     }
                 }
