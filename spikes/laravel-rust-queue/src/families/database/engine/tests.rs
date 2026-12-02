@@ -1,0 +1,323 @@
+use super::*;
+use orbit_executor_core::executor::ORDER_EXPIRED;
+use orbit_nats::machine::Outcome;
+
+const REMOVE_FAILED: &str = "database.server_remove_failed";
+const REMOVE_INCOMPLETE: &str = "database.server_remove_incomplete";
+const READBACK_MISMATCH: &str = "docker.readback_mismatch";
+
+static DEFINITION: Definition = Definition {
+    kind: "database.test",
+    fence: |input| input["fence"].as_str().map(str::to_owned),
+    steps: &[
+        StepDefinition {
+            name: "inspect",
+            action: Action::DockerContainerRead,
+            budget_ms: 60_000,
+            resend_ms: 10_000,
+            order_input: |intent, _| Ok(intent["read"].clone()),
+            evidence: |_, _, outcome| match outcome {
+                Outcome::Output { stdout } if stdout == "observed" => Some(json!(stdout)),
+                _ => None,
+            },
+            failure_code: |_| REMOVE_FAILED,
+        },
+        StepDefinition {
+            name: "ensure",
+            action: Action::DockerContainerEnsure,
+            budget_ms: 60_000,
+            resend_ms: 10_000,
+            order_input: |_, _| unreachable!("these tests never publish a host action"),
+            evidence: |_, prior, outcome| {
+                (prior == Some(&json!("observed")) && matches!(outcome, Outcome::Applied { .. }))
+                    .then(|| json!({"backend":"absent"}))
+            },
+            failure_code: |raw| match raw {
+                Some(READBACK_MISMATCH) => REMOVE_INCOMPLETE,
+                _ => REMOVE_FAILED,
+            },
+        },
+    ],
+    project: |tx, _, proof| {
+        Box::pin(async move {
+            tx.query("delete from resource where id=1")
+                .statement()
+                .await?;
+            Ok(proof.clone())
+        })
+    },
+    project_failure: Some(|tx, _, _, step, code| {
+        Box::pin(async move {
+            tx.query("update resource set error_code=?")
+                .bind(code)
+                .statement()
+                .await?;
+            Ok(match (step, code) {
+                ("inspect", _) => "Inspect fixture",
+                (_, REMOVE_INCOMPLETE) => "Check it is gone",
+                _ => "Remove fixture",
+            })
+        })
+    }),
+};
+
+fn setup(file: &tempfile::NamedTempFile) -> laravel::Application {
+    let uri = format!("sqlite://{}", file.path().display());
+    laravel::Application::configure()
+        .with_config(move |config, _| {
+            config.database.add_connection(
+                "gateway",
+                laravel::config::database::ConnectionConfig::new(uri),
+            );
+        })
+        .try_create()
+        .unwrap()
+}
+
+async fn admit() {
+    let db = gateway_db().unwrap();
+    for sql in [
+        "create table operations (id integer primary key, kind text, node_id integer,
+         status text, lock_key text, cancel_requested_at text, state text, input text,
+         sequence integer default 0, current_step text, started_at text, finished_at text,
+         updated_at text, error_code text, failed_step text, result text)",
+        "create table operation_engine_steps (id integer primary key, operation_id integer,
+         name text, node_id integer, action text, target text, after text, status text,
+         sends integer, budget_ms integer, resend_ms integer, created_at text, updated_at text,
+         first_sent_ms integer, first_order_expires_ms integer, resend_at_ms integer, done_ms integer,
+         output text, error_code text)",
+        "create table resource (id integer primary key, error_code text)",
+        "insert into resource (id) values (1)",
+        r#"insert into operations (id,kind,node_id,status,lock_key,input)
+           values (1,'database.test',9,'queued','process:1','{"fence":"process:1","read":{"replay":"first"}}')"#,
+    ] {
+        db.query(laravel::db::sqlx::AssertSqlSafe(sql)).statement().await.unwrap();
+    }
+    let mut tx = db.begin().await.unwrap();
+    record_start(&mut tx, 1, &DEFINITION).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn published(name: &str) {
+    let db = gateway_db().unwrap();
+    db.query("update operation_engine_steps set status='sent',sends=1,first_order_expires_ms=?,resend_at_ms=?
+              where name=?").bind(bus::now_ms() + 8_000).bind(bus::now_ms() + 10_000)
+        .bind(name).statement().await.unwrap();
+    db.query("update operations set status='running'")
+        .statement()
+        .await
+        .unwrap();
+}
+
+async fn current() -> Run {
+    let mut tx = gateway_db().unwrap().begin().await.unwrap();
+    load(&mut tx, 1, &DEFINITION).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_unpublished_run_clears_its_fence_without_sending() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file)
+        .scope(async || {
+            admit().await;
+            let db = gateway_db().unwrap();
+            db.query("update operations set cancel_requested_at='requested'")
+                .statement()
+                .await
+                .unwrap();
+            advance(&DEFINITION, 1, true).await.unwrap();
+            assert_eq!(
+                db.query("select status from operations where lock_key is null")
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("cancelled")
+            );
+            assert_eq!(
+                db.query("select sum(sends) from operation_engine_steps")
+                    .scalar::<i64>()
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn published_run_retains_fence_on_cancel_and_stops_resending_at_journal_limit() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file)
+        .scope(async || {
+            admit().await;
+            published("inspect").await;
+            let db = gateway_db().unwrap();
+            db.query("update operations set cancel_requested_at='requested'")
+                .statement()
+                .await
+                .unwrap();
+            let run = current().await;
+            assert_eq!(next(&run, bus::now_ms(), true), Next::Wait);
+            assert_eq!(
+                next(&run, run.step.resend_at_ms.unwrap(), false),
+                Next::Wait
+            );
+            assert_eq!(next(&run, run.step.resend_at_ms.unwrap(), true), Next::Send);
+            assert_eq!(
+                next(
+                    &run,
+                    run.step.first_order_expires_ms.unwrap() + DONE_RETENTION_MS as i64,
+                    true
+                ),
+                Next::Hold
+            );
+            assert_eq!(run.op.lock_key.as_deref(), Some("process:1"));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn cancellation_after_read_prevents_the_next_order() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file)
+        .scope(async || {
+            admit().await;
+            published("inspect").await;
+            let db = gateway_db().unwrap();
+            db.query("update operations set cancel_requested_at='requested'")
+                .statement()
+                .await
+                .unwrap();
+            on_receipt(
+                &DEFINITION,
+                9,
+                json!({
+                    "operation":"1:inspect","action":"docker.container.read","target":"9",
+                    "status":"output","stdout":"observed"
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                db.query("select status from operations")
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("cancelled")
+            );
+            assert_eq!(
+                db.query("select sends from operation_engine_steps where name='ensure'")
+                    .scalar::<i64>()
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+            assert_eq!(
+                db.query("select count(*) from resource")
+                    .scalar::<i64>()
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn bound_terminal_receipt_waits_for_atomic_projection_and_can_be_replayed() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file).scope(async || {
+        admit().await;
+        let db = gateway_db().unwrap();
+        db.query("update operation_engine_steps set status='done',output=?,done_ms=? where name='inspect'")
+            .bind(json!("observed").to_string()).bind(bus::now_ms()).statement().await.unwrap();
+        let result = json!({
+            "status":"applied","operation":"1:ensure","target":"9","action":"docker.container.ensure","changes":1
+        });
+        on_receipt(&DEFINITION, 9, result.clone()).await.unwrap(); // Nothing sent.
+        published("ensure").await;
+        on_receipt(&DEFINITION, 8, result.clone()).await.unwrap();
+        for (field, invalid) in [("target", "8"), ("action", "docker.container.read"), ("operation", "1:inspect"), ("operation", "01:ensure")] {
+            let mut line = result.clone();
+            line[field] = json!(invalid);
+            on_receipt(&DEFINITION, 9, line).await.unwrap();
+        }
+        let expired = json!({"status":"failed","operation":"1:ensure","target":"9",
+            "action":"docker.container.ensure","code":ORDER_EXPIRED});
+        on_receipt(&DEFINITION, 9, expired).await.unwrap();
+        assert_eq!(db.query("select count(*) from resource").scalar::<i64>().await.unwrap(), Some(1));
+        assert_eq!(current().await.previous, Some(json!("observed")));
+        let replay = json!({"status":"refused","reason":"replayed_nonce","operation":"1:ensure","first":result});
+        db.query("update operations set cancel_requested_at='requested'").statement().await.unwrap();
+        db.query("create trigger reject_projection before delete on resource
+                  begin select raise(abort,'fixture projection'); end").statement().await.unwrap();
+        assert!(on_receipt(&DEFINITION, 9, replay.clone()).await.is_err());
+        let unfinished = current().await;
+        assert_eq!(unfinished.step.status, "sent");
+        assert_eq!(unfinished.op.lock_key.as_deref(), Some("process:1"));
+        db.query("drop trigger reject_projection").statement().await.unwrap();
+        on_receipt(&DEFINITION, 9, replay.clone()).await.unwrap();
+        on_receipt(&DEFINITION, 9, replay).await.unwrap();
+        assert_eq!(db.query("select count(*) from resource").scalar::<i64>().await.unwrap(), Some(0));
+        assert_eq!(db.query("select result from operations where status='succeeded' and lock_key is null and sequence=1")
+            .scalar::<String>().await.unwrap(), Some(json!({"backend":"absent"}).to_string()));
+    }).await;
+}
+
+#[tokio::test]
+async fn unpublished_deadline_projects_failure_with_public_step_name() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file)
+        .scope(async || {
+            admit().await;
+            let db = gateway_db().unwrap();
+            db.query("update operations set state=json_set(state,'$.engine.admitted_ms',0)")
+                .statement()
+                .await
+                .unwrap();
+            advance(&DEFINITION, 1, true).await.unwrap();
+            assert_eq!(
+                db.query(
+                    "select failed_step from operations where status='failed' and lock_key is null"
+                )
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .as_deref(),
+                Some("Inspect fixture")
+            );
+            assert_eq!(
+                db.query("select error_code from resource")
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(REMOVE_FAILED)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn receipt_failure_maps_executor_code_before_projection() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    setup(&file).scope(async || {
+        admit().await;
+        let db = gateway_db().unwrap();
+        db.query("update operation_engine_steps set status='done',output=?,done_ms=? where name='inspect'")
+            .bind(json!("observed").to_string()).bind(bus::now_ms()).statement().await.unwrap();
+        published("ensure").await;
+        on_receipt(&DEFINITION, 9, json!({
+            "status":"failed","operation":"1:ensure","target":"9",
+            "action":"docker.container.ensure","code":READBACK_MISMATCH
+        })).await.unwrap();
+        assert_eq!(db.query("select failed_step from operations where status='failed' and lock_key is null")
+            .scalar::<String>().await.unwrap().as_deref(), Some("Check it is gone"));
+        assert_eq!(db.query("select error_code from resource").scalar::<String>().await.unwrap().as_deref(),
+            Some(REMOVE_INCOMPLETE));
+        assert_eq!(db.query("select result from operations").scalar::<String>().await.unwrap(),
+            Some(json!({"error_code":REMOVE_INCOMPLETE}).to_string()));
+    }).await;
+}

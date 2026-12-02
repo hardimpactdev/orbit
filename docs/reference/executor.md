@@ -2633,6 +2633,12 @@ With `labels`, the answer must fit one reply. Its JSON string encoding, escapes 
 
 The read still meets the [five conditions](#what-a-primitive-may-be). It reads one container and changes nothing. The order sends the name and the label names. The request stays the one fixed inspect.
 
+#### Fenced container removal
+
+Send `presence: true` to `docker.container.read` for an authoritative presence check. Docker HTTP 404 returns JSON `null`. HTTP 200 must identify the exact name and return its full container ID. The order can include `labels` for ownership checks and `replay: "first"` to keep the first observation across retries.
+
+Send that full ID as `expected_id` on an `absent` order to `docker.container.ensure`. The executor requires the name to resolve to that ID before deletion, deletes by ID, and retains volumes. Success requires Docker HTTP 404 for both the ID and the name. An explicit `expected_id: null` checks name absence without deleting a container. A different container at the name fails with `docker.container_id_mismatch`. A container still present at either selector after the removal check fails with `docker.readback_mismatch`.
+
 #### Restart parity
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
@@ -2721,6 +2727,8 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
+| `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
+| `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 
 ### The instance family
