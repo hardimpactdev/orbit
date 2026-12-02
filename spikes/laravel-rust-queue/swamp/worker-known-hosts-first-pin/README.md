@@ -27,4 +27,4 @@ For each leg place `fixture.json` in its owner-only evidence directory on the di
 
 ## Fixture status
 
-Executor Proof holds the native reservation. The fixture relay specifies the co-role placement, product Swamp authorization and bus-enabled executor required for this pair. Native comparison pending. [Fixture relay](preflight.md)
+Native comparison is pending fixture-local product Swamp authorization. The passing common fixture relay can drive the pair once that bootstrap is qualified. [Fixture relay](preflight.md) · [Product bootstrap authority](bootstrap-authorization.md)
