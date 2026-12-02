@@ -46,7 +46,7 @@ base=$1
 owner=$2
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
-for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /usr/local/share/ca-certificates /opt; do
+for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /etc/default /usr/local/share/ca-certificates /opt; do
     upper="$base/mounts$path/upper"
     work="$base/mounts$path/work"
     mkdir -p "$upper" "$work"
@@ -108,6 +108,10 @@ AllowUsers orbit
 SetEnv NO_PROXY=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2 no_proxy=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2
 SSHD
 ip link set lo up
+if [[ $(cat "$base/case") == cluster.router_set ]]; then
+    LC_ALL=C /usr/sbin/ufw --force enable >"$base/ufw-setup.log" 2>&1
+    LC_ALL=C /usr/sbin/ufw status | grep -Fxq "Status: active"
+fi
 test -z "$(ip route show default)"
 test -z "$(ip -6 route show default)"
 # Names resolve locally inside this mount namespace.

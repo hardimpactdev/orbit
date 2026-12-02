@@ -22,8 +22,19 @@ $node = Node::withoutEvents(static fn () => Node::query()->create([
     'architecture' => 'x86_64', 'public_ssh_host' => '127.0.0.1', 'user' => 'orbit',
     'cluster_id' => $cluster->id,
 ]));
-foreach (['gateway', 'swamp', $config['case'] === 'cluster.router_set' ? 'app-dev' : 'vpn'] as $role) {
+$router = $config['case'] === 'cluster.router_set';
+foreach ($router ? ['gateway', 'app-dev'] : ['gateway', 'swamp', 'vpn'] as $role) {
     $node->roles()->create(['role' => $role, 'status' => 'active']);
+}
+if ($router) {
+    // The stock route-lan-apply workflow's input schema pins its control Node to 209.
+    $swamp = new Node([
+        'name' => 'proof-swamp', 'wireguard_ip' => '127.0.0.3', 'status' => 'active', 'platform' => 'linux',
+        'architecture' => 'x86_64', 'public_ssh_host' => '127.0.0.3', 'user' => 'orbit',
+    ]);
+    $swamp->forceFill(['id' => 209]);
+    $swamp->saveQuietly();
+    $swamp->roles()->create(['role' => 'swamp', 'status' => 'active']);
 }
 $pin = explode(' ', trim(file_get_contents("$base/host.pub")));
 $node->forceFill([

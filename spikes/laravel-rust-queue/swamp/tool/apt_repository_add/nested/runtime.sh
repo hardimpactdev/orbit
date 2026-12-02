@@ -16,7 +16,9 @@ for i in {1..90}; do
     sleep 1
 done
 curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
-swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+worker_node=1
+if [[ $(cat "$base/case") == cluster.router_set ]]; then worker_node=209; fi
+swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label "node=$worker_node" >"$base/worker.log" 2>&1 &
 for i in {1..8}; do
     if swamp worker list --server ws://127.0.0.1:9418 --token-file "$base/serve-driver.token" --json >"$base/workers.json" 2>"$base/list.log" &&
         python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert "swamp" in str(s)' "$base/workers.json" 2>/dev/null; then
@@ -107,8 +109,12 @@ php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"
 timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
+executor=("$base/agent" execute serve)
+if [[ $owner == rust && $(cat "$base/case") == tool.release ]]; then
+    executor=("$base/release-executor" "$base")
+fi
 sudo -n env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-    "$base/agent" execute serve >"$base/executor.log" 2>&1 &
+    "${executor[@]}" >"$base/executor.log" 2>&1 &
 php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"

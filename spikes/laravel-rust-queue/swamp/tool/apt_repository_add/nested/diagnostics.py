@@ -10,7 +10,7 @@ pattern = re.compile(
     r"Gateway HTTP status \d+|Fixture command [a-z]+ exited with status \d+|"
     r"Unexpected [A-Za-z ]+|Fixture qualification failed|"
     r"Connection refused|Permission denied|No such file or directory|Could not resolve host|SSL certificate problem|deno bundle failed|failed to lookup address|"
-    r"not a mount point|invalid argument|private-serve-exited|no-engine-capability-report|"
+    r"not a mount point|invalid argument|private-serve-exited|no-engine-capability-report"
     r"Document cleanup state is unavailable|RuntimeException|TypeError|LogicException|ArgumentCountError|BadMethodCallException|Undefined array key [A-Za-z0-9_]+|Call to undefined method [A-Za-z0-9_\\:]+|This behavior has no co-located extension files|"
     r"SQLSTATE\[[A-Z0-9]+\]|AssertionError|timed out|cURL error [0-9]+|engine[.][a-z_]+|"
     r"HTTP/[0-9.]+ [45][0-9]{2}|The requested URL returned error: [45][0-9]{2}"
@@ -22,6 +22,17 @@ for path in sorted([*fixture.glob("*.log"), *fixture.glob("source/apps/gateway/s
     except PermissionError:
         continue
     indicators = sorted(set(pattern.findall(log)))
+    if path.name == "executor.log":
+        indicators += sorted(set(re.findall(
+            r"the archive and the destination (?:overlap|cannot be proved disjoint)|host[.]input_invalid|"
+            r"unknown field `[a-z_]+`|missing field `[a-z_]+`|"
+            r"archive[.]unpack [0-9]+:unpack failed", log
+        )))
+    if path.name == "worker.log":
+        indicators += sorted(set(re.findall(
+            r"(?:cluster-router-prepare|node-artifact-fetch|node-caddy-package) › [A-Za-z _-]+|"
+            r"Command exited with code [0-9]+|exec failed on [0-9/]+ host", log
+        )))
     if path.name == "apt-setup.log":
         indicators += sorted(set(re.findall(
             r"Could not open lock file|Could not create temporary file|Network is unreachable|"
