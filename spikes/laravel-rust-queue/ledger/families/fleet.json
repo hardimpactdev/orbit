@@ -174,7 +174,8 @@
     },
     "fleet.rollout": {
       "blockers": [
-        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver."
+        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver.",
+        "Running executable digest and digest-checked artifact replacement landed in a528afbab4. PHP admission and settlement, Rust worker and live paired proof remain outstanding."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -190,7 +191,6 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Running executable digest bound to one systemd invocation and process",
           "Cross-writer publication lease"
         ],
         "rust_modules": [],
@@ -216,5 +216,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:35:16Z"
+  "updated_at": "2026-12-02T21:49:27Z"
 }

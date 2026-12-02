@@ -4,7 +4,8 @@
   "operations": {
     "gateway.release": {
       "blockers": [
-        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver."
+        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver.",
+        "Host retained-refusal lease landed in 4f9a6b6ad1. PHP admission and settlement, Rust handler, and adopted stopped-old release fixture remain outstanding."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
@@ -20,7 +21,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Cross-process release-generation lease with authoritative preparation and switch state"
+          "Close the cross-process release-generation lease across publication that has already passed check-load, and supply signed authoritative preparation and switch evidence."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -45,5 +46,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:31:38Z"
+  "updated_at": "2026-12-02T21:49:27Z"
 }
