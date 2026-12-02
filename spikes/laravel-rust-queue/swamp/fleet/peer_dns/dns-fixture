@@ -55,9 +55,9 @@ CONF
     sed 's/10\.44\.0\.9; resolvectl domain %i \\~obsolete\.test/10.44.0.1; resolvectl domain %i \\~orbit \\~private.test/' \
         "$guest/etc/wireguard/orbit.conf" >"$state/expected-hook"
     printf 'orbit\n10.44.0.1\norbit\nprivate.test\n' >"$state/expected-marker"
-    launch private-dns dnsmasq --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
+    launch private-dns dnsmasq --conf-file=/dev/null --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
         --listen-address=10.44.0.1 --address=/gateway.orbit/10.44.0.1
-    launch public-dns dnsmasq --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
+    launch public-dns dnsmasq --conf-file=/dev/null --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
         --listen-address=192.0.2.1 --address=/example.com/192.0.2.45
     progress peer-dns-services
     launch peer-dbus peer dbus-daemon --system --nofork --nopidfile
@@ -84,7 +84,14 @@ CONF
     [[ $(peer resolvectl domain orbit) == *': ~obsolete.test' ]]
     grep -Fxq 'PostUp = resolvectl dns %i 10.44.0.9; resolvectl domain %i \~obsolete.test' "$guest/etc/wireguard/orbit.conf"
     test ! -e "$guest/etc/wireguard/orbit.dns-link"
-    peer_query example.com 192.0.2.45 uplink
+    for _ in {1..20}; do
+        if peer_query example.com 192.0.2.45 uplink 2>"$state/peer-query.log"; then break; fi
+        sleep .25
+    done
+    if ! peer_query example.com 192.0.2.45 uplink 2>"$state/peer-query.log"; then
+        progress "Offline public DNS readiness failed: $(cat "$state/peer-query.log")"
+        return 1
+    fi
     peer resolvectl status uplink >"$state/uplink.before"
 }
 
