@@ -50,24 +50,26 @@ snapshot() {
     printf 'listener_state\n'
     enter ss -H -ltn | sort
     printf 'network\n'
-    enter ip -j addr show
+    enter ip -j -4 addr show
     printf 'exporter_package\n'
     dpkg-query -W -f='${Status} ${Version}\n' prometheus-node-exporter 2>/dev/null || true
     printf 'state_checksums\n'
     (cd "$T"; sha256sum canary host.pub sshd.conf sshd.log)
 }
+printf '10.231.0.2 %s\n' "$(awk '{print $1, $2}' "$T/host.pub")" > "$T/known_hosts"
 ready=
-for _ in {1..40}; do
-    if keyscan=$(ssh-keyscan -T 1 -t ed25519 10.231.0.2 2>/dev/null); then
-        if [[ $(cut -d' ' -f2-3 <<< "$keyscan") == "$(cut -d' ' -f1-2 "$T/host.pub")" ]]; then
-            ready=yes
-            break
-        fi
+for _ in {1..20}; do
+    ssh -v -F /dev/null -o BatchMode=yes -o ConnectTimeout=1 \
+        -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$T/known_hosts" \
+        -o PreferredAuthentications=none root@10.231.0.2 true > "$T/key-check.log" 2>&1 || true
+    if grep -Fq 'is known and matches the ED25519 host key' "$T/key-check.log"; then
+        ready=yes
+        break
     fi
     kill -0 "$sshd" || { cat "$T/sshd.log" >&2; exit 1; }
     sleep .05
 done
-[[ $ready == yes ]] || { cat "$T/sshd.log" >&2; exit 1; }
+[[ $ready == yes ]] || { tail -30 "$T/key-check.log" >&2; tail -10 "$T/sshd.log" >&2; exit 1; }
 sleep .2
 install -m600 -o orbit -g orbit "$T/host.pub" "$runtime/target.pub"
 snapshot > "$attempt/host-before.txt"

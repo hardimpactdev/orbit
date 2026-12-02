@@ -241,9 +241,9 @@ return $packages;
         if key:
             headers['Idempotency-Key'] = key
         started = time.monotonic_ns()
-        with closing(http.client.HTTPSConnection('10.231.0.1', 18443, timeout=10, context=tls)) as http:
-            http.request(method, path, headers=headers)
-            response = http.getresponse()
+        with closing(http.client.HTTPSConnection('10.231.0.1', 18443, timeout=10, context=tls)) as connection:
+            connection.request(method, path, headers=headers)
+            response = connection.getresponse()
             body = json.loads(response.read())
             actual_request_id = response.headers.get('X-Orbit-Request-Id')
         calls.append({'method': method, 'path': path, 'status': response.status, 'key': key, 'request_id': request_id,
@@ -271,9 +271,9 @@ return $packages;
             save(attempt / 'product-history-before.json', native_before)
             assert not native_before['results']
             cert('swamp.orbit', 'DNS:swamp.orbit')
-            env.update(ORBIT_SWAMP_ADDRESS='10.231.0.1', ORBIT_SWAMP_CA_PATH=str(work / 'keys/swamp.orbit.crt'),
+            env.update(ORBIT_SWAMP_ADDRESS='127.0.0.1', ORBIT_SWAMP_CA_PATH=str(work / 'keys/swamp.orbit.crt'),
                        ORBIT_SWAMP_RUN_TOKEN='fixture-local', ORBIT_SWAMP_READ_TOKEN='fixture-local')
-            launch('swamp', [SWAMP, 'serve', '--repo-dir', native, '--host', '10.231.0.1', '--port', '443',
+            launch('swamp', [SWAMP, 'serve', '--repo-dir', native, '--host', '127.0.0.1', '--port', '443',
                              '--auth-mode', 'none', '--no-schedule', '--trusted-hosts', 'swamp.orbit',
                              '--cert-file', work / 'keys/swamp.orbit.crt', '--key-file', work / 'keys/swamp.orbit.key'],
                    process_env=swamp_env, cwd=native, exe=SWAMP)
@@ -281,7 +281,7 @@ return $packages;
             def swamp_ready():
                 return subprocess.run(['curl', '--noproxy', '*', '--silent', '--fail', '--max-time', '1',
                                        '--cacert', work / 'keys/swamp.orbit.crt',
-                                       '--resolve', 'swamp.orbit:443:10.231.0.1', 'https://swamp.orbit/ready'],
+                                       '--resolve', 'swamp.orbit:443:127.0.0.1', 'https://swamp.orbit/ready'],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
             wait(swamp_ready, 16)
@@ -297,10 +297,28 @@ return $packages;
         launch('bus', [PHP, PROOF / 'bus-observer.php', work / 'keys'], exe=PHP)
         wait(lambda: 'ready\n' in (work / 'bus.log').read_text())
         if owner == 'rust':
-            raise RuntimeError('The shared immutable Rust launch contract is pending')
+            binary = release / 'rust-gateway'
+            pin = read_json(release, 'runtime-pin.json')
+            assert digest(binary) == pin['binary_sha256']
+            assert source.splitlines()[0] == f"commit={pin['php_source_commit']}"
+            socket = work / 'engine.sock'
+            env.update(ORBIT_RUST_METRICS_EXPORTER_PREFERENCE='true', ORBIT_RUST_ENGINE_SOCKET=str(socket))
+            rust_env = {
+                'PATH': env['PATH'], 'HOME': env['HOME'], 'DB_DATABASE': str(db),
+                'SPIKE_NATIVE_DB': str(work / 'native.sqlite'), 'SPIKE_NATS_URL': 'nats://10.231.0.1:14222',
+                'SPIKE_NATS_SEED_FILE': str(work / 'keys/user'), 'ORBIT_RUST_ENGINE_SOCKET': str(socket),
+                'SPIKE_TRACE_ENGINE_DELIVERIES': '1', 'TOKIO_WORKER_THREADS': '2',
+            }
+            launch('rust-worker', [binary, 'engine:worker'], process_env=rust_env, exe=binary)
+            assert executables['rust-worker']['sha256'] == pin['binary_sha256']
+            wait(socket.is_socket)
+            launch('consumer', [*cli, 'artisan', 'orbit:engine-consume'], exe=PHP)
+            wait(lambda: 'consuming receipts and engine events' in (work / 'consumer.log').read_text())
+            save(attempt / 'jetstream-before.json', json_helper('jetstream'))
         launch('queue', [*cli, 'artisan', 'queue:work', 'database', '--queue=operation-starts,operations-prompt',
                          '--sleep=1', '--tries=1', '--timeout=120', '-v'], exe=PHP)
-        launch('observer', [*helper, 'watch'], exe=PHP)
+        if owner == 'stock':
+            launch('observer', [*helper, 'watch'], exe=PHP)
         (work / 'fpm.conf').write_text(f"""
 [global]
 pid={work}/fpm.pid
@@ -376,39 +394,30 @@ https://10.231.0.1:18443 {{
 
         notices = wait(have_terminal_notices)
         verify_notices(notices, sequences, terminal, owner)
-        run_id = json.loads(record[0]['state'])['swamp_run_id']
-        assert record[0]['dispatched_at'] and str(uuid.UUID(run_id)) == run_id
-        history_list = json.loads(capture([SWAMP, 'workflow', 'history', 'list', '--json'],
-                                         process_env=swamp_env, cwd=native))
-        save(attempt / 'product-history-after.json', history_list)
-        history = json.loads(capture([SWAMP, 'workflow', 'history', 'get', run_id, '--json'],
-                                    process_env=swamp_env, cwd=native))
-        save(attempt / 'product-history.json', history)
-        assert history['id'] == run_id and history['status'] == 'succeeded', history
-        assert history['workflowName'] == WORKFLOW, history
-        assert sum(item['workflowName'] == WORKFLOW for item in history_list['results']) == 1, history_list
-        job = next(item for item in history['jobs'] if item['name'] == 'exporter')
-        proof = next(item for item in job['steps'] if item['name'] == 'Prove the exporter state')
-        assert proof['status'] == 'succeeded', proof
-        assert all(step['status'] == 'skipped' for step in job['steps'] if step is not proof), job
-        assert all(item['id'] == run_id for item in history_list['results']), history_list
-        assert not any(step.get('dataArtifacts') for step in job['steps'] if step is not proof), job
-        wire = rows(attempt / 'swamp-wire.jsonl')
-        methods = Counter(call['method'] for call in wire)
-        starts = [call for call in wire if call['method'] == 'workflow.run']
-        assert len(starts) == 1 and starts[0]['workflow_or_id'] == WORKFLOW and starts[0]['operation_id'] == 1, wire
-        assert starts[0]['start_key'] == 'operation:1', starts
-        assert methods['workflow.history.get'] >= 1, wire
-        assert all(call['workflow_or_id'] == run_id for call in wire
-                   if call['method'] in {'workflow.history.get', 'run.attach'}), wire
         bus = [json.loads(line) for line in (work / 'bus.log').read_text().splitlines() if line.startswith('{')]
         save(attempt / 'bus.json', bus)
-        assert bus == [], bus
-        save(attempt / 'counts.json', {'http_delete': 2, 'http_get': len(calls) - 2, 'notices': len(notices),
-                                      'notice_channels': dict(Counter(row['channel'] for row in notices)),
-                                      'stock_native_methods': dict(methods), 'stock_native_root_run_id': run_id,
-                                      'stock_native_nested_runs': 0, 'signed_host_orders': 0, 'executor_receipts': 0,
-                                      'host_workflow_steps': 0})
+        if owner == 'stock':
+            run_id = json.loads(record[0]['state'])['swamp_run_id']
+            history_list = json.loads(capture([SWAMP, 'workflow', 'history', 'list', '--json'],
+                                             process_env=swamp_env, cwd=native))
+            save(attempt / 'product-history-after.json', history_list)
+            history = json.loads(capture([SWAMP, 'workflow', 'history', 'get', run_id, '--json'],
+                                        process_env=swamp_env, cwd=native))
+            save(attempt / 'product-history.json', history)
+            counts = verify_stock(attempt)
+            assert bus == [], bus
+            counts.update(signed_host_orders=0, executor_receipts=0)
+        else:
+            def acked():
+                info = json_helper('jetstream')
+                return info if info.get('ack_floor', {}).get('consumer_seq') == 1 else None
+
+            save(attempt / 'jetstream-after.json', wait(acked))
+            worker_log = (work / 'rust-worker.log').read_text().splitlines()
+            save(attempt / 'worker-deliveries.json',
+                 [json.loads(line.split(' ', 1)[1]) for line in worker_log if line.startswith('engine-delivery ')])
+            counts = verify_rust(attempt, record[0], sequences, terminal, db)
+        save(attempt / 'counts.json', counts)
     # Outside the measurement, put back the starting preference before disposing of the owned database.
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("update settings set value='enabled' where scope_type='node' and scope_id=2"
@@ -418,14 +427,131 @@ https://10.231.0.1:18443 {{
     assert restored == before, restored
     shutil.copyfile(work / 'fpm-access.log', attempt / 'gateway-access.log')
     assert all(str(front) in line for line in (attempt / 'gateway-access.log').read_text().splitlines())
-    print('owner=stock open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes '
-          'preference_only=yes preference_restored=yes redacted_both_channels=yes stock_workflow_start=1 '
-          'registered_terminal_found=yes host_work=0')
+    print(f'owner={owner} open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes '
+          'preference_only=yes preference_restored=yes redacted_both_channels=yes')
+    if owner == 'stock':
+        print('stock_workflow_start=1 registered_terminal_found=yes host_work=0')
+    else:
+        print('local_plan_get=1 logical_start=1 private_event_204=1 host_orders=0 receipts=0 runtime_swamp=0')
+
+
+def read_json(directory, file):
+    return json.loads((directory / file).read_text())
+
+
+def verify_stock(attempt):
+    calls = read_json(attempt, 'http.json')
+    fresh, replay = calls[0]['body']['data'], calls[-1]['body']['data']
+    terminal = calls[-2]['body']['data']
+    full = fresh['input']
+    worker_pub = full['ssh_execution']['public_key']
+    host_line = full['ssh_execution']['target']['host_keys'][0]
+    assert [row['method'] for row in calls] == ['DELETE'] + ['GET'] * (len(calls) - 2) + ['DELETE']
+    assert [row['status'] for row in calls] == [202] + [200] * (len(calls) - 2) + [202]
+    assert calls[0]['key'] == calls[-1]['key'] and calls[0]['key']
+    assert all(row['request_id'] == row['response_request_id'] == row['body']['meta']['request_id'] for row in calls)
+    verify_operation(fresh, True, worker_pub, host_line)
+    verify_operation(replay, True, worker_pub, host_line)
+    for row in calls[1:-1]:
+        verify_operation(row['body']['data'], False, worker_pub, host_line)
+    assert (fresh['status'], fresh['sequence']) == ('queued', 1), fresh
+    assert (terminal['status'], terminal['result']) == ('succeeded', RESULT), terminal
+    assert all(replay[field] == terminal[field] for field in ('id', 'sequence', 'status', 'result')), replay
+    record = read_json(attempt, 'receipt.json')
+    run_id = json.loads(record['state'])['swamp_run_id']
+    assert (record['node_id'], record['target_id'], record['target_type']) == (2, 2, 'metrics'), record
+    assert record['dispatched_at'] and str(uuid.UUID(run_id)) == run_id
+    before = read_json(attempt, 'before.json')
+    assert before == {'preference': 'enabled', 'managed': True, 'metrics_assignments': 0, 'in_flight_metrics': 0}
+    assert read_json(attempt, 'after.json') == {**before, 'preference': 'disabled'}
+    assert read_json(attempt, 'product-history-before.json')['results'] == []
+    history_list = read_json(attempt, 'product-history-after.json')['results']
+    assert [(item['runId'], item['workflowName']) for item in history_list] == [(run_id, WORKFLOW)], history_list
+    history = read_json(attempt, 'product-history.json')
+    assert (history['id'], history['status'], history['workflowName']) == (run_id, 'succeeded', WORKFLOW), history
+    assert (history['inputs']['operation_id'], history['inputs']['node_id'], history['inputs']['kind'],
+            history['inputs']['intent']) == (1, 2, KIND, full), history
+    job = next(item for item in history['jobs'] if item['name'] == 'exporter')
+    proof = next(item for item in job['steps'] if item['name'] == 'Prove the exporter state')
+    assert proof['status'] == 'succeeded', proof
+    assert all(step['status'] == 'skipped' for step in job['steps'] if step is not proof), job
+    assert not any(step.get('dataArtifacts') for step in job['steps'] if step is not proof), job
+    wire = rows(attempt / 'swamp-wire.jsonl')
+    methods = Counter(call['method'] for call in wire)
+    starts = [call for call in wire if call['method'] == 'workflow.run']
+    assert len(starts) == 1 and starts[0]['workflow_or_id'] == WORKFLOW and starts[0]['operation_id'] == 1, wire
+    assert starts[0]['start_key'] == 'operation:1', starts
+    assert methods['workflow.history.get'] >= 1, wire
+    assert all(call['workflow_or_id'] == run_id for call in wire
+               if call['method'] in {'workflow.history.get', 'run.attach'}), wire
+    notices = rows(attempt / 'notices.jsonl')
+    verify_notices(notices, read_json(attempt, 'commits.json'), terminal, 'stock')
+    return {'http_delete': 2, 'http_get': len(calls) - 2, 'notices': len(notices),
+            'notice_channels': dict(Counter(row['channel'] for row in notices)),
+            'stock_native_methods': dict(methods), 'stock_native_root_run_id': run_id,
+            'stock_native_nested_runs': 0, 'host_workflow_steps': 0}
+
+
+def verify_rust(attempt, record, sequences, terminal, db):
+    assert (record['node_id'], record['target_id'], record['target_type']) == (2, 2, 'metrics'), record
+    assert record['dispatched_at'] is None, record
+    assert (record['operation_version'], record['sequence'], terminal['steps']) == (1, 2, []), record
+    assert [row['status'] for row in sequences] == ['queued', 'succeeded'], sequences
+    assert all(terminal[field] is None for field in ('current_step', 'failed_step', 'current_step_started_at',
+                                                     'current_step_observed_at', 'error_code'))
+    state = json.loads(record['state'])
+    assert 'swamp_start' not in state and state['swamp_run_id'] == 'engine-1', state
+    engine = state['engine']
+    assert (engine['owner'], engine['observed_preference'], engine['local_plan'],
+            engine['budget_seconds'], engine['start_pending']) == (
+                'rust', 'disabled', 'metrics.exporter_preference', 600, False), engine
+    assert engine['started_ms'] <= engine['finished_ms'] < engine['deadline_ms'], engine
+    created = datetime.fromisoformat(terminal['created_at'])
+    assert engine['deadline_ms'] == int(created.timestamp() * 1000) + 600_000, engine
+    assert not rows(attempt / 'swamp-wire.jsonl')
+    calls = rows(attempt / 'private-http.jsonl')
+    assert [(row['method'], row['path'], row['status']) for row in calls] == [
+        ('GET', '/engine/local-plans', 200), ('POST', '/engine/event', 204),
+    ], calls
+    assert 'metrics.exporter_preference' in calls[0]['plans'], calls
+    stat = db.stat()
+    assert calls[0]['store'] == {'device': stat.st_dev, 'inode': stat.st_ino}, calls
+    assert (calls[1]['operation'], calls[1]['subject']) == (1, 'orbit.engine.start'), calls
+    assert read_json(attempt, 'worker-deliveries.json') == [['orbit.engine.start', 1, 204]]
+    wire = read_json(attempt, 'bus.json')
+    assert len(wire) == 2 and {row['subscription'] for row in wire} == {1, 3}, wire
+    assert all(row['subject'] == 'orbit.engine.start' and row['body'] == {'operation': 1} and
+               'Nats-Msg-Id: start-1' in row['headers'] for row in wire), wire
+    delivered = next(row for row in wire if row['subscription'] == 3)
+    assert delivered['reply'].startswith('$JS.ACK.ENGINE.gateway-engine.'), delivered
+    assert read_json(attempt, 'jetstream-before.json')['delivered']['consumer_seq'] == 0
+    info = read_json(attempt, 'jetstream-after.json')
+    assert info['delivered']['consumer_seq'] == info['ack_floor']['consumer_seq'] == 1, info
+    assert all(info[field] == 0 for field in ('num_ack_pending', 'num_pending', 'num_redelivered')), info
+    for table in ('operation_engine_steps', 'jobs', 'failed_jobs', 'rust_firewall_notices', 'rust_firewall_starts'):
+        assert sqlite_rows(db, f'SELECT count(*) AS count FROM {table}') == [{'count': 0}], table
+    notices = rows(attempt / 'notices.jsonl')
+    http = read_json(attempt, 'http.json')
+    return {'http_delete': 2, 'http_get': len(http) - 2, 'notices': len(notices),
+            'notice_channels': dict(Counter(row['channel'] for row in notices)),
+            'local_compatibility_get_200': 1, 'logical_start': 1, 'jetstream_publications': 1,
+            'jetstream_deliveries': 1, 'jetstream_acknowledgements': 1, 'jetstream_redeliveries': 0,
+            'private_event_post_204': 1, 'signed_host_orders': 0, 'executor_receipts': 0, 'runtime_swamp_calls': 0}
+
+
+def verify_saved_stock(attempt):
+    counts = verify_stock(attempt)
+    assert (attempt / 'host-before.txt').read_bytes() == (attempt / 'host-after.txt').read_bytes()
+    assert 'runtime_absent=yes scope_absent=yes namespaces_absent=yes' in (attempt / 'cleanup').read_text()
+    print(json.dumps(counts, sort_keys=True))
+    print('original_stock_receipt=yes original_native_terminal=yes host_unchanged=yes cleanup_verified=yes')
 
 
 if __name__ == '__main__':
     if sys.argv[1] == 'namespaces-gone':
         namespaces_gone(Path(sys.argv[2]))
+    elif sys.argv[1] == 'verify-saved-stock':
+        verify_saved_stock(Path(sys.argv[2]))
     else:
         assert sys.argv[1] == 'run'
         run(sys.argv[2], Path(sys.argv[3]))

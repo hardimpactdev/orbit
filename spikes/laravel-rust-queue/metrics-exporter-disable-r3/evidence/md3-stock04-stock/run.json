@@ -1,0 +1,843 @@
+{
+  "id": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+  "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+  "workflowName": "exporter-disable-without-metrics-owner",
+  "inputs": {
+    "fixture": "md3-stock04",
+    "owner": "stock"
+  },
+  "status": "failed",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "verify",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:18:38.611Z",
+          "completedAt": "2026-12-02T02:18:39.010Z",
+          "duration": 399,
+          "dataArtifacts": [
+            {
+              "dataId": "6c7c6521-2795-44b1-8012-7825ac6cc405",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "md3-verify-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "setup",
+                "step": "verify",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:18:38.948Z",
+                "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" \"$OWNER\" verify",
+                "durationMs": 274,
+                "stdout": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n62f42c94bc71ba2c3be54ac049ef68a9187ce5e1 swamp/workflows/workflow-operation-metrics-exporter-disable.yaml\n0b1d643e906be0292f0bbcfdb42fcd703e4215c7 swamp/workflows/workflow-metrics-prometheus-publish.yaml\n967428f7b703f9216b45d5e6e63d0566704d0c72 swamp/workflows/workflow-metrics-exporter-node.yaml\n7416fece5e3b615e1e63addd4802930082acab9e swamp/workflows/workflow-metrics-exporter-allows.yaml\n4657eece3aafe9368b938a27f5286700a63fa3f9122138a590f4cb0e748288cb  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock\n        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {\n            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);\n37ea4ffbaea6e84e01670a04284c1604c91b741b42c187eb8c6e6875a03b7de4  tools.sha256\n0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp\nowner=stock release_verified=yes fixture_absent=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "d57fe8ea-fecb-4673-bba5-eb20c96cc405",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "md3-verify-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "setup",
+                "step": "verify",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "c3a3c2a8-52ec-4388-8cdc-e5b4d8a08025",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-verify-md3-stock04-stock"
+              }
+            },
+            {
+              "dataId": "344aa458-131b-4910-aade-c9b1ce4ad4a7",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-verify-md3-stock04-stock"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:18:38.948Z",
+            "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" \"$OWNER\" verify",
+            "durationMs": 274,
+            "stdout": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n62f42c94bc71ba2c3be54ac049ef68a9187ce5e1 swamp/workflows/workflow-operation-metrics-exporter-disable.yaml\n0b1d643e906be0292f0bbcfdb42fcd703e4215c7 swamp/workflows/workflow-metrics-prometheus-publish.yaml\n967428f7b703f9216b45d5e6e63d0566704d0c72 swamp/workflows/workflow-metrics-exporter-node.yaml\n7416fece5e3b615e1e63addd4802930082acab9e swamp/workflows/workflow-metrics-exporter-allows.yaml\n4657eece3aafe9368b938a27f5286700a63fa3f9122138a590f4cb0e748288cb  source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  apps/gateway/composer.lock\n        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {\n            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);\n37ea4ffbaea6e84e01670a04284c1604c91b741b42c187eb8c6e6875a03b7de4  tools.sha256\n0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp\nowner=stock release_verified=yes fixture_absent=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "release-and-scope",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:18:39.012Z",
+          "completedAt": "2026-12-02T02:18:39.016Z",
+          "duration": 4,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.verify.outputs.stdout.contains(\"release_verified=yes fixture_absent=yes\")",
+            "message": "Release source and the private scope are verified.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:18:38.609Z",
+      "completedAt": "2026-12-02T02:18:39.018Z",
+      "duration": 409
+    },
+    {
+      "name": "case",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "ordinary-delete",
+          "status": "failed",
+          "error": "Command exited with code 1",
+          "startedAt": "2026-12-02T02:18:39.020Z",
+          "completedAt": "2026-12-02T02:18:46.946Z",
+          "duration": 7926,
+          "dataArtifacts": [
+            {
+              "dataId": "e5771318-1b61-4a84-a001-318d164b7430",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "md3-delete-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "case",
+                "step": "ordinary-delete",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              }
+            },
+            {
+              "dataId": "a446df4e-7b1f-49c3-855e-5b7c6c3b7151",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "md3-delete-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "case",
+                "step": "ordinary-delete",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "ac878791-3c0b-4b3d-a21f-b56bdea7c71d",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-delete-md3-stock04-stock"
+              }
+            },
+            {
+              "dataId": "22935ede-7eca-4913-94ca-c10042f55c68",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-delete-md3-stock04-stock"
+              }
+            }
+          ]
+        },
+        {
+          "name": "public-receipt-and-effects",
+          "status": "skipped",
+          "completedAt": "2026-12-02T02:18:46.948Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        },
+        {
+          "name": "execution-owner",
+          "status": "skipped",
+          "completedAt": "2026-12-02T02:18:46.951Z",
+          "skipReason": {
+            "kind": "dependency"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:18:39.020Z",
+      "completedAt": "2026-12-02T02:18:46.953Z",
+      "duration": 7933
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "dispose",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:18:46.958Z",
+          "completedAt": "2026-12-02T02:18:47.255Z",
+          "duration": 297,
+          "dataArtifacts": [
+            {
+              "dataId": "0696a000-3d67-4757-81cd-c70b697052d1",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "md3-cleanup-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "cleanup",
+                "step": "dispose",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:18:47.164Z",
+                "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" \"$OWNER\" cleanup",
+                "durationMs": 136,
+                "stdout": "cleanup=md3-stock04 owner=stock runtime_absent=yes scope_absent=yes namespaces_absent=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "e136c373-77fa-4bd9-a4f2-3b71e1572472",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "md3-cleanup-md3-stock04-stock",
+                "source": "step-output",
+                "workflow": "exporter-disable-without-metrics-owner",
+                "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+                "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+                "job": "cleanup",
+                "step": "dispose",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "033f31cd-f907-4dcf-a363-d860a65a54a4",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-cleanup-md3-stock04-stock"
+              }
+            },
+            {
+              "dataId": "50a7bfdf-4f54-4049-a8fd-4c2171c4630d",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "md3-cleanup-md3-stock04-stock"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:18:47.164Z",
+            "command": "/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step \"$FIXTURE\" \"$OWNER\" cleanup",
+            "durationMs": 136,
+            "stdout": "cleanup=md3-stock04 owner=stock runtime_absent=yes scope_absent=yes namespaces_absent=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "disposed",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:18:47.258Z",
+          "completedAt": "2026-12-02T02:18:47.261Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.dispose.outputs.stdout.contains(\"runtime_absent=yes scope_absent=yes namespaces_absent=yes\")",
+            "message": "The owned fixture runtime, scope and namespaces are gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:18:46.955Z",
+      "completedAt": "2026-12-02T02:18:47.262Z",
+      "duration": 307
+    }
+  ],
+  "startedAt": "2026-12-02T02:18:38.483Z",
+  "completedAt": "2026-12-02T02:18:47.265Z",
+  "duration": 8782,
+  "path": "/home/orbit/metrics-exporter-r3-disable-81337f55/repo/.swamp/workflow-runs/44b82043-97a3-429b-8842-db8a661cf770/workflow-run-318ddb8e-402c-4c42-9f0d-df8c9c32dba0.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "5d835687-7324-4741-9fd7-3f3e61de9747",
+      "name": "report-swamp-workflow-summary",
+      "version": 4,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-without-metrics-owner"
+      }
+    },
+    {
+      "dataId": "a443f927-0463-4475-b3ed-869a8aa53df2",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 4,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "exporter-disable-without-metrics-owner"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl",
+  "reports": [
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# md3-verify-md3-stock04-stock (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on md3-verify-md3-stock04-stock (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 318ddb8e-402c-4c42-9f0d-df8c9c32dba0, step verify)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: c86cd1f5b25e95c764772b312f30bba6633e3c8fe87429c4e8bf2e65642581cc\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"943d5cf1-4891-48f3-8122-e4e4409fe517\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"943d5cf1-4891-48f3-8122-e4e4409fe517\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "943d5cf1-4891-48f3-8122-e4e4409fe517",
+        "modelName": "md3-verify-md3-stock04-stock",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "c86cd1f5b25e95c764772b312f30bba6633e3c8fe87429c4e8bf2e65642581cc",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+          "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+          "stepName": "verify",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on md3-verify-md3-stock04-stock (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"943d5cf1-4891-48f3-8122-e4e4409fe517\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"943d5cf1-4891-48f3-8122-e4e4409fe517\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# md3-delete-md3-stock04-stock (command/shell) → execute: failed | git sha: 537e03d\n\nexecute on md3-delete-md3-stock04-stock (command/shell) failed: Command exited with code 1\n\n## Error\n\nCommand exited with code 1\n\n## Provenance\n\n- Triggered by: workflow (run 318ddb8e-402c-4c42-9f0d-df8c9c32dba0, step ordinary-delete)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: a31cf0a86f119031307a0ed1ca199e6cd3b26062ab7e5360ceb8b3e60fc44a06\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"8a3cbdc9-31a1-422a-a421-d9f701b901ee\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"8a3cbdc9-31a1-422a-a421-d9f701b901ee\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "failed",
+        "error": "Command exited with code 1",
+        "modelId": "8a3cbdc9-31a1-422a-a421-d9f701b901ee",
+        "modelName": "md3-delete-md3-stock04-stock",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "a31cf0a86f119031307a0ed1ca199e6cd3b26062ab7e5360ceb8b3e60fc44a06",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+          "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+          "stepName": "ordinary-delete",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on md3-delete-md3-stock04-stock (command/shell) failed: Command exited with code 1",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"8a3cbdc9-31a1-422a-a421-d9f701b901ee\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"8a3cbdc9-31a1-422a-a421-d9f701b901ee\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# md3-cleanup-md3-stock04-stock (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on md3-cleanup-md3-stock04-stock (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 318ddb8e-402c-4c42-9f0d-df8c9c32dba0, step dispose)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: 96f086ba5681d5e370072ab8c0f88a68f97458867ea04c9cb82127b8bc6929c7\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"60551c97-ae0a-4bde-a281-d87aea41f015\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"60551c97-ae0a-4bde-a281-d87aea41f015\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "60551c97-ae0a-4bde-a281-d87aea41f015",
+        "modelName": "md3-cleanup-md3-stock04-stock",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "96f086ba5681d5e370072ab8c0f88a68f97458867ea04c9cb82127b8bc6929c7",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+          "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+          "stepName": "dispose",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on md3-cleanup-md3-stock04-stock (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"60551c97-ae0a-4bde-a281-d87aea41f015\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && modelType == \"command/shell\" && modelId == \"60551c97-ae0a-4bde-a281-d87aea41f015\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/workflow-summary",
+      "scope": "workflow",
+      "success": true,
+      "markdown": "# exporter-disable-without-metrics-owner: failed\n\n4 succeeded · 1 failed · 2 skipped\n\n## Failures\n\n| Job | Step | Task | Detail |\n| --- | ---- | ---- | ------ |\n| case | **ordinary-delete** | md3-delete-md3-stock04-stock → execute | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"result\" && version == 1' --select content` |\n| | | | `swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"log\" && version == 1' --select content` |\n\n## Job: setup (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| verify | md3-verify-md3-stock04-stock → execute | succeeded |\n| release-and-scope | assert | succeeded |\n\n## Job: case (failed)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| **ordinary-delete** | **md3-delete-md3-stock04-stock → execute** | **failed** |\n| public-receipt-and-effects | assert | skipped |\n| execution-owner | assert | skipped |\n\n## Job: cleanup (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| dispose | md3-cleanup-md3-stock04-stock → execute | succeeded |\n| disposed | assert | succeeded |",
+      "json": {
+        "status": "failed",
+        "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+        "workflowRunId": "318ddb8e-402c-4c42-9f0d-df8c9c32dba0",
+        "workflowName": "exporter-disable-without-metrics-owner",
+        "totalSteps": 7,
+        "succeeded": 4,
+        "failed": 1,
+        "skipped": 2,
+        "failures": [
+          {
+            "jobName": "case",
+            "stepName": "ordinary-delete",
+            "taskType": "model_method",
+            "modelName": "md3-delete-md3-stock04-stock",
+            "methodName": "execute",
+            "errorMessage": "Command exited with code 1",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"log\" && version == 1' --select content"
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "jobName": "setup",
+            "stepName": "verify",
+            "taskType": "model_method",
+            "modelName": "md3-verify-md3-stock04-stock",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"setup\" && stepName == \"verify\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"setup\" && stepName == \"verify\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"setup\" && stepName == \"verify\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"setup\" && stepName == \"verify\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "setup",
+            "stepName": "release-and-scope",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "case",
+            "stepName": "ordinary-delete",
+            "taskType": "model_method",
+            "modelName": "md3-delete-md3-stock04-stock",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "failed",
+            "errorMessage": "Command exited with code 1",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"case\" && stepName == \"ordinary-delete\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "case",
+            "stepName": "public-receipt-and-effects",
+            "taskType": "assert",
+            "status": "skipped",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "case",
+            "stepName": "execution-owner",
+            "taskType": "assert",
+            "status": "skipped",
+            "dataProduced": [],
+            "retrievalCommands": []
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "dispose",
+            "taskType": "model_method",
+            "modelName": "md3-cleanup-md3-stock04-stock",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"cleanup\" && stepName == \"dispose\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"cleanup\" && stepName == \"dispose\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"cleanup\" && stepName == \"dispose\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"318ddb8e-402c-4c42-9f0d-df8c9c32dba0\" && jobName == \"cleanup\" && stepName == \"dispose\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "cleanup",
+            "stepName": "disposed",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ]
+      }
+    }
+  ]
+}

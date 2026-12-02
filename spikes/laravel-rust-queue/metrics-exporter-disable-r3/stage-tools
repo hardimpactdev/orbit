@@ -5,8 +5,9 @@ source /etc/orbit/instance
 cd "$(dirname "$0")"
 base=/home/orbit/metrics-exporter-r3-disable-81337f55
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
-files=(run-step namespace probe.py observer.php gateway-helper.php bus-observer.php workflow.yaml)
+files=(run-step namespace probe.py observer.php gateway-helper.php bus-observer.php workflow.yaml workflow-stock-evidence.yaml)
 tar -cf - "${files[@]}" | remote tar -xf - -C "$base/proof"
 remote cp "$base/proof/workflow.yaml" "$base/repo/workflows/workflow-exporter-disable-without-metrics-owner.yaml"
+remote cp "$base/proof/workflow-stock-evidence.yaml" "$base/repo/workflows/"
 sha256sum "${files[@]/#/./}" | sed 's@  \./@  proof/@' | remote sh -ec 'cat > "$1/tools.sha256"' _ "$base"
 remote bash -ec 'cd "$1"; sha256sum -c tools.sha256; cmp proof/workflow.yaml repo/workflows/workflow-exporter-disable-without-metrics-owner.yaml' _ "$base"

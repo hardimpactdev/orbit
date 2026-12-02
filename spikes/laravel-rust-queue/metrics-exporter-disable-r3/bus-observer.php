@@ -15,7 +15,7 @@ $info = json_decode(substr((string) fgets($bus), 5), true, flags: JSON_THROW_ON_
 $sig = rtrim(strtr(base64_encode(sodium_crypto_sign_detached($info['nonce'], $key->value)), '+/', '-_'), '=');
 $connect = json_encode(['name' => 'md3-disable-observer', 'verbose' => false, 'headers' => true,
     'nkey' => $key->getPublicKey(), 'sig' => $sig], JSON_THROW_ON_ERROR);
-fwrite($bus, "CONNECT $connect\r\nSUB orbit.engine.> 1\r\nSUB orbit.node.*.orders 2\r\nSUB orbit.gw.engine 3\r\nSUB orbit.gw.receipts 4\r\nPING\r\n");
+fwrite($bus, "CONNECT $connect\r\nSUB orbit.engine.> 1\r\nSUB orbit.node.*.orders 2\r\nSUB orbit.gw.engine 3\r\nSUB orbit.gw.receipts 4\r\nSUB orbit.receipts.* 5\r\nSUB orbit.node.*.reads 6\r\nPING\r\n");
 $initialized = false;
 while (! feof($bus)) {
     $line = fgets($bus);
@@ -47,7 +47,7 @@ while (! feof($bus)) {
             }
             $headerBytes = $parts[0] === 'HMSG' ? (int) $parts[count($parts) - 2] : 0;
             $subject = $parts[1];
-            $row = ['observed_ns' => hrtime(true), 'subject' => $subject];
+            $row = ['observed_ns' => hrtime(true), 'subject' => $subject, 'subscription' => (int) $parts[2]];
             if (str_starts_with($subject, 'orbit.engine.') || $subject === 'orbit.gw.engine') {
                 $row['headers'] = trim(substr($frame, 0, $headerBytes));
                 $row['reply'] = $parts[3];

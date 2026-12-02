@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+base=/home/orbit/metrics-exporter-r3-disable-81337f55
+revision=999f9ec99eebefff89ce6d08f5b85a089901c81b
+source=/home/agent/metrics-exporter-r3-handoff/source-$revision.json
+archive=$(jq -er '.php_archive' "$source")
+sha=4dc4910157e2a4f8728e4cbe240057ebb3c98ca8b9d0e5df681d63e7749715ac
+[[ $(jq -er '.php_source_commit' "$source") == "$revision" ]]
+[[ $(jq -er '.php_archive_sha256' "$source") == "$sha" ]]
+[[ $archive == /home/agent/metrics-exporter-r3-handoff/php-$revision.tar.gz ]]
+printf '%s  %s\n' "$sha" "$archive" | sha256sum -c
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$base/rust"
+remote tar -xzf - -C "$base/rust" < "$archive"
+remote sh -ec 'cat > "$1/rust/php-build-source.json"' _ "$base" < "$source"
+{
+    printf 'commit=%s\n' "$revision"
+    printf 'gateway_tree=%s\n' "$(git rev-parse "$revision:apps/gateway")"
+    printf 'sdk_tree=%s\n' "$(git rev-parse "$revision:packages/php-sdk")"
+} | remote sh -ec 'cat > "$1/rust/source"; cat "$1/rust/source"' _ "$base"
+git archive "$revision" apps/gateway packages/php-sdk |
+    python3 -c 'import hashlib, sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
+    for member in archive:
+        if member.isfile():
+            digest = hashlib.file_digest(archive.extractfile(member), "sha256").hexdigest()
+            print(f"{digest}  {member.name}")' |
+    remote sh -ec 'cat > "$1/rust/source.sha256"' _ "$base"
+remote bash -ec '
+    cd "$1/rust"
+    sha256sum --quiet -c source.sha256
+    cmp apps/gateway/composer.lock "$1/stock/apps/gateway/composer.lock"
+    cp -a --reflink=auto "$1/stock/apps/gateway/vendor" apps/gateway/
+    sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
+' _ "$base"

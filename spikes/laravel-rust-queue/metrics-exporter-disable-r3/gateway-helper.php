@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use App\Domain\Engine\MachineBus;
+use App\Infrastructure\Engine\EngineBus;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Infrastructure\Engine\GatewayBus;
@@ -34,6 +34,13 @@ switch ($argv[1]) {
     case 'bus-config':
         echo GatewayBus::config();
         break;
+    case 'jetstream':
+        $client = EngineBus::connect(false);
+        $reply = $client->dispatch('$JS.API.CONSUMER.INFO.ENGINE.gateway-engine', '');
+        $data = json_decode((string) $reply->body, true, flags: JSON_THROW_ON_ERROR);
+        echo json_encode(array_intersect_key($data, array_flip(['delivered', 'ack_floor',
+            'num_ack_pending', 'num_redelivered', 'num_pending'])), JSON_THROW_ON_ERROR)."\n";
+        break;
     case 'watch':
         $subscriber = app(SwampRunSubscriber::class);
         $until = microtime(true) + 60;
@@ -42,14 +49,17 @@ switch ($argv[1]) {
                 $subscriber->follow(1);
                 $subscriber->pass();
                 if (Operation::find(1)?->status->terminal()) {
-                    exit(0);
+                    break;
                 }
                 usleep(75_000);
             } while (microtime(true) < $until);
         } finally {
             $subscriber->close();
         }
-        throw new RuntimeException('No terminal stock projection');
+        if (! Operation::find(1)?->status->terminal()) {
+            throw new RuntimeException('No terminal stock projection');
+        }
+        break;
     default:
         exit(2);
 }

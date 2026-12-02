@@ -7,6 +7,7 @@ use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Swamp\SwampRunSubscriber;
+use Illuminate\Http\Client\Events\ResponseReceived;
 use Illuminate\Support\ServiceProvider;
 use Psr\Log\LoggerInterface;
 
@@ -65,7 +66,19 @@ final class DisableProofObserver extends ServiceProvider
 
     public function boot(): void
     {
-        $this->app->make('events')->listen(RecordBroadcast::class, static function (RecordBroadcast $event): void {
+        $events = $this->app->make('events');
+        $events->listen(ResponseReceived::class, static function (ResponseReceived $event): void {
+            $path = parse_url($event->request->url(), PHP_URL_PATH);
+            if (is_string($path) && str_starts_with($path, '/engine/')) {
+                $body = $event->request->data();
+                md3Observe('private-http', ['method' => $event->request->method(), 'path' => $path,
+                    'status' => $event->response->status(), 'operation' => $body['operation'] ?? null,
+                    'subject' => $body['subject'] ?? null,
+                    'plans' => $path === '/engine/local-plans' ? $event->response->json('plans') : null,
+                    'store' => $path === '/engine/local-plans' ? $event->response->json('store') : null]);
+            }
+        });
+        $events->listen(RecordBroadcast::class, static function (RecordBroadcast $event): void {
             if (($event->data['kind'] ?? null) === 'metrics.exporter_disable') {
                 md3Observe('notices', ['channel' => $event->broadcastOn()[0]->name, ...$event->broadcastWith()]);
             }

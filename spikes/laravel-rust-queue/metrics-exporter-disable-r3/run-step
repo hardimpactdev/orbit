@@ -46,6 +46,11 @@ case $action in
         fi
         exit "$status"
         ;;
+    verify-saved)
+        [[ $owner == stock && -d $attempt && ! -e $attempt/runtime ]]
+        ! live
+        exec python3 "$base/proof/probe.py" verify-saved-stock "$attempt"
+        ;;
     cleanup)
         if live; then
             sudo -n systemctl stop "$scope"

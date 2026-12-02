@@ -1,0 +1,15 @@
+{
+  "created_at": "2026-12-02 02:19:34",
+  "dispatched_at": "2026-12-02 02:19:35",
+  "finished_at": "2026-12-02 02:19:35",
+  "id": 1,
+  "node_id": 2,
+  "operation_version": 1,
+  "sequence": 4,
+  "started_at": "2026-12-02 02:19:34",
+  "state": "{\"swamp_start\":{\"key\":\"operation:1\",\"workflow\":\"operation-metrics-exporter-disable\"},\"swamp_run_id\":\"aeada143-1586-410e-a221-333910aaf37e\",\"native_failure\":null}",
+  "status": "succeeded",
+  "target_id": 2,
+  "target_type": "metrics",
+  "worker": null
+}

@@ -1,0 +1,7 @@
+{
+  "composer_lock_sha256": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+  "front": "/home/orbit/metrics-exporter-r3-disable-81337f55/stock/apps/gateway/public/index.php",
+  "front_sha256": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+  "manifest": "commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4\ngateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n62f42c94bc71ba2c3be54ac049ef68a9187ce5e1 swamp/workflows/workflow-operation-metrics-exporter-disable.yaml\n0b1d643e906be0292f0bbcfdb42fcd703e4215c7 swamp/workflows/workflow-metrics-prometheus-publish.yaml\n967428f7b703f9216b45d5e6e63d0566704d0c72 swamp/workflows/workflow-metrics-exporter-node.yaml\n7416fece5e3b615e1e63addd4802930082acab9e swamp/workflows/workflow-metrics-exporter-allows.yaml\n",
+  "source_manifest_sha256": "4657eece3aafe9368b938a27f5286700a63fa3f9122138a590f4cb0e748288cb"
+}

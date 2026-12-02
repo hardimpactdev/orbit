@@ -46,8 +46,8 @@ jobs:
     dependsOn: [{step: public-receipt-and-effects, condition: *ok}]
     task:
       type: assert
-      expr: 'inputs.owner == "stock" && steps["ordinary-delete"].outputs.stdout.contains("stock_workflow_start=1 registered_terminal_found=yes host_work=0")'
-      message: The ordinary stock Gateway starts the pinned native workflow and projects its registered terminal assertion with zero host work.
+      expr: '(inputs.owner == "stock" && steps["ordinary-delete"].outputs.stdout.contains("stock_workflow_start=1 registered_terminal_found=yes host_work=0")) || (inputs.owner == "rust" && steps["ordinary-delete"].outputs.stdout.contains("local_plan_get=1 logical_start=1 private_event_204=1 host_orders=0 receipts=0 runtime_swamp=0"))'
+      message: The owner matches the pinned execution path and does zero host work.
       severity: high
 - name: cleanup
   dependsOn:
