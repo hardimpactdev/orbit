@@ -2,6 +2,87 @@
   "branch": "migration/core-ops",
   "family": "process",
   "operations": {
+    "process.create": {
+      "blockers": [
+        "Paired operation proof requires an eligible Rust candidate."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:52:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a02e3a1a9352a64edc9539ec07e1f64191cf2941",
+        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/create-r3-review.md",
+        "path": "spikes/laravel-rust-queue/process-lifecycle/create-r3.mmd",
+        "scope_notes": "Stopped Node-owned systemd Process with absent unit and no private environment. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
+        "status": "approved"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [
+          "Explicit host daemon-reload at the post-apply activation boundary even when the manager reports all files clean."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.create",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "process.destroy": {
+      "blockers": [
+        "Paired operation proof requires an eligible Rust candidate."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:52:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "5004d3456e3baf201b6aae493ac1bafed6d33c06",
+        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/destroy-review.md",
+        "path": "spikes/laravel-rust-queue/process-lifecycle/destroy.mmd",
+        "scope_notes": "Remove an active enabled unreferenced Node-owned systemd Process, preserving the failed-cache guard. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
+        "status": "approved"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [
+          "Two independent successful reads of the full unloaded-unit state, including both PIDs, cgroup and job."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.destroy",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "process.install_instance_definitions": {
+      "blockers": [
+        "Paired operation proof requires an eligible Rust candidate."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:52:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "bab6aa8eb8a03719df50f231d0f32e65ee132fea",
+        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/install-instance-definitions-review.md",
+        "path": "spikes/laravel-rust-queue/process-lifecycle/install-instance-definitions.mmd",
+        "scope_notes": "Install one captured development systemd member under a PHP-owned host checkout registration. Standalone installer and other parents are outside this chart. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
+        "status": "approved"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [
+          "Host stat of / before applying the running member."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.install_instance_definitions",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
     "process.restart": {
       "blockers": [
         "Archive handler is not wired into the upgraded binary.",
@@ -82,9 +163,67 @@
       "kind": "process.stop",
       "stage": "blocked",
       "swamp_proofs": []
+    },
+    "process.update": {
+      "blockers": [
+        "Paired operation proof requires an eligible Rust candidate."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:52:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a2e294e756f4fb21e827abb8f3e0a7c0a38b3b26",
+        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/update-review.md",
+        "path": "spikes/laravel-rust-queue/process-lifecycle/update.mmd",
+        "scope_notes": "Sparse argv update of a running enabled Node-owned systemd Process. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
+        "status": "approved"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [
+          "Host stat of / before applying a running unit with no explicit mounts.",
+          "Explicit post-apply daemon-reload for pending activation even after an equal-byte apply."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.update",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "process.upgrade": {
+      "blockers": [
+        "Paired operation proof requires an eligible Rust candidate."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:52:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "646105ed09dddac249bc95d73bce2b8f6c674414",
+        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/upgrade-review.md",
+        "path": "spikes/laravel-rust-queue/process-lifecycle/upgrade.mmd",
+        "scope_notes": "Install a different release for a running host systemd Process, with the recorded-version shortcut and rollback semantics retained. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
+        "status": "approved"
+      },
+      "family": "process",
+      "implementation": {
+        "missing_primitives": [
+          "Verified Node-local download of the admitted archive.",
+          "Version argv under the release owner and no-clobber publication of a validated release tree.",
+          "Two active-state and NRestarts observations ten seconds apart during verification and rollback.",
+          "Resolve the full set of release references across symlink components before pruning."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "process.upgrade",
+      "stage": "blocked",
+      "swamp_proofs": []
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T13:59:03Z"
 }
