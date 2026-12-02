@@ -345,7 +345,10 @@ def stub(name, args):
                         (state / f"{args[2]}-operation").write_text(value)
                     event(f"config {args[2]} {setting}")
         elif action == "snapshot" and args[1] == "list":
-            print("[]")
+            if (state / "broken-snapshot-list").exists():
+                return 1
+            snapshot = state / "prep-snapshot"
+            print(json.dumps([{"name": snapshot.read_text()}] if snapshot.exists() else []))
         elif action == "list":
             if (state / "broken-lookup").exists() or (state / "probe-failed").exists():
                 (state / "probe-failed").unlink(missing_ok=True)
@@ -365,6 +368,9 @@ def stub(name, args):
                 origin = state / "prep-from"
                 seeded = {"user.orbit.release.seeded-from": origin.read_text(), "user.orbit.release.seed-ready": "true"} \
                     if origin.exists() else {}
+                owner = state / "prep-operation"
+                if owner.exists():
+                    seeded["user.orbit.release.operation"] = owner.read_text()
                 rows.append({"name": "prepare-gateway", "status": (state / "prep").read_text().strip() or "Stopped",
                              "config": {"user.orbit.release.target": "gateway", "user.orbit.release.role": "prepare", **seeded}})
             if (state / "orphan").exists():
@@ -597,6 +603,7 @@ class GatewayReleaseRecovery(GatewayReleaseFixture):
     def test_retained_refusal_fences_recovery_and_publication_across_processes(self):
         self.inventory.write_text(json.dumps({"version": 2, "live": self.sha, "old": self.old, "host_retired": True}))
         lease = self.journal / "retained-refusal"
+        publication = (self.sha, OPERATION, "c62d10e9-9861-457b-ac08-339ade1d995e", "false")
         identity = (self.old, OPERATION, "47", self.sha)
         original_inventory = self.inventory.read_text()
         markers = ("operation", "operation.next", "rollback", "rollback.next", "prep-owed", "reconcile")
@@ -608,11 +615,33 @@ class GatewayReleaseRecovery(GatewayReleaseFixture):
                 self.assertFalse(lease.exists())
                 path.unlink()
 
+        for name, value in (("broken-lookup", ""), ("broken-snapshot-list", ""),
+                            ("prep-operation", OPERATION), ("prep-snapshot", f"built-{OPERATION}")):
+            with self.subTest(preparation=name):
+                path = self.state / name
+                path.write_text(value)
+                self.assertNotEqual(self.run_script(self.phase, "retained-refusal-acquire", *identity).returncode, 0)
+                self.assertFalse(lease.exists())
+                path.unlink()
+
+        legacy = self.run_script(self.phase, "check-load", self.sha, OPERATION)
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertFalse((self.journal / "publication").exists())
+        self.assert_ok(self.run_script(self.phase, "begin-load", *publication))
+        self.assertNotEqual(self.run_script(self.phase, "retained-refusal-acquire", *identity).returncode, 0)
+        self.assertFalse(lease.exists())
+        self.assertNotEqual(self.run_script(self.phase, "end-load", *publication[:2],
+                                          "817637c6-c1f2-4e49-8a5c-8a05ed8ad1aa", "false").returncode, 0)
+        self.assertTrue((self.journal / "publication").exists())
+        self.assertNotEqual(self.run_script(self.console, self.old[:12]).returncode, 0)
+        self.assert_ok(self.run_script(self.phase, "end-load", *publication))
+        self.assertFalse((self.journal / "publication").exists())
+
         self.assert_ok(self.run_script(self.phase, "retained-refusal-acquire", *identity))
         self.assert_ok(self.run_script(self.phase, "retained-refusal-acquire", *identity))
         for script, args in (
             (self.console, (self.old[:12],)),
-            (self.phase, ("check-load", self.sha, OPERATION)),
+            (self.phase, ("begin-load", *publication)),
             (self.phase, ("reconcile-begin", self.sha, OPERATION)),
         ):
             with self.subTest(script=script, args=args):
@@ -631,7 +660,8 @@ class GatewayReleaseRecovery(GatewayReleaseFixture):
         self.inventory.write_text(original_inventory)
         self.assert_ok(self.run_script(self.phase, "retained-refusal-release", *identity))
         self.assertFalse(lease.exists())
-        self.assert_ok(self.run_script(self.phase, "check-load", self.sha, OPERATION))
+        self.assert_ok(self.run_script(self.phase, "begin-load", *publication))
+        self.assert_ok(self.run_script(self.phase, "end-load", *publication))
 
     def test_first_move_publishes_before_draining_host_horizon(self):
         self.assert_ok(self.run_move())

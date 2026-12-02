@@ -348,6 +348,10 @@ sudo /usr/local/libexec/orbit-gateway-rollback [<old-id>]
 
 It runs the container rollback phases directly using Incus and Caddy without touching Swamp or Gateway records. To resume an interrupted container handover or rollback, run `sudo /usr/local/libexec/orbit-gateway-rollback --recover`. Once the Gateway answers again, reconcile Swamp workflows with `orbit gateway:release:deploy <full-sha> --reconcile` (if a reconcile lease is stranded in `/var/lib/orbit/gateway-release-switch/reconcile`, clear it with `sudo /usr/local/libexec/orbit-gateway-release-phase reconcile-end <sha> <operation-id>` after confirming the run stopped).
 
+On an adopted Gateway, a Swamp load holds a host publication lease from before checkout through grant writes and reload verification. Offline recovery and retained-release checks wait while that lease exists. If cancellation strands the lease, confirm that the recorded Swamp run and its writers have stopped. Read the Operation ID, SHA, Swamp run ID and serving flag in that order from `/var/lib/orbit/gateway-release-switch/publication`. Then run `sudo /usr/local/libexec/orbit-gateway-release-phase end-load <sha> <operation-id> <run-id> <serving>`. For a serving reconciliation, clear its reconciliation lease afterward.
+
+Before installing the dispatcher and serving the updated load workflow, quiesce release admission and drain existing loads, including any load that already passed the old target check. Resume admissions after both the dispatcher and workflow are installed.
+
 On a host PHP-FPM Gateway, run:
 
 ```bash
