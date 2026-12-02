@@ -1,18 +1,16 @@
-use std::net::SocketAddr;
-
 use laravel::axum::body::Bytes;
-use laravel::axum::extract::{ConnectInfo, Path};
+use laravel::axum::extract::{Extension, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::activity_http::{
-    Answer, active_peer, allows_serving, error, gateway_db, gateway_response, request_id,
+    Answer, error, gateway_db, gateway_response, request_id,
 };
 use crate::firewall::{now, operation_data};
+use crate::firewall_ingress::PhpIngress;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,67 +82,43 @@ struct Assignment {
 }
 
 pub(super) async fn add_or_converge(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(ingress): Extension<PhpIngress>,
     Path(node): Path<i64>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(peer, node, None, headers, body).await
+    handle(ingress, node, None, headers, body).await
 }
 
 pub(super) async fn remove(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(ingress): Extension<PhpIngress>,
     Path((node, role)): Path<(i64, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(peer, node, Some(&role), headers, body).await
+    handle(ingress, node, Some(&role), headers, body).await
 }
 
 async fn handle(
-    peer: SocketAddr,
+    ingress: PhpIngress,
     node: i64,
     role: Option<&str>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
-    let response = admit(peer, node, role, &headers, &body, &request_id).await;
+    let response = admit(ingress, node, role, &headers, &body, &request_id).await;
     gateway_response("node role", &request_id, response)
 }
 
 async fn admit(
-    peer: SocketAddr,
+    ingress: PhpIngress,
     node: i64,
     role: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     request_id: &str,
 ) -> laravel::Result<Answer> {
-    if !peer.ip().to_canonical().is_loopback() {
-        return Ok(not_found());
-    }
-    let caller = match active_peer(peer).await? {
-        Ok(caller) => caller,
-        Err(answer) => return Ok(answer),
-    };
-    let db = gateway_db()?;
-    let Some(name) = db
-        .query("select name from nodes where id = ?")
-        .bind(node)
-        .scalar::<String>()
-        .await?
-    else {
-        return Ok(not_found());
-    };
-    if !allows_serving(caller.id, node).await? {
-        return Ok(error(
-            StatusCode::FORBIDDEN,
-            "node_access.required",
-            "Node access is required.",
-            json!({"consumer_node": {"id": caller.id, "name": caller.name}, "serving_node": {"id": node, "name": name}}),
-        ));
-    }
     if role.is_some_and(|role| role != "agent") {
         return Ok(unavailable("Only the record-only agent role is available."));
     }
@@ -154,9 +128,9 @@ async fn admit(
     };
     let input = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
     let kind = Kind::from_request(role.is_some(), &input);
-    let fingerprint = key.map(|_| fingerprint(node, role, body, &input));
+    let fingerprint = ingress.fingerprint;
 
-    let mut tx = db.begin().await?;
+    let mut tx = gateway_db()?.begin().await?;
     // Claim the SQLite writer before reading the replay key, Node hold or assignment generation.
     tx.query("update operations set sequence = sequence where 0")
         .statement()
@@ -431,38 +405,6 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
         "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
         json!({}),
     ))
-}
-
-fn fingerprint(node: i64, role: Option<&str>, bytes: &[u8], input: &Value) -> String {
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut keys: Vec<_> = map.keys().collect();
-                keys.sort_unstable();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|key| (key.clone(), canonical(&map[key])))
-                        .collect(),
-                )
-            }
-            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
-            other => other.clone(),
-        }
-    }
-    let input = if input.is_null() && bytes != b"null" {
-        format!("invalid-json:{}", hex::encode(Sha256::digest(bytes)))
-    } else {
-        crate::php_json::encode(&canonical(input))
-    };
-    let target = match role {
-        Some(_) => format!(r#"{{"node":{node},"role":"agent"}}"#),
-        None => format!(r#"{{"node":{node}}}"#),
-    };
-    let outer = format!(
-        r#"{{"target":{target},"input":{}}}"#,
-        crate::php_json::encode(&json!(input))
-    );
-    hex::encode(Sha256::digest(outer))
 }
 
 async fn accepted(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<Answer> {

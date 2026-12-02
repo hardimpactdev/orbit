@@ -16,7 +16,7 @@ case "$op" in
     role_add|role_converge|role_remove) ;;
     *) exit 2 ;;
 esac
-export CARGO_TARGET_DIR=/home/agent/cargo-target
+export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 [[ $(hostname -s) == mig-node-tool ]]
 [[ $(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }') -lt 80 ]]
 
@@ -67,6 +67,10 @@ if [[ "$mode" != baseline ]]; then
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
     git -C "$(git -C "$spike" rev-parse --show-toplevel)" archive "$candidate_commit" \
+        apps/gateway/app/Domain/Nodes/RustNodeRoles.php \
+        apps/gateway/app/Http/Controllers/Api/NodeRolesController.php \
+        apps/gateway/app/Console/Commands/EngineConsumeCommand.php \
+        apps/gateway/config/orbit.php \
         apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php \
         apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php |
         nested "umask 077; tar -xf - -C '$repo/source'"

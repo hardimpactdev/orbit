@@ -30,14 +30,11 @@ mod worker_known_hosts;
 use scope::Scope;
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[];
 
-pub(super) fn register(routing: &mut Routing) {
-    // Candidate ingress on a dedicated local listener. The stock Gateway still owns public dispatch.
-    if std::env::var("SPIKE_NODE_ROLES").as_deref() == Ok("1") {
-        routing.api(|route| {
-            route.post("/v1/nodes/{node}/roles", roles::add_or_converge);
-            route.delete("/v1/nodes/{node}/roles/{role}", roles::remove);
-        });
-    }
+pub(crate) fn register(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/nodes/{node}/roles", roles::add_or_converge);
+        route.delete("/v1/nodes/{node}/roles/{role}", roles::remove);
+    });
 }
 
 #[derive(Debug, PartialEq, Eq)]

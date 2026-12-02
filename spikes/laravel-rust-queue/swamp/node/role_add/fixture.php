@@ -86,6 +86,23 @@ if ($action === 'seed') {
     exit;
 }
 
+if ($action === 'hold' || $action === 'release') {
+    $id = Node::query()->where('name', 'target')->sole()->id;
+    $hold = 'node:'.$id;
+    if ($action === 'hold') {
+        // Use a negative fixture ID so this competing writer does not change receipt numbering.
+        DB::table('operations')->insert([
+            'id' => -1, 'operation_version' => 1, 'child_versions' => '[]', 'kind' => 'node.converge',
+            'target_type' => 'node', 'target_id' => $id, 'node_id' => $id, 'lock_key' => $hold,
+            'status' => 'running', 'sequence' => 1, 'attempts' => 0, 'input' => '{}', 'state' => '{}',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    } else {
+        DB::table('operations')->where('id', -1)->where('lock_key', $hold)->delete();
+    }
+    exit;
+}
+
 $observe = static function (string $name): array {
     $node = Node::query()->where('name', $name)->sole();
     $setting = app(SettingRepository::class)->get(new SettingScope(SettingScopeType::Node, $node->id), 'agent.clients');
@@ -99,7 +116,7 @@ $observe = static function (string $name): array {
     ];
 };
 
-if (getenv('PROOF_OWNER') === 'rust' && $case !== 'role_converge') {
+if (getenv('PROOF_OWNER') === 'rust' && $case !== 'role_converge' && ! GatewayBus::enabled()) {
     try {
         app(RustFirewallNotices::class)->relay();
     } catch (Throwable $exception) {
@@ -133,6 +150,7 @@ echo json_encode([
         'fingerprint' => $operation->idempotency_fingerprint,
         'lock_key' => $operation->lock_key,
         'operation_version' => $operation->operation_version,
+        'owner' => $operation->state['owner'] ?? 'php',
         'native_run' => isset($operation->state['swamp_run_id']),
     ])->all(),
     'jobs' => DB::table('jobs')->count(),

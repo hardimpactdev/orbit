@@ -1,10 +1,10 @@
 import json
+import os
 import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
+from http.client import HTTPConnection
 from pathlib import Path
 
 
@@ -45,25 +45,20 @@ def observe(expected_events=None):
     return state
 
 
-def request(method, path, body=None, key=None):
+def request(method, path, body=None, key=None, source="127.0.0.1"):
     headers = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     if key is not None:
         headers["Idempotency-Key"] = key
-    req = urllib.request.Request(
-        "http://127.0.0.1:18431/api/v1/" + path,
-        headers=headers,
-        data=None if body is None else json.dumps(body).encode(),
-        method=method,
-    )
+    connection = HTTPConnection("127.0.0.1", 18431, timeout=5, source_address=(source, 0))
     try:
-        response = urllib.request.urlopen(req, timeout=5)
-    except urllib.error.HTTPError as error:
-        response = error
-    with response:
-        payload = json.load(response)
-        return response.status, payload
+        connection.request(method, "/api/v1/" + path,
+                           body=None if body is None else json.dumps(body).encode(), headers=headers)
+        response = connection.getresponse()
+        return response.status, json.load(response)
+    finally:
+        connection.close()
 
 
 def refusal(method, path, body, status, code, key=None):
@@ -77,6 +72,17 @@ def refusal(method, path, body, status, code, key=None):
 def exercise(method, path, body, expected_target, expected_result):
     before = observe()
     key = f"php-baseline-{len(before['operations'])}"
+    denied_status, denied = request(method, path, body, key, source="127.0.0.3")
+    require((denied_status, denied.get("error", {}).get("code")) == (403, "node_access.required"),
+            "ordinary PHP rejected caller without a directed grant")
+    require(observe() == before, "denied caller preserved persisted state")
+    fixture = ["php", str(bundle / "fixture.php")]
+    subprocess.check_call([*fixture, "hold", case])
+    try:
+        refusal(method, path, body, 409, "operation.target_busy", key)
+    finally:
+        subprocess.check_call([*fixture, "release", case])
+    require(observe() == before, "shared Node writer hold released after refusal")
     started = time.monotonic_ns()
     status, payload = request(method, path, body, key)
     elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
@@ -86,6 +92,7 @@ def exercise(method, path, body, expected_target, expected_result):
     after = observe(expected_events)
     operation = after["operations"][-1]
     require(len(after["operations"]) == len(before["operations"]) + 1, "one new Operation")
+    require(operation["owner"] == os.environ["PROOF_OWNER"], "stored admission owner")
     require(operation["kind"] == receipt["kind"] == "node." + case, "Operation kind")
     require(operation["status"] == receipt["status"] == "succeeded", "immediate terminal success")
     require(operation["id"] == receipt["id"], "stored receipt ID")
@@ -118,7 +125,7 @@ def exercise(method, path, body, expected_target, expected_result):
     refusal(method, path, changed, 409, "operation.idempotency_conflict", key)
     return {
         "http": status, "terminal": operation["status"], "operation_id": operation["id"],
-        "elapsed_ms": elapsed_ms, "fingerprint": operation["fingerprint"], "key_conflict": True,
+        "elapsed_ms": elapsed_ms, "owner_verified": True, "directed_grant_verified": True, "shared_hold_verified": True, "fingerprint": operation["fingerprint"], "key_conflict": True,
         "receipt": {key: value for key, value in receipt.items() if key not in {"created_at", "started_at", "finished_at"}}, "replay": True, "before": before["target"],
         "expected": expected, "observed": after["target"], "result": result,
         "neighbor_unchanged": True, "product_swamp_run": False,

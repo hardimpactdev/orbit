@@ -98,12 +98,23 @@ CADDY
         elif [[ "$case_name" != role_converge ]]; then
             sed -i "s/'default' => 'null'/'default' => 'log'/" config/broadcasting.php
         fi
-        if [[ "$owner" == php ]]; then
-            php -S 127.0.0.1:18431 -t public public/index.php >"$fixture/http.log" 2>&1 &
-        else
-            SPIKE_NODE_ROLES=1 SPIKE_HTTP_PORT=18431 SPIKE_NATIVE_DB="$fixture/native.sqlite" \
-                "$bundle/candidate" serve >"$fixture/http.log" 2>&1 &
+        if [[ "$owner" == rust ]]; then
+            export ORBIT_RUST_NODE_ROLES_SOCKET="$fixture/roles.sock"
+            SPIKE_NODE_ROLES_SOCKET="$ORBIT_RUST_NODE_ROLES_SOCKET" SPIKE_HTTP_PORT=18431 \
+                SPIKE_NATIVE_DB="$fixture/native.sqlite" SPIKE_TRACE_FAMILY_INGRESS=1 \
+                "$bundle/candidate" serve >"$fixture/rust.log" 2>&1 &
+            candidate=$!
+            for ((attempt=0; attempt<50; attempt++)); do
+                [[ ! -S "$ORBIT_RUST_NODE_ROLES_SOCKET" ]] || break
+                kill -0 "$candidate" 2>/dev/null || break
+                sleep 0.1
+            done
+            [[ -S "$ORBIT_RUST_NODE_ROLES_SOCKET" ]] || { echo 'RuntimeError: Node roles socket failed to bind' >&2; exit 1; }
+            if [[ -x "$bundle/nats-server" ]]; then
+                php artisan orbit:engine-consume >"$fixture/engine.log" 2>&1 &
+            fi
         fi
+        php -S 127.0.0.1:18431 -t public public/index.php >"$fixture/http.log" 2>&1 &
         server=$!
         stop_server() {
             kill "$server" 2>/dev/null || true
@@ -119,10 +130,6 @@ CADDY
         done
         if [[ -x "$bundle/nats-server" ]]; then
             auth_port=18431
-            if [[ "$owner" == rust ]]; then
-                auth_port=18432
-                php -S 127.0.0.1:"$auth_port" -t public public/index.php >"$fixture/auth.log" 2>&1 &
-            fi
             for ((attempt=0; attempt<50; attempt++)); do
                 if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:"$auth_port"/up 2>/dev/null &&
                     curl -sS --max-time 1 --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.4 \

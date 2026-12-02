@@ -33,6 +33,7 @@ return [
         'cluster' => env('ORBIT_RUST_CLUSTER_SOCKET', ''),
         'tool' => env('ORBIT_RUST_TOOL_SOCKET', ''),
         'node' => env('ORBIT_RUST_NODE_SOCKET', ''),
+        'node_roles' => env('ORBIT_RUST_NODE_ROLES_SOCKET', ''),
         'conn' => env('ORBIT_RUST_CONN_SOCKET', ''),
         'project' => env('ORBIT_RUST_PROJECT_SOCKET', ''),
         'tasks' => env('ORBIT_RUST_TASKS_SOCKET', ''),

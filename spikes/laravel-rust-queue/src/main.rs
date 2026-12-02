@@ -434,16 +434,18 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
+    let node_roles_socket = std::env::var_os("SPIKE_NODE_ROLES_SOCKET");
     let doctor_socket = std::env::var_os("SPIKE_DOCTOR_ROLE_SOCKET");
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let private_node_roles = serving && node_roles_socket.is_some();
     let private_doctor = serving && doctor_socket.is_some();
     let private_ci = serving && ci_socket.is_some();
     let extension_boot = extension_socket.clone().filter(|_| serving);
@@ -531,6 +533,10 @@ fn main() -> ExitCode {
                 });
                 return;
             }
+            if private_node_roles {
+                families::node_tool::register(routing);
+                return;
+            }
             if private_doctor {
                 routing.api(|route| {
                     route.post("/v1/private/doctor/role", doctor_role::from_gateway);
@@ -597,7 +603,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()
