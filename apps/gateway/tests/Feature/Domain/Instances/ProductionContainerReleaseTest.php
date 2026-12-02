@@ -28,6 +28,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
+use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\DatabaseServer;
@@ -602,7 +603,8 @@ describe('production container deployments', function (): void {
         $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'REDIS', 56379, ['10.44.0.7:56379:6379']);
         $listen = ProductionDatabaseEndpoints::listener($valkey['target']->id);
         $deploy = fn () => app(StartInstanceDeployAction::class)->execute($instance->refresh(), 'operator', null, str_repeat('e', 40));
-        foreach ([['REDIS_HOST' => '10.44.0.9'], ['REDIS_PORT' => '6381'], ['REDIS_HOST' => $listen, 'REDIS_PORT' => '6381'], ['REDIS_HOST' => '10.44.0.7']] as $environment) {
+        foreach ([['REDIS_HOST' => '10.44.0.9'], ['REDIS_PORT' => '6381'], ['REDIS_HOST' => $listen, 'REDIS_PORT' => '6381'], ['REDIS_HOST' => '10.44.0.7'],
+            ['REDIS_HOST' => ''], ['REDIS_PORT' => ''], ['REDIS_HOST' => $listen, 'REDIS_PORT' => '']] as $environment) {
             $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
                 'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
                 'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => $environment]]);
@@ -611,8 +613,38 @@ describe('production container deployments', function (): void {
         }
         Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
             'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
-            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => ['REDIS_HOST' => $listen, 'REDIS_PORT' => '56379']]]);
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => ['REDIS_HOST' => $listen, 'REDIS_PORT' => '56379', 'REDIS_URL' => '']]]);
         expect($deploy()->input['direct_environment']['sql_members'])->toHaveCount(1);
+    });
+
+    it('admits a worker naming a Valkey listener only while the selected container serves it', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-release');
+        $deploy = app(StartInstanceDeployAction::class);
+        $admission = app(ProcessOperationAdmission::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379']);
+        $listen = ProductionDatabaseEndpoints::listener($valkey['target']->id);
+        $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
+            'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => ['CACHE_HOST' => $listen, 'CACHE_PORT' => '56379', 'QUEUE' => 'default']]]);
+        // A still serves without the Valkey proxy: no control may install a unit that names its listener.
+        foreach (['update', 'start', 'restart'] as $verb) {
+            appProdReleaseEndpointRefused(fn () => $admission->execute($process->refresh(), $verb));
+        }
+        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b));
+        $restart = $admission->execute($process->refresh(), 'restart');
+        expect($restart->kind)->toBe('process.restart');
+        Operation::query()->whereKey($restart->id)->update(['status' => 'succeeded', 'lock_key' => null]);
+        $process->refresh()->update(['status' => 'active']);
+        $back = app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null);
+        $units = (fn (): array => $this->material($instance->refresh(), true))->call(app(ProductionContainerRelease::class))['units'];
+        $worker = collect($units)->firstWhere('name', app(SystemdProcessRenderer::class)->unitName($process));
+        expect(json_encode($worker, JSON_THROW_ON_ERROR))->not->toContain($listen, 'CACHE_')->toContain('QUEUE')
+            ->and(app(NativeInstanceEnvironmentSync::class)->admittedFiles($back)['sql'])->toBe([]);
+        appProdReleaseReceipt($back);
+        appProdReleaseEndpointRefused(fn () => $admission->execute($process->refresh(), 'restart'));
+        expect($admission->execute($process->refresh(), 'stop')->kind)->toBe('process.stop');
     });
 
     it('refuses an unmanaged database before it admits the first switch', function (): void {

@@ -9,6 +9,7 @@ use App\Domain\AppDev\VitePortAllocator;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\GatewayReleases\GatewayReleaseHost;
 use App\Domain\Hibernation\RuntimeHibernation;
+use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\Deployment\ProductionContainerUnits;
 use App\Domain\Nodes\GatewayRuntimeFiles;
 use App\Domain\Nodes\ManagedUserAccount;
@@ -97,7 +98,8 @@ final readonly class ProcessOperationAdmission
             if ($process->runtime !== ProcessRuntime::Systemd) {
                 throw new ResourceOperationException('process.target_unsupported', 'Production release containers use systemd Processes.', 409);
             }
-            $process = ProductionContainerUnits::placed($process, $target->instance, routed: ! in_array($verb, ['stop', 'destroy'], true));
+            $process = ProductionContainerUnits::placed($process, $target->instance, routed: ! in_array($verb, ['stop', 'destroy'], true),
+                members: ProductionContainerRelease::members($target->instance, ValidatedData::string($target->container['release'])));
         }
         $systemd = $process->runtime === ProcessRuntime::Systemd;
         $hostVite = $target->container === null && $process->isVpDev();

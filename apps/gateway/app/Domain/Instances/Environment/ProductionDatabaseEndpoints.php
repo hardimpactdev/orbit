@@ -122,25 +122,57 @@ final class ProductionDatabaseEndpoints
         return ['values' => $values, 'sql' => $rows, 'omitted' => $omitted];
     }
 
-    /** Refuses, before a value is mapped, a URL or socket for an attached Valkey prefix that would bypass its listener. A Process
-     * environment, which overrides `.env`, may name only that listener as the host and port of the prefix.
+    /** Refuses, before a value is mapped, a URL or socket for an attached Valkey prefix that would bypass its listener.
      *
      * @param  array<array-key,mixed>  $environment
      */
-    public function refuseValkeyOverrides(int $instanceId, array $environment, bool $process = false): void
+    public function refuseValkeyOverrides(int $instanceId, array $environment): void
     {
-        $targets = DatabaseConnectionTarget::query()->where('instance_id', $instanceId)->with('databaseConnection')->get()
-            ->filter(static fn (DatabaseConnectionTarget $target): bool => $target->databaseConnection->driver === DatabaseDriver::Redis);
-        foreach ($targets as $target) {
-            $allowed = ['URL' => null, 'SOCKET' => null, ...($process ? ['HOST' => self::listener($target->id),
-                'PORT' => (string) $target->databaseConnection->port] : [])];
-            foreach ($allowed as $suffix => $only) {
+        foreach ($this->valkeyTargets($instanceId) as $target) {
+            foreach (['URL', 'SOCKET'] as $suffix) {
                 $value = $environment[$target->prefix.'_'.$suffix] ?? '';
-                if (is_string($value) && $value !== '' && $value !== $only) {
+                if (is_string($value) && $value !== '') {
                     $this->unavailable();
                 }
             }
         }
+    }
+
+    /** A Process environment overrides `.env`, so each key it names for an attached Valkey prefix must keep the release's route:
+     * no URL or socket, and a host and port, even an empty one, only as that attachment's listener. With `$members`, the
+     * selected container serves only those attachments: a Process control refuses any key for another one, and with
+     * `$omitUnserved`, as for a rollback, the Process drops them as its `.env` does.
+     *
+     * @param  array<array-key,mixed>  $environment
+     * @param  list<string>|null  $members
+     * @return array<array-key,mixed>
+     */
+    public function valkeyProcessEnvironment(int $instanceId, array $environment, ?array $members, bool $omitUnserved = false): array
+    {
+        foreach ($this->valkeyTargets($instanceId) as $target) {
+            $routes = ['URL' => null, 'SOCKET' => null, 'HOST' => self::listener($target->id), 'PORT' => (string) $target->databaseConnection->port];
+            $served = $members === null || in_array(self::member($target), $members, true);
+            foreach ($routes as $suffix => $route) {
+                $key = $target->prefix.'_'.$suffix;
+                if (! array_key_exists($key, $environment) || $route === null && $environment[$key] === '') {
+                    continue;
+                }
+                if (! $served && $omitUnserved) {
+                    unset($environment[$key]);
+                } elseif (! $served || $environment[$key] !== $route) {
+                    $this->unavailable();
+                }
+            }
+        }
+
+        return $environment;
+    }
+
+    /** @return iterable<DatabaseConnectionTarget> */
+    private function valkeyTargets(int $instanceId): iterable
+    {
+        return DatabaseConnectionTarget::query()->where('instance_id', $instanceId)->with('databaseConnection')->orderBy('id')->get()
+            ->filter(static fn (DatabaseConnectionTarget $target): bool => $target->databaseConnection->driver === DatabaseDriver::Redis);
     }
 
     /** The guest loopback address of one attachment, derived from its ID alone. */

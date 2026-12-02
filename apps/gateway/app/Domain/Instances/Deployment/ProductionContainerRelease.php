@@ -160,7 +160,7 @@ final readonly class ProductionContainerRelease
     private function material(Instance $instance, bool $rollback): array
     {
         $configuration = app(InstanceDeploymentConfigResolver::class)->resolve($instance);
-        $members = app(ProductionContainerUnits::class)->forInstance($instance);
+        $members = app(ProductionContainerUnits::class)->forInstance($instance, $rollback ? self::members($instance, $instance->production_release['old'] ?? '') : null);
         $routes = $instance->routes()->where('routes.status', RouteStatus::Active)->orderBy('routes.id')->get()
             ->filter(fn (Route $route): bool => $route->isApp() && $route->project_id === $instance->project_id)
             ->map(function (Route $route) use ($instance): array {

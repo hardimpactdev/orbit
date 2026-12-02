@@ -64,11 +64,13 @@ A Redis/Valkey attachment must belong to a running Orbit-managed Valkey server t
 - An unmanaged, stopped, or public-only server.
 - A Valkey LAN attachment whose Node has no LAN address.
 - A non-empty `<PREFIX>_URL` or `<PREFIX>_SOCKET` for an attached Valkey prefix in the Instance or a Process environment.
-- A Process `<PREFIX>_HOST` or `<PREFIX>_PORT` other than that attachment's listener. `process:stop` and `process:destroy` skip this Process check.
+- A Process `<PREFIX>_HOST` or `<PREFIX>_PORT`, even an empty one, other than the listener of an attachment that the serving release routes.
+
+An omitted Process key keeps the value from `.env`, and `process:stop` and `process:destroy` skip the Process check.
 
 Detaching an attachment removes its listener.
 
-Each confirmed serving receipt records the Valkey attachments, by attachment and connection, that its release serves. A rollback and `env:sync` route only those for the selected release, and leave the listener and keys of any other out of `.env` and `.env.testing`. A connection that replaced the recorded one under the same attachment needs a deploy.
+Each confirmed serving receipt records the Valkey attachments, by attachment and connection, that its release serves. A rollback and `env:sync` route only those for the selected release, and leave the listener and keys of any other out of `.env` and `.env.testing`. A rollback also drops each Process key for such an attachment. A connection that replaced the recorded one under the same attachment needs a deploy.
 
 Preparation, `hot`, and rollback verify each attachment before cutover. SQL runs `SELECT 1`. Valkey runs `AUTH`, then `SELECT` for a non-zero index, and then `PING`, which may answer `NOPERM`. Every schema migration and queued job payload must be expand-only across one release so `live` and `old` both run safely against the current database.
 

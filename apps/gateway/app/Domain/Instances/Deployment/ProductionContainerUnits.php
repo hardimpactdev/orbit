@@ -26,8 +26,12 @@ final readonly class ProductionContainerUnits
         return '/srv/workspace/current'.ProductionApplicationPaths::suffix($instance->root ?? $instance->project->root);
     }
 
-    /** With `$routed`, as for every control that runs the Process, its environment may not bypass an attached Valkey listener. */
-    public static function placed(Process $record, Instance $instance, bool $routed = true): Process
+    /** With `$routed`, as for every control that runs the Process, its environment may not bypass a Valkey listener that the
+     * container serves: every one for a new release (`$members` null), or the members of the selected release.
+     *
+     * @param  list<string>|null  $members
+     */
+    public static function placed(Process $record, Instance $instance, bool $routed = true, ?array $members = null, bool $omitUnserved = false): Process
     {
         $process = clone $record;
         $checkout = '/srv/workspace/current';
@@ -46,7 +50,7 @@ final readonly class ProductionContainerUnits
             ValidatedData::stringList($config['command']));
         if (is_array($config['environment'] ?? null)) {
             if ($routed) {
-                app(ProductionDatabaseEndpoints::class)->refuseValkeyOverrides($instance->id, $config['environment'], process: true);
+                $config['environment'] = app(ProductionDatabaseEndpoints::class)->valkeyProcessEnvironment($instance->id, $config['environment'], $members, $omitUnserved);
             }
             foreach ($config['environment'] as $key => $value) {
                 if (is_string($value)) {
@@ -64,8 +68,12 @@ final readonly class ProductionContainerUnits
         return $process;
     }
 
-    /** @return array{units:list<array<string,mixed>>,processes:list<array{unit:string,desired:string}>,timers:list<string>,host_units:list<string>} */
-    public function forInstance(Instance $instance): array
+    /** A rollback passes the members of the release it selects; a deploy routes every attachment.
+     *
+     * @param  list<string>|null  $members
+     * @return array{units:list<array<string,mixed>>,processes:list<array{unit:string,desired:string}>,timers:list<string>,host_units:list<string>}
+     */
+    public function forInstance(Instance $instance, ?array $members = null): array
     {
         $checkout = '/srv/workspace/current';
         $directory = $checkout.ProductionApplicationPaths::suffix($instance->root ?? $instance->project->root);
@@ -80,7 +88,7 @@ final readonly class ProductionContainerUnits
             }
             $name = $renderer->unitName($process);
             $host[] = $name;
-            $process = self::placed($process, $instance);
+            $process = self::placed($process, $instance, members: $members, omitUnserved: $members !== null);
             $content = $renderer->render($process, $target);
             $path = $renderer->environmentPath($process, $target);
             $units[] = ['name' => $name, 'content' => $content, 'desired' => $process->desired_state->value,
