@@ -1,0 +1,98 @@
+{
+  "source": "311bf3d21bdff76e2773465fed95a62a3075d29d",
+  "harness": "3666ea6535293ea2ea7e43acf4a62b3fe1c87918",
+  "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+  "fixture_setup_failure": {
+    "stage": "artisan migrate",
+    "code": "unsupported cross-process cache driver array",
+    "delete_attempts": 0,
+    "cleanup_utc": "2026-12-02T12:29:51Z"
+  },
+  "qualification": {
+    "ready": true,
+    "private_wireguard": true,
+    "managed_resources_clean": true,
+    "assignment_id": 4
+  },
+  "workflow": {
+    "id": "eff96711-0308-4ad3-b601-1eef85263316",
+    "workflowName": "cluster-router-unset-no-residue",
+    "status": "failed",
+    "jobs": [
+      {
+        "name": "router-unset",
+        "status": "failed",
+        "steps": [
+          {
+            "name": "qualify",
+            "status": "succeeded"
+          },
+          {
+            "name": "eligible",
+            "status": "succeeded"
+          },
+          {
+            "name": "delete-and-replay",
+            "status": "failed"
+          },
+          {
+            "name": "durable-result",
+            "status": "skipped"
+          },
+          {
+            "name": "no-host-effects",
+            "status": "skipped"
+          }
+        ]
+      }
+    ]
+  },
+  "php": {
+    "delete_attempts": 1,
+    "response_bytes": 0,
+    "headers_bytes": 0,
+    "publication_result": "unknown",
+    "response_capture_error": "",
+    "replay_attempts": 0
+  },
+  "rust": {
+    "delete_attempts": 0,
+    "replay_attempts": 0
+  },
+  "cleanup": {
+    "php": {
+      "fixture_guests_left": 0,
+      "fixture_project_left": false,
+      "fixture_bridge_left": false
+    },
+    "rust": {
+      "fixture_guests_left": 0,
+      "fixture_project_left": false,
+      "fixture_bridge_left": false
+    },
+    "remaining_projects": [
+      "default"
+    ],
+    "remaining_guests": [
+      {
+        "name": "nested-app-dev",
+        "project": "default",
+        "status": "Running"
+      },
+      {
+        "name": "nested-app-prod",
+        "project": "default",
+        "status": "Running"
+      },
+      {
+        "name": "nested-gateway",
+        "project": "default",
+        "status": "Running"
+      }
+    ],
+    "runner_dirs_absent": true,
+    "rootfs_staging_removed": true,
+    "native_released_utc": "2026-12-02T12:31:47Z"
+  },
+  "comparison": "incomplete"
+}

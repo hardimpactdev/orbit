@@ -87,7 +87,12 @@ snapshot() {
 
 request() {
     local step=$1 id=$2
-    run router curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 25         --cacert /etc/cluster-unset-r2-ca.pem --dump-header /dev/stderr         -X DELETE -H 'Accept: application/json' -H 'Content-Type: application/json'         -H 'Idempotency-Key: ordinary-router-unset-r2' -H "X-Orbit-Request-Id: $id" --data '{"force":true}'         https://10.247.45.1:18443/api/v1/clusters/1/router >"$state/$step.json" 2>"$state/$step.headers"
+    run router curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 25 \
+        --cacert /etc/cluster-unset-r2-ca.pem --include \
+        -X DELETE -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        -H 'Idempotency-Key: ordinary-router-unset-r2' -H "X-Orbit-Request-Id: $id" --data '{"force":true}' \
+        https://10.247.45.1:18443/api/v1/clusters/1/router >"$state/$step.wire" 2>"$state/$step.stderr" || return "$?"
+    python3 -B "$job/harness/native/split-http.py" "$state/$step.wire"
 }
 
 case "$action" in
@@ -264,10 +269,18 @@ qualify)
     ;;
 act)
     python3 -B "$job/harness/native/check.py" "$job" "$leg" qualify > /dev/null
-    request clear f36336a8-2e96-41da-be23-7ad0114b59f6
+    if ! request clear f36336a8-2e96-41da-be23-7ad0114b59f6; then
+        snapshot clear-capture-failed || true
+        capture_host clear-capture-failed || true
+        exit 1
+    fi
     snapshot after
     capture_host after
-    request replay 15fd2b73-2ef2-4880-94c7-8fd99ea98443
+    if ! request replay 15fd2b73-2ef2-4880-94c7-8fd99ea98443; then
+        snapshot replay-capture-failed || true
+        capture_host replay-capture-failed || true
+        exit 1
+    fi
     # A final request makes the same connection exercise the ordinary PHP front door again.
     run router curl --noproxy '*' --interface orbit --cacert /etc/cluster-unset-r2-ca.pem -fsS --max-time 4 -o /dev/null https://10.247.45.1:18443/up
     g timeout 5 bash -ec 'until [[ $(grep -Fc "$2" "$1" 2>/dev/null || true) -eq 2 ]]; do sleep .1; done' _ "$proofhome/output/notices.jsonl" '"type":"activity.updated"'
