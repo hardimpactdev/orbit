@@ -62,7 +62,9 @@ The selected handler reserves the Server and Process and holds the Process fence
 
 ## Managed PostgreSQL creation in the development spike
 
-The PHP admission route selects the private Rust listener for a request containing only a connection slug and the configured PostgreSQL server slug. The worker holds the server fence, inspects the active Docker run, checks that the owner and database names are free, and creates both on the verified cluster. It seals credentials to the Node executor, applies the database and schema ACLs, and verifies a fresh owner login before activating the connection. A definitive failure releases the server fence. An uncertain mutation keeps the fence and can resume under the same Operation using the admitted attempt and verified PostgreSQL identities. Recovery keeps the fence if the worker cannot establish that the resources belong to the attempt.
+The PHP admission route selects the private Rust listener for a request containing only a connection slug and the configured PostgreSQL server slug. The worker holds the server fence, inspects the active Docker run, checks that the owner and database names are free, and creates both on the verified cluster. It seals credentials to the Node executor, applies the database and schema ACLs, and verifies a fresh owner login before activating the connection.
+
+A definitive failure releases the server fence. An uncertain mutation keeps the fence and can resume under the same Operation using the admitted attempt and verified PostgreSQL identities. Recovery keeps the fence if the worker cannot establish that the resources belong to the attempt.
 
 ## Managed PostgreSQL removal in the development spike
 
