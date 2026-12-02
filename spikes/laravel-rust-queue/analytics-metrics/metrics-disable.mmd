@@ -27,12 +27,12 @@ sequenceDiagram
   R->>N: Withdraw Metrics route
   %%> How:
   %%> - Read Caddy digest, validate and reload a guarded config change, then remove the owned certificate. Selected fixture has no changed private DNS record.
-  R->>N: Stop developer services
+  R->>N: Stop Metrics services
   %%> How:
   %%> - Two Metrics systemd units stop, two owner-guarded containers are removed, and two unit files are withdrawn, one order per resource.
   R->>N: Remove fleet exporters
   %%> How:
-  %%> - On the one member, stop selected services, remove its exact files, reconcile daemon metadata and remove its owned exporter package.
+  %%> - On the one member, stop selected services, retain the two stock directories, remove its exact files, reconcile daemon metadata and remove its owned exporter package.
   R->>N: Remove owned allows
   %%> How:
   %%> - Four captured scrape rules and one Grafana rule. Use one fenced tuple action and receipt per rule.
