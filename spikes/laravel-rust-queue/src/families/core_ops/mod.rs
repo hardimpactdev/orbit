@@ -1,3 +1,5 @@
+pub(crate) mod process_control;
+pub(crate) mod schedule_enable;
 pub(crate) mod metrics_exporter;
 mod vault_retention;
 pub(crate) mod route_caddy;
@@ -84,8 +86,13 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     },
     super::EngineHandler {
         supports: |kind| matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
-            || crate::route_engine::for_kind(kind),
+            || crate::route_engine::for_kind(kind) || host_control(kind),
         advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
         on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
     },
 ];
+
+
+pub(crate) fn host_control(kind: &str) -> bool {
+    process_control::for_kind(kind) || kind == schedule_enable::KIND
+}

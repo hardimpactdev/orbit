@@ -63,7 +63,9 @@ final readonly class Engine
         if ($rustSync) {
             $definition->publishRustCredential($operation, $this->bus);
         }
-        DB::transaction(function () use ($operation, $specs, $bind, $rustSync): void {
+        $rustPlan = $rustSync ? TaskSyncEngineFlow::RustPlan
+            : ($bind === null ? null : RustHostControl::selects($operation, $this->rustWorker));
+        DB::transaction(function () use ($operation, $specs, $bind, $rustPlan): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
@@ -74,7 +76,7 @@ final readonly class Engine
             }
             $state = $operation->refresh()->state ?? [];
             $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null,
-                ...($rustSync ? ['owner' => 'rust', 'plan' => TaskSyncEngineFlow::RustPlan] : [])];
+                ...($rustPlan !== null ? ['owner' => 'rust', 'plan' => $rustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
         try {
@@ -96,11 +98,11 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
-            if ($this->finishRustSync($operation)) {
+            if ($this->finishRustProjection($operation)) {
                 return;
             }
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
-                $this->finishRustSync($operation);
+                $this->finishRustProjection($operation);
 
                 return;
             }
@@ -134,7 +136,7 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', $delivery)) {
-            $this->finishRustSync($operationId);
+            $this->finishRustProjection($operationId);
 
             return;
         }
@@ -582,13 +584,14 @@ final readonly class Engine
         }
     }
 
-    /** A committed sync finish can be projected even while the Rust worker is offline. */
-    private function finishRustSync(int $id): bool
+    /** A committed finish can be projected even while the Rust worker is offline. */
+    private function finishRustProjection(int $id): bool
     {
-        $operation = Operation::query()->whereKey($id)->where('kind', TaskSyncEngineFlow::Kind)
-            ->where('state->engine->owner', 'rust')->where('state->engine->plan', TaskSyncEngineFlow::RustPlan)
+        $operation = Operation::query()->whereKey($id)->where('state->engine->owner', 'rust')
             ->whereNotNull('state->engine->finished_ms')->first();
-        if ($operation === null || ! self::requiresReceipt($operation)) {
+        if ($operation === null || ! self::requiresReceipt($operation)
+            || (! RustHostControl::owns($operation) && ($operation->kind !== TaskSyncEngineFlow::Kind
+                || ($operation->state['engine']['plan'] ?? null) !== TaskSyncEngineFlow::RustPlan))) {
             return false;
         }
         if (! $operation->status->terminal()) {

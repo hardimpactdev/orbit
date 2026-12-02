@@ -52,6 +52,7 @@ return [
         'ai_router' => env('ORBIT_RUST_AI_ROUTER_SOCKET', ''),
     ],
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
+    'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),
     'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),
     'rust_conn_operations_socket' => env('ORBIT_RUST_CONN_OPERATIONS_SOCKET'),
     'rust_analytics_disable_socket' => env('ORBIT_RUST_ANALYTICS_DISABLE_SOCKET', ''),
