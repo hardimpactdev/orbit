@@ -43,12 +43,12 @@ Address every blocking finding and repeat affected checks before merging.
 | `sdk-tests` | PHP SDK static checks and Pest suite |
 | `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (2 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
-| `agent` | `cargo check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `scripts/check-crates test` (4 min timeout) |
+| `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
 | `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
 
-Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. The `agent` job only restores the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the agent job starts from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
+Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
 
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 

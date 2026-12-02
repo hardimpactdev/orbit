@@ -116,6 +116,20 @@ class RequiredGateTest(unittest.TestCase):
         self.assertEqual([{'uses': uses}], [step for step in agent['steps'] if 'agent-cargo-cache' in step.get('uses', '')])
         self.assertNotIn('actions/cache', json.dumps(agent))
         self.assertEqual(4, agent['timeout-minutes'])
+        self.assertIn('agent', workflow['required']['needs'])
+        self.assertEqual({'fail-fast': False, 'matrix': {'duty': ['check and lint', 'test']}}, agent['strategy'])
+        self.assertNotIn('continue-on-error', json.dumps(agent))
+        commands = {step['run']: step['if'] for step in agent['steps'] if 'run' in step}
+        self.assertEqual({
+            'cargo check --locked --all-targets': "matrix.duty == 'check and lint'",
+            'cargo clippy --locked --workspace --all-targets -- -D warnings': "matrix.duty == 'check and lint'",
+            'scripts/check-crates test --locked': "matrix.duty == 'test'",
+        }, commands)
+        runtimes = [step for step in agent['steps'] if step.get('uses', '').startswith(
+            ('./.github/actions/php', 'actions/setup-node@', 'oven-sh/setup-bun@')
+        )]
+        self.assertEqual(3, len(runtimes))
+        self.assertTrue(all(step['if'] == "matrix.duty == 'check and lint'" for step in runtimes))
 
         warm = workflow['agent-test-caches']
         self.assertEqual(warm['if'], "github.ref == 'refs/heads/main' && github.event_name == 'push'")
@@ -135,9 +149,6 @@ class RequiredGateTest(unittest.TestCase):
             'scripts/check-crates test --locked --no-run',
             'cargo clean --locked --workspace',
         ], build['run'].splitlines())
-        commands = [step.get('run', '').strip() for step in agent['steps']]
-        self.assertIn('cargo check --locked --all-targets', commands)
-        self.assertIn('scripts/check-crates test --locked', commands)
         # The agent job's limit stays; the job on main alone may take the minutes of a build from nothing and its save.
         self.assertEqual(5, warm['timeout-minutes'])
 
