@@ -209,3 +209,8 @@ Storing attachments on the Gateway and projecting keys through `env:sync` keeps 
 ### Reverb shares the application domain
 
 Reusing the existing public app Route avoids extra hostnames, DNS records, and TLS certificates. Because Reverb accepts any configured app key regardless of `Host`, Caddy enforces the exact attached key and app ID before proxying, and route inspection prevents collisions with Laravel routes.
+
+
+## Rust development admission
+
+On a development Gateway, `ORBIT_RUST_WEBSOCKET_SOCKET` selects private Rust admission for sync and for keyed app creation, deletion, and rotation of unattached apps. PHP authenticates and validates the incoming request and encrypts new credentials before sending them to the listener. Reverb reports the applied revision to the Gateway, which uses that report to close the Operation. Configure `ORBIT_RUST_ENGINE_SOCKET` so the Gateway consumer relays notices from Rust.

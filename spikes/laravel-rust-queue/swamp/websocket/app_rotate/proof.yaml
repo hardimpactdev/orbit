@@ -1,0 +1,111 @@
+id: e3cf7c6d-5207-411b-8d02-ac295f9aad87
+name: core-websocket-app-rotate-paired
+description: Compare websocket.app_rotate through the public PHP front door with two disposable Gateway and Reverb pairs.
+version: 1
+tags: {proof: websocket.app_rotate}
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,28}$'}
+  required: [bundle, fixture]
+  additionalProperties: false
+jobs:
+- name: php
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-websocket-app-rotate-php-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: &environment
+          BUNDLE: '${{ inputs.bundle }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          FX_ROOT: '${{ inputs.bundle + "/runs" }}'
+          BACKEND: php
+        run: &observe |
+          set -euo pipefail
+          umask 077
+          name="$FIXTURE-$BACKEND"
+          "$BUNDLE/fixture" "$name" "$BACKEND" up
+          "$BUNDLE/fixture" "$name" "$BACKEND" observe app_rotate | tee "$FX_ROOT/$name/observation.json"
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: &expected >-
+        steps.observe.outputs.stdout.trim().contains('"terminal":"succeeded"')
+        && steps.observe.outputs.stdout.trim().contains('"backend":"applied"')
+      message: Reverb did not confirm the admitted WebSocket revision.
+      severity: high
+- name: rust
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-websocket-app-rotate-rust-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          <<: *environment
+          BACKEND: rust
+        run: *observe
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: *expected
+      message: Reverb did not confirm the admitted WebSocket revision.
+      severity: high
+- name: parity
+  dependsOn:
+  - {job: php, condition: {type: succeeded}}
+  - {job: rust, condition: {type: succeeded}}
+  steps:
+  - name: compare observations
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-websocket-app-rotate-parity-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          cmp -s "$FX_ROOT/$FIXTURE-php/observation.json" "$FX_ROOT/$FIXTURE-rust/observation.json" && echo equal
+  - name: same live result
+    dependsOn: [{step: compare observations, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["compare observations"].outputs.stdout.trim() == "equal"'
+      message: PHP and Rust produced different WebSocket results.
+      severity: high
+- name: fixture-down
+  dependsOn:
+  - {job: php, condition: {type: always}}
+  - {job: rust, condition: {type: always}}
+  - {job: parity, condition: {type: always}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-websocket-app-rotate-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          status=0
+          for backend in php rust; do
+            test "$(timeout 30 "$BUNDLE/fixture" "$FIXTURE-$backend" "$backend" down)" = zero || status=1
+          done
+          test "$status" = 0 && echo "php=0 rust=0"
+  - name: zero leftovers
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "php=0 rust=0"'
+      message: A WebSocket fixture survived teardown.
+      severity: high
