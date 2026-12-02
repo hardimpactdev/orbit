@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Serve one disposable checkout through the executor's HTTPS Git transport."""
+
+import argparse
+import functools
+import http.server
+import pathlib
+import shutil
+import ssl
+import subprocess
+
+
+def git(*args, cwd=None):
+    return subprocess.check_output(
+        ["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, text=True
+    ).strip()
+
+
+def prepare(root):
+    root.mkdir(mode=0o700)
+    workspace = root / "checkout"
+    workspace.mkdir()
+    git("init", "--quiet", "--initial-branch=main", cwd=workspace)
+    (workspace / "README.md").write_text("# Instance Complete proof workspace\n")
+    git("add", "README.md", cwd=workspace)
+    git(
+        "-c", "user.name=Orbit Proof", "-c", "user.email=proof@example.invalid",
+        "commit", "--quiet", "-m", "Create proof workspace", cwd=workspace,
+    )
+    commit = git("rev-parse", "HEAD", cwd=workspace)
+    public = root / "public"
+    public.mkdir()
+    origin = public / "workspace.git"
+    git("clone", "--quiet", "--bare", "--no-hardlinks", str(workspace), str(origin))
+    git("update-server-info", cwd=origin)
+    shutil.rmtree(origin / "hooks")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+         "-keyout", str(root / "tls-key"), "-out", str(root / "tls-cert")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+    )
+    (root / "commit").write_text(commit + "\n")
+
+
+class GitHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def list_directory(self, path):
+        self.send_error(404)
+        return None
+
+
+def serve(root):
+    handler = functools.partial(GitHandler, directory=root / "public")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(root / "tls-cert", root / "tls-key")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        (root / "url").write_text(f"https://127.0.0.1:{server.server_port}/workspace.git\n")
+        server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["prepare", "serve"])
+    parser.add_argument("root", type=pathlib.Path)
+    args = parser.parse_args()
+    if args.action == "prepare":
+        prepare(args.root)
+    else:
+        serve(args.root)
+
+
+if __name__ == "__main__":
+    main()
