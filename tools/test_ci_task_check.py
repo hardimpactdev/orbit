@@ -1195,6 +1195,182 @@ class WebCheckTest(unittest.TestCase):
             self.assertIn('==> web-check: FAILED', output.getvalue())
             self.assertIn('TS2322', output.getvalue())
 
+    def test_docs_openapi_load_routes_bypasses_cached_routes(self):
+        import ast
+        source = (ROOT / 'bin/docs-openapi').read_text()
+        tree = ast.parse(source, filename=str(ROOT / 'bin/docs-openapi'))
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'load_routes')
+        seen = {}
+
+        def fake_run_json(args, cwd, env=None):
+            seen['args'], seen['cwd'], seen['env'] = args, cwd, env
+            return []
+
+        namespace = {'os': os, 'pathlib': __import__('pathlib'), 'tempfile': tempfile,
+                     'GW': ROOT / 'apps/gateway', 'run_json': fake_run_json}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(ROOT / 'bin/docs-openapi'), 'exec'), namespace)
+        self.assertEqual(namespace['load_routes'](), [])
+        self.assertEqual(seen['args'], ['php', 'artisan', 'route:list', '--json', '--path=api'])
+        self.assertIn('APP_ROUTES_CACHE', seen['env'])
+        cache_path = Path(seen['env']['APP_ROUTES_CACHE'])
+        self.assertNotEqual(cache_path, ROOT / 'apps/gateway/bootstrap/cache/routes-v7.php')
+        self.assertFalse(cache_path.exists())
+
+    def test_web_check_launch_error_fails_cleanly_and_updates_delivery_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'test'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.email', 'test@orbit.invalid'], cwd=root, check=True)
+            (root / 'README.md').write_text('seed\n')
+            subprocess.run(['git', 'add', 'README.md'], cwd=root, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'seed'], cwd=root, check=True)
+
+            # Seed a prior passing delivery receipt for the same commit/tree.
+            receipt_path = root / '.git' / check['RECEIPT']
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_path.write_text(json.dumps({'commit': '1' * 40, 'tree': '2' * 40,
+                                                'parts': [{'name': 'web-check', 'result': 'passed', 'seconds': 0.1}]}) + '\n')
+
+            # Non-executable tsc + executable stub bun + valid openapi.json.
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            tsc.chmod(0o644)
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text('{}\n')
+            fake_bin = root / 'fake-bin'
+            fake_bin.mkdir()
+            fake_bun = fake_bin / 'bun'
+            fake_bun.write_text('#!/bin/sh\nexit 0\n')
+            fake_bun.chmod(0o755)
+            fake_openapi = root / 'bin/docs-openapi'
+            fake_openapi.parent.mkdir(parents=True)
+            fake_openapi.write_text('#!/bin/sh\nexit 0\n')
+            fake_openapi.chmod(0o755)
+
+            plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = {
+                'ROOT': root,
+                'changes': lambda _root, _base: (True, '0' * 40, 'origin/main', ['apps/web/src/App.tsx']),
+                'candidate_head': lambda _committed: '1' * 40,
+                'policy_paths': lambda _base, _committed, changed: changed,
+                'ci_plan': lambda _base, _head: (jobs, plan, ''),
+                'capacity_errors': lambda _plan, _table: [],
+            }
+            output = io.StringIO()
+            env_path = f"{fake_bin}:{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {'PATH': env_path}), patch.dict(check['main'].__globals__, stubs), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 1)
+            self.assertIn('==> web-check: FAILED', output.getvalue())
+            self.assertIn('./node_modules/.bin/tsc', output.getvalue())
+            receipt = json.loads(receipt_path.read_text())
+            web_parts = [part for part in receipt['parts'] if part['name'] == 'web-check']
+            self.assertEqual(len(web_parts), 1)
+            self.assertEqual(web_parts[0]['result'], 'FAILED')
+
+    def test_web_check_reuses_openapi_after_pest_build_api_and_partial_docs_failures(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text('{}\n')
+
+            # 1. --only=pest,web-check where pest runs bin/build-api for TaskBriefContractMcpTest.php
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                return 0, ''
+
+            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
+            stubs = {
+                **self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fake_run, root=root),
+                'pest_plan': lambda *_a, **_kw: [(
+                    'pest apps/gateway', 'apps/gateway',
+                    ['apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'], 'run', '1 mapped',
+                )],
+                'ci_time_limit': lambda _job: 5,
+                'pest_workers': lambda: 1,
+            }
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'pest,web-check'])
+            self.assertEqual(code, 0)
+            self.assertIn((['bin/build-api'], root), calls)
+            self.assertNotIn((['bin/docs-openapi'], root), calls)
+            self.assertIn((['bun', 'run', 'types'], root / 'apps/web'), calls)
+
+            # 2. docs-impact fails AFTER bin/build-api succeeds -> web-check still reuses docs/openapi.json
+            calls.clear()
+            def fail_after_build_api(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                if argv == ['bin/docs-impact']:
+                    return 1, 'docs impact failed\n'
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': True, 'web': True}
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_after_build_api, root=root)
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'docs-impact,web-check'])
+            self.assertEqual(code, 1)
+            argvs = [argv for argv, _cwd in calls]
+            self.assertIn(['bin/build-api'], argvs)
+            self.assertNotIn(['bin/docs-openapi'], argvs)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
+            # 3. docs-lint fails AFTER bin/docs-openapi succeeds -> web-check still reuses docs/openapi.json
+            calls.clear()
+            def fail_after_docs_openapi(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                if argv == ['composer', 'docs-lint']:
+                    return 1, 'docs lint failed\n'
+                return 0, ''
+
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_after_docs_openapi, root=root)
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'docs-lint,web-check'])
+            self.assertEqual(code, 1)
+            argvs = [argv for argv, _cwd in calls]
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
+    def test_truncated_openapi_is_regenerated_before_docs_build_and_reused_by_web_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text('{')  # truncated invalid JSON
+
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                if argv == ['bin/docs-openapi']:
+                    openapi.write_text('{}\n')
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = self._stubs(['docs/reference/tasks.md', 'apps/web/src/App.tsx'], jobs, fake_run, root=root)
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'docs-lint,web-check'])
+            self.assertEqual(code, 0)
+            argvs = [argv for argv, _cwd in calls]
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertLess(argvs.index(['bin/docs-openapi']), argvs.index(['composer', 'docs-build']))
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
 
 if __name__ == '__main__':
     unittest.main()

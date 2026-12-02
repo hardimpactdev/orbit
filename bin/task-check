@@ -175,6 +175,8 @@ def run(argv, cwd=ROOT, env=None, timeout=None, tracker=None):
                                        text=True, start_new_session=True)
     except FileNotFoundError as error:
         return 127, f'{error.filename or argv[0]}: required tool not found\n'
+    except OSError as error:
+        return 126, f'{error.filename or argv[0]}: cannot execute tool ({error.strerror or error})\n'
     try:
         output, _ = process.communicate(timeout=timeout)
         return process.returncode, output
@@ -424,6 +426,7 @@ def pest(name, project, files, detail, deadline, api_built=False):
     limit = ci_time_limit(job)
     workers = max(1, pest_workers())
     build_seconds = 0.0
+    built_here = False
     if not api_built and any(file in API_MANIFEST_TESTS for file in (files or ())):
         build = timed(name, [['bin/build-api']], deadline, cwd=ROOT)
         if build.status != 'passed':
@@ -431,16 +434,20 @@ def pest(name, project, files, detail, deadline, api_built=False):
                 build.detail = (build.detail + '; ' if build.detail else '') + detail
             return build
         build_seconds = build.seconds
+        built_here = True
     if files is None or workers <= 1 or len(files) <= 1:
         part = timed(name, [pest_argv(project, files, limit, workers)], deadline, cwd=ROOT / project)
         part.seconds += build_seconds
+        part.api_built = built_here
         if detail:
             part.detail = (part.detail + '; ' if part.detail else '') + detail
         return part
     started = time.monotonic()
     left = deadline - started
     if left <= 0:
-        return Part(name, 'FAILED', build_seconds, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
+        part = Part(name, 'FAILED', build_seconds, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
+        part.api_built = built_here
+        return part
     bucket_count = min(workers, len(files))
     buckets = [files[index::bucket_count] for index in range(bucket_count)]
     commands = [pest_argv(project, bucket, limit, workers=1) for bucket in buckets]
@@ -473,11 +480,29 @@ def pest(name, project, files, detail, deadline, api_built=False):
     passing_outputs = [text for _argv, code, text in results if code == 0 and text.strip()]
     output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
     if any(code is None for _argv, code, _text in results):
-        return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
+        part = Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
+        part.api_built = built_here
+        return part
     for argv, code, _text in results:
         if code:
-            return Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
-    return Part(name, 'passed', seconds, detail)
+            part = Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
+            part.api_built = built_here
+            return part
+    part = Part(name, 'passed', seconds, detail)
+    part.api_built = built_here
+    return part
+
+
+def openapi_is_valid():
+    """Return True when docs/openapi.json exists and parses as JSON."""
+    path = ROOT / 'docs/openapi.json'
+    if not path.is_file():
+        return False
+    try:
+        json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def web_check(deadline, openapi_built=False):
@@ -491,7 +516,7 @@ def web_check(deadline, openapi_built=False):
         return Part('web-check', 'FAILED', 0,
                     'missing prerequisite: apps/web/node_modules is missing; run `cd apps/web && bun install`')
     build_seconds = 0.0
-    if not openapi_built or not (ROOT / 'docs/openapi.json').is_file():
+    if not openapi_built or not openapi_is_valid():
         build = timed('web-check', [['bin/docs-openapi']], deadline, cwd=ROOT)
         if build.status != 'passed':
             return build
@@ -824,10 +849,19 @@ def main(argv=None):
         common = Path(review['git'](ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
         # As CI's Docs job runs bin/build-api first: the impact gate checks the ignored docs/openapi.json and MCP manifest
         # against the sources, so an API change must not meet the stale outputs of an earlier build.
-        build = [['bin/build-api']] if jobs['api-reference'] else []
-        docs_impact = timed('docs-impact', [*build, review['docs_impact_command'](ROOT, base, common)], deadline)
-        api_built = bool(build) and docs_impact.status == 'passed'
-        openapi_built = api_built
+        build_seconds = 0.0
+        docs_impact = None
+        if jobs['api-reference']:
+            build = timed('docs-impact', [['bin/build-api']], deadline)
+            if build.status != 'passed':
+                docs_impact = build
+            else:
+                api_built = True
+                openapi_built = True
+                build_seconds = build.seconds
+        if docs_impact is None:
+            docs_impact = timed('docs-impact', [review['docs_impact_command'](ROOT, base, common)], deadline)
+            docs_impact.seconds += build_seconds
         record(docs_impact)
     if want('check-flows'):
         # Executor Rust is a docs input too: a new action's catalogue row and a crate's literals are what
@@ -836,14 +870,23 @@ def main(argv=None):
                      env={'BASE': base}) if docs_inputs or any(path.startswith(EXECUTOR_CRATES) and path.endswith('.rs') for path in paths)
                else Part('check-flows', 'not selected', 0, 'no tooling, docs or API reference input changed'))
     if want('docs-lint'):
-        # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale one.
-        commands = [['bin/docs-openapi']] if jobs['api-reference'] else []
-        commands += [['composer', 'docs-build'], ['composer', 'docs-lint']]
-        docs_lint = timed('docs-lint', commands, deadline) if docs_inputs else Part(
-            'docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed')
-        if docs_inputs and jobs['api-reference'] and docs_lint.status == 'passed':
-            openapi_built = True
-        record(docs_lint)
+        if docs_inputs:
+            # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale or invalid one.
+            build_seconds = 0.0
+            docs_lint = None
+            if (jobs['api-reference'] or not openapi_is_valid()) and not openapi_built:
+                build = timed('docs-lint', [['bin/docs-openapi']], deadline)
+                if build.status != 'passed':
+                    docs_lint = build
+                else:
+                    openapi_built = True
+                    build_seconds = build.seconds
+            if docs_lint is None:
+                docs_lint = timed('docs-lint', [['composer', 'docs-build'], ['composer', 'docs-lint']], deadline)
+                docs_lint.seconds += build_seconds
+            record(docs_lint)
+        else:
+            record(Part('docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed'))
     if want('pint'):
         projects = [project for project in PHP_PROJECTS if php_files(paths, project)]
         for project in projects:
@@ -862,7 +905,14 @@ def main(argv=None):
             record(Part('phpstan', 'not selected', 0, 'no static analysis job is selected'))
     if want('pest'):
         for name, project, files, status, detail in pest_plan(jobs, all_paths, base):
-            record(pest(name, project, files, detail, deadline, api_built=api_built) if status == 'run' else Part(name, status, 0, detail))
+            if status == 'run':
+                part = pest(name, project, files, detail, deadline, api_built=api_built)
+                if getattr(part, 'api_built', False):
+                    api_built = True
+                    openapi_built = True
+                record(part)
+            else:
+                record(Part(name, status, 0, detail))
     if want('web-check'):
         record(web_check(deadline, openapi_built=openapi_built) if jobs.get('web')
                else Part('web-check', 'not selected', 0, 'CI does not select the web job'))
