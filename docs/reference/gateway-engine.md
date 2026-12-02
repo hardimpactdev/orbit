@@ -798,6 +798,20 @@ With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection
 
 The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
 
+#### Node operations using the Swamp SSH identity
+
+PHP binds the target, host pin, deadline and Rust owner before publishing an engine start. The worker runs on the Swamp identity holder and opens a fresh pinned SSH session for each admitted read. PHP projects the committed finish and can recover a finish while the worker is offline. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
+For Node 17 base inventory, the worker sends the bound verifier on private stdin to the fixed collector, validates the services receipt and drops the private input. PHP adds Doctor evidence from independently ingested facts. [Rollout base inventory](/reference/rollout-base-inventory)
+
+SSH access convergence holds the managed account's key file across PHP and Rust writers. The Rust worker sends one signed append and checks the resulting access in a separate login. The Gateway records readiness and updates the footprint only after that login succeeds. A cancelled or expired operation with an outstanding append keeps its hold until the executor settles the append.
+
+| Code | Meaning |
+| --- | --- |
+| `node.ssh_access_write_failed` | The key append failed or the executor result did not confirm it. |
+| `node.ssh_access_login_failed` | The fresh pinned login with the Swamp identity failed. |
+| `operation.cancelled` | The operator cancelled the operation before it could project a result. |
+
 ### Where the consumer runs
 
 With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.
