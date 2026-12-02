@@ -13,7 +13,7 @@ Development Instances often leave Processes such as Vite running long after anyo
 
 Hibernation settings live under the `hibernation` key of [`config/orbit.php`](https://github.com/hardimpactdev/orbit/blob/main/apps/gateway/config/orbit.php).
 
-The hibernation sweep manages persisted Process records. A short-lived guest service started through a signed executor order has its own runtime limit and invocation-bound cleanup. [Executor action contracts](/reference/executor#primitives)
+The hibernation sweep manages persisted Process records. A signed executor order can start a guest service with its own runtime limit and invocation-bound cleanup. [Executor action contracts](/reference/executor#primitives)
 
 ## What hibernates
 
