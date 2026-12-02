@@ -11,7 +11,7 @@ require 'vendor/autoload.php';
 $channel = 'private-orbit';
 $client = new StreamWebSocketClient;
 $client->connect(new WebSocketEndpoint(
-    '127.0.0.1', 443, 'reverb.orbit',
+    '127.0.0.4', 443, 'reverb.orbit',
     '/app/'.getenv('REVERB_APP_KEY').'?protocol=7&client=role-proof&version=1',
     getenv('ORBIT_HOME').'/ca/root.pem',
 ), 5);
@@ -25,6 +25,7 @@ while ($client->isConnected()) {
             curl_setopt_array($auth, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => 5,
+                CURLOPT_INTERFACE => '127.0.0.4',
                 CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json'],
                 CURLOPT_POSTFIELDS => json_encode(['channel_name' => $channel, 'socket_id' => $payload['socket_id']], JSON_THROW_ON_ERROR),
             ]);

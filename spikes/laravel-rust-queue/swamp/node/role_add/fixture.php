@@ -27,16 +27,16 @@ $app->make(Kernel::class)->bootstrap();
 
 [$script, $action, $case] = $argv;
 if ($action === 'seed-bus') {
-    DB::table('node_roles')->insert([
-        'node_id' => Node::query()->where('name', 'caller')->sole()->id,
-        'role' => 'gateway',
-        'status' => 'active',
-    ]);
     echo NatsCredentials::newSeed();
     exit;
 }
 if ($action === 'seed-reverb') {
-    $caller = Node::query()->where('name', 'caller')->sole();
+    $caller = Node::withoutEvents(static fn (): Node => Node::query()->create([
+        'name' => 'realtime-gateway', 'wireguard_ip' => '127.0.0.4', 'status' => 'active',
+        'platform' => 'linux', 'architecture' => 'x86_64',
+        'public_ssh_host' => '127.0.0.4', 'user' => 'orbit',
+    ]));
+    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
     $caller->roles()->create(['role' => 'websocket', 'status' => 'active']);
     (new WebSocketDnsTarget)->markServing($caller->id);
     $issued = (new WebSocketAppIssuer)->issue(WebSocketApp::GatewayName);

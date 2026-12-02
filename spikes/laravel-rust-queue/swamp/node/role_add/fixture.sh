@@ -65,7 +65,7 @@ case "$action" in
             php "$bundle/fixture.php" bus-config "$case_name" >"$fixture/nats.conf"
             "$bundle/nats-server" -c "$fixture/nats.conf" >"$fixture/nats.log" 2>&1 &
             for ((attempt=0; attempt<50; attempt++)); do
-                if (exec 3<>/dev/tcp/127.0.0.1/4222) 2>/dev/null; then break; fi
+                if (exec 3<>/dev/tcp/127.0.0.4/4222) 2>/dev/null; then break; fi
                 sleep 0.1
             done
             php "$bundle/fixture.php" bus-setup "$case_name" >"$fixture/bus.log" 2>&1
@@ -80,7 +80,7 @@ case "$action" in
     persist_config off
 }
 https://reverb.orbit {
-    bind 127.0.0.1
+    bind 127.0.0.4
     tls $ORBIT_HOME/ca/root.pem $fixture/reverb/key.pem
     reverse_proxy 127.0.0.1:18080
 }
@@ -125,7 +125,7 @@ CADDY
             fi
             for ((attempt=0; attempt<50; attempt++)); do
                 if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:"$auth_port"/up 2>/dev/null &&
-                    curl -sS --max-time 1 --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.1 \
+                    curl -sS --max-time 1 --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.4 \
                         -o /dev/null https://reverb.orbit/up 2>/dev/null &&
                     (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null; then
                     break
