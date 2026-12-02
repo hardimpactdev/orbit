@@ -76,6 +76,12 @@ For cron-triggered Schedules, create stores the command in a private vault key (
 
 When a trigger fires (or when you call `run`), Orbit starts a transient `systemd-run --pipe --wait --collect` unit on the target Node with the admitted user, working directory, and `RuntimeMaxSec`. The command arrives on standard input so it never appears in command arguments or public workflow history, and output goes to the Node journal under `orbit-schedule-{uuid}`. A Schedule never overlaps itself; a due fire waits if the previous run is still active.
 
+### Receipt-bound host runs
+
+The Gateway can select the receipt-bound worker for manual runs on ordinary Linux Nodes and for retained Node-timer runs on active app-dev checkouts. It uses the same Run route and invocation-key replay as the timer's regular admission. The worker seals the admitted command for the enrolled Node, observes the exact transient invocation and retires it before settling the Operation. Run results keep the existing Schedule journal identifier and latest-run projection. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
+Install the Gateway's `resources/agent/schedule-transient-profiles.json` byte for byte as `/etc/orbit/executor/transient-profiles.json` on each participating Node. The two profiles take the account shell from systemd's service environment and run it in login or non-login mode with inherited standard input. The executor verifies the admitted non-root NSS account and shell before starting the service. Provision a separate X25519 recipient for each Node and enroll its public key at the Gateway. [Executor file permissions and capability report](/reference/executor#transient-service-start-and-stop)
+
 ### Enable and disable
 
 Enable publishes the trigger and records `enabled` (creating the workflow first for copied Project definitions that start disabled). Disable removes the trigger and records `disabled` while letting any active run finish.
