@@ -701,6 +701,7 @@ A kind that implements `EngineSkip` decides, from the results of the steps a Nod
 | `ENGINE` | `orbit.engine.>` | Limits, 24 h, message schedules | `gateway-engine` for start and deadline events |
 | `EVENTS` | `orbit.events.>` | Limits, 1 h | One pull consumer per Conn client connection |
 | `TARGET_NOTICES` | `orbit.conn.target.>` | Limits, 10 min | One filtered pull consumer per managed target connection |
+| `PROFILE_NOTICES` | `orbit.conn.profile.>` | Limits, 15 min | One filtered pull consumer (`conn-p-*`) per Conn profile client authenticated as `conn-profile:<key>` |
 | `KV_CONTENT` | `$KV.CONTENT.n<node>.<sha256>` | One per key, 1 h | Direct get by the Node |
 | `KV_NODES` | `$KV.NODES.n<node>` | One per key, 5 min, no rollup | Direct get by the Gateway |
 

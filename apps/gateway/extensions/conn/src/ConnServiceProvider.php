@@ -6,6 +6,7 @@ namespace Orbit\Extensions\Conn;
 
 use App\Console\Scheduling\GatewaySchedule;
 use App\Domain\Activity\ActivityInputRedaction;
+use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Engine\NatsTargetAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Gateway\GatewayQueue;
@@ -20,10 +21,10 @@ use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationSecretSource;
 use App\Domain\RoutedClients\RoutedClientApply;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
+use App\Models\AgentThread;
 use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Scheduling\Schedule;
-use Illuminate\Foundation\Http\Middleware\TrimStrings;
-use Illuminate\Http\Request;
+use Orbit\Extensions\Conn\Actions\RecordConnThreadUsageAction;
 use Orbit\Extensions\Conn\Console\AdvanceConnOwedWorkCommand;
 use Orbit\Extensions\Conn\Console\EnrolConnManagedTargetCommand;
 use Orbit\Extensions\Conn\Console\PruneConnAttentionEventsCommand;
@@ -38,6 +39,7 @@ use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnNodeAccessRemoval;
 use Orbit\Extensions\Conn\Domain\ConnNodeRemoval;
+use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
 use Orbit\Extensions\Conn\Domain\ConnReservations;
 use Orbit\Extensions\Conn\Domain\ConnServerLifetimes;
 use Orbit\Extensions\Conn\Domain\ConnThreadIndex;
@@ -60,6 +62,7 @@ final class ConnServiceProvider extends ExtensionServiceProvider
 {
     /** @var array<class-string, class-string> */
     public array $bindings = [
+        NatsProfileAuthenticator::class => ConnProfileEvents::class,
         NatsTargetAuthenticator::class => ConnManagedTargets::class,
         T3ServerClient::class => HttpT3ServerClient::class,
         ConnServerLifetimes::class => HttpConnServerLifetimes::class,
@@ -102,8 +105,18 @@ final class ConnServiceProvider extends ExtensionServiceProvider
     public function boot(): void
     {
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
-        // The profile channel auth compares the exact name it was sent (/reference/conn#profile-events), so it is not trimmed.
-        TrimStrings::skipWhen(static fn (Request $request): bool => $request->is('api/v1/conn/broadcasting/auth'));
+        // Late-linking an agent thread to a Conn thread applies any already-stored Conn usage without waiting for another push.
+        AgentThread::saved(static function (AgentThread $thread): void {
+            if (! app(ExtensionStore::class)->enabled('conn')) {
+                return;
+            }
+            if (($thread->wasRecentlyCreated || $thread->wasChanged(['external_id', 'node_id']))
+                && $thread->node_id !== null
+                && $thread->external_id !== ''
+                && ! $thread->isPending()) {
+                app(RecordConnThreadUsageAction::class)->applyStoredToAgentThread($thread);
+            }
+        });
         $this->commands([
             RenewConnEnvironmentsCommand::class,
             AdvanceConnOwedWorkCommand::class,

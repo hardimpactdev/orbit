@@ -24,7 +24,7 @@ Managed Linux peers are active Linux Nodes with at least one host role (any role
 | Default | Orbit VPN DNS | Rendered private domain set (such as `~orbit ~test`) |
 | `--dns-server` | Usable WireGuard-subnet IP answering Orbit names | Same rendered private domain set |
 
-Routing domains for outside-TLD Routes (such as `~app.example.com`) also match descendants; VPN DNS forwards uncatalogued descendants upstream. Managed split DNS leaves `/etc/resolv.conf` untouched and sets `DefaultRoute=no` on the `orbit` link via `PostUp`. A usable non-`orbit` uplink resolver is required (`vpn.peer_dns_uplink_missing` otherwise).
+Routing domains for outside-TLD Routes (such as `~app.example.com`) also match descendants; VPN DNS forwards uncatalogued descendants upstream. Until its split-DNS policy is reconciled, a peer can still reach a public site at that hostname. The Gateway therefore excludes outside-TLD Route origins from browser API and MCP access. Managed split DNS leaves `/etc/resolv.conf` untouched and sets `DefaultRoute=no` on the `orbit` link via `PostUp`. A usable non-`orbit` uplink resolver is required (`vpn.peer_dns_uplink_missing` otherwise).
 
 Namespace changes do not trigger automatic fleet SSH. Run `orbit:peer-dns-reconcile` on the Gateway to apply pending `fleet.peer_dns` updates to peers whose digest changed. Each `fleet.peer_dns` run updates `/etc/wireguard/orbit.conf` and `/etc/wireguard/orbit.dns-link`, configures `systemd-resolved`, and verifies that `gateway.orbit` resolves through `orbit` while `example.com` does not. Unmanaged peers return `vpn.peer_dns_unmanaged` (422). Roleless Nodes keep their client-owned `DNS =` line, and macOS machines outside the fleet use [`dns:resolve`](/cli/dns).
 

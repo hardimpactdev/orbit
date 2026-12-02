@@ -34,7 +34,10 @@ final readonly class ConnRevocationProjection implements DirectOperationProjecti
             $links = $this->receipt($raw['link_receipt'] ?? null);
             $status = OperationStatus::from(ValidatedData::string($data['status']));
             $failure = ValidatedData::object($data['failure'] ?? []);
-            $unmatched = ($sessions['error_code'] ?? $failure['detail'] ?? null) === 'conn.revocation_unmatched';
+            // A session receipt alone says whether the revokes it sent answered and matched nothing; a receipt without that code,
+            // as a timed-out or refused revoke leaves, is a failure to retry whatever the run's failure detail says. Without a
+            // receipt the selection failed, and its detail tells an empty inventory match from a failed read.
+            $unmatched = ($sessions !== [] ? ($sessions['error_code'] ?? null) : ($failure['detail'] ?? null)) === 'conn.revocation_unmatched';
             $intent = ValidatedData::object($operation->input['intent']);
             if (! is_array($intent['pairings'])) {
                 throw new LogicException('Conn revocation requires its admitted pairings.');

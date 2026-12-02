@@ -299,6 +299,8 @@ A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl
 
 A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
 
+A Gateway migration enrolls Node 9 (`beast`), a Linux host, as a non-canary Conn Server: path `/opt/conn-server/current`, unit `conn-server`, port 3773, user `nckrtl`. It changes nothing when Node 9 is missing or already has a record.
+
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
 ##### Reviewed releases and promotion
@@ -393,6 +395,8 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
+The Gateway projects a turn's `usage` onto its agent thread through the shared thread usage mapper. A family snapshot applies only when its revision is not lower than the thread's, and five legacy counts still apply ([task:turn](/cli/task/turn), [Thread usage](/reference/conn#thread-usage)).
+
 #### Idle task copies
 
 A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.
@@ -449,7 +453,7 @@ Existing host-checkout defaults move to containers via [`instance:migrate`](/cli
 
 ### Create
 
-Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot, sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
+Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot on the default's Node, or on another active `app-dev` Node that holds the default's current [proof seed](#the-seed-on-each-ci-node), sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
 
 #### The address during the create
 
