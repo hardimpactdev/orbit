@@ -112,7 +112,7 @@ final readonly class TaskStart
 
         return TaskNodeCapacity::lock($node->id, function (Node $lockedNode) use ($group, $project, $runtime, $name, $caller, $request, $read, $place): Operation {
             $alreadyClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
-            if (! $alreadyClaimed) {
+            if (! $alreadyClaimed && $place === null) {
                 $limit = TaskNodeCapacity::limit($lockedNode);
                 $inMotion = TaskNodeCapacity::inMotion($lockedNode->id);
                 if ($inMotion >= $limit) {

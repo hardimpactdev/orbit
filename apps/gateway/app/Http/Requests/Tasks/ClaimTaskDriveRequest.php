@@ -44,7 +44,7 @@ final class ClaimTaskDriveRequest extends FormRequest
         $keys = $this->headers->all('Idempotency-Key');
         $key = $keys[0] ?? '';
 
-        if (count($keys) !== 1 || ! is_string($key) || preg_match('/\Adrive:[A-Za-z0-9._:-]{1,120}\z/D', $key) !== 1) {
+        if (count($keys) !== 1 || preg_match('/\Adrive:[A-Za-z0-9._:-]{1,120}\z/D', (string) $key) !== 1) {
             throw ValidationException::withMessages([
                 'Idempotency-Key' => ['Idempotency-Key header is required and must match drive:<key>.'],
             ]);
