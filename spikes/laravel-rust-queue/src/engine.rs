@@ -87,6 +87,19 @@ async fn bus() -> laravel::Result<&'static (async_nats::Client, jetstream::Conte
     .await
 }
 
+/// Open the existing Gateway store and connect as the worker before accepting deliveries.
+pub(crate) async fn check_worker_dependencies() -> laravel::Result<()> {
+    gateway_db()?
+        .query("select o.id from operations o join operation_engine_steps s on s.operation_id = o.id where 0")
+        .select()
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), bus())
+        .await
+        .map_err(|_| fail("engine.bus_connect_timeout"))?
+        .map_err(|_| fail("engine.bus_connect_failed"))?;
+    Ok(())
+}
+
 /// EngineBus::setup: the streams, idempotent.
 pub async fn setup() -> laravel::Result<()> {
     let (_, js) = bus().await?;

@@ -1,5 +1,6 @@
 sequenceDiagram
-  %% status: draft
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
   %% command: cluster:router:unset
   %% kind: cluster.router_unset
   %% Optimized R2: dormant no-TLD, Route-free record-only clear.
@@ -44,3 +45,6 @@ sequenceDiagram
   P-->>C: 202 Accepted<br/>terminal Operation
   %%> Result:
   %%> - The full Operation envelope is already succeeded with ready, selected and cleanup_complete all true. The same key returns the original Operation with the current request metadata.
+  Note over P,R: Preserve stock settlement
+  %%> Result:
+  %%> - The R2 eligibility gate requires the stock native plan to have an empty check_nodes set. A substantive withdrawal stays with PHP. A committed clear is terminal in the admission transaction, so cancellation or expiry cannot create a separate worker path. A reservation that has not accepted apply rolls back on timeout or disconnect. A lost reply after apply uses stock keyed replay.

@@ -1,0 +1,15 @@
+{
+  "baseline": "succeeded",
+  "case": "tool.apt_repository_add",
+  "cleanup": "succeeded",
+  "fixture_directories_left": 0,
+  "rejected_qualification": {
+    "baseline": "failed as expected",
+    "cleanup": "succeeded",
+    "fixture_directories_left": 0,
+    "run_id": "55765655-bac1-4bb3-afbd-d7bbe9714113"
+  },
+  "run_id": "ff056c0e-05f1-4e85-a303-3bc53e3ec517",
+  "scope": "Swamp harness smoke with an HTTP test double",
+  "workflow_validated": true
+}

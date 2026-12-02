@@ -67,11 +67,15 @@ impl Run for Families {
             _ => self.run(order),
         }
     }
+    #[expect(clippy::too_many_lines, reason = "the action catalogue uses one dispatch arm per action")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         // One line per action in wire-name order, each to its own primitive (docs/reference/executor.md#where-a-new-action-goes).
         match order.action() {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
+            Action::AptIndexRefresh => host(order, orbit_executor_host::apt_index_refresh, applied),
+            Action::AptManagerVersion => host(order, orbit_executor_host::apt_manager_version, json),
+            Action::AptPlan => host(order, orbit_executor_host::apt_plan, apt_plan_output),
             Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
@@ -81,15 +85,20 @@ impl Run for Families {
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
             Action::Discard => self.discard(order),
+            Action::DnsPrivateQuery => host(order, orbit_executor_host::private_dns_query, json),
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DockerImageEnsure => docker_image(order),
             Action::DockerVolumeEnsure => docker_volume(order),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
+            Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
+            Action::FilePrivateMatch => host(order, orbit_executor_host::private_file_match, json),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
+            Action::FileSealedEnsure => host(order, orbit_executor_host::sealed_file_ensure, applied),
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
@@ -144,6 +153,8 @@ impl Run for Families {
             Action::NftCounterRead => host(order, orbit_executor_host::nft_counter_read, json),
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
+            Action::PackageRead => host(order, orbit_executor_host::package_read, json),
+            Action::PlatformRead => host(order, orbit_executor_host::platform_read, json),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
             Action::PostgresDump => host(order, orbit_executor_host::postgres_dump, json),
@@ -153,6 +164,9 @@ impl Run for Families {
             Action::ProofNoop => Outcome::Done,
             Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
             Action::Sleep => self.sleep(order),
+            Action::SshAuthorizedKeyEnsure => host(order, orbit_executor_host::authorized_key_ensure, applied),
+            Action::SymlinkDigestRead => host(order, orbit_executor_host::symlink_digest_read, json),
+            Action::SymlinkPublishIfAbsent => host(order, orbit_executor_host::symlink_publish_if_absent, applied),
             Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
@@ -164,6 +178,9 @@ impl Run for Families {
             Action::UfwRuleList => ufw_list(order),
             Action::UserTtyRead => host(order, orbit_executor_host::user_tty_read, json),
             Action::Wake => self.wake(order),
+            Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
+            Action::WireguardPeersEnsure => host(order, orbit_executor_host::wireguard_peers_ensure, applied),
+            Action::WireguardPeersRead => host(order, orbit_executor_host::wireguard_peers_read, json),
         }
     }
 }
@@ -488,6 +505,14 @@ fn output(stdout: String) -> Outcome {
 /// A primitive's typed answer as JSON in the receipt's output.
 fn json<T: serde::Serialize>(answer: T) -> Outcome {
     Outcome::Output { stdout: serde_json::json!(answer).to_string() }
+}
+
+/// The complete resolver plan must fit in one executor reply.
+fn apt_plan_output(plan: orbit_executor_host::Plan) -> Outcome {
+    let Ok(value) = serde_json::to_value(plan) else {
+        return Outcome::failed("executor.result_unencodable");
+    };
+    bounded_output(value.to_string()).unwrap_or_else(|_| Outcome::failed("apt.plan_too_large"))
 }
 
 /// The route family (ADR 0271): a leaf's certificate request, one Node's part of a Route, or its withdrawal. A failure's code goes to the
@@ -856,15 +881,99 @@ mod tests {
         assert_eq!(ready_bound(&input("30".into())), None);
     }
 
-    /// A signed `file.read` order for `input`, as the Gateway's `signRead` makes it.
-    fn read_order(key: &ed25519_dalek::SigningKey, nonce: u32, input: &serde_json::Value) -> Vec<u8> {
+    /// Signs a Node order in the Gateway's wire shape.
+    fn signed_node_order(key: &ed25519_dalek::SigningKey, nonce: u32, action: &str, target: &str, operation: &str, input: &serde_json::Value) -> Vec<u8> {
         use base64::Engine as _;
         use ed25519_dalek::Signer as _;
-        let payload = serde_json::json!({"action": "file.read", "node": "7", "target": "7", "operation": "read:7",
+        let payload = serde_json::json!({"action": action, "node": "7", "target": target, "operation": operation,
             "nonce": format!("{nonce:032x}"), "expires_ms": server::now_ms() + 4_000, "input": input});
         let bytes = serde_json::to_vec(&payload).expect("json");
         let engine = base64::engine::general_purpose::STANDARD;
         format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes())).into_bytes()
+    }
+
+    fn read_order(key: &ed25519_dalek::SigningKey, nonce: u32, input: &serde_json::Value) -> Vec<u8> {
+        signed_node_order(key, nonce, "file.read", "7", "read:7", input)
+    }
+
+    #[test]
+    fn signed_host_actions_keep_the_family_gate_and_dispatch() {
+        use base64::Engine as _;
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::server::Settings;
+        use serde_json::json;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let mut settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: Enabled::default(),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let (executor, _) = Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start");
+        let now = server::now_ms;
+        let read = signed_node_order(&key, 1, "apt.manager_version", "7", "read:7", &json!({}));
+        let refusal = server::verify(&read, &settings, &executor, now(), |_| {}, "test").expect_err("host disabled");
+        assert_eq!(refusal["reason"], "action_not_enabled");
+        settings.enabled = Enabled::parse("host").expect("families");
+        let verified = server::verify(&read, &settings, &executor, now(), |_| {}, "test").expect("host enabled");
+        assert!(verified.action().outside_journal(verified.input()), "version is a read");
+        let reply = server::run_line(&executor, &verified, now(), |_| {}, "test");
+        let output: serde_json::Value = serde_json::from_str(reply["stdout"].as_str().expect("stdout")).expect("read output");
+        assert!(output["version"].as_str().expect("banner").starts_with("apt "));
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"").expect("empty file");
+        let write = signed_node_order(&key, 2, "file.delete_if_digest", "7", "31", &json!({
+            "path": path, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }));
+        let verified = server::verify(&write, &settings, &executor, now(), |_| {}, "test").expect("authorized write");
+        assert!(verified.action().receipt_fenced(), "the deletion is fenced");
+        let reply = server::run_line(&executor, &verified, now(), |_| {}, "test");
+        assert_eq!(reply["changes"], 1);
+        assert!(!path.exists(), "file removed");
+    }
+
+    #[test]
+    fn signed_host_private_file_match_requires_the_signature_node_target_and_host_family() {
+        use base64::Engine as _;
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::server::Settings;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().expect("fixture");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let mut settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: Enabled::default(),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let (executor, _) = Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start");
+        let signed = |key, target| signed_node_order(key, 1, "file.private.match", target, "read:7", &json!({
+            "path": dir.path().join("absent"),
+            "sha256": super::bus::hex_digest(b"fixture credential"),
+        }));
+        let verify = |wire: &[u8], settings: &Settings| server::verify(wire, settings, &executor, server::now_ms(), |_| {}, "test");
+        let wire = signed(&key, "7");
+        let refusal = verify(&wire, &settings).expect_err("host disabled");
+        assert_eq!(refusal["reason"], "action_not_enabled");
+        settings.enabled = Enabled::parse("host").expect("host");
+        settings.node = "8".parse().expect("another Node");
+        assert!(verify(&wire, &settings).is_err());
+        settings.node = "7".parse().expect("Node");
+        let wrong_target = signed(&key, "8");
+        let refusal = verify(&wrong_target, &settings).expect_err("wrong target");
+        assert_eq!(refusal["reason"], "unknown_target");
+        let forged = signed(&ed25519_dalek::SigningKey::from_bytes(&[4; 32]), "7");
+        assert!(verify(&forged, &settings).is_err());
+        let verified = verify(&wire, &settings).expect("signed for this Node");
+        assert!(verified.action().outside_journal(verified.input()));
+        let reply = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test");
+        assert_eq!(reply["stdout"], r#"{"matches":false}"#);
     }
 
     #[test]

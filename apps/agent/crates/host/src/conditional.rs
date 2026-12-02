@@ -1,0 +1,293 @@
+//! Conditional publication and deletion on the Node.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{
+    fchown, symlink, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{openat2, renameat_with, Mode, OFlags, RenameFlags, ResolveFlags, CWD};
+use rustix::io::Errno;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+
+use crate::{bounded, fs as host_fs, invalid, BlobRef, Failure, Ids, Owner, System, DIGEST, NAME};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    path: String,
+    content: BlobRef,
+    owner: Owner,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delete {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    path: String,
+    target: String,
+    user: String,
+    group: String,
+}
+
+/// Publishes a fully written file, with the supplied owner and mode, at a vacant name.
+///
+/// # Errors
+///
+/// Invalid input or content, a conflicting entry, or a failed file operation.
+pub fn file_create_if_absent(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let Create {
+        path,
+        content,
+        owner,
+    } = object(input)?;
+    if !bounded(&path) || !owner.valid() {
+        return Err(invalid("file"));
+    }
+    let failed = || Failure::new("file.create_failed", "conditional file publication failed");
+    let ids = owner
+        .ids(system, "file.create_failed")
+        .map_err(|_| failed())?;
+    if !DIGEST.is_match(&content.blob.sha256) {
+        return Err(invalid("blob reference"));
+    }
+    let dest = Entry::open(system, &path).map_err(|_| failed())?;
+    if file_present(&dest.path, ids, &content.blob.sha256, failed)? {
+        return Ok(0);
+    }
+    let bytes = content
+        .bytes(system)
+        .map_err(|error| Failure::new(error.code, "file content unavailable"))?;
+    let (temporary, mut file) =
+        host_fs::scratch(&dest.folder_path.join("entry"), "partial", |path| {
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        })
+        .map_err(|_| failed())?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        fchown(&file, Some(ids.uid), Some(ids.gid))?;
+        file.set_permissions(fs::Permissions::from_mode(ids.mode))?;
+        file.sync_all()?;
+        dest.publish(&temporary)
+    })();
+    let changed = cleanup(result, &temporary).map_err(|_| failed())?;
+    if !file_present(&dest.path, ids, &content.blob.sha256, failed)? {
+        return Err(conflict());
+    }
+    Ok(u32::from(changed))
+}
+
+fn file_present(
+    path: &Path,
+    ids: Ids,
+    expected: &str,
+    failed: impl Fn() -> Failure,
+) -> Result<bool, Failure> {
+    let Some((file, metadata)) = regular(path).map_err(|_| conflict())? else {
+        return Ok(false);
+    };
+    if (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777) != (ids.uid, ids.gid, ids.mode)
+        || digest(file).map_err(|_| failed())? != expected
+        || !fs::symlink_metadata(path).is_ok_and(|live| same_revision(&metadata, &live))
+    {
+        return Err(conflict());
+    }
+    Ok(true)
+}
+
+/// Removes a plain file whose SHA-256 matches. A missing path is already absent.
+///
+/// # Errors
+///
+/// Invalid input, a non-regular or changed entry, a digest mismatch, or a failed file operation.
+pub fn file_delete_if_digest(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let Delete { path, sha256 } = object(input)?;
+    if !bounded(&path) || !DIGEST.is_match(&sha256) {
+        return Err(invalid("file or digest"));
+    }
+    let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
+    let dest = match Entry::open(system, &path) {
+        Ok(dest) => dest,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(failed()),
+    };
+    // Serialize conditional deletes in this directory. The descriptor also pins the parent across the check and unlink.
+    dest.folder.try_lock().map_err(|_| failed())?;
+    let Some((file, before)) = regular(&dest.path).map_err(|_| failed())? else {
+        return Ok(0);
+    };
+    if digest(&file).map_err(|_| failed())? != sha256 {
+        return Err(conflict());
+    }
+    let live = fs::symlink_metadata(&dest.path).map_err(|_| conflict())?;
+    if !same_revision(&before, &live) {
+        return Err(conflict());
+    }
+    fs::remove_file(&dest.path).map_err(|_| failed())?;
+    dest.folder.sync_all().map_err(|_| failed())?;
+    match fs::symlink_metadata(&dest.path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(1),
+        _ => Err(conflict()),
+    }
+}
+
+/// Publishes a symlink at a vacant name. A link holding the exact target is already present.
+///
+/// # Errors
+///
+/// Invalid input, a conflicting entry, or a failed link operation.
+pub fn symlink_publish_if_absent(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let Link {
+        path,
+        target,
+        user,
+        group,
+    } = object(input)?;
+    if !bounded(&path) || !bounded(&target) || !NAME.is_match(&user) || !NAME.is_match(&group) {
+        return Err(invalid("symlink"));
+    }
+    let failed = || {
+        Failure::new(
+            "symlink.publish_failed",
+            "conditional symlink publication failed",
+        )
+    };
+    let dest = Entry::open(system, &path).map_err(|_| failed())?;
+    match fs::read_link(&dest.path) {
+        Ok(live) if live.as_os_str() == target.as_str() => return Ok(0),
+        Ok(_) => return Err(conflict()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::InvalidInput => return Err(conflict()),
+        Err(_) => return Err(failed()),
+    }
+    let uid = system.user(&user).map_err(|_| failed())?;
+    let gid = system.group(&group).map_err(|_| failed())?;
+    let (temporary, ()) = host_fs::scratch(&dest.folder_path.join("entry"), "link", |path| {
+        symlink(&target, path)
+    })
+    .map_err(|_| failed())?;
+    let result = system
+        .lchown(&temporary, uid, gid)
+        .map_err(io::Error::other)
+        .and_then(|()| dest.publish(&temporary));
+    let changed = cleanup(result, &temporary).map_err(|_| failed())?;
+    let live = fs::read_link(&dest.path).map_err(|_| conflict())?;
+    if live.as_os_str() != target.as_str() {
+        return Err(conflict());
+    }
+    Ok(u32::from(changed))
+}
+
+pub(crate) struct Entry {
+    pub(crate) folder: File,
+    pub(crate) folder_path: PathBuf,
+    pub(crate) path: PathBuf,
+}
+
+impl Entry {
+    pub(crate) fn open(system: &impl System, path: &str) -> io::Result<Self> {
+        let path = system.path(path);
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let leaf = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let folder = File::from(openat2(
+            CWD,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        let folder_path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+        let path = folder_path.join(leaf);
+        Ok(Self {
+            folder,
+            folder_path,
+            path,
+        })
+    }
+
+    pub(crate) fn publish(&self, temporary: &Path) -> io::Result<bool> {
+        match renameat_with(CWD, temporary, CWD, &self.path, RenameFlags::NOREPLACE) {
+            Ok(()) => self.folder.sync_all().map(|()| true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub(crate) fn cleanup(result: io::Result<bool>, temporary: &Path) -> io::Result<bool> {
+    if !matches!(result, Ok(true)) {
+        match fs::remove_file(temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    result
+}
+
+pub(crate) fn regular(path: &Path) -> io::Result<Option<(File, fs::Metadata)>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(io::Error::other("expected a plain file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let file = File::options()
+        .read(true)
+        .custom_flags(host_fs::NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !same_revision(&before, &opened) {
+        return Err(io::Error::other("file changed while opening"));
+    }
+    Ok(Some((file, opened)))
+}
+
+pub(crate) fn same_revision(before: &fs::Metadata, live: &fs::Metadata) -> bool {
+    live.is_file()
+        && (before.dev(), before.ino(), before.len()) == (live.dev(), live.ino(), live.len())
+        && (before.ctime(), before.ctime_nsec()) == (live.ctime(), live.ctime_nsec())
+        && (before.mtime(), before.mtime_nsec()) == (live.mtime(), live.mtime_nsec())
+}
+
+fn digest(mut file: impl io::Read) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn conflict() -> Failure {
+    Failure::new(
+        "owned_revision_conflict",
+        "the entry differs from its expected state",
+    )
+}
+
+pub(crate) fn object<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T, Failure> {
+    if !input.is_object() {
+        return Err(invalid("input"));
+    }
+    crate::parse(input).map_err(|_| invalid("input"))
+}

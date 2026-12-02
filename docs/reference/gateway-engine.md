@@ -724,7 +724,11 @@ In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private l
 
 On a development Gateway, `ORBIT_RUST_ROUTE_SOCKET` selects Rust admission and execution for three private Route mutations. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, and withdrawal of a published secondary Route. These scopes use a single development Instance and its serving Node. The Gateway keeps Route list, show and target changes on their PHP handlers. Requests outside the selected mutation's scope return HTTP 422.
 
-Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery.
+Tool and Cluster writes enter the PHP controllers, which validate the request and admit Operations under the applicable Tool or Cluster hold.
+
+To record changes to the agent role in Rust, start the candidate with `SPIKE_NODE_ROLES_SOCKET` and give the PHP Gateway the same path in `ORBIT_RUST_NODE_ROLES_SOCKET`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles socket setting so the Gateway publishes committed notices through its normal broadcaster.
+
+Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
 ### Where the consumer runs
 

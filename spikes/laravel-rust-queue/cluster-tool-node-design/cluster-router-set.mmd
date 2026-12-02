@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
   %% command: cluster:router:set
   %% kind: cluster.router_set
   autonumber
@@ -25,13 +25,13 @@ sequenceDiagram
   %%> - Freeze candidate, before snapshot, complete Route/DNS participants and phase plan before assignment creation or host writes. Share exclusion with Route publishers and stale role removal. Keep current Router active through cutover.
   GW-->>CLI: 202 Accepted<br/>Operation data
   %%> Result:
-  %%> - Ordinary keyed replay returns the prior receipt without dispatch. Resolve the documented already-Router skip against the exact native plan before selecting it.
+  %%> - Ordinary keyed replay returns the prior receipt without dispatch. An already active candidate still has a stock Operation. Only the first-Router fixture qualifies for the proposed path.
   EN->>N: Read account and release<br/>ORDERS · two reads
   %%> How:
   %%> - Replace getent plus id -gn with account.read and OS release with a bounded file read. These two observations are independent.
   EN->>N: Refresh and prove packages<br/>ORDERS · five exchanges
   %%> On the Node:
-  %%> - One APT refresh, one exact-plan package action each for caddy and openssl, and a separate read for each. Only eligible single-resource package behavior qualifies. Never downgrade Caddy.
+  %%> - One APT refresh, one landed package.ensure per exact caddy and openssl version, and a separate typed read for each. The independent package read is still missing. Only eligible single-resource package behavior qualifies. Never downgrade Caddy.
   EN->>N: Stage pinned Caddy DEB<br/>ORDERS · file.ensure
   %%> On the Node:
   %%> - Verify the approved artifact digest in its delivery owner and publish the admitted cache file. Require Caddy already at its floor after the baseline. A needed DEB install requires separate transaction parity.
@@ -64,3 +64,6 @@ sequenceDiagram
   CLI->>GW: operation:show ID
   %%> Input:
   %%> - The usual authorized poll returns ready, selected, cleanup_complete or safe failed phase and recovery status.
+  Note over EN: Preserve stock settlement
+  %%> Result:
+  %%> - Stock admission calls StartOperationAction::execute in the transaction, then captures and persists the native plan before commit. Invalid membership, stale removal, competing replacements and capture failures refuse or roll back admission. Stock returns the ordinary Operation even if the candidate is already active. Preserve the exact phase failure codes and restored/selected fields. Unknown dispatch, cancellation or expiry must retain the bound owner and settle through the durable Operation contract before any retry.

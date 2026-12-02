@@ -9,13 +9,11 @@ use App\Http\Controllers\Api\ToolPolicyController;
 use App\Http\Controllers\Api\ToolsController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
-    RouteRustFamily::class.':tool',
 ])->group(function (): void {
     Route::get('tool-policy', [ToolPolicyController::class, 'show'])->name('tool:mode');
     Route::put('tool-policy', [ToolPolicyController::class, 'update'])->name('tool:mode:set');

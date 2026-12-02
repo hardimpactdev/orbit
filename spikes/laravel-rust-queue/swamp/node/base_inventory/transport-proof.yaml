@@ -1,0 +1,62 @@
+id: 421d881c-924c-4c28-9183-de94cd19d78a
+name: node-wave3-paired-ssh
+description: Compare the stock services collector and the Rust identity-holder transport in a private SSH fixture.
+version: 1
+tags: {proof: node.base_inventory, enrollment: node.add, scope: transport}
+inputs:
+  type: object
+  properties:
+    base: {type: string, pattern: '^/home/orbit/inventory-ssh[.][A-Za-z0-9]{8}$'}
+    source_sha: {type: string, pattern: '^[a-f0-9]{64}$'}
+  required: [base, source_sha]
+  additionalProperties: false
+jobs:
+- name: paired-ssh
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: node-wave3-compare
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          status=$(sudo -n timeout --kill-after=5 100 unshare --net --pid --mount --fork --kill-child --mount-proc /bin/bash "$BASE/ssh-fixture" "$BASE/ssh" "$SOURCE_SHA" 2>/dev/null)
+          test "$status" = "bounded pinned collector"
+          printf '%s' "$status"
+        env:
+          BASE: '${{ inputs.base }}'
+          SOURCE_SHA: '${{ inputs.source_sha }}'
+  - name: transport parity
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.trim() == "bounded pinned collector"'
+      message: The paired SSH observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: paired-ssh, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: node-wave3-cleanup
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          sudo -n rm -rf -- "$BASE/ssh"
+          test ! -e "$BASE/ssh"
+          printf 'left=0'
+        env:
+          BASE: '${{ inputs.base }}'
+  - name: zero leftovers
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "left=0"'
+      message: The private SSH fixture was not removed.
+      severity: high

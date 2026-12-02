@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% R2. PHP and executor baseline f9f06d2cb1917ed750371897a5805e0af5b797fe.
+  %% status: approved
   %% command: node:role:add --converge
   %% kind: node.role_converge
   autonumber
@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - The same POST carries converge_existing=true. The selected role=agent branch requires an explicitly provided clients list. Gateway Artisan can admit other supported role convergence through the same action. PHP provides active WireGuard and the correct directed grant on the public route.
   Note over GW: Validate role transition
   %%> Requirements:
-  %%> - Require an active Node and existing active agent assignment, explicit validated distinct client selection or empty list, and no open Node writer. The empty list removes the override.
+  %%> - Require an active Node and existing active agent assignment, explicit validated distinct client selection or empty list, and no open Node writer. The empty list removes the override. Omitted clients on a record-only role returns validation.failed.
   Note over GW: Qualify before effects
   %%> Requirements:
   %%> - Use a mutation-free plan before writing an Operation, assignment, role settings or private copy. Require the existing Node hold and idempotency ownership. The scoped candidate has no host phase or child Operation.
@@ -53,6 +53,11 @@ sequenceDiagram
     EN->>N: Check role readiness
     %%> Why:
     %%> - Require independent role-specific facts. Retire only Operation-owned temporary material. A partial failure keeps the phase-specific role result and known effects under the original owner.
+    opt Cancel or deadline
+      Note over EN: Settle via bound owner
+      %%> Result:
+      %%> - Cancel before dispatch where allowed. After dispatch request stop from the bound worker. Expiry reports operation.timed_out and unknown effects remain subject to reconciliation.
+    end
     Note over EN: Project and release
     %%> Result:
     %%> - The bound worker settles last evidence, clears the hold only after authoritative completion and applies the pinned stock projection once.
