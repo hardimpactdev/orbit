@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% Target design: the existing Extension Enable contract and a Gateway-only candidate.
+  %% status: draft
+  %% command: extension:enable
+  %% kind: extension.enable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>extension settings
+  CLI->>GW: extension:enable EXTENSION
+  %%> Command:
+  %%> - orbit extension:enable EXTENSION
+  %%> - syntax: extension:enable <extension> [--json]
+  Note over GW: Check slug and needs
+  %%> Requirements:
+  %%> - Gateway access, a registered slug and every declared dependency enabled.
+  alt Admission and setup succeed
+    Note over GW: Run the enable hook
+    %%> How:
+    %%> - The provider hook runs before the switch write. Providers with an empty hook only need the setting.
+    Note over GW: Store the enabled switch
+    %%> Result:
+    %%> - A successful repeat keeps the setting enabled. The provider hook must be repeatable.
+    GW-->>CLI: Return enabled state
+    %%> Result:
+    %%> - Return the extension name, enabled true and the request ID.
+  else Access or enable fails
+    GW--xCLI: Return the enable error
+    %%> Result:
+    %%> - A dependency refusal or hook failure keeps the prior switch. A storage failure fails the request.
+  end
