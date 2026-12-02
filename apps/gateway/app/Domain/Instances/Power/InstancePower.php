@@ -117,9 +117,12 @@ abstract readonly class InstancePower implements DirectOperationProjection
                 return $select === null ? $open : $identity->bind($open);
             }
 
-            $input = ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'marker' => self::markerPath($instance), ...$this->intent($instance)];
+            $input = ['marker' => self::markerPath($instance), ...$this->intent($instance)];
+            if (($selected = $select?->__invoke($instance, $runtime, $input)) !== null) {
+                return $selected;
+            }
 
-            return $select?->__invoke($instance, $runtime, $input) ?? $this->admit($instance, $runtime, $input, $caller, $requestId);
+            return $this->admit($instance, $runtime, ['container' => app(InstanceContainer::class)->intent($instance, $runtime), ...$input], $caller, $requestId);
         });
     }
 

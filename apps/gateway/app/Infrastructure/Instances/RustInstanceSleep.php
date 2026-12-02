@@ -91,7 +91,8 @@ final readonly class RustInstanceSleep
 
         // The ordinary store still binds the request identity and cancels an open fleet wait.
         $operation = app(StartOperationAction::class)->execute(InstanceSleep::Kind, 'instance', $instance->id, $runtime->node_id,
-            [...$input, ExecutorPowerIntent::Managed => true, 'rust_sleep' => $binding], $caller, $requestId,
+            [...$input, 'container' => ['instance_id' => $instance->id, 'project' => $runtime->incus_project, 'name' => $runtime->container_name],
+                ExecutorPowerIntent::Managed => true, 'rust_sleep' => $binding], $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
         if (! $operation->wasRecentlyCreated) {
             return $operation;
