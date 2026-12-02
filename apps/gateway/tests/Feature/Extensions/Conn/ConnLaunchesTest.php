@@ -336,6 +336,38 @@ it('projects Conn launch receipt failures and retires the sealed step output', f
     [OperationKinds::ConnLaunchDispatch, 'wrong target', 'conn.launch_first_message_unconfirmed'],
 ]);
 
+it('seals only a bounded Conn launch send and uses a digest for the exact recovery read', function (): void {
+    $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
+    $child = launchFixtureDispatch($id);
+    $parent = Operation::query()->findOrFail($id);
+    $keypair = sodium_crypto_box_keypair();
+    config(['conn_launch.recipients.'.$parent->node_id => base64_encode(sodium_crypto_box_publickey($keypair))]);
+    $plan = app(ConnLaunchReceiptPlan::class);
+    $intent = ConnLaunchIntent::query()->findOrFail($id);
+    $frozen = json_decode($intent->dispatch, true, flags: JSON_THROW_ON_ERROR);
+    $text = $frozen['request']['initialMessage']['text'];
+    $target = ['server' => ['environment_id' => 'fixture-environment']];
+
+    foreach ([false, true] as $recover) {
+        $step = $plan->dispatch($parent, $child->id, $target, $recover);
+        $action = $recover ? ConnLaunchReceiptPlan::Read : ConnLaunchReceiptPlan::Send;
+        expect($step['action'])->toBe($action);
+        $decoded = json_decode(sodium_crypto_box_seal_open(base64_decode($step['input']['sealed']), $keypair), true, flags: JSON_THROW_ON_ERROR);
+        expect($decoded['binding'])->toBe(['action' => $action, 'operation' => $child->id.':handoff',
+            'target' => (string) $parent->node_id, 'incarnation' => $frozen['incarnation']]);
+        if ($recover) {
+            expect($decoded['secret'])->toHaveCount(4)->and($decoded['secret']['message_sha256'])->toBe(hash('sha256', $text));
+        } else {
+            expect($decoded['secret']['initialMessage']['text'])->toBe($text);
+        }
+    }
+
+    $frozen['request']['initialMessage']['text'] = str_repeat('x', 3000);
+    $intent->update(['dispatch' => json_encode($frozen, JSON_THROW_ON_ERROR)]);
+    expect($plan->dispatch($parent, $child->id, $target, false))->toBeNull()
+        ->and($plan->dispatch($parent, $child->id, $target, true)['action'])->toBe(ConnLaunchReceiptPlan::Read);
+});
+
 it('completes a clone launch whose create an automatic role converge was admitted beside at its wait limit', function (bool $convergeEnded): void {
     $default = launchFixtureDefault();
     Operation::query()->where('kind', 'instance.create')->where('target_id', $default->id)->firstOrFail()
