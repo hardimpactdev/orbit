@@ -552,9 +552,7 @@
       ]
     },
     "instance.register": {
-      "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -581,12 +579,12 @@
       "swamp_proofs": [
         {
           "case_id": "instance-register-stock",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/stock.json",
+          "notes": "Live stock PHP baseline passed using a private database and a namespaced Linux guest with an overlay root. Cleanup verified zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "e90f7857-8fcf-4ed3-adc8-936bf61a0067",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:16:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof.yaml"
         }
       ]
@@ -977,9 +975,7 @@
       ]
     },
     "instance.unregister": {
-      "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -1004,12 +1000,12 @@
       "swamp_proofs": [
         {
           "case_id": "instance-unregister-stock",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/stock.json",
+          "notes": "Live stock PHP baseline passed using a private database and a namespaced Linux guest with an overlay root. Cleanup verified zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "dcc2c448-a753-4af7-8fb5-6183cabb6a6f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:16:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof.yaml"
         }
       ]
@@ -1056,5 +1052,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:08:33Z"
+  "updated_at": "2026-12-02T14:16:40Z"
 }
