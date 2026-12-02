@@ -1,0 +1,95 @@
+set -Eeuo pipefail
+trap 'printf "runtime error at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+owner=$2
+cd "$base/repo"
+swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
+serve=$!
+for i in {1..30}; do
+    if curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
+    kill -0 "$serve" 2>/dev/null || { echo private-serve-exited; exit 1; }
+    sleep 1
+done
+curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
+swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+for i in {1..8}; do
+    if swamp worker list --server ws://127.0.0.1:9418 --token-file "$base/serve-driver.token" --json >"$base/workers.json" 2>"$base/list.log" &&
+        python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert "swamp" in str(s)' "$base/workers.json" 2>/dev/null; then
+        touch "$base/enrolled"; break
+    fi
+    sleep 1
+done
+test -e "$base/enrolled"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
+    -addext 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.2' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
+cat >"$base/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/cert.pem $base/tls.key
+    log
+    handle /agent {
+        root * $base
+        file_server
+    }
+    handle {
+        reverse_proxy 127.0.0.1:9418
+    }
+}
+CADDY
+XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
+php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
+cd "$base/source/apps/gateway"
+mkdir "$base/orbit" "$base/orbit/ssh"
+printf 'independent store\n' >"$base/orbit/ssh/known_hosts"
+export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
+export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN APP_KEY
+ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
+ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
+APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+php "$base/seed.php" seed "$base" >"$base/seed.log" 2>&1
+mkdir -m 700 "$base/keys" "$base/private"
+php "$base/bus.php" keys "$base" >"$base/bus-keys.log" 2>&1 || { echo bus-keys-failed; exit 1; }
+export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
+export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing.key")"
+export ORBIT_EXECUTOR_PUBLIC_KEYS="$(cat "$base/keys/gateway.pub")"
+export ORBIT_AGENT_DELIVERY="$base/agent-manifest.json"
+php "$base/bus.php" configuration "$base" >"$base/bus-configuration.log" 2>&1
+"$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
+    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+    curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
+    export ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE=2 ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE=1
+    export ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE="$base/scope.json"
+fi
+php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+export CONSUMER_LOG="$base/consumer.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
+sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
+php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
+php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
+export WIRE="$base/wire.log"
+timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
+if [[ $owner == rust ]]; then python3 "$base/scope.py" "$base"; fi
+php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+for i in {1..15}; do
+    if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:18443/up; then break; fi
+    sleep 1
+done
+python3 "$base/observe.py" "$base" "$owner"

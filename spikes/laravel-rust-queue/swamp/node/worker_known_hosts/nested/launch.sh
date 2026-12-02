@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "launch error at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+owner=$2
+export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config"
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh" "$base/executor"
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+cp "$base/workflow.yaml" workflows/workflow-operation-node-worker-known-hosts.yaml
+mkdir -p grants
+cp "$base/grants/"*.yaml grants/
+for name in serve-driver user-run user-read worker-access; do
+    case "$name" in
+      serve-driver) principal=user:nckrtl ;;
+      user-run) principal=user:orbit-gateway ;;
+      user-read) principal=user:orbit-gateway-read ;;
+      worker-access) principal=worker:firstpin ;;
+    esac
+    swamp access token mint "$name" --principal "$principal" --duration 1d --json >"$base/mint.log" 2>&1
+    swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
+done
+swamp worker token create firstpin-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
+export SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token"
+timeout --kill-after=5 185 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
+set -eu
+base=$1
+owner=$2
+readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
+mount --make-rprivate /
+mount -t tmpfs -o mode=1777 firstpin-tmp /tmp
+mkdir -p "$base/overlay"
+mount -t tmpfs -o mode=0700 firstpin-overlay "$base/overlay"
+mkdir "$base/overlay/upper" "$base/overlay/work"
+mount -t overlay firstpin-etc -o "lowerdir=/etc/orbit,upperdir=$base/overlay/upper,workdir=$base/overlay/work" /etc/orbit
+mkdir /etc/orbit/executor
+mount --bind "$base/executor" /etc/orbit/executor
+mount -t tmpfs -o mode=0700 firstpin-state /var/lib/orbit
+mkdir -p /var/lib/orbit/executor
+mount -t tmpfs -o mode=0755 firstpin-run /run
+mkdir -p /run/sshd
+install -d -o orbit -g orbit -m 0755 /run/orbit
+mount --bind "$base/ssh" /home/orbit/.ssh
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+ssh-keygen -q -t ed25519 -N '' -f "$base/host"
+chown orbit:orbit "$base/host.pub"
+runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/worker-host"
+runuser -u orbit -- bash -c 'umask 077; read -r type key _ <"$1/worker-host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
+runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/id"
+cat >"$base/sshd.conf" <<SSHD
+ListenAddress 127.0.0.3
+Port 22
+HostKey $base/host
+PidFile $base/sshd.pid
+AuthorizedKeysFile $base/id.pub
+UsePAM yes
+PasswordAuthentication no
+PermitRootLogin no
+AllowUsers orbit
+SSHD
+ip link set lo up
+/usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
+exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
+    SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" bash "$base/runtime.sh" "$base" "$owner"
+INNER
