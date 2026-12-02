@@ -1090,7 +1090,7 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
     fake.write("/etc/app.conf", b"listen = 9000\n");
     fs::set_permissions(fake.path("/etc/app.conf"), fs::Permissions::from_mode(0o4640)).expect("mode");
     let (uid, gid) = me();
-    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None };
+    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), #[cfg(feature = "caddy-staged-publication")] link_sha256: None, uid, gid, mode: "4640".to_owned(), content: None, size: None };
     let first = file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read");
     assert_eq!(first, expected);
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("repeat"), first);
@@ -1112,11 +1112,11 @@ fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let (uid, gid) = me();
     for path in ["/etc/link.conf", "/etc/dangling.conf"] {
         // The link itself, never the file it names: no digest, and the link's own mode.
-        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None }, "{path}");
+        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, #[cfg(feature = "caddy-staged-publication")] link_sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None }, "{path}");
     }
     fs::create_dir_all(fake.path("/srv/site")).expect("folder");
     fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o2750)).expect("mode");
-    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, #[cfg(feature = "caddy-staged-publication")] link_sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None });
 }
 
 #[test]
@@ -2503,4 +2503,101 @@ fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat(
     assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
     assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
     assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
+}
+
+#[cfg(feature = "caddy-staged-publication")]
+mod staged_caddy {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const LIVE: &str = "/etc/caddy/site.conf";
+    const LOCK: &str = "/etc/caddy/.publish.lock";
+
+    fn publication(fake: &mut Fake, guard: serde_json::Value, replace: &str) -> serde_json::Value {
+        fs::set_permissions(fake.path("/etc/caddy"), fs::Permissions::from_mode(0o755)).unwrap();
+        json!({"caddy_publication":{
+            "path":LIVE,"lock":LOCK,"content":fake.put(b"new"),"guard":guard,
+            "owner":{"user":"root","group":"caddy","mode":"0640"},
+            "validator_user":"caddy","unit":"caddy.service","replace":replace
+        }})
+    }
+
+    fn inode(fake: &Fake) -> u64 {
+        fs::symlink_metadata(fake.path(LIVE)).expect("live file").ino()
+    }
+
+    fn candidate(fake: &Fake) -> std::path::PathBuf {
+        fake.path(&format!("/etc/caddy/.candidate-{}", sha256(LIVE.as_bytes())))
+    }
+
+    #[test]
+    fn matching_inode_is_retained_or_replaced_after_validation_and_reload() {
+        let mut fake = Fake::new();
+        fake.write(LIVE, b"new");
+        let before = fs::File::open(fake.path(LIVE)).unwrap();
+        let guard = json!({"state":"present","type":"file","sha256":sha256(b"new")});
+        let manual = publication(&mut fake, guard.clone(), "always");
+        let target = publication(&mut fake, guard, "if_different");
+        assert_eq!(config_apply(&fake, &target), Ok(0));
+        assert_eq!(inode(&fake), before.metadata().unwrap().ino());
+        assert_eq!(config_apply(&fake, &manual), Ok(1));
+        assert_ne!(inode(&fake), before.metadata().unwrap().ino());
+        assert!(!candidate(&fake).exists());
+        for calls in fake.ran.borrow().chunks_exact(2) {
+            assert_eq!(calls[0][..7], ["/usr/sbin/runuser", "-u", "caddy", "--", "/usr/bin/caddy", "validate", "--config"]);
+            assert!(calls[0][7].starts_with("/etc/caddy/.candidate-"));
+            assert_eq!(calls[1], ["/usr/bin/systemctl", "reload", "caddy.service"]);
+        }
+        assert_eq!(fake.ran.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_guarded_symlink_survives_validation_failure_and_its_referent_survives_promotion() {
+        let mut fake = Fake::new();
+        fake.write("/etc/caddy/referent", b"referent");
+        symlink("referent", fake.path(LIVE)).unwrap();
+        let before = inode(&fake);
+        let receipt = file_read(&fake, &json!({"path":LIVE,"link_revision":true})).unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap()["link_sha256"], sha256(b"referent"));
+        let wrong = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"other")}), "always");
+        assert_eq!(config_apply(&fake, &wrong).unwrap_err().code, "owned_revision_conflict");
+        assert!(fake.ran.borrow().is_empty());
+        let signed = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"referent")}), "always");
+        fake.fail.borrow_mut().push("/usr/sbin/runuser");
+        assert_eq!(config_apply(&fake, &signed).unwrap_err().code, "config.validate_failed");
+        assert_eq!(inode(&fake), before);
+        assert!(fs::symlink_metadata(fake.path(LIVE)).unwrap().is_symlink());
+        assert!(!candidate(&fake).exists());
+        fake.fail.borrow_mut().clear();
+        fake.fail.borrow_mut().push("/usr/bin/systemctl");
+        assert_eq!(config_apply(&fake, &signed).unwrap_err().code, "config.load_failed");
+        assert_eq!(fake.read(LIVE), b"new");
+        assert_eq!(fake.read("/etc/caddy/referent"), b"referent");
+        assert_eq!(fs::metadata(fake.path(LIVE)).unwrap().mode() & 0o777, 0o640);
+        assert!(!candidate(&fake).exists());
+        fake.fail.borrow_mut().clear();
+        assert_eq!(config_apply(&fake, &signed), Ok(1));
+    }
+
+    #[test]
+    fn a_later_attempt_cleans_a_candidate_left_by_an_interrupted_stage() {
+        let mut fake = Fake::new();
+        fake.write("/etc/caddy/unrelated", b"unrelated");
+        fs::write(candidate(&fake), b"unfinished").unwrap();
+        fs::set_permissions(candidate(&fake), fs::Permissions::from_mode(0o600)).unwrap();
+        let signed = publication(&mut fake, json!({"state":"absent"}), "always");
+        assert_eq!(config_apply(&fake, &signed), Ok(1));
+        assert_eq!(fake.read(LIVE), b"new");
+        assert_eq!(fake.read("/etc/caddy/unrelated"), b"unrelated");
+        assert!(!candidate(&fake).exists());
+    }
+}
+
+#[cfg(not(feature = "caddy-staged-publication"))]
+#[test]
+fn the_default_host_build_rejects_staged_publication() {
+    let fake = Fake::new();
+    assert_eq!(config_apply(&fake, &json!({"caddy_publication":{}})).unwrap_err().code, "host.input_invalid");
+    assert_eq!(file_read(&fake, &json!({"path":"/etc/caddy/site.conf","link_revision":true})).unwrap_err().code, "host.input_invalid");
+    assert!(fake.ran.borrow().is_empty());
 }

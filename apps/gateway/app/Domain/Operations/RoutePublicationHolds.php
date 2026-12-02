@@ -13,6 +13,7 @@ use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Jobs\Operations\PromoteRouteWrites;
@@ -424,6 +425,11 @@ final class RoutePublicationHolds
                 continue;
             }
             $nodes = self::waitingNodes($waiter);
+            if (RustEngineWorker::owns($waiter)) {
+                $blocked = [...$blocked, ...$nodes];
+
+                continue;
+            }
             $refused = array_intersect($nodes, $blocked) !== [] ? ClonePublication::WaiterFirst : $this->take($waiter, $nodes);
             if ($refused !== null) {
                 $blocked = [...$blocked, ...$nodes];

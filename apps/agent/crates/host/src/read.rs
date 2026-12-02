@@ -73,6 +73,10 @@ pub enum Read {
         /// The SHA-256 of a plain file's bytes, in lower-case hex; `None` for anything else.
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
+        /// The digest of a final link's target spelling, when a link revision was requested.
+        #[cfg(feature = "caddy-staged-publication")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link_sha256: Option<String>,
         /// The owner's user id.
         uid: u32,
         /// The owner's group id.
@@ -132,6 +136,15 @@ pub enum Read {
 /// not a contributory X25519 key, is `host.input_invalid`; a range that cannot be sealed is `file.read_failed`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
+    #[cfg(feature = "caddy-staged-publication")]
+    if let Some(revision) = input.get("link_revision") {
+        let path = input.get("path").and_then(serde_json::Value::as_str);
+        if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+            return Err(invalid("link_revision: true needs a Node path alone"));
+        }
+        let path = path.filter(|path| absolute(path)).ok_or_else(|| invalid("path"))?;
+        return read_node(system, path, None, true);
+    }
     let (input, range, seal_to, filesystem) = match &input {
         serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem"].iter().any(|field| fields.contains_key(*field)) => {
             let mut fields = fields.clone();
@@ -176,14 +189,14 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     let Some(key) = seal_to else {
         return match at {
             Some(at) => read_in(system, &at, &input.path, range.as_ref()),
-            None => read_node(system, &input.path, range.as_ref()),
+            None => read_node(system, &input.path, range.as_ref(), false),
         };
     };
     // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
     let sealed_failure = |step: &'static str| move |failure: Failure| Failure::new(failure.code, format!("the sealed read failed at {step}"));
     let read = match at {
         Some(at) => read_sealed_in(system, &at, &input.path, range.as_ref()).map_err(sealed_failure("the guest read"))?,
-        None => read_node(system, &input.path, range.as_ref()).map_err(sealed_failure("the Node read"))?,
+        None => read_node(system, &input.path, range.as_ref(), false).map_err(sealed_failure("the Node read"))?,
     };
     seal(read, &key).map_err(sealed_failure("the seal"))
 }
@@ -221,7 +234,7 @@ fn seal(mut read: Read, key: &str) -> Result<Read, Failure> {
 }
 
 /// The Node's own path, read without following a final link.
-fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
+fn read_node(system: &impl System, shown: &str, range: Option<&Range>, _link_revision: bool) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
     let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
@@ -261,7 +274,14 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result
     } else {
         (None, None, None)
     };
-    Ok(Read::Present { kind, sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size })
+    #[cfg(feature = "caddy-staged-publication")]
+    let link_sha256 = if kind == "symlink" && _link_revision {
+        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
+        Some(crate::sha256(target.as_bytes()))
+    } else {
+        None
+    };
+    Ok(Read::Present { kind, sha256, #[cfg(feature = "caddy-staged-publication")] link_sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size })
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or

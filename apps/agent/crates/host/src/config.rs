@@ -22,7 +22,7 @@ use crate::{absolute, invalid, lock, parse, sha256, strings, BlobRef, Failure, I
 
 static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]\.[0-9]{1,2}$").expect("a valid pattern"));
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\.[A-Za-z0-9_-]{1,32}$").expect("a valid pattern"));
-static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.service$").expect("a valid pattern"));
+pub(crate) static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.service$").expect("a valid pattern"));
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +51,7 @@ struct File {
 /// A validator from the fixed list. Its command is built here; no part of it is a free string from the order.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-enum Validator {
+pub(crate) enum Validator {
     /// `caddy validate` of one Caddyfile, as its service user.
     Caddy { config: String, user: String },
     /// `php-fpm<version> -t`, with an optional main configuration and ini scan folders.
@@ -74,14 +74,14 @@ enum Validator {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Unit {
-    unit: String,
-    load: Load,
+pub(crate) struct Unit {
+    pub(crate) unit: String,
+    pub(crate) load: Load,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Load {
+pub(crate) enum Load {
     Reload,
     Restart,
 }
@@ -99,7 +99,7 @@ impl Validator {
         }
     }
 
-    fn argv(&self) -> Vec<String> {
+    pub(crate) fn argv(&self) -> Vec<String> {
         match self {
             Self::Caddy { config, user } => {
                 let mut argv = strings(&["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/caddy", "validate", "--config", config]);
@@ -137,6 +137,13 @@ impl Validator {
 /// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`, each after every file is put
 /// back.
 pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    #[cfg(feature = "caddy-staged-publication")]
+    if let Some(publication) = input.get("caddy_publication") {
+        if input.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(invalid("caddy_publication must be the only input"));
+        }
+        return crate::caddy_publish::apply(system, publication);
+    }
     // The order's identity: the same input is the same order, so a retry of a step finds its own record.
     let order = sha256(&serde_json::to_vec(input).map_err(|error| invalid(&error.to_string()))?);
     let input: Input = parse(input)?;
@@ -348,7 +355,7 @@ fn resolved(path: &std::path::Path) -> PathBuf {
     }
 }
 
-fn load(system: &impl System, unit: &Unit) -> Result<String, String> {
+pub(crate) fn load(system: &impl System, unit: &Unit) -> Result<String, String> {
     let verb = match unit.load {
         Load::Reload => "reload",
         Load::Restart => "restart",

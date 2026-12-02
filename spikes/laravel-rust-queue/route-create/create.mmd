@@ -1,0 +1,129 @@
+sequenceDiagram
+  %% Proposed Rust owner for an ordinary private app Route under the Node TLD.
+  %% Existing: docs/cli/route/create.mmd and docs/cli/route/engine/create.mmd at 0517c52bf0. See RouteEngineFlow::steps, checkSteps and siteParts.
+  %% status: draft
+  %% command: route:create
+  %% kind: route.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Route Node<br/>executor
+  CLI->>GW: route:create<br/>INSTANCE DOMAIN
+  %%> Command:
+  %%> - `orbit route:create INSTANCE DOMAIN` sends `POST /api/v1/routes` with the Instance ID and hostname. Publication defaults to private.
+  %%> - The MCP tool `route-create` dispatches the same API request in Laravel.
+  Note over GW: Check caller access<br/>owning Node grant
+  %%> Requirements:
+  %%> - Ordinary Gateway middleware authenticates the caller and checks the grant for the Instance's Node. PHP keeps public MCP discovery and command auditing.
+  GW->>EN: Forward the create<br/>private Route handler
+  %%> Inputs:
+  %%> - For a selected Route family, PHP forwards the authorized request and caller context over the private listener. The Rust handler applies the create contract for either caller.
+  Note over EN: Reserve domain and target<br/>Route pending
+  %%> Requirements:
+  %%> - The normalized hostname is free and the active development Instance has a supported web root and no conflicting primary Route. Derive Project and scope from the Instance.
+  %%> - Private DNS already serves the entire Node TLD. This create has no per-Route DNS order.
+  Note over EN: Hold Node and bind steps<br/>queued Operation · Rust owner
+  %%> What it does:
+  %%> - Capture the publication plan, including the leaf and the rendered site. Hold the serving Node through terminal projection. The selected executor reports the host actions, CSR input and required ACL features.
+  %%> - Commit the Operation, its owner and bound steps, then publish the Operation ID to JetStream on `orbit.engine.start`.
+  EN-->>GW: Return Operation ID<br/>accepted create
+  %%> Result:
+  %%> - The committed Operation identifies this request while the worker performs the Node work asynchronously.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - HTTP returns the Operation envelope. MCP returns the same Operation and an `operation-show` poll hint.
+  GW->>EN: Deliver the start<br/>PHP durable subscriber
+  %%> What it does:
+  %%> - The subscriber looks up the stored worker owner and delivers the JetStream event to Rust over its private worker socket. Execution can begin while the public response is in transit.
+  %%> - For the host steps below, Rust publishes a signed order on NATS ORDERS. The Node verifies it, executes the typed action and publishes its receipt on RECEIPTS. The subscriber delivers each receipt to the owning worker.
+  par Read site accounts
+    EN->>N: Read each account<br/>account.read · signed NATS order
+    %%> Inputs:
+    %%> - Read each required user's canonical name, home, primary group and gid through NSS. Pool rendering and file ownership use these answers.
+  and Read the trust anchor
+    EN->>N: Read the trust anchor<br/>file.read · signed NATS order
+    %%> Inputs:
+    %%> - Read the managed Orbit root's file metadata and digest. The account and trust reads have independent inputs in PHP's step graph and can be dispatched together.
+  end
+  Note over EN: Check accounts and root<br/>accounts · trustcheck
+  %%> Requirements:
+  %%> - Persist the read receipts. All needed accounts must resolve and the anchor must be absent or match the admitted Orbit root. The first Node mutation waits for both checks.
+  EN->>N: Make the key and CSR<br/>tls.ensure_csr · csr-i
+  %%> On the Node:
+  %%> - Prepare the leaf directory and its key for this hostname. The private key stays on the serving Node.
+  N-->>GW: Return the CSR<br/>NATS RECEIPTS
+  %%> Returns:
+  %%> - The executor returns the CSR as this step's output on its Node-specific receipt subject. Its key stays local.
+  GW->>EN: Deliver the receipt<br/>subscriber to Rust worker
+  %%> What it does:
+  %%> - The PHP subscriber forwards this receipt to the private worker for the bound Operation. Rust correlates the step and records the output before PHP acknowledges delivery. Later host orders follow the same path.
+  Note over EN: Sign the CSR<br/>Gateway step · sign-i
+  %%> What it does:
+  %%> - The Gateway signs the Node's request with the Orbit CA. The signing key stays at the Gateway.
+  opt Caddy access rows in the site plan
+    EN->>N: Grant Caddy access<br/>posix.acl.ensure · acl-k
+    %%> On the Node:
+    %%> - Apply the checkout deny, traversal permissions on parent directories, and the grant on the served root. Each admitted path and ACL kind has its own order.
+    Note over EN: Check ACL results<br/>aclcheck-k · aclcheck-all
+    %%> What it does:
+    %%> - Inspect the tree-order receipts at each kind boundary and after the last group before proceeding with the site.
+  end
+  opt App settings or links in the plan
+    EN->>N: Set app URL and links<br/>dotenv.ensure · file.ensure
+    %%> When:
+    %%> - Update the APP_URL line or place account-owned links only for the corresponding admitted rows.
+  end
+  opt PHP pools in the site plan
+    EN->>N: Read pool file digests<br/>file.read · read-pool-k
+    %%> What it does:
+    %%> - Record each existing pool's file state. Use its digest as the guard for the replacement.
+    EN->>N: Write and test the pools<br/>config.apply · pools
+    %%> What it does:
+    %%> - Render the files with the recorded account information. Under the publication lock the executor checks the guards, installs the files and validates PHP-FPM.
+    EN->>N: Start each pool unit<br/>systemd.unit.ensure
+    %%> Result:
+    %%> - Each required unit is enabled and running before reload.
+    EN->>N: Reload the tested pools<br/>config.apply · reload
+    %%> What it does:
+    %%> - Use the installed digests and validate the pool configurations before reloading the units.
+  end
+  EN->>N: Install signed certificate<br/>file.ensure · cert-i, current-i
+  %%> On the Node:
+  %%> - Install the signed leaf and its version link for Caddy using the key already held there.
+  EN->>N: Place account copies<br/>file.ensure · key-i, copy-i
+  %%> On the Node:
+  %%> - Create the account's folder, copy the key locally with source_path, install the leaf and point the account's version link to it.
+  EN->>N: Trust the Orbit root<br/>ca.trust.ensure
+  %%> What it does:
+  %%> - Converge the managed trust anchor with the admitted root before loading the site.
+  EN->>N: Read the live Caddyfile<br/>file.read · read-caddy
+  %%> Returns:
+  %%> - Record the live file state for the next order. The digest guards the configuration under the Route publication hold.
+  EN->>N: Apply and reload Caddy<br/>config.apply · site-node-caddy
+  %%> On the Node:
+  %%> - Under the Caddy publication lock, check the file guard, install the rendered configuration, validate as Caddy and reload.
+  N-->>GW: Report the reload<br/>NATS RECEIPTS · applied
+  %%> Result:
+  %%> - The executor publishes the result for the guarded Caddy reload.
+  GW->>EN: Deliver the reload receipt
+  %%> Result:
+  %%> - Recording the successful site step unblocks the Gateway's one readiness probe.
+  EN->>N: Probe the site over TLS<br/>WireGuard IP · SNI domain
+  %%> What it does:
+  %%> - The Gateway connects directly to Caddy and checks the requested hostname and chain against the Orbit root. The separate application-content GET belongs to the proof workflow.
+  Note over EN: Activate Route and finish<br/>Operation succeeded
+  %%> Result:
+  %%> - Record the Route as active with its site published, set ready and route_id on the Operation, and release the Node hold.
+  loop Poll until terminal
+    CLI->>GW: operation:show OPERATION
+    %%> Command:
+    %%> - The public Operation read uses the ID returned at admission and reads the shared database.
+    GW-->>CLI: status + result<br/>succeeded · ready · route_id
+    %%> Result:
+    %%> - The CLI can complete or an MCP caller can stop polling. The Route read exposes the active hostname and target Instance.
+  end

@@ -1,0 +1,91 @@
+id: c8ed03f3-f254-4a14-9dbb-532d5e168db1
+name: route-create-r2
+version: 1
+description: Create one private Route on a disposable app-dev checkout and fetch its known bytes over trusted HTTPS.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-rc-[a-z0-9-]{1,14}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "rc-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', O: '${{ inputs.owner }}'}
+        run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" setup'
+- name: create
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *cmd
+      behaviorName: '${{ "rc-before-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" before'}
+  - name: unserved
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.before.outputs.stdout.contains("dns=10.231.0.2 before_https=unserved routes=0")'
+      message: The private TLD must resolve before the new hostname serves.
+      severity: high
+  - name: post
+    dependsOn: [{step: unserved, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "rc-post-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" create'}
+  - name: accepted
+    dependsOn: [{step: post, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.post.outputs.stdout.contains("http=202") && steps.post.outputs.stdout.contains("route.create")'
+      message: Ordinary public admission must accept one route.create Operation.
+      severity: high
+  - name: poll
+    dependsOn: [{step: accepted, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "rc-poll-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" poll'}
+  - name: active
+    dependsOn: [{step: poll, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.poll.outputs.stdout.contains("succeeded") && steps.poll.outputs.stdout.contains("active") && steps.poll.outputs.stdout.contains("owner=" + inputs.owner) && steps.poll.outputs.stdout.contains("bound_run=engine-")'
+      message: The selected worker must settle the Route active against the signed engine.
+      severity: high
+  - name: content
+    dependsOn: [{step: active, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "rc-content-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" https'}
+  - name: served
+    dependsOn: [{step: content, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.content.outputs.stdout.contains("https=200 digest_match=yes")'
+      message: The selected hostname must serve the target checkout bytes with verified TLS.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: create, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "rc-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/rc-r2/proof/run-step "$N" "$O" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: Fixture processes or files remain.
+      severity: high

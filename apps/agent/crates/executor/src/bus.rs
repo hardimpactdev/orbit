@@ -717,6 +717,8 @@ mod tests {
             "systemd.unit.restart_parity",
             "systemd.unit.read_replay",
             "file.read_content",
+            #[cfg(feature = "caddy-staged-publication")]
+            "config.caddy_staged_publication",
             "http.probe.at",
             "http.probe.request",
             "http.probe.prefix",

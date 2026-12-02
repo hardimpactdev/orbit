@@ -1,0 +1,62 @@
+# Process migration chart inventory
+
+Chart reference and PHP source `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Beast 4225. Review and implementation approval are separate. No Process migration case ran as part of this chart work.
+
+The [Process API](../../apps/gateway/routes/api/process.php) also exposes list, logs, log-stream creation/renewal/destruction, and artifact assignment/removal. Those routes sit outside the eight durable kinds below. The [operation registration](../../apps/gateway/app/Domain/Processes/direct-operations.php) identifies the worker for each. Start, stop and restart also have a [signed engine path](../../apps/gateway/app/Domain/Processes/ProcessControlEngineFlow.php). The other stock paths run native workflow phases. The installer is internal member work under a PHP-owned Instance operation.
+
+| Kind | Entry | Stock workflow | Proposed ordinary path and open capability |
+|---|---|---|---|
+| `process.start` | `POST /processes/{process}/start` | `operation-process-start` | One strict `systemd.unit.ensure` makes the Node unit enabled and running. |
+| `process.stop` | `POST /processes/{process}/stop` | `operation-process-stop` | One strict `systemd.unit.ensure` makes the Node unit disabled and stopped. |
+| `process.restart` | `POST /processes/{process}/restart` | `operation-process-control` | Read the unit's InvocationID and pin the restart to it. Two dependent signed orders. |
+| `process.create` | `POST /processes` | `operation-process-create` | Signed file and unit steps. Host manager reload remains blocked. |
+| `process.update` | `PATCH /processes/{process}` | `operation-process-create` | Signed changes and activation. Mount root observation, manager reload and start-versus-policy receipt evidence remain blocked. |
+| `process.destroy` | `DELETE /processes/{process}` | `operation-process-destroy` | Signed removal and independent checks. Manager reload, full not-found unit reads and scoped failed-cache reset remain blocked. |
+| `process.upgrade` | `POST /processes/{process}/upgrade` | `operation-process-upgrade` | Resolve the tag once before locking and recheck admitted state under the lock. Release inventory/link reads, verified archive install, version check, no-clobber publication and restart-count observations remain blocked. |
+| `process.install_instance_definitions` | PHP Instance operation membership | Registered installer wrapper. The selected `instance.register` repair runs Process children in its parent workflow. | PHP owns registration. The candidate isolates member capture, rendering and completion. Host mount root observation and manager reload remain blocked. |
+
+## Import pins
+
+The control owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-e93b85ce-0d4429f8265281e2`. Paths below are relative to its `spikes/laravel-rust-queue/`. Each chart has its corresponding review beside it.
+
+| Raw source | Commit | Blob |
+|---|---|---|
+| `process-control/start.mmd` | `a6006f02d605aa894d0f46bebf1cca05e9a19612` | `1bedbaab12442277ca664e27ab420a83e8d5973c` |
+| `process-control/stop.mmd` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` |
+| `process-control/restart.mmd` | `3cbd77d4b902dd2384411aef113e05b298f8099e` | `a6a2909a9c991d63873a562374977bc03a18181b` |
+
+
+## Nick's implementation decisions
+
+Nick explicitly approved the two R1 pins below individually for isolated Rust implementation and one separate native Swamp PHP comparison each on Beast 4225. The selected scope is the ordinary Node-owned, on-host app-dev systemd worker described in each chart.
+
+| Operation | R1 commit | R1 chart blob | Approved native case |
+|---|---|---|---|
+| `process.start` | `a6006f02d605aa894d0f46bebf1cca05e9a19612` | `1bedbaab12442277ca664e27ab420a83e8d5973c` | `control-start-unit` |
+| `process.stop` | `d644118599e7b8cf8caee96a3c4e60af07ae3d92` | `fed46097a114af122104ae94377b56fc1fdb6ad0` | `control-stop-unit` |
+
+Execution evidence is pending for both pins. These decisions cover Start and Stop.
+
+
+### Beast 4225 execution owners
+
+The two isolated Conn owners launched from approval commit `93d2fd3d9c`. Both Codex turn records report `gpt-6.2-sol` with `high` effort.
+
+| Operation | Branch and checkout | Assigned work |
+|---|---|---|
+| Start | [`t3/e96c0c0a`](/home/agent/.t3/userdata/worktrees/workspace/t3-e96c0c0a-9c81cba01f4b1a3d) | Shared public selector, admission, worker and terminal projection for both verbs, one matched server/worker release build, and the Start native comparison |
+| Stop | [`t3/0454a0f0`](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9) | Isolated Stop fixture and native comparison on the same release artifact and matched source |
+
+The shared owner will publish the full source commit, executable SHA-256, staged source pins and launch contract in `/tmp/process-control-4225.4eid9wb2/ready.json`. Each proof keeps separate fixtures, run identities and evidence. The earlier [PHP Start worker-routing control](swamp/worker-routing/probe.py) used 200 ms polling and did not capture the approved case's independent MainPID and InvocationID assertions. It remains evidence for the shared worker contract.
+
+The lifecycle owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-d1ccbcd9-68afb8e8acd0503f`. Paths below are relative to its `spikes/laravel-rust-queue/process-lifecycle/`. First and intermediate drafts are in the same branch history.
+
+| Raw source and review prefix | Commit | Raw blob | Review blob |
+|---|---|---|---|
+| `create` | `4c2353143018f4282a7cc146582f7cd31b37433a` | `56b8d02680791476ed72528b0bf0fba8e4ab99da` | `7d125a8d17f25b8e0a033664afd5c482df9ccaff` |
+| `update` | `225540ccf9748720b3b6e0c711c4c7c5dc1b87ca` | `77a9c88e9550c4591f4ea3591d03ffc388452b54` | `0f13f36cc34ec1191b3da30ce63a5d7aea121330` |
+| `destroy` | `cf96e9d793c3d10915e444ea6b03bae6583e51a5` | `89bb3428d05c922410dd4ab9b52892bf469bb40c` | `cd3d2c93e205f9c9e1205cabbaa0793ce6e809e2` |
+| `upgrade` | `b6f08b88dd09ac0bb03d088fff03718ba57b5b3d` | `57c0d4c81a397a43fe75cff48db8f11cc5a9eb56` | `155de4f1407b2a6ed898ff1c6bc05c36e7f046d4` |
+| `install-instance-definitions` | `6b122bc8e5644978fee4a2e0e23e55343ca42749` | `8b8e40cf3c4a1b732d39a57677b4deee188b368f` | `d152f784079b2f77defc548cec72cbd19f60e6e0` |
+
+Every draft includes one proposed native PHP-comparable happy path. The owners validated the sources with the pinned Orbit renderer and `bin/check-flows`. The control chart proof proposals select one Node-owned systemd Process. Lifecycle cases await the concrete executor contracts documented beside each chart.

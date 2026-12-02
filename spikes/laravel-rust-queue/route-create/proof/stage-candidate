@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+B=/home/orbit/rc-r2
+R=$(git rev-parse "${1:?candidate revision}^{commit}")
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$B/candidate"
+remote mkdir "$B/candidate/php"
+git archive "$R" apps/gateway packages/php-sdk | remote tar -xf - -C "$B/candidate/php"
+remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' _ "$B/candidate" < "${2:?matching release binary}"
+remote bash -euo pipefail -c '
+cd "$1"
+cmp php/apps/gateway/composer.lock ../php/apps/gateway/composer.lock
+cp -a --reflink=auto ../php/apps/gateway/vendor php/apps/gateway/
+cp -a ../routing .
+printf "%s\n" "$2" > source
+' _ "$B/candidate" "$R"

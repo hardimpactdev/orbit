@@ -1,0 +1,272 @@
+{
+  "chart_blob": "050aa7a140d8d106f47dc02a3839c4bda197edfb",
+  "php_source": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "rust_source": "fb9f79f8b30b1340cc763bcc546808ae269dcfdf",
+  "runtime_hashes": {
+    "proof/run-step": "e47d047a30fd0912cec362aefa65d7bdb4f7b555f2c3d71a9819015ed27bfeb4",
+    "proof/control": "121eee5458ec4357765cde38175241a902b35fc2ad55bb8abb4e0e91624ab69f",
+    "repo/workflows/workflow-route-create-r2.yaml": "ccfbba26a5a184f0c1bec90a44ec362509a386e0bd6f2542c0816c68bb1485ae",
+    "fixture/target.sh": "2e4e0c7328cb1744024f93c0b94187853a9dc045220bcbf6a14ee5b5ae54152d",
+    "fixture/holder.sh": "6ff4e7f254f30440d1d3afa1ad565df26064168b25d5f668d210d7d0c8dce133",
+    "fixture/fx": "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec",
+    "routing/start": "2ccad416acae40f6a9b59c0ecea1f01c10666f0b87c2162aadad7d23f94cb275",
+    "candidate/rust-gateway": "77b55b1b819f8a546d96790fa114bc7dcbc4db5c641de924febfcec1ab6bb7cc"
+  },
+  "observations": {
+    "php": "25e53e8d-dbe3-44f2-8e05-db77d5341cbe",
+    "rust": "56efe35f-1bf3-4162-94cb-c283334c1bb8"
+  },
+  "prior_failed_runs": [
+    {
+      "run": "d404d9de-7f52-4dbb-9341-2a8d66cf7298",
+      "inputs": {
+        "fixture": "wr-rc-stock1",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "setup",
+        "step": "launch",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "b326d78a-826a-4dbd-a284-c03db78b9555",
+      "inputs": {
+        "fixture": "wr-rc-stock10",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "ad0ca91c-c210-487a-846f-1934742ca650",
+      "inputs": {
+        "fixture": "wr-rc-stock11",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "760a1631-2c83-43ea-9716-a1160f4d2e5d",
+      "inputs": {
+        "fixture": "wr-rc-stock12",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "9768cfe1-8b52-4827-9488-1b1c14c3789e",
+      "inputs": {
+        "fixture": "wr-rc-stock13",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "11c16a6b-f04a-4c56-9a7c-5175c5212d2e",
+      "inputs": {
+        "fixture": "wr-rc-stock14",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 5"
+      }
+    },
+    {
+      "run": "0edec367-bd57-45f8-9bff-937615915bfe",
+      "inputs": {
+        "fixture": "wr-rc-stock15",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "05f2035d-ac36-43c4-9edd-8a1910773b08",
+      "inputs": {
+        "fixture": "wr-rc-stock16",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "content",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "bdd8f3c6-21c6-4829-be1b-bc7d06cc89a7",
+      "inputs": {
+        "fixture": "wr-rc-stock2",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "setup",
+        "step": "launch",
+        "error": "Command exited with code 126"
+      }
+    },
+    {
+      "run": "8aced159-73cd-420c-be7d-c76182b05e15",
+      "inputs": {
+        "fixture": "wr-rc-stock3",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "setup",
+        "step": "launch",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "62e4da67-bd6f-418f-a93e-053c33ccd022",
+      "inputs": {
+        "fixture": "wr-rc-stock4",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "setup",
+        "step": "launch",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "d35aa9af-9562-446f-8eb4-570b7ea617aa",
+      "inputs": {
+        "fixture": "wr-rc-stock5",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "post",
+        "error": "Command exited with code 127"
+      }
+    },
+    {
+      "run": "eb0b0a7c-1c81-4b0f-b63c-859344c0578a",
+      "inputs": {
+        "fixture": "wr-rc-stock6",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "post",
+        "error": "Command exited with code 127"
+      }
+    },
+    {
+      "run": "40470f07-4517-4ad4-903f-19f32bf78a80",
+      "inputs": {
+        "fixture": "wr-rc-stock7",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "accepted",
+        "error": "Ordinary public admission must accept one route.create Operation."
+      }
+    },
+    {
+      "run": "80987edb-ce0a-462c-9799-c69f7f477e26",
+      "inputs": {
+        "fixture": "wr-rc-stock8",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "accepted",
+        "error": "Ordinary public admission must accept one route.create Operation."
+      }
+    },
+    {
+      "run": "e5c81bfe-c34a-43e3-8e5f-d69de0420d26",
+      "inputs": {
+        "fixture": "wr-rc-stock9",
+        "owner": "php"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "a3296b96-4810-4c39-8299-062755fb0fa7",
+      "inputs": {
+        "fixture": "wr-rc-rust1",
+        "owner": "rust"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "accepted",
+        "error": "Ordinary public admission must accept one route.create Operation."
+      }
+    },
+    {
+      "run": "017ff128-27e1-4f05-9f48-f1dedd036924",
+      "inputs": {
+        "fixture": "wr-rc-rust2",
+        "owner": "rust"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    },
+    {
+      "run": "ec3f1c9f-95bd-4c2d-bac8-7ae7d72ed830",
+      "inputs": {
+        "fixture": "wr-rc-rust3",
+        "owner": "rust"
+      },
+      "status": "failed",
+      "first_failed": {
+        "job": "create",
+        "step": "poll",
+        "error": "Command exited with code 1"
+      }
+    }
+  ],
+  "history": "nested-gateway:/home/orbit/rc-r2/repo",
+  "engine_consumer": "PHP durable events and receipts; Rust worker owns bound candidate Operation",
+  "receipt_contract": "Executor verified signed ORDERS. Authenticated NATS RECEIPTS correlated by node, operation and step.",
+  "poll_interval_seconds": 0.5
+}
