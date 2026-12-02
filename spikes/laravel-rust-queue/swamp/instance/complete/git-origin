@@ -2,12 +2,13 @@
 """Serve one disposable checkout through the executor's HTTPS Git transport."""
 
 import argparse
-import functools
 import http.server
+import os
 import pathlib
 import shutil
 import ssl
 import subprocess
+from urllib.parse import urlsplit
 
 
 def git(*args, cwd=None):
@@ -32,7 +33,7 @@ def prepare(root):
     public.mkdir()
     origin = public / "workspace.git"
     git("clone", "--quiet", "--bare", "--no-hardlinks", str(workspace), str(origin))
-    git("update-server-info", cwd=origin)
+    git("config", "uploadpack.allowFilter", "true", cwd=origin)
     shutil.rmtree(origin / "hooks")
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -43,20 +44,75 @@ def prepare(root):
     (root / "commit").write_text(commit + "\n")
 
 
-class GitHandler(http.server.SimpleHTTPRequestHandler):
+class GitHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def list_directory(self, path):
-        self.send_error(404)
-        return None
+    def do_GET(self):
+        self.upload()
+
+    def do_POST(self):
+        self.upload()
+
+    def upload(self):
+        target = urlsplit(self.path)
+        if (self.command, target.path, target.query) not in {
+            ("GET", "/workspace.git/info/refs", "service=git-upload-pack"),
+            ("POST", "/workspace.git/git-upload-pack", ""),
+        }:
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 65536:
+                raise ValueError
+        except ValueError:
+            self.send_error(400)
+            return
+        environment = {
+            "PATH": os.defpath,
+            "GIT_PROJECT_ROOT": str(self.server.root / "public"),
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "REQUEST_METHOD": self.command,
+            "PATH_INFO": target.path,
+            "QUERY_STRING": target.query,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": str(length),
+            "HTTP_GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+        }
+        try:
+            response = subprocess.run(
+                [self.server.backend], env=environment, input=self.rfile.read(length),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15,
+            ).stdout
+            headers, separator, body = response.partition(b"\r\n\r\n")
+            if not separator:
+                raise ValueError
+            fields = [
+                line.split(": ", 1) for line in headers.decode("ascii").split("\r\n")
+            ]
+            status = next((value for name, value in fields if name == "Status"), "200")
+            code = int(status.split()[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.send_error(502)
+            return
+        self.send_response(code)
+        for name, value in fields:
+            if name != "Status":
+                self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def serve(root):
-    handler = functools.partial(GitHandler, directory=root / "public")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "tls-cert", root / "tls-key")
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHandler) as server:
+        server.root = root.resolve()
+        server.backend = str(pathlib.Path(git("--exec-path")) / "git-http-backend")
         server.socket = context.wrap_socket(server.socket, server_side=True)
         (root / "url").write_text(f"https://127.0.0.1:{server.server_port}/workspace.git\n")
         server.serve_forever()
