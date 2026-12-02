@@ -1,0 +1,33 @@
+{
+  "branch": "migration/core-ops",
+  "family": "vault",
+  "operations": {
+    "vault.teardown": {
+      "blockers": [
+        "Archive handler is not wired into the upgraded binary.",
+        "Persistent paired Swamp proof on the upgraded runtime is pending."
+      ],
+      "chart": {
+        "blob_sha": "ea814c588b80f445321cdf1011de9b8e041deb1a",
+        "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-teardown.mmd",
+        "status": "draft"
+      },
+      "family": "vault",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/vault_retention.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "vault.teardown",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-core-ops",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:30:43Z"
+}

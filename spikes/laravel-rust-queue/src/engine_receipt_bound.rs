@@ -63,7 +63,7 @@ pub(super) async fn publish_step(
         tx.commit().await?;
     }
     publish(
-        format!("orbit.node.{}.orders", step.node_id),
+        orbit_nats::subjects::node_orders(&crate::engine::node_id(step.node_id)?),
         headers(&[("Nats-Msg-Id", nonce.clone())]),
         wire.into_bytes(),
     )

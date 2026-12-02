@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Models\Operation;
@@ -45,7 +46,7 @@ final readonly class Engine
 
     public const string ProjectionStep = 'projection';
 
-    public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
+    public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations, private RustEngineWorker $rustWorker) {}
 
     /**
      * Records the Operation's steps and publishes its start event. A receipt-bound run binds with the steps and its reconciler
@@ -87,6 +88,9 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                return;
+            }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
         }
     }
@@ -104,6 +108,9 @@ final readonly class Engine
             return; // Not an engine order's receipt.
         }
         $operationId = (int) $match[1];
+        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+            return;
+        }
         $repeat = null;
         DB::transaction(function () use ($operationId, $match, $node, $line, &$repeat): void {
             $operation = Operation::query()->whereKey($operationId)->lockForUpdate()->first();
@@ -225,7 +232,7 @@ final readonly class Engine
         $now = self::nowMs();
         $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
             ->where(static fn ($query) => $query->where('status', 'pending')
-                ->when(self::requiresReceipt($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
+                ->when(self::requiresReceipt($operation) || RustEngineWorker::owns($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
                 ->orWhere(static fn ($sent) => $sent->where('status', 'sent')->where('resend_at_ms', '<', $now - self::NudgeGraceMs)))
             ->exists();
         if (! $stalled) {

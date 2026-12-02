@@ -4,21 +4,13 @@ use laravel::axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use orbit_executor_core::receipt::Line;
+use orbit_nats::subjects;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct Event {
-    subject: Subject,
+    subject: String,
     operation: i64,
-}
-
-#[derive(Deserialize)]
-enum Subject {
-    #[serde(rename = "orbit.engine.start")]
-    Start,
-    #[serde(rename = "orbit.engine.deadline")]
-    Deadline,
 }
 
 #[derive(Deserialize)]
@@ -29,11 +21,11 @@ pub struct NodeReceipt {
 }
 
 pub async fn event(Json(event): Json<Event>) -> StatusCode {
-    if event.operation <= 0 {
+    if event.operation <= 0 || !matches!(event.subject.as_str(), subjects::ENGINE_START | subjects::ENGINE_DEADLINE) {
         return StatusCode::BAD_REQUEST;
     }
     settled(
-        super::engine::advance(event.operation, matches!(event.subject, Subject::Deadline)).await,
+        super::engine::advance(event.operation, event.subject == subjects::ENGINE_DEADLINE).await,
     )
 }
 
@@ -41,14 +33,14 @@ pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
     if receipt.node <= 0 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Ok(line) = serde_json::from_value::<Line>(receipt.line) else {
+    if !receipt.line.is_object() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"error":{"code":"engine.receipt_invalid"}})),
         )
             .into_response();
     };
-    settled(super::engine::on_receipt(receipt.node, line).await).into_response()
+    settled(super::engine::on_receipt(receipt.node, receipt.line).await).into_response()
 }
 
 fn settled(result: laravel::Result<()>) -> StatusCode {
