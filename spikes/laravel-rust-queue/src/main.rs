@@ -436,6 +436,11 @@ fn main() -> ExitCode {
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
     let private_websocket = serving && websocket_sync_socket.is_some();
+    let private_websocket_create = private_websocket && std::env::var_os("SPIKE_WEBSOCKET_CREATE").is_some_and(|value| value == "1");
+    if private_websocket_create && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
+        eprintln!("WebSocket Create requires a process environment without Gateway encryption keys");
+        return ExitCode::FAILURE;
+    }
     if private_websocket && std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_none_or(|path| path.is_empty()) {
         eprintln!("WebSocket admission requires the PHP notice relay configuration");
         return ExitCode::FAILURE;
@@ -493,6 +498,9 @@ fn main() -> ExitCode {
                 routing.api(|route| {
                     route.post("/v1/websocket-sync", websocket_admission::sync);
                     route.delete("/v1/websocket-apps/{name}", websocket_admission::destroy);
+                    if private_websocket_create {
+                        route.post("/v1/websocket-apps", websocket_admission::create);
+                    }
                 });
                 return;
             }

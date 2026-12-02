@@ -40,8 +40,13 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.app_create', bindCaller: true)]
-    public function store(StoreWebSocketAppRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
+    public function store(StoreWebSocketAppRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
     {
+        $data = $rust->create($request, $this->actor($request)->id);
+        if ($data !== null) {
+            return $this->accepted($request, $data);
+        }
+
         return $this->change($request, $action, $operations, 'create', $request->name());
     }
 

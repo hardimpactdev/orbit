@@ -1,4 +1,5 @@
 //! Registry admission from the ordinary authenticated PHP Gateway over its private socket.
+use laravel::axum::extract::rejection::JsonRejection;
 use laravel::axum::extract::{Extension, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
@@ -16,6 +17,7 @@ const VERSION_DEPRECATED: &str = "operation.version_deprecated";
 enum Change<'a> {
     Sync,
     Destroy(&'a str),
+    Create(&'a str, Option<&'a PreparedApp>),
 }
 
 impl<'a> Change<'a> {
@@ -23,6 +25,7 @@ impl<'a> Change<'a> {
         match self {
             Self::Sync => "websocket.sync",
             Self::Destroy(_) => "websocket.app_destroy",
+            Self::Create(..) => "websocket.app_create",
         }
     }
 
@@ -30,20 +33,21 @@ impl<'a> Change<'a> {
         match self {
             Self::Sync => "sync",
             Self::Destroy(_) => "destroy",
+            Self::Create(..) => "create",
         }
     }
 
     fn name(self) -> Option<&'a str> {
         match self {
             Self::Sync => None,
-            Self::Destroy(name) => Some(name),
+            Self::Destroy(name) | Self::Create(name, _) => Some(name),
         }
     }
 
     fn target_type(self) -> &'static str {
         match self {
             Self::Sync => "websocket_sync",
-            Self::Destroy(_) => "websocket_revision",
+            Self::Destroy(_) | Self::Create(..) => "websocket_revision",
         }
     }
 
@@ -58,6 +62,22 @@ pub(crate) struct Request {
     registry_key: String,
     operation_version: i64,
     version_deprecated: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateRequest {
+    #[serde(flatten)]
+    admission: Request,
+    name: String,
+    prepared_app: Option<PreparedApp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedApp {
+    app_id: String,
+    key: String,
+    secret_ciphertext: String,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -84,7 +104,7 @@ impl RegistryReceipt {
         })
     }
 
-    fn destroy_result(&self, name: &str) -> laravel::Result<Value> {
+    fn app_result(&self, name: &str, change: Change<'_>) -> laravel::Result<Value> {
         let result: Value = serde_json::from_str(&self.result).map_err(|_| inconsistent())?;
         let valid = result.as_object().is_some_and(|app| {
             app.len() == 5
@@ -101,7 +121,13 @@ impl RegistryReceipt {
                 && app
                     .get("instance_ids")
                     .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
+                    .is_some_and(|ids| {
+                        if matches!(change, Change::Destroy(_)) {
+                            ids.is_empty()
+                        } else {
+                            ids.iter().all(|id| id.as_i64().is_some_and(|id| id > 0))
+                        }
+                    })
         });
         if !valid
             || self.revision < 1
@@ -124,6 +150,7 @@ struct App {
 
 enum RegistryIntent {
     Recorded(RegistryReceipt),
+    Issued(RegistryReceipt),
     Observe(RegistryVersion),
     Remove(App),
 }
@@ -140,6 +167,30 @@ const RESERVED: Refusal = (StatusCode::CONFLICT, "websocket.app_reserved");
 const IN_USE: Refusal = (StatusCode::CONFLICT, "websocket.app_in_use");
 const KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "operation.idempotency_conflict");
 const REGISTRY_KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "websocket.idempotency_conflict");
+const NAME_INVALID: Refusal = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
+const APP_LIMIT: Refusal = (StatusCode::CONFLICT, "websocket.app_limit");
+
+pub(crate) async fn create(
+    Extension(ingress): Extension<PhpIngress>,
+    headers: HeaderMap,
+    body: Result<laravel::axum::Json<CreateRequest>, JsonRejection>,
+) -> Response {
+    // Axum's rejection can describe values in the private body. Return a fixed error.
+    let Ok(laravel::axum::Json(request)) = body else {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            &request_id(&headers),
+            json!({"error": {"code": "gateway.unhandled"}}),
+        );
+    };
+    respond_to_admission(
+        Change::Create(&request.name, request.prepared_app.as_ref()),
+        &request.admission,
+        &headers,
+        ingress.fingerprint.as_deref(),
+    )
+    .await
+}
 
 pub(crate) async fn sync(
     Extension(ingress): Extension<PhpIngress>,
@@ -192,7 +243,7 @@ async fn respond_to_admission(
         .get("idempotency-key")
         .and_then(|key| key.to_str().ok());
     if (fingerprint.is_some() && received_key != Some(request.registry_key.as_str()))
-        || (matches!(change, Change::Destroy(_))
+        || (!matches!(change, Change::Sync)
             && (fingerprint.is_none() || request.operation_version != 1))
     {
         return respond(
@@ -210,7 +261,11 @@ async fn respond_to_admission(
             json!({"error": {"code": VERSION_DEPRECATED}}),
         ),
         Err(error) => {
-            tracing::error!(%error, %request_id, kind = change.kind(), "WebSocket admission failed");
+            if matches!(change, Change::Create(..)) {
+                tracing::error!(%request_id, kind = change.kind(), "WebSocket Create transaction failed");
+            } else {
+                tracing::error!(%error, %request_id, kind = change.kind(), "WebSocket admission failed");
+            }
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": {"code": "gateway.unhandled"}}),
@@ -230,6 +285,15 @@ async fn admit(
     tx.query("update websocket_registry set revision = revision where id = 1")
         .statement()
         .await?;
+    if matches!(change, Change::Create(..))
+        && tx.query("pragma foreign_keys").scalar::<i64>().await? != Some(1)
+    {
+        tx.rollback().await?;
+        return Ok(Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "websocket.gateway_unavailable",
+        )));
+    }
     match record(&mut tx, change, request, fingerprint).await? {
         Ok((data, false)) => {
             tx.commit().await?;
@@ -326,6 +390,60 @@ async fn intent(
                 Ok(RegistryIntent::Remove(app))
             })
         }
+        Change::Create(name, prepared) => {
+            if name == "gateway"
+                || name.len() > 63
+                || !name.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                })
+            {
+                return Ok(Err(NAME_INVALID));
+            }
+            if tx
+                .query("select 1 from websocket_apps where name = ? limit 1")
+                .bind(name)
+                .scalar::<i64>()
+                .await?
+                .is_some()
+            {
+                return Ok(Err(NAME_INVALID));
+            }
+            if tx
+                .query("select count(*) from websocket_apps")
+                .scalar::<i64>()
+                .await?
+                .is_some_and(|count| count >= 10_000)
+            {
+                return Ok(Err(APP_LIMIT));
+            }
+            let prepared = prepared
+                .filter(|app| {
+                    [&app.app_id, &app.key].into_iter().all(|id| {
+                        id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    }) && !app.secret_ciphertext.is_empty()
+                })
+                .ok_or_else(|| laravel::abort_with(500, "WebSocket app material unavailable"))?;
+            // The default bind is redacted by laravel-rust, including in QueryInfo and errors.
+            let id = tx
+                .query(
+                    "insert into websocket_apps (name, app_id, key, secret, created_at, updated_at)
+                               values (?, ?, ?, ?, datetime('now'), datetime('now')) returning id",
+                )
+                .bind(name)
+                .bind(prepared.app_id.as_str())
+                .bind(prepared.key.as_str())
+                .bind(prepared.secret_ciphertext.as_str())
+                .insert_returning_id()
+                .await?
+                .ok_or_else(inconsistent)?;
+            let version = advance_registry(tx).await?;
+            let result = json!({"id": id, "name": name, "app_id": prepared.app_id, "key": prepared.key, "instance_ids": []});
+            let receipt = store_registry(tx, change, request, version, result).await?;
+            Ok(Ok(RegistryIntent::Issued(receipt)))
+        }
     }
 }
 
@@ -358,7 +476,7 @@ async fn record(
         return Ok(Err((StatusCode::CONFLICT, "websocket.gateway_missing")));
     };
 
-    if let Change::Destroy(name) = change
+    if let Some(name) = change.name()
         && let Some(previous) = replay(tx, kind, key, fingerprint).await?
     {
         let id = match previous {
@@ -380,7 +498,7 @@ async fn record(
                     .ok_or_else(inconsistent)?
             }
         };
-        validate_destroy(&data, id, request, name, &receipt)?;
+        validate_app(&data, id, request, change, name, &receipt)?;
         return Ok(Ok((data, true)));
     }
     if request.version_deprecated {
@@ -390,7 +508,7 @@ async fn record(
     let receipt = write_registry(tx, change, request, pending).await?;
     let app = match change {
         Change::Sync => json!([]),
-        Change::Destroy(name) => receipt.destroy_result(name)?,
+        Change::Destroy(name) | Change::Create(name, _) => receipt.app_result(name, change)?,
     };
     let input = receipt.input(request.actor_node_id, app);
     // Stock leaves operations.request_id unset. The public envelope and Activity retain it.
@@ -403,8 +521,8 @@ async fn record(
         .bind(input.to_string()).bind(fingerprint.map(|_| key)).bind(fingerprint).insert_returning_id().await?
         .ok_or_else(inconsistent)?;
     let data = firewall::operation_data(tx, id, false).await?;
-    if let Change::Destroy(name) = change {
-        validate_destroy(&data, id, request, name, &receipt)?;
+    if let Some(name) = change.name() {
+        validate_app(&data, id, request, change, name, &receipt)?;
     }
     firewall_notices::operation(tx, id, true, true).await?;
     Ok(Ok((data, false)))
@@ -417,7 +535,7 @@ async fn write_registry(
     pending: RegistryIntent,
 ) -> laravel::Result<RegistryReceipt> {
     let (version, result) = match pending {
-        RegistryIntent::Recorded(receipt) => return Ok(receipt),
+        RegistryIntent::Recorded(receipt) | RegistryIntent::Issued(receipt) => return Ok(receipt),
         RegistryIntent::Observe(version) => (version, json!([])),
         RegistryIntent::Remove(app) => {
             let deleted = tx
@@ -428,14 +546,28 @@ async fn write_registry(
             if deleted.rows_affected() != 1 {
                 return Err(inconsistent());
             }
-            let version = tx.query("update websocket_registry set revision = revision + 1 where id = 1 returning epoch, revision")
-                .select_one_as::<RegistryVersion>().await?.ok_or_else(inconsistent)?;
+            let version = advance_registry(tx).await?;
             (
                 version,
                 json!({"id": app.id, "name": app.name, "app_id": app.app_id, "key": app.key, "instance_ids": []}),
             )
         }
     };
+    store_registry(tx, change, request, version, result).await
+}
+
+async fn advance_registry(tx: &mut AnyTransaction<'_>) -> laravel::Result<RegistryVersion> {
+    tx.query("update websocket_registry set revision = revision + 1 where id = 1 returning epoch, revision")
+        .select_one_as::<RegistryVersion>().await?.ok_or_else(inconsistent)
+}
+
+async fn store_registry(
+    tx: &mut AnyTransaction<'_>,
+    change: Change<'_>,
+    request: &Request,
+    version: RegistryVersion,
+    result: Value,
+) -> laravel::Result<RegistryReceipt> {
     let receipt = RegistryReceipt {
         id: uuid::Uuid::new_v4().to_string(),
         kind: change.registry_kind().to_owned(),
@@ -457,15 +589,15 @@ fn inconsistent() -> laravel::Error {
     laravel::abort_with(500, "inconsistent WebSocket admission receipt")
 }
 
-fn validate_destroy(
+fn validate_app(
     data: &Value,
     id: i64,
     request: &Request,
+    change: Change<'_>,
     name: &str,
     receipt: &RegistryReceipt,
 ) -> laravel::Result<()> {
-    let change = Change::Destroy(name);
-    let result = receipt.destroy_result(name)?;
+    let result = receipt.app_result(name, change)?;
     if !change.matches(receipt)
         || id < 1
         || data["id"] != id
