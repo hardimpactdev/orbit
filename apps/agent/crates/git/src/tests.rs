@@ -6599,10 +6599,17 @@ fn guarded_push_refuses_a_non_fast_forward_before_transport() {
     let mut input = json!({
         "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
         "head":first, "expected_remote":second, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":"0".repeat(64),
     });
     assert_eq!(
         code(crate::ref_push(&s.system, &input)),
         "git.push_not_fast_forward"
+    );
+    input["head"] = json!(second);
+    input["expected_remote"] = json!(first);
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_object_set_mismatch"
     );
     input["ref"] = json!("refs/tags/task-1");
     assert_eq!(code(crate::ref_push(&s.system, &input)), "git.input_invalid");

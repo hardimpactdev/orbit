@@ -23,6 +23,8 @@ struct Input {
     expected_remote: String,
     credential: BlobRef,
     budget_ms: u64,
+    start: String,
+    objects_sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +34,8 @@ pub struct Pushed {
     pub reference: String,
     /// The full object ID at the remote branch.
     pub head: String,
+    /// The SHA-256 of the exact range of objects this branch sends.
+    pub objects_sha256: String,
     /// Whether this invocation had to submit a push.
     pub submitted: bool,
 }
@@ -92,6 +96,8 @@ pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
     }
     let head = commit(&input.head)?;
     let expected = commit(&input.expected_remote)?;
+    let start = commit(&input.start)?;
+    crate::export::digest_field(&input.objects_sha256)?;
     let credential = askpass(
         &input.credential.bytes(system, "git.credential_missing")?,
         url,
@@ -103,7 +109,13 @@ pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
         "http.followRedirects=false".to_owned(),
     ]);
     require_repository(system, UNCONFIRMED, &repository, crate::Kind::Root)?;
-    let check = ["merge-base", "--is-ancestor", expected, head];
+    let check = [
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        expected,
+        head,
+    ];
     let fast_forward = system
         .git(crate::LOCAL_SECONDS, &repository, &check)
         .is_ok_and(|output| output.code == Some(0));
@@ -113,11 +125,35 @@ pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
             "the branch update is not a fast-forward",
         ));
     }
+    let covered = [
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        start,
+        expected,
+    ];
+    if !system
+        .git(crate::LOCAL_SECONDS, &repository, &covered)
+        .is_ok_and(|output| output.code == Some(0))
+    {
+        return Err(Failure::new(
+            "git.push_object_set_mismatch",
+            "the scan does not cover the expected remote range",
+        ));
+    }
+    crate::export::checked_objects(system, &repository, head, start, &input.objects_sha256)
+        .map_err(|_| {
+            Failure::new(
+                "git.push_object_set_mismatch",
+                "the objects differ from the admitted scan",
+            )
+        })?;
 
     let remote = observe(system, &repository, url, reference, &credential, &settings)?;
     let confirmed = |submitted| Pushed {
         reference: reference.to_owned(),
         head: head.to_owned(),
+        objects_sha256: input.objects_sha256.clone(),
         submitted,
     };
     if remote.as_deref() == Some(head) {
@@ -138,6 +174,7 @@ pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
         &settings,
         &credential.env,
         &[
+            "--no-replace-objects",
             "push",
             "--porcelain",
             "--no-verify",

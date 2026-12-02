@@ -2147,9 +2147,9 @@ A head or start that is not a commit fails `git.export_unavailable` before a ver
 
 #### Push one remote Git branch
 
-`git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It submits a push with an explicit lease on that branch, then reads the ref back independently.
+`git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, the scan’s `start` and `objects_sha256`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It checks the scan covers the range through the expected remote commit and verifies the local object-set digest. It submits a push with an explicit lease on that branch, then reads the ref back independently.
 
-A read that already observes the desired head succeeds with `submitted: false`. A successful push attempt returns `ref`, `head`, and `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
+A read that already observes the desired head succeeds with `submitted: false`. Both outcomes record `ref`, `head`, and `objects_sha256`. A push attempt returns `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
 
 #### Git inside an instance
 
