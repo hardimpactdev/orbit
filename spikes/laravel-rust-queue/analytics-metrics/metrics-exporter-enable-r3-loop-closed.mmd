@@ -1,0 +1,87 @@
+sequenceDiagram
+  %% Beast 4225. Exporter R3. Stock PHP and docs at 0517c52bf0. Shared local start with Instance Complete R3.
+  %% status: draft
+  %% command: orbit metrics:exporter:enable <node>
+  %% kind: metrics.exporter_enable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=admission tone=blue
+  %% lane B icon=workflow pill=start tone=green
+  %% lane R icon=gateway pill=owner tone=purple
+  %% lane S icon=workflow pill=stock tone=amber
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as PHP Gateway<br/>public API · relay
+  participant B as JetStream<br/>ENGINE stream
+  participant R as Rust worker<br/>local Gateway
+  participant S as Swamp<br/>stock workflow
+  C->>G: Enable exporter<br/>PUT metrics/exporters/ID
+  %%> Command:
+  %%> - `orbit metrics:exporter:enable <node>` resolves the numeric Node URL. SDK and MCP use this same route.
+  G->>G: Authorize and qualify<br/>first Node · target lock
+  %%> Requirements:
+  %%> - Require active WireGuard and Gateway-serving access, fingerprint replay, and stock managed active Linux eligibility.
+  %%> - Under the stock admission writer lock the first Node and target, then recheck the exact `disabled` stored enum, no Metrics assignment in any state and no in-flight role transition. Missing preference takes stock.
+  alt Qualified local plan
+    G->>G: Commit setting and start<br/>full input · queued sequence 1
+    %%> How:
+    %%> - Capture the canonical input including SSH settings and stored host key using only local reads. Apply `enabled` once and store its readback with the queued Operation and empty Rust plan.
+    %%> - With `attempts=0` and no run ID or start time, freeze the stock 600-second admission deadline from `created_at`. Add `engine-ID` and the pending-start marker afterward within that same commit.
+    G->>B: Publish bound start<br/>orbit.engine.start · start-ID
+    %%> How:
+    %%> - Publish after commit using the shared start identity. A failed or uncertain send leaves the admitted row pending. There are zero engine step rows and zero Node orders.
+  else Stock selected before writes
+    G->>S: Queue stock workflow
+    %%> How:
+    %%> - PHP queues its workflow after admission. The no-assignment stock leg starts it, skips Node work and reads the native terminal assertion. Runtime branches stay with stock.
+  end
+  G-->>C: 202 with open Operation<br/>full write response
+  %%> Returns:
+  %%> - Return the queued candidate snapshot serialized from admission even if delivery already finished. A same-key retry returns the authorized current record with no new start.
+  G-->>C: Publish creation notice<br/>operation.created · orbit
+  %%> How:
+  %%> - OperationStore captures the redacted sequence-1 notice for the fleet channel after commit. Request delivery can follow the response.
+  alt Rust owner is bound
+    opt Authorized cancel before end
+      C->>G: Request cancellation<br/>POST operations/ID/cancel
+      %%> How:
+      %%> - Lock the open row and record the first cancel timestamp with OperationStore. Use the compact response and normal engine wake.
+      G-->>C: Publish cancel notice<br/>operation.updated · both
+      %%> Result:
+      %%> - A real cancel request advances sequence and publishes on `operation.ID` and `orbit`, with the current status. Replays advance neither sequence nor notice count.
+    end
+    opt Lost or stalled start
+      G->>B: Replay pending start<br/>same start-ID
+      %%> Retry:
+      %%> - The PHP reconciliation sweep finds the owned pending row without steps. JetStream deduplicates an already stored start and redelivers unacknowledged work.
+    end
+    opt Cancel recorded or clock due
+      G->>B: Wake through deadline<br/>distinct nudge message ID
+      %%> How:
+      %%> - Use the existing engine deadline nudge so a deduplicated start cannot suppress this wake. The nudge carries the same Operation, and cannot admit a second run.
+    end
+    B->>R: Deliver via PHP subscriber<br/>private engine socket
+    %%> How:
+    %%> - Route by exact owner and plan. A transient failure leaves the event retryable. An early nudge with neither a cancel nor a due deadline leaves the row pending.
+    R->>R: Settle and record notice<br/>one terminal compare-and-set
+    %%> Result:
+    %%> - A cancel recorded before the frozen deadline wins. At or after that deadline, time out. Otherwise a start settles success from the committed `enabled` readback. The worker keeps the preference and records one terminal snapshot with the new sequence.
+    %%> - On timeout preserve the stock pre-start error code, result, detail and cancel flag. Keep start and step fields empty on pre-start cancellation or expiry.
+    R-->>B: Confirm committed result<br/>204 then broker ACK
+    %%> How:
+    %%> - Ack only after the terminal commit or a recognized replay. There are zero executor receipts. A duplicate leaves status, sequence and notices unchanged.
+    G-->>C: Relay terminal notice<br/>operation.updated · both
+    %%> How:
+    %%> - Use the existing committed snapshot relay. Send ordinary redacted updates to both private channels. The local transition can go directly from queued to terminal.
+  else Stock owner is bound
+    S-->>G: Report native outcome
+    %%> How:
+    %%> - PHP emits the normal sequence and notices for running, run binding, recorded progress and terminal projection. A client may miss the running interval.
+  end
+  loop Until terminal
+    C->>G: Follow the Operation<br/>GET operations/ID
+    %%> How:
+    %%> - Use the authorized compact GET and normal polling interval. The JSON CLI also makes a final GET.
+    G-->>C: Return status and result<br/>compact input · real progress
+    %%> Returns:
+    %%> - Report the stored record. Candidate GET has empty steps and null current-step timing. Compare actual stock timing, sequence, attempts and notices separately.
+  end
