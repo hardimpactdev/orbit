@@ -6,6 +6,7 @@ mod environment_renew;
 pub(crate) mod environment_restart;
 pub(crate) mod project;
 mod tasks_sync;
+pub(crate) mod tasks_pull_request;
 mod tasks_sync_plan;
 
 pub(super) fn register(_routing: &mut Routing) {}
@@ -17,6 +18,7 @@ pub(super) fn register_conn_provider(routing: &mut Routing) {
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     project::ENGINE_HANDLER,
     tasks_sync::ENGINE_HANDLER,
+    tasks_pull_request::ENGINE_HANDLER,
     environment_renew::ENGINE_HANDLER,
     environment_restart::ENGINE_HANDLER,
 ];

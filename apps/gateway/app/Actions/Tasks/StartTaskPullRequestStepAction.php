@@ -15,6 +15,7 @@ use App\Domain\Tasks\TaskExecutionLock;
 use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskPullRequestEvidence;
 use App\Domain\Tasks\TaskPullRequestTarget;
+use App\Domain\Tasks\TaskRustForge;
 use App\Models\Operation;
 use App\Models\Task;
 use Closure;
@@ -28,7 +29,7 @@ use Illuminate\Support\Str;
 final readonly class StartTaskPullRequestStepAction
 {
     public function __construct(private RequireTasksExtensionAction $extension, private StartOperationAction $operations,
-        private OperationIdempotency $idempotency, private TaskOperations $groups, private TaskPullRequestEvidence $evidence) {}
+        private OperationIdempotency $idempotency, private TaskOperations $groups, private TaskPullRequestEvidence $evidence, private TaskRustForge $forge) {}
 
     public function ready(Task $group, string $head, string $mode, string $caller, string $request): Operation
     {
@@ -66,6 +67,9 @@ final readonly class StartTaskPullRequestStepAction
             }
             $target = $read();
             $intent = [...$target->intent($group), ...$extra, 'node_id' => SwampNode::id()];
+            if ($this->forge->selects($kind, $group, $target, $extra['mode'] ?? null)) {
+                return DB::transaction(fn (): Operation => $this->forge->admit($kind, $group, $target, $intent, $caller, $request));
+            }
             // Only the vault key name is admitted. The step mints its token when it runs ({@see TaskGitHubTokens}).
             $secrets = ['write_token' => ['vault' => 'orbit-control-inputs', 'key' => $prefix.'-write-'.Str::uuid()]];
 

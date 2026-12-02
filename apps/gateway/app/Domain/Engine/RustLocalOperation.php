@@ -8,6 +8,7 @@ use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Tasks\TaskRustForge;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -80,6 +81,7 @@ final readonly class RustLocalOperation
         $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
             self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation, $engine['source'] ?? null),
+            'tasks.pr_ready.r1', 'tasks.pr_merge.r1' => TaskRustForge::binds($operation, $engine),
             'vault.setup.r1', 'vault.sync.r1' => self::ownsVault($operation, $engine),
             default => false,
         };
