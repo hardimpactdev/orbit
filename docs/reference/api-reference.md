@@ -56,6 +56,8 @@ The generator applies these schema rules:
 - **Enum rules:** `Rule::in(...)` resolves class constants, also a whole array constant such as `Rule::in(ConnPush::EventTypes)`.
 - **Hand-written schemas:** Complex conditional bodies (`conn_settings_body()`, `ConnLaunchSnapshot`, `TaskAgentSnapshot`, and `agent:facts`) are maintained manually in `bin/docs-openapi` rather than derived from runtime validators.
 
+The settings patch and panel upsert use the same schema for a [Conn panel item](/reference/conn#panels). Its driver selects the required and forbidden fields while leaving additional item properties open.
+
 Manual schemas can lag behind runtime validators: for example, `agent:facts` currently hard-codes five `kind` values (`host`, `units`, `checkout`, `checkouts`, `packages`), while `NodeFactKind` also accepts `metrics`, `ufw`, `env_keys`, and `accounts`.
 
 For example, `DELETE /api/v1/conn/environments/{environment}` generates the bodyless destructive `conn-environment-unregister` tool returning 200 `{environment_id, removed}` and documenting `node_access.required` (403), `conn.environment_is_instance` (409), and `operation.target_busy` (409) ([Unregister a host server](/reference/conn#unregister-a-host-server)).

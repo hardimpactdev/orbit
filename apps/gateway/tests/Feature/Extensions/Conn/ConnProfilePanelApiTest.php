@@ -13,7 +13,6 @@ use App\Models\Node;
 use App\Models\NodeRole;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
@@ -65,90 +64,81 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
         // Issue profile event key for desktop.
         panel_api_call($this->desktop, 'GET', 'me')->assertOk();
         $client = NatsTestClient::install();
+        $binding = ConnProfileBinding::query()->where('node_id', $this->desktop->id)->firstOrFail();
+        $subject = "orbit.conn.profile.{$binding->event_key}.updated";
+        $assertNotice = function (int $version) use ($client, $subject): void {
+            expect(json_decode((string) $client->requests[$subject], true, flags: JSON_THROW_ON_ERROR))
+                ->toBe(['profile_id' => $this->profile->id, 'version' => $version]);
+        };
 
-        // 1. Upsert first panel (without id in body; defaults from path).
-        $first = panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
-            'name' => 'Orbit',
-            'url' => 'https://orbit-panel.orbit',
-            'platforms' => ['desktop', 'mobile'],
-        ])->assertOk();
+        $base = "profiles/{$this->profile->name}";
+        panel_api_call($this->beast, 'GET', "{$base}/panels")->assertOk()->assertExactJsonStructure(['data' => ['items', 'version'], 'meta' => ['request_id']])
+            ->assertJsonPath('data.items', [])->assertJsonPath('data.version', null);
+        $items = [
+            ['id' => 'orbit', 'driver' => 'builtin', 'name' => 'Orbit', 'settings' => (object) []],
+            ['id' => 'logs', 'driver' => 'new', 'extra' => (object) [], 'url' => ''],
+        ];
+        foreach ($items as $index => $item) {
+            panel_api_call($this->beast, 'PUT', "{$base}/panels", ['item' => $item])->assertOk()
+                ->assertJsonPath('data.settings.panels.schema', 2);
+            $assertNotice($index + 2);
+        }
+        $items[0] = ['id' => 'orbit', 'driver' => 'builtin', 'enabled' => false];
+        $updated = panel_api_call($this->beast, 'PUT', "{$base}/panels", ['item' => $items[0]])->assertOk()
+            ->assertJsonPath('data.version', 4);
+        expect(json_decode($updated->getContent())->data->settings->panels->items)->toEqual(json_decode(json_encode($items)));
+        $assertNotice(4);
 
-        expect($first->json('data.version'))->toBe(2)
-            ->and($first->json('data.settings.panels.schema'))->toBe(1)
-            ->and($first->json('data.settings.panels.items'))->toHaveCount(1)
-            ->and($first->json('data.settings.panels.items.0.id'))->toBe('orbit')
-            ->and($first->json('data.settings.panels.items.0.name'))->toBe('Orbit');
+        panel_api_call($this->beast, 'DELETE', "{$base}/panels/orbit")->assertOk()->assertJsonPath('data.sections.panels.version', 4);
+        $assertNotice(5);
+        panel_api_call($this->beast, 'GET', "{$base}/panels")->assertOk()->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.version', 4)->assertJsonPath('data.items.0.id', 'logs');
+        panel_api_call($this->beast, 'DELETE', "{$base}/panels/missing")->assertNotFound()->assertJsonPath('error.code', 'conn.panel_not_found');
 
-        $profilePublishes = array_filter(array_keys($client->requests), static fn (string $subject): bool => str_starts_with($subject, 'orbit.conn.profile.'));
-        expect($profilePublishes)->toHaveCount(1);
-
-        // 2. Append second panel.
-        $second = panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/logs", [
-            'id' => 'logs',
-            'name' => 'Logs',
-            'url' => 'https://logs.orbit',
-        ])->assertOk();
-
-        expect($second->json('data.version'))->toBe(3)
-            ->and(array_column($second->json('data.settings.panels.items'), 'id'))->toBe(['orbit', 'logs']);
-
-        // 3. Update first panel in place (order preserved).
-        $updated = panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
-            'id' => 'orbit',
-            'name' => 'Orbit Control',
-            'url' => 'https://orbit-panel.orbit',
-        ])->assertOk();
-
-        expect($updated->json('data.version'))->toBe(4)
-            ->and(array_column($updated->json('data.settings.panels.items'), 'id'))->toBe(['orbit', 'logs'])
-            ->and($updated->json('data.settings.panels.items.0.name'))->toBe('Orbit Control');
-
-        // 4. Delete first panel.
-        $deleted = panel_api_call($this->beast, 'DELETE', "profiles/{$this->profile->id}/panels/orbit")->assertOk();
-
-        expect($deleted->json('data.version'))->toBe(5)
-            ->and(array_column($deleted->json('data.settings.panels.items'), 'id'))->toBe(['logs']);
-
-        // 5. Deleting nonexistent panel returns 404 conn.panel_not_found.
-        panel_api_call($this->beast, 'DELETE', "profiles/{$this->profile->id}/panels/missing")
-            ->assertNotFound()
-            ->assertJsonPath('error.code', 'conn.panel_not_found');
-
-        // 6. Activity records redacted input (panel_id + action, no url/name dump).
         $upsertActivity = Activity::query()->where('command', 'conn:profile:panel:upsert')->latest('id')->firstOrFail();
         $deleteActivity = Activity::query()->where('command', 'conn:profile:panel:delete')->latest('id')->firstOrFail();
         expect($upsertActivity->properties['input'])->toBe(['panel_id' => 'orbit', 'action' => 'upsert'])
             ->and($deleteActivity->properties['input'])->toBe(['panel_id' => 'missing', 'action' => 'delete']);
     });
 
-    it('rejects mismatched panel id, unknown keys, and MaxPanels overflow', function (): void {
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
-            'id' => 'other',
-            'name' => 'Orbit',
-            'url' => 'https://orbit-panel.orbit',
-        ])->assertUnprocessable();
+    it('reads stored driverless descriptors as Orbit panels and enforces the cap on insert only', function (): void {
+        $base = "profiles/{$this->profile->id}";
+        $old = ['id' => 'original', 'name' => 'Original', 'url' => 'https://old.test', 'extension' => (object) []];
+        $this->profile->update(['settings' => ['panels' => ['schema' => 1, 'items' => [$old]]]]);
+        panel_api_call($this->beast, 'GET', "{$base}/settings")->assertOk()->assertJsonPath('data.settings.panels.schema', 2);
+        $read = panel_api_call($this->beast, 'GET', "{$base}/panels")->assertOk();
+        expect(json_decode($read->getContent())->data->items[0])->toEqual((object) ($old + ['driver' => 'orbit']));
 
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
-            'id' => 'orbit',
-            'name' => 'Orbit',
-            'url' => 'https://orbit-panel.orbit',
-            'unknownKey' => true,
-        ])->assertUnprocessable();
+        $items = array_map(fn (int $id): array => ['id' => "panel-{$id}", 'driver' => 'builtin'], range(1, 64));
+        $this->profile->update(['settings' => ['panels' => ['schema' => 2, 'items' => $items]]]);
+        panel_api_call($this->beast, 'PUT', "{$base}/panels", ['item' => ['id' => 'overflow', 'driver' => 'builtin']])->assertUnprocessable();
+        panel_api_call($this->beast, 'PUT', "{$base}/panels", ['item' => [...$items[0], 'name' => 'Updated']])->assertOk()
+            ->assertJsonPath('data.settings.panels.items.0.name', 'Updated');
+    });
 
-        // Fill up to MaxPanels
-        $items = [];
-        for ($i = 1; $i <= ConnProfileSections::MaxPanels; $i++) {
-            $items[] = ['id' => "panel-{$i}", 'name' => "Panel {$i}", 'url' => "https://panel-{$i}.orbit"];
-        }
-        $this->profile->forceFill([
-            'settings' => ['workspaces' => [], 'panels' => ['schema' => 1, 'items' => $items]],
-        ])->save();
+    it('looks up names with path characters and gives numeric IDs precedence', function (): void {
+        $other = ConnProfile::query()->create(['name' => (string) $this->profile->id, 'settings' => ['workspaces' => []], 'settings_version' => 1]);
+        panel_api_call($this->beast, 'GET', 'profiles/'.$this->profile->id.'/settings')->assertOk()->assertJsonPath('data.profile_id', $this->profile->id);
+        $other->update(['name' => 'Nick / Desktop']);
+        panel_api_call($this->beast, 'GET', 'profiles/'.rawurlencode($other->name).'/settings')->assertOk()->assertJsonPath('data.profile_id', $other->id);
+        panel_api_call($this->beast, 'GET', 'profiles/missing/panels')->assertNotFound();
+    });
 
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/panel-overflow", [
-            'id' => 'panel-overflow',
-            'name' => 'Overflow',
-            'url' => 'https://overflow.orbit',
-        ])->assertUnprocessable();
+    it('preserves panel item JSON through the generated MCP tools', function (): void {
+        $rpc = fn (string $tool, array $args) => $this->withServerVariables(['REMOTE_ADDR' => $this->beast->wireguard_ip])->postJson('/mcp', [
+            'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => $tool, 'arguments' => $args],
+        ])->assertOk()->json('result.content.0.text');
+        $item = (object) ['id' => 'future', 'driver' => 'future', 'field' => (object) ['0' => (object) []], 'empty' => '', 'profile' => 'local'];
+        $profile = ['profile' => $this->profile->name];
+        $saved = json_decode($rpc('conn-profile-panel-upsert', $profile + ['item' => $item]));
+        expect($saved->data->settings->panels->items)->toEqual([$item]);
+        $list = json_decode($rpc('conn-profile-panel-list', $profile));
+        expect($list->data->items)->toEqual([$item])->and($list->data->version)->toBe(1);
+
+        $changed = json_decode($rpc('conn-profile-settings-patch', $profile + ['sections' => ['panels' => ['version' => 1, 'value' => ['schema' => 2, 'items' => [$item]]]]]));
+        expect($changed->data->settings->panels->items)->toEqual([$item]);
+        $removed = json_decode($rpc('conn-profile-panel-delete', $profile + ['panel_id' => 'future']));
+        expect($removed->data->settings->panels->items)->toBe([]);
     });
 
     it('authorizes NATS profile event keys with remaining lifetime and refuses expired or wrong keys', function (): void {
@@ -229,15 +219,9 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
     });
 
     it('treats numeric-looking panel ids 1 and 01 as distinct across PUT and PATCH', function (): void {
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/1", [
-            'name' => 'One',
-            'url' => 'https://one.orbit',
-        ])->assertOk();
-
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/01", [
-            'name' => 'Zero One',
-            'url' => 'https://zero-one.orbit',
-        ])->assertOk();
+        foreach (['1', '01'] as $id) {
+            panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels", ['item' => ['id' => $id, 'driver' => 'builtin']])->assertOk();
+        }
 
         $settings = panel_api_call($this->beast, 'GET', "profiles/{$this->profile->id}/settings")->assertOk()->json('data');
         $panelsVersion = (int) $settings['sections']['panels']['version'];
@@ -253,20 +237,13 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
     });
 
     it('records only validated route panel_id in Activity and ignores query or body id', function (): void {
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/logs", [
-            'name' => 'Logs',
-            'url' => 'https://logs.orbit',
-        ])->assertOk();
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels", ['item' => ['id' => 'logs', 'driver' => 'builtin']])->assertOk();
 
         panel_api_call($this->beast, 'DELETE', "profiles/{$this->profile->id}/panels/logs?id=dashboard")->assertOk();
         $deleteActivity = Activity::query()->where('command', 'conn:profile:panel:delete')->latest('id')->firstOrFail();
         expect($deleteActivity->properties['input'])->toBe(['panel_id' => 'logs', 'action' => 'delete']);
 
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/INVALID_ID", [
-            'id' => 'leaked-body-id',
-            'name' => 'Bad',
-            'url' => 'https://bad.orbit',
-        ])->assertUnprocessable();
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels", ['item' => ['id' => 'INVALID_ID', 'driver' => 'builtin']])->assertUnprocessable();
         $failedActivity = Activity::query()->where('command', 'conn:profile:panel:upsert')->latest('id')->firstOrFail();
         expect($failedActivity->properties['input'])->toBe(['action' => 'upsert']);
     });

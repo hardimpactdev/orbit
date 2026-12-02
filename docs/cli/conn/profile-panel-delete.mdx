@@ -1,0 +1,18 @@
+---
+title: "orbit conn:profile:panel:delete"
+sidebarTitle: "conn:profile:panel:delete"
+description: "Remove a panel from a shared Conn profile."
+covers:
+  - apps/cli/app/Commands/Conn/DeleteConnProfilePanelCommand.php
+  - packages/php-sdk/src/Requests/Conn/DeleteConnProfilePanelRequest.php
+---
+
+Remove a panel from a shared Conn profile. The `profile` argument accepts its name or numeric ID.
+
+```sh
+orbit conn:profile:panel:delete Nick tasks --yes
+```
+
+Pass its ID in `panel_id` and confirm removal. Use `--yes` for noninteractive deletion. An absent ID returns `conn.panel_not_found`.
+
+The command shows panel IDs, drivers, names, and the section version. With `--json`, it returns `{"items": [...], "version": ...}`, including every item field. See [profile panels](/reference/conn#panels) for driver fields, limits, and route requirements.

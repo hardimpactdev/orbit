@@ -39,6 +39,8 @@ A Node reaches the servers it registered and the server of each Instance it host
 
 Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings JSON up to 4 MB across top-level sections (`workspaces`, `appearance`, `devices.<type>`, `attachedThreads`, `sidebarHiddenThreads`, `panels`) at `GET/PUT/PATCH /api/v1/conn/profiles/{profile}/settings`. `PATCH` updates individual sections with per-section optimistic versioning (`409 conn.settings_version_conflict` on stale versions). `PUT` checks the profile `version` and replaces only the included `workspaces`, `appearance`, and `devices` sections while preserving omitted sections; sending `attachedThreads`, `sidebarHiddenThreads`, or `panels` to `PUT` returns HTTP `422` (`validation.failed`). Profiles have no `DELETE` endpoint.
 
+Every profile URL accepts the profile name or numeric ID in `{profile}`. An existing numeric ID takes precedence over a name with the same digits.
+
 ### Attached threads
 
 `attachedThreads` tracks threads pinned to the user's profile across devices so switching devices preserves open thread tabs.
@@ -49,9 +51,27 @@ Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings
 
 ### Panels
 
-`panels` stores descriptors for web panels hosted on Orbit (`{"schema": 1, "items": [{"id", "name", "url", "previewUrl"?, "orbitProject"?, "icon"?, "needsProject"?, "platforms"?, "capabilities"?, "tools"?}]}`), up to 32 panels and 128 KB. `url` holds the canonical default route, usually the `default` Instance. Optional `previewUrl` temporarily points clients at a route for a feature Instance without changing `url`. Optional `orbitProject` names the slug of the backing Orbit Project so clients and agents can discover or create feature Instances instead of modifying `default`. Optional `capabilities` accepts `"orbit.gateway"` so trusted Orbit panels can call the Gateway API through the client's local bridge.
+The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a nonempty string `driver`. Stored descriptors without a driver read as `orbit` in schema 2.
 
-Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` (`conn-profile-settings-patch`), or atomically upsert or remove a single panel via `PUT /api/v1/conn/profiles/{profile}/panels/{panel_id}` (`conn-profile-panel-upsert`) and `DELETE /api/v1/conn/profiles/{profile}/panels/{panel_id}` (`conn-profile-panel-delete`, returning `404 conn.panel_not_found` when absent), broadcasting `conn.profile.updated` to every device bound to that profile.
+```json
+{"schema": 2, "items": [{"id": "radar", "driver": "orbit", "name": "Radar", "url": "https://radar.conn-radar.test", "orbitProject": "conn-radar"}]}
+```
+
+| Driver | Fields |
+| --- | --- |
+| `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, and `tools`, even when empty. |
+| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `tools`, and the display and settings fields of `builtin`. |
+| Other drivers | Orbit stores the item as supplied. Every driver preserves unknown item fields, including empty strings, objects, and lists. |
+
+Both Orbit URLs must use HTTPS and a Route domain of a default or feature Instance of the named Project. An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
+
+| MCP tool | HTTP operation under `/api/v1/conn/profiles/{profile}` | Result |
+| --- | --- | --- |
+| `conn-profile-panel-list` | `GET /panels` | Returns `items` in stored order and their section `version`. Before the first write, an absent section returns `[]` and `null`. |
+| `conn-profile-panel-upsert` | `PUT /panels` with `{"item": {...}}` | Replaces the item with that ID in place or appends a new item. Returns the updated settings document. |
+| `conn-profile-panel-delete` | `DELETE /panels/{panel_id}` | Removes the item and returns the updated settings document. An unknown ID returns `404 conn.panel_not_found`. |
+
+To replace the whole list, patch `sections.panels` with its last-read version and the schema 2 value. Send version 0 for an unwritten section. A stale version returns `409 conn.settings_version_conflict`. Every successful write publishes the usual [profile event](#profile-events). For shell usage, see [Conn commands](/cli/conn).
 
 ### Profile events
 
@@ -292,6 +312,7 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | `GET /me`, `PUT /me/profile` | Caller identity, profile binding, and profile event key |
 | `PUT/GET /me/push-device`, `DELETE /me/push-device/{device}` | iOS push device registration, lookup, and removal (behind `ORBIT_CONN_PUSH`) |
 | `GET /realtime` | NATS WebSocket endpoint discovery (`data.nats_url`, nullable) for `PROFILE_NOTICES` |
+| `GET/PUT /profiles/{profile}/panels`, `DELETE /profiles/{profile}/panels/{panel_id}` | List, upsert or remove [profile panels](#panels) |
 | `GET/POST /profiles`, `GET/PUT/PATCH /profiles/{profile}/settings` | Profile creation, listing, and settings document management |
 | `GET/POST /environments`, `DELETE /environments/{env}` | T3 server listing, registration, and idempotent host-server unregistration (`conn.environment_is_instance` 409 for container servers) |
 | `GET/POST /environments/{env}/pairings`, `GET /environments/{env}/pairings/{pairing}`, `POST /environments/{env}/pairings/revoke` | Device pairing creation, lookup, and revocation |

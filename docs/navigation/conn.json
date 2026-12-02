@@ -20,6 +20,9 @@
             "cli/conn/environment-restart",
             "cli/conn/node-environments-restart",
             "cli/conn/environment-unregister",
+            "cli/conn/profile-panel-list",
+            "cli/conn/profile-panel-upsert",
+            "cli/conn/profile-panel-delete",
             "cli/conn/push-credentials-set",
             "cli/conn/push-credentials-show"
           ]
