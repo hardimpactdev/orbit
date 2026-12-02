@@ -17,6 +17,14 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 
 Operation kinds move off Swamp one at a time, per Operation. Each Operation runs entirely on the engine or entirely on Swamp, never split across both.
 
+## Preference-only Metrics exporter Operations in the development spike
+
+Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
+
+PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
+
+The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:
@@ -722,7 +730,7 @@ Because the PHP client only answers server pings while reading, `EngineBus::clie
 
 In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private listener for routes with that family’s middleware. For example, `ORBIT_RUST_DATABASE_USER_SOCKET` selects the backend for Database user routes independently of Database connections and servers. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
 
-On a development Gateway, `ORBIT_RUST_ROUTE_SOCKET` selects Rust admission and execution for three private Route mutations. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, and withdrawal of a published secondary Route. These scopes use a single development Instance and its serving Node. The Gateway keeps Route list, show and target changes on their PHP handlers. Requests outside the selected mutation's scope return HTTP 422.
+On a development Gateway, `ORBIT_RUST_ROUTE_SOCKET` selects Rust admission and execution for private Route mutations and manual Caddy publication. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, withdrawal of a published secondary Route, and retargeting a published web-root Route between checkouts on the same development Node. For a manual build or a target change, the Node executor must support publishing Caddy from a staged file. Requests outside the selected mutation's scope return HTTP 422. Route reads and target clearing use PHP.
 
 Tool and Cluster writes enter the PHP controllers, which validate the request and admit Operations under the applicable Tool or Cluster hold.
 

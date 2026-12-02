@@ -4,8 +4,7 @@
   "operations": {
     "route.caddy_converge": {
       "blockers": [
-        "The PHP console entry point still submits through the stock workflow.",
-        "The paired Swamp attempts failed during archived fixture setup before any live parity assertion."
+        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -17,7 +16,9 @@
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [],
+        "missing_primitives": [
+          "config.caddy_staged_publication"
+        ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/route_caddy.rs"
         ],
@@ -45,6 +46,16 @@
           "run_id": "e714fbae-f11c-4410-9489-d03de138053d",
           "verdict": "failed",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/proof.yaml"
+        },
+        {
+          "case_id": "private-route-caddy-converge",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/evidence/paired-attempt.json",
+          "notes": "The paired attempt confirmed Rust admission refused the missing executor capability. Teardown succeeded.",
+          "php_vs_rust_parity": false,
+          "run_id": "5c838fca-57a4-4df8-a42f-d4e326b5758e",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T15:49:24Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/proof.yaml"
         }
       ]
     },
@@ -120,8 +131,8 @@
     },
     "route.target_set": {
       "blockers": [
-        "The current PHP ingress does not supply the prospective target plan or defer Rust-owned publication waiters.",
-        "The paired Swamp attempts failed during archived fixture setup before any live parity assertion."
+        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input.",
+        "The stock PHP target-set fixture has yet to reach its terminal parity assertion."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -133,7 +144,9 @@
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [],
+        "missing_primitives": [
+          "config.caddy_staged_publication"
+        ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/route_target_set.rs"
         ],
@@ -161,6 +174,16 @@
           "run_id": "81cb72c3-e453-41b6-8391-a2e1fb776add",
           "verdict": "failed",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route-target-set/proof.yaml"
+        },
+        {
+          "case_id": "private-route-target-set",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/target_set/evidence/paired-attempt.json",
+          "notes": "The paired attempt confirmed Rust admission refused the missing executor capability. Teardown succeeded.",
+          "php_vs_rust_parity": false,
+          "run_id": "115c32bd-6d7a-4167-bf30-0b313e6c52f1",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T15:55:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/target_set/proof.yaml"
         }
       ]
     },

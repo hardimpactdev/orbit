@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+dir=$1 backend=$2 action=$3
+bundle=$(dirname "$(realpath "$0")")
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+cd "$bundle/php/apps/gateway"
+export HOME="$dir" ORBIT_HOME="$dir" APP_ENV=testing APP_DEBUG=false APP_URL=https://gateway.orbit
+export DB_CONNECTION=sqlite DB_DATABASE="$dir/gateway.sqlite" LOG_CHANNEL=stderr CACHE_STORE=file
+export APP_CONFIG_CACHE="$dir/cache/config.php" APP_PACKAGES_CACHE="$dir/cache/packages.php" APP_SERVICES_CACHE="$dir/cache/services.php"
+export LARAVEL_STORAGE_PATH="$dir/storage" VIEW_COMPILED_PATH="$dir/storage/framework/views" ORBIT_GATEWAY_QUEUE_DRIVER=database
+export GOMAXPROCS=2 TOKIO_WORKER_THREADS=2 ORBIT_NATS_PORT=14222
+launch() { local label=$1; shift; setsid "$@" </dev/null >"$dir/$label.log" 2>&1 & }
+if [[ $action == setup ]]; then
+    mkdir -p "$dir"/{cache,ca,nats,reverb/cache,reverb/storage/logs,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions}
+    openssl rand -base64 32 >"$dir/app-key"
+    touch "$DB_DATABASE"
+fi
+export APP_KEY="base64:$(cat "$dir/app-key")"
+case $action in
+    setup)
+        php artisan migrate --force --no-interaction >"$dir/migrate.log" 2>&1 || { tail -n 8 "$dir/migrate.log"; exit 1; }
+        php "$bundle/seed.php" seed "$dir"
+        export ORBIT_NATS_SEED="$(cat "$dir/nats-seed")"
+        php "$bundle/seed.php" bus "$dir" >"$dir/nats.conf"
+        printf 'http: 127.0.0.1:18222\n' >>"$dir/nats.conf"
+        launch nats "$bundle/nats-server" -c "$dir/nats.conf"
+        timeout 12 bash -c 'until curl -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+        if [[ $backend == rust ]]; then
+            export ORBIT_RUST_WEBSOCKET_SOCKET="$dir/ws.sock" ORBIT_RUST_ENGINE_SOCKET="$dir/engine.sock"
+            export SPIKE_NATIVE_DB="$dir/native.sqlite" SPIKE_WEBSOCKET_SYNC_SOCKET="$ORBIT_RUST_WEBSOCKET_SOCKET"
+            export SPIKE_TRACE_FAMILY_INGRESS=1
+            launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
+            timeout 12 bash -c 'until [[ -S $SPIKE_WEBSOCKET_SYNC_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
+        fi
+        launch consumer php artisan orbit:engine-consume
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
+            -addext 'subjectAltName=DNS:gateway.orbit,DNS:reverb.orbit' -keyout "$dir/ca/key" -out "$dir/ca/root.pem" 2>/dev/null
+        cat >"$dir/Gatewayfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://gateway.orbit {
+    bind 10.232.0.1
+    tls $dir/ca/root.pem $dir/ca/key
+    root * $PWD/public
+    php_fastcgi unix/$dir/fpm.sock
+}
+CADDY
+        # FPM passes the real connection address to the Gateway trust middleware.
+        cat >"$dir/fpm.conf" <<FPM
+[global]
+error_log=$dir/fpm-error.log
+[fixture]
+listen=$dir/fpm.sock
+pm=static
+pm.max_children=2
+clear_env=no
+FPM
+        launch fpm /usr/sbin/php-fpm8.5 -F -y "$dir/fpm.conf"
+        launch gateway-caddy /usr/bin/caddy run --config "$dir/Gatewayfile" --adapter caddyfile
+        timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
+        ;;
+    reverb)
+        cd "$bundle/reverb"
+        export APP_KEY REVERB_REGISTRY_TOKEN REVERB_PROCESS_ID
+        read_fixture() { php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)[$argv[2]];' "$dir/app.json" "$1"; }
+        APP_KEY=$(read_fixture reverb_app_key)
+        REVERB_REGISTRY_TOKEN=$(read_fixture token)
+        REVERB_PROCESS_ID=$(read_fixture runtime)
+        export REVERB_REGISTRY_URL=https://gateway.orbit/api/v1/websocket-registry
+        export LARAVEL_STORAGE_PATH="$dir/reverb/storage" CACHE_STORE=array APP_CONFIG_CACHE="$dir/reverb/cache/config.php"
+        export APP_PACKAGES_CACHE="$dir/reverb/cache/packages.php" APP_SERVICES_CACHE="$dir/reverb/cache/services.php"
+        launch reverb php -d "openssl.cafile=$dir/ca/root.pem" artisan orbit:reverb:start --host=127.0.0.1 --port=18080
+        cat >"$dir/Reverbfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://reverb.orbit {
+    bind 10.232.0.2
+    tls $dir/ca/root.pem $dir/ca/key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+        launch reverb-caddy /usr/bin/caddy run --config "$dir/Reverbfile" --adapter caddyfile
+        timeout 15 bash -c 'until curl --cacert "$1/ca/root.pem" -sS -o /dev/null --max-time 2 https://reverb.orbit/ 2>/dev/null; do sleep .2; done' _ "$dir"
+        ;;
+    ready)
+        timeout 30 bash -c "until sqlite3 -cmd '.timeout 1000' '$DB_DATABASE' \"select 1 from websocket_runtimes where state='serving' and boot_id is not null\" | grep -qx 1; do sleep .2; done" \
+            || { tail -n 8 "$dir"/{reverb,gateway-caddy,fpm-error}.log; exit 1; }
+        ;;
+    observe) php "$bundle/probe.php" "$dir" "$backend" "$4" ;;
+    *) exit 2 ;;
+esac

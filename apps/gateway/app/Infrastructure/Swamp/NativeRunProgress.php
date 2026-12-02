@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Swamp;
 
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationStore;
@@ -24,7 +25,8 @@ final readonly class NativeRunProgress
         }
         DB::transaction(function () use ($operationId, $runId, $event): void {
             $operation = Operation::query()->lockForUpdate()->find($operationId);
-            if ($operation === null || $operation->status->terminal() || ($operation->state['swamp_run_id'] ?? null) !== $runId) {
+            if ($operation === null || $operation->status->terminal() || RustLocalOperation::owns($operation)
+                || ($operation->state['swamp_run_id'] ?? null) !== $runId) {
                 return;
             }
             $state = $operation->state ?? [];

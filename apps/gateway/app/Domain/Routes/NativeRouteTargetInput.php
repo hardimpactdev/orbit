@@ -27,12 +27,12 @@ final readonly class NativeRouteTargetInput
     /** @param array<string,mixed> $input
      * @return array<string,mixed>
      */
-    public function capture(Route $route, array $input): array
+    public function capture(Route $route, array $input, ?Instance $prospectiveTarget = null): array
     {
         if (($input['mode'] ?? null) === 'targets_recover') {
             throw new ResourceOperationException('route.target_set_recovery_required', 'The committed target transition must finish through its owning Operation.', 409);
         }
-        $inventory = $this->targets->forRoute($route, $input);
+        $inventory = $this->targets->forRoute($route, $input, $prospectiveTarget);
         $metadata = array_intersect_key($inventory, array_flip(['route_id', 'mode', 'binding_only', 'noop', 'proposal', 'original_associations', 'original_route_states']));
         // A development target moves a published site; an unpublished Route only records it (R1).
         $metadata += ['effectful' => $inventory['binding_only'] ? $route->sites_published : ! $inventory['noop'], 'result_route_id' => $route->id];
