@@ -239,6 +239,9 @@ it('selects stock Restart before forwarding when the signed capability or host s
         'horizon' => ($this->process)(['php', 'artisan', 'horizon']),
         default => ($this->process)(),
     };
+    if ($exclusion === 'docker') {
+        $process->update(['runtime_config' => ['image' => 'redis:7', 'command' => ['redis-server']]]);
+    }
     if ($exclusion === 'read replay' || $exclusion === 'restart parity') {
         $feature = $exclusion === 'read replay' ? 'systemd.unit.read_replay' : 'systemd.unit.restart_parity';
         $this->bus->features = array_values(array_diff($this->bus->features, [$feature]));

@@ -1,0 +1,122 @@
+#!/bin/bash
+# Called as orbit in the fixture network and PID namespaces.
+set -euo pipefail
+umask 077
+D=$1 B=$2 release=$3 leg=$4
+source "$D/env.sh"
+B=$2
+cd "$release/php/apps/gateway"
+R=$D/routing
+mkdir -p "$R"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions} "$D/private"
+openssl rand -base64 32 >"$R/app-key"
+export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://10.231.0.1:18443
+export ORBIT_ENGINE_KINDS=process.restart ORBIT_NATS_PORT=14222
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED=$(cat "$D/keys/account") SPIKE_NATS_SEED_FILE="$D/keys/user"
+# A private target publishes its real capabilities after authenticated bus connection.
+sqlite3 "$D/gateway.sqlite" <<'SQL'
+update nodes set wireguard_ip='10.231.0.1' where id=1;
+update nodes set name='app-dev', public_ssh_host='10.231.0.2', architecture='x86_64', user='root' where id=2;
+delete from operations;
+insert into node_roles (node_id, role, status, created_at, updated_at) values
+ (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+ (2,'app-dev','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+insert into processes (id, owner_type, owner_id, name, runtime, runtime_config, desired_state, status, created_at, updated_at)
+ values (1,'App\Models\Node',2,'chart-worker','systemd','{"command":["/bin/sleep","infinity"]}','running','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+SQL
+php artisan migrate --force --no-ansi >"$D/migrate.log" 2>&1
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
+launch() {
+    local name=$1
+    shift
+    setsid "$@" </dev/null >>"$D/$name.log" 2>&1 &
+    echo $! >"$D/$name.pid"
+}
+wait_for() {
+    for _ in {1..150}; do
+        if "$@"; then return 0; fi
+        sleep .15
+    done
+    return 1
+}
+http() { curl --noproxy '*' -fsS --max-time 1 "$@" >/dev/null 2>&1; }
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+wait_for http http://127.0.0.1:18222/varz
+if [[ $leg == rust ]]; then
+    source "$release/launch"
+    launch server "${server[@]}"
+    launch worker "${worker[@]}"
+    wait_for test -S "$handler_socket"
+    wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+fi
+php artisan config:cache --no-ansi >"$D/config.log" 2>&1
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch tap /home/orbit/rc-r2/rust-gateway bus:tap
+launch delivery php "$B/proof/delivery.php" "$D"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=process-restart-fixture -addext 'subjectAltName=IP:10.231.0.1' -keyout "$R/key" -out "$R/cert" 2>/dev/null
+cat >"$R/fpm.conf" <<FPM
+[global]
+pid=$R/fpm.pid
+error_log=$R/fpm.log
+[fixture]
+listen=$R/fpm.sock
+pm=static
+pm.max_children=2
+clear_env=no
+catch_workers_output=yes
+access.log=$R/fpm-access.log
+access.format="%f %m %r %s"
+FPM
+launch fpm php-fpm8.5 -F -y "$R/fpm.conf"
+cat >"$R/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://10.231.0.1:18443 {
+    bind 10.231.0.1
+    tls $R/cert $R/key
+    log {
+        output file $R/caddy-access.jsonl
+        format json
+    }
+    root * $PWD/public
+    php_fastcgi unix/$R/fpm.sock
+}
+CADDY
+launch caddy caddy run --config "$R/Caddyfile"
+wait_for http --cacert "$R/cert" "$APP_URL/up"
+wait_for grep -q 'consuming receipts' "$D/consumer.log"
+wait_for grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log"
+wait_for grep -q '^ready$' "$D/delivery.log"
+php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $bus = $app->make(App\Domain\Engine\MachineBus::class);
+    echo json_encode(["actions" => $bus->nodeActions(2), "features" => $bus->nodeFeatures(2)], JSON_THROW_ON_ERROR);
+' >"$D/capability.json"
+jq -ec '
+    select((.actions | contains(["systemd.unit.read", "systemd.unit.restart"])) and
+        (.features | contains(["systemd.unit.read_replay", "systemd.unit.restart_parity"])))
+' "$D/capability.json"
+python3 "$B/proof/probe.py" "$D" topology
+printf 'php_front_controller=%s/public/index.php\n' "$PWD"
+for name in nats fpm consumer queue tap; do
+    printf '%s ' "$name"
+    sha256sum "/proc/$(cat "$D/$name.pid")/exe"
+done
+if [[ $leg == rust ]]; then
+    for name in server worker; do
+        pid=$(cat "$D/$name.pid")
+        hash=$(sha256sum "/proc/$pid/exe" | cut -d' ' -f1)
+        [[ $name == server ]] && expected=$server_sha || expected=$worker_sha
+        [[ $hash == "$expected" ]]
+        printf '%s_sha256=%s pid=%s\n' "$name" "$hash" "$pid"
+    done
+fi
