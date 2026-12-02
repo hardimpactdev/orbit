@@ -10,6 +10,10 @@ def step(job_name, step_name):
     job = next(item for item in run["jobs"] if item["name"] == job_name)
     item = next(item for item in job["steps"] if item["name"] == step_name)
     if job["status"] != "succeeded" or item["status"] != "succeeded":
+        stderr = item.get("outputs", {}).get("stderr", "")
+        for line in stderr.splitlines():
+            if line.startswith(("RuntimeError:", "AssertionError:", "json.decoder.JSONDecodeError:")):
+                print(line, file=sys.stderr)
         raise RuntimeError(f"Swamp {job_name}/{step_name}: {item['status']}")
     return item
 
@@ -18,10 +22,10 @@ case, source, *candidate = sys.argv[1:]
 run = json.loads(Path("run.json").read_text())
 if not run["jobs"]:
     raise RuntimeError(f"Swamp returned zero jobs ({run.get('status')})")
-exercise = step("baseline", "exercise")
-effects_assertion = step("baseline", "effects")
 retire = step("cleanup", "retire")
 cleanup_assertion = step("cleanup", "retired")
+exercise = step("baseline", "exercise")
+effects_assertion = step("baseline", "effects")
 effects = json.loads(exercise["outputs"]["stdout"])
 cleanup = json.loads(retire["outputs"]["stdout"])
 if run["status"] != "succeeded" or effects["effects_verified"] is not True or cleanup != {"leftovers": 0}:

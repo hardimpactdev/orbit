@@ -17,5 +17,8 @@ locally with `SPIKE_NODE_ROLES=1`.
 The pair compares public receipt fields apart from wall-clock timestamps,
 stored fingerprints, replay and conflicting-key behavior, assignment and client
 settings, and the absence of queued or engine work. Both runtimes are queried
-over loopback. The proof covers record-only admission and persistence. Public
-Gateway routing and event delivery require separate verification.
+over loopback. For role add and remove, the fixture also stages the shared notice migration and
+PHP relay. It compares the complete NodeUpdated payload on the private orbit
+channel and checks that keyed replay adds no notice. The fixture uses Laravel's
+log broadcaster. Reverb and JetStream network delivery and public Gateway
+routing remain outside this pair.

@@ -43,8 +43,10 @@ if [[ "$mode" == pair ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
-    relay=apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php
-    git -C "$spike" show "$candidate_commit:$relay" | nested "cat > '$repo/source/$relay'"
+    git -C "$spike" archive "$candidate_commit" \
+        apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php \
+        apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php |
+        nested "umask 077; tar -xf - -C '$repo/source'"
     (cd -- "$spike" && cargo build --locked) >&2
     nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'" \
         < "$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue"
