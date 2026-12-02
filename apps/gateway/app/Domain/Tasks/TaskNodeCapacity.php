@@ -152,4 +152,41 @@ final class TaskNodeCapacity
             }
         });
     }
+
+    /**
+     * Acquires the Node-wide admission cache lock for every given Node ID in ascending order
+     * BEFORE running `$callback` (so callers can open a DB transaction inside without lock inversion).
+     *
+     * @template T
+     *
+     * @param  list<int>  $nodeIds
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    public static function lockAll(array $nodeIds, Closure $callback): mixed
+    {
+        $ids = array_values(array_unique($nodeIds));
+        sort($ids);
+
+        $acquire = static function (int $index) use (&$acquire, $ids, $callback): mixed {
+            if ($index >= count($ids)) {
+                return $callback();
+            }
+            $nodeId = $ids[$index];
+            if (isset(self::$held[$nodeId])) {
+                return $acquire($index + 1);
+            }
+
+            return Cache::lock("tasks:node-admission:{$nodeId}", 30)->block(10, static function () use ($nodeId, $index, $acquire): mixed {
+                self::$held[$nodeId] = true;
+                try {
+                    return $acquire($index + 1);
+                } finally {
+                    unset(self::$held[$nodeId]);
+                }
+            });
+        };
+
+        return $acquire(0);
+    }
 }

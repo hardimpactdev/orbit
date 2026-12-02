@@ -14,6 +14,7 @@ use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskHandoffs;
+use App\Domain\Tasks\TaskNodeCapacity;
 use App\Domain\Tasks\TaskPositions;
 use App\Domain\Tasks\TaskResume;
 use App\Domain\Tasks\TaskReviewBase;
@@ -74,7 +75,12 @@ final readonly class UpdateTaskAction
             }
         }
 
-        return DB::transaction(static function () use ($group, $task, $data, $actor, $requestId, $correction, $base, $groupState, $taskState, $projectState): Task {
+        $needsNodeLock = $data->status !== null
+            && in_array($data->status, [TaskStatus::Running, TaskStatus::Reviewing], true)
+            && $group->status === TaskGroupStatus::Todo;
+        $targetNodeId = $needsNodeLock ? TaskNodeCapacity::targetNodeId($group) : null;
+
+        $run = static fn (): Task => DB::transaction(static function () use ($group, $task, $data, $actor, $requestId, $correction, $base, $groupState, $taskState, $projectState): Task {
             $locked = Task::topLevel()->lockForUpdate()->findOrFail($group->id);
             $task = Task::query()->lockForUpdate()->findOrFail($task->id);
             if ($task->parent_id !== $locked->id) {
@@ -133,6 +139,9 @@ final readonly class UpdateTaskAction
                     DeliverableCorrectionKind::InvalidDeliverable => ['deliverable_correction_check_id' => $correction->check?->id],
                     DeliverableCorrectionKind::FailedCopyCheck => ['copy_correction_check_id' => $correction->check?->id],
                 }]);
+                if ($data->status !== null && in_array($data->status, [TaskStatus::Running, TaskStatus::Reviewing], true)) {
+                    TaskResume::promoteIfHealthyCopy($locked);
+                }
                 Activity::query()->create([
                     'log_name' => 'tasks', 'description' => 'deliverables corrected', 'subject_type' => Task::class,
                     'subject_id' => $task->id, 'properties' => [...$properties, 'old' => $old, 'new' => $data->deliverables],
@@ -231,5 +240,9 @@ final readonly class UpdateTaskAction
 
             return $task->refresh();
         });
+
+        return $targetNodeId !== null
+            ? TaskNodeCapacity::lock($targetNodeId, static fn (): Task => $run())
+            : $run();
     }
 }

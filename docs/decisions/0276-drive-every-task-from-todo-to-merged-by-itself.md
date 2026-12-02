@@ -36,7 +36,7 @@ Every parent task has a `mode` of `automatic` or `manual`:
 - Proof tasks always stay `manual`.
 - Operators and agents can switch a task's mode at any time through the API, CLI (`orbit task:create --mode`, `orbit task:update --mode`), or MCP.
 - The Tasks board in the web app displays the task mode read-only and offers no toggle.
-- Task `mode` does not lock agent settings. Each role's agent settings (`implementer` and `reviewer` provider, model, and effort) stay switchable under the existing per-role thread lock: changeable until that role has its first thread in the task copy, after which updates to that role return `409 tasks.agent_settings_locked`.
+- Task `mode` does not lock agent settings. Each role's agent settings (`implementer` and `reviewer` provider, model, and effort) remain switchable while the task group is open per [task:update](/cli/task/update).
 
 ### Per-Node capacity limits and admission lock
 

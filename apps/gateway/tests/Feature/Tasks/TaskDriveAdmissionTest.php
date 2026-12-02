@@ -2,12 +2,14 @@
 
 declare(strict_types=1);
 
+use App\Actions\Tasks\StartTaskProvisionAction;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\AssistanceKind;
+use App\Domain\Tasks\TaskAssistance;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskMode;
@@ -16,6 +18,7 @@ use App\Domain\Tasks\TaskProvisionIntent;
 use App\Domain\Tasks\TaskResume;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskStatus;
+use App\Jobs\Tasks\RetryTaskCopyCreate;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
@@ -476,8 +479,12 @@ it('scans remaining eligible Nodes when the first Node is full', function (): vo
     ]);
     $waitingOnFree = createTaskViaApi($this, $project2->id, ['title' => 'Waiting on node 2']);
 
-    $claim = $this->withHeaders(['Idempotency-Key' => 'drive:multi-node'])
-        ->postJson('/api/v1/tasks/drive/claim')
+    $claim = $this->call('POST', '/api/v1/tasks/drive/claim', [], [], [], [
+        'REMOTE_ADDR' => '10.44.0.2',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'drive:multi-node',
+    ], '{}')
         ->assertOk()
         ->json('data');
 
@@ -531,4 +538,65 @@ it('exposes Idempotency-Key in the generated MCP tool for task:drive:claim', fun
     expect($claimTool)->not->toBeNull();
     expect($claimTool['header_inputs'] ?? [])->toContain('Idempotency-Key');
     expect($claimTool['input_schema']['required'] ?? [])->toContain('Idempotency-Key');
+});
+
+it('rejects JSON array bodies, enforces FIFO head on drive:<TASK_ID>, preserves released key identity, and clears wait reason on assistance', function (): void {
+    $this->gateway->update(['tasks_max' => 2]);
+
+    $taskA = createTaskViaApi($this, $this->project->id, ['title' => 'First A']);
+    $taskB = createTaskViaApi($this, $this->project->id, ['title' => 'Second B']);
+    Task::topLevel()->whereKey($taskA['id'])->update(['auto_queued_at' => now()->subSeconds(5)->format('Y-m-d H:i:s.u')]);
+
+    // Literal JSON array body `[]` is rejected with 422 without claiming.
+    $this->call('POST', '/api/v1/tasks/drive/claim', [], [], [], [
+        'REMOTE_ADDR' => '10.44.0.2',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'drive:array-body',
+    ], '[]')->assertUnprocessable();
+    expect(Task::topLevel()->findOrFail($taskA['id'])->groupStatus())->toBe(TaskGroupStatus::Todo);
+
+    // `drive:<B>` cannot jump ahead of older eligible task A.
+    $this->withHeaders(['Idempotency-Key' => "drive:{$taskB['id']}"])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.claim_not_head');
+
+    // Released key stays bound to its original task and scope (cannot switch to task B or another node).
+    $this->withHeaders(['Idempotency-Key' => 'drive:release-bound'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk()
+        ->assertJsonPath('data.task.id', $taskA['id']);
+    app(TaskStart::class)->releaseClaimedGroup($taskA['id'], 'drive:release-bound');
+    Task::topLevel()->whereKey($taskA['id'])->update(['mode' => TaskMode::Manual->value]);
+
+    $this->withHeaders(['Idempotency-Key' => 'drive:release-bound'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.claim_key_conflict');
+
+    // Assistance clears stale capacity_wait_reason.
+    $groupB = Task::topLevel()->findOrFail($taskB['id']);
+    $groupB->update(['capacity_wait_reason' => 'Node full']);
+    TaskAssistance::apply($groupB, AssistanceKind::Failure, reason: 'Broken');
+    expect($groupB->fresh()->capacity_wait_reason)->toBeNull();
+});
+
+it('preserves owed copy retry in RetryTaskCopyCreate when the Node is full', function (): void {
+    $occupier = createTaskViaApi($this, $this->project->id, ['title' => 'Occupies slot']);
+    Task::topLevel()->findOrFail($occupier['id'])->update(['status' => TaskGroupStatus::Running]);
+
+    $waiting = createTaskViaApi($this, $this->project->id, ['title' => 'Needs retry']);
+    $group = Task::topLevel()->findOrFail($waiting['id']);
+    $group->update([
+        'copy_create_failure' => ['operation_id' => 999, 'failed_step' => 'clone', 'error_code' => 'instance.clone_failed'],
+    ]);
+
+    app(RetryTaskCopyCreate::class, ['groupId' => $group->id, 'operationId' => 999])
+        ->handle(app(StartTaskProvisionAction::class));
+
+    $fresh = $group->fresh();
+    expect($fresh->copy_create_failure)->not->toBeNull();
+    expect($fresh->assistance_requested)->toBeFalse();
+    expect($fresh->capacity_wait_reason)->toContain('at capacity');
 });

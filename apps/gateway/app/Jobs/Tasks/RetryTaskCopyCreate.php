@@ -40,6 +40,20 @@ final class RetryTaskCopyCreate implements ShouldQueue
             // The start reads the default and its Node before its own transaction, so it runs outside any lock.
             $start->execute($group, Operation::query()->find($this->operationId)->triggered_by ?? 'tasks', null);
         } catch (ResourceOperationException $refusal) {
+            if ($refusal->errorCode === 'tasks.node_full') {
+                DB::transaction(function () use ($refusal): void {
+                    [$group] = $this->owed(lock: true) ?? [null];
+                    if ($group === null) {
+                        return;
+                    }
+                    $group->update(['capacity_wait_reason' => $refusal->getMessage()]);
+                });
+                if ($this->job !== null) {
+                    $this->release(30);
+                }
+
+                return;
+            }
             DB::transaction(function () use ($refusal): void {
                 [$group, $first] = $this->owed(lock: true) ?? [null, null];
                 if ($group === null || $first === null) {

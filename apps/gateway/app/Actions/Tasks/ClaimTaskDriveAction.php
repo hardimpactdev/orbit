@@ -40,14 +40,33 @@ final readonly class ClaimTaskDriveAction
         $this->requireExtension->execute();
 
         $existing = TaskDriveClaim::query()->where('idempotency_key', $idempotencyKey)->first();
-        if ($existing instanceof TaskDriveClaim && $existing->status === 'claimed') {
-            return $this->replay($existing, $nodeId, $projectId);
+        if ($existing instanceof TaskDriveClaim) {
+            if ($existing->status === 'claimed') {
+                return $this->replay($existing, $nodeId, $projectId);
+            }
+            if ($existing->request_node_id !== $nodeId || $existing->request_project_id !== $projectId) {
+                throw new ResourceOperationException(
+                    'tasks.claim_key_conflict',
+                    'Idempotency-Key was already used with a different node_id or project_id scope.',
+                    409,
+                );
+            }
         }
 
+        $boundTaskId = $existing instanceof TaskDriveClaim ? $existing->task_id : null;
         $targetTaskId = self::targetTaskIdFromKey($idempotencyKey);
+        if ($boundTaskId !== null && $targetTaskId !== null && $boundTaskId !== $targetTaskId) {
+            throw new ResourceOperationException(
+                'tasks.claim_key_conflict',
+                'Idempotency-Key is bound to a different task.',
+                409,
+            );
+        }
+        $requiredTaskId = $boundTaskId ?? $targetTaskId;
+
         $candidateNodeIds = $nodeId !== null
             ? [$nodeId]
-            : $this->candidateNodeIds($projectId, $targetTaskId);
+            : $this->candidateNodeIds($projectId);
 
         if ($candidateNodeIds === []) {
             return [
@@ -62,13 +81,20 @@ final readonly class ClaimTaskDriveAction
 
         $lastFull = null;
         foreach ($candidateNodeIds as $candidateNodeId) {
-            $result = TaskNodeCapacity::lock($candidateNodeId, function (Node $node) use ($idempotencyKey, $nodeId, $projectId, $targetTaskId): array {
+            $result = TaskNodeCapacity::lock($candidateNodeId, function (Node $node) use ($idempotencyKey, $nodeId, $projectId, $requiredTaskId, $boundTaskId): array {
                 $existing = TaskDriveClaim::query()->where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
                 if ($existing instanceof TaskDriveClaim && $existing->status === 'claimed') {
                     return $this->replay($existing, $nodeId, $projectId);
                 }
+                if ($existing instanceof TaskDriveClaim && ($existing->request_node_id !== $nodeId || $existing->request_project_id !== $projectId)) {
+                    throw new ResourceOperationException(
+                        'tasks.claim_key_conflict',
+                        'Idempotency-Key was already used with a different node_id or project_id scope.',
+                        409,
+                    );
+                }
 
-                $waiting = $this->waitingQuery($node->id, $projectId, $targetTaskId)->lockForUpdate()->get();
+                $waiting = $this->waitingQuery($node->id, $projectId)->lockForUpdate()->get();
                 if ($waiting->isEmpty()) {
                     return [
                         'claimed' => false,
@@ -101,6 +127,22 @@ final readonly class ClaimTaskDriveAction
                 }
 
                 $candidate = $waiting->first();
+                if ($requiredTaskId !== null && $candidate->id !== $requiredTaskId) {
+                    if ($boundTaskId !== null) {
+                        throw new ResourceOperationException(
+                            'tasks.claim_key_conflict',
+                            'Idempotency-Key is bound to a different task than the current FIFO head.',
+                            409,
+                        );
+                    }
+
+                    throw new ResourceOperationException(
+                        'tasks.claim_not_head',
+                        "Task [{$requiredTaskId}] is not the oldest waiting automatic task on Node [{$node->name}].",
+                        409,
+                        details: ['head_task_id' => $candidate->id, 'requested_task_id' => $requiredTaskId],
+                    );
+                }
                 $candidate->fill([
                     'status' => TaskGroupStatus::Running,
                     'started_at' => $candidate->started_at ?? now(),
@@ -197,7 +239,7 @@ final readonly class ClaimTaskDriveAction
     }
 
     /** @return list<int> */
-    private function candidateNodeIds(?int $projectId, ?int $targetTaskId): array
+    private function candidateNodeIds(?int $projectId): array
     {
         $candidates = Task::topLevel()
             ->where('status', TaskGroupStatus::Todo->value)
@@ -206,7 +248,6 @@ final readonly class ClaimTaskDriveAction
             ->where('assistance_requested', false)
             ->whereNull('assistance_kind')
             ->when($projectId !== null, static fn (Builder $query) => $query->where('project_id', $projectId))
-            ->when($targetTaskId !== null, static fn (Builder $query) => $query->whereKey($targetTaskId))
             ->whereIn('project_id', Instance::query()->select('project_id')->where('name', DefaultInstanceName::Name))
             ->orderByRaw('COALESCE(auto_queued_at, created_at) ASC')
             ->orderBy('id')
@@ -233,7 +274,7 @@ final readonly class ClaimTaskDriveAction
     }
 
     /** @return Builder<Task> */
-    private function waitingQuery(int $nodeId, ?int $projectId, ?int $targetTaskId): Builder
+    private function waitingQuery(int $nodeId, ?int $projectId): Builder
     {
         return Task::topLevel()
             ->where('status', TaskGroupStatus::Todo->value)
@@ -242,7 +283,6 @@ final readonly class ClaimTaskDriveAction
             ->where('assistance_requested', false)
             ->whereNull('assistance_kind')
             ->when($projectId !== null, static fn (Builder $query) => $query->where('project_id', $projectId))
-            ->when($targetTaskId !== null, static fn (Builder $query) => $query->whereKey($targetTaskId))
             ->whereIn('project_id', Instance::query()
                 ->select('project_id')
                 ->where('node_id', $nodeId)

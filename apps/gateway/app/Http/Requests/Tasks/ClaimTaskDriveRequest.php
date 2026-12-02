@@ -28,7 +28,7 @@ final class ClaimTaskDriveRequest extends FormRequest
     public function validationData(): array
     {
         $content = trim($this->getContent());
-        if ($content === '' || $content === '[]' || $content === '{}') {
+        if ($content === '') {
             return [];
         }
 

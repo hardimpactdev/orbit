@@ -773,17 +773,21 @@ final class Task extends Model
         if ($this->parentKey() !== null) {
             return;
         }
-        $eligible = $this->status === TaskGroupStatus::Todo && $this->mode === TaskMode::Automatic;
+        $eligible = $this->status === TaskGroupStatus::Todo
+            && $this->mode === TaskMode::Automatic
+            && $this->taskable_id === null
+            && ! $this->assistance_requested
+            && $this->assistance_kind === null;
         if ($eligible) {
-            if (! $this->exists || $this->isDirty(['status', 'mode']) || $this->auto_queued_at === null) {
-                $this->auto_queued_at = now();
+            if (! $this->exists || $this->isDirty(['status', 'mode', 'taskable_id', 'assistance_requested', 'assistance_kind']) || $this->auto_queued_at === null) {
+                $this->attributes['auto_queued_at'] = now()->format('Y-m-d H:i:s.u');
             }
 
             return;
         }
 
         $this->auto_queued_at = null;
-        if ($this->isDirty(['status', 'mode'])) {
+        if ($this->isDirty(['status', 'mode', 'assistance_requested', 'assistance_kind'])) {
             $this->capacity_wait_reason = null;
         }
     }

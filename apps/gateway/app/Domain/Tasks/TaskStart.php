@@ -56,11 +56,20 @@ final readonly class TaskStart
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
         }
-        $read = $this->read($group->project()->firstOrFail());
         $nodeId = TaskNodeCapacity::targetNodeId($group);
         $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
 
+        // Check Node capacity BEFORE fallible source/host reads so a full Node returns retryable tasks.node_full
+        // instead of failing on an unreachable source; admitRead rechecks under the Node lock.
+        if (! $wasClaimed && $nodeId !== null) {
+            $node = Node::query()->find($nodeId);
+            if ($node instanceof Node) {
+                TaskNodeCapacity::assertRoom($node);
+            }
+        }
+
         try {
+            $read = $this->read($group->project()->firstOrFail());
             if ($nodeId !== null) {
                 return TaskNodeCapacity::lock($nodeId, fn (): Operation => $this->admitRead($group, $caller, $request, $read));
             }

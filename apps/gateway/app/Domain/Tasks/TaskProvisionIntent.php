@@ -21,7 +21,16 @@ final readonly class TaskProvisionIntent
     /** A task starts only as a copy of its Project's default Instance. */
     public function start(Task $group, string $caller, ?string $request): Operation
     {
-        InstancePlacement::taskCopy($group->project()->firstOrFail());
+        $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
+        try {
+            InstancePlacement::taskCopy($group->project()->firstOrFail());
+        } catch (ResourceOperationException $exception) {
+            if ($wasClaimed) {
+                app(TaskStart::class)->releaseClaimedGroup($group->id);
+            }
+
+            throw $exception;
+        }
 
         return app(TaskStart::class)->start($group, $caller, $request);
     }
