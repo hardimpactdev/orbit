@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$(cd "$(dirname "$0")" && pwd)
+fixture=${base##*/}
+[[ $base =~ ^/home/orbit/mig-peer-[a-f0-9]{16}$ && $(id -un) == orbit ]]
+scope="$fixture.scope"
+case $2 in
+    run)
+        timeout --kill-after=10s 420s sudo -n systemd-run --quiet --scope --collect --unit="$scope" \
+            bash -ec 'exec 8</proc/self/ns/net; exec unshare --net --mount --pid --fork --mount-proc --kill-child "$@"' _ "$base/runtime" "$1" >"$base/runtime.stdout" 2>"$base/runtime.stderr"
+        cat "$base/observed.json"
+        ;;
+    cleanup)
+        if [[ $(systemctl show -p LoadState --value "$scope") == loaded ]]; then
+            sudo -n systemctl stop "$scope"
+        fi
+        test ! -d "/sys/fs/cgroup/system.slice/$scope"
+        if [[ -s $base/namespace ]]; then
+            sudo -n python3 "$base/namespace-gone.py" "$base/namespace"
+        fi
+        sudo -n rm -rf -- "$base/runtime-state" "$base/source"
+        test ! -e "$base/runtime-state"
+        test ! -e "$base/source"
+        printf 'leftovers=0\n'
+        ;;
+    *) exit 2 ;;
+esac

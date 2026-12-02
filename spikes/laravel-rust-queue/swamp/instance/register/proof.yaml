@@ -5,34 +5,12 @@ description: Existing reserved host checkout repair protecting only a regular sh
 inputs:
   type: object
   properties:
-    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+    fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
   required: [fixture]
 jobs:
 - name: stock
   steps:
-  - name: prepare
-    task:
-      type: behavior
-      behaviorType: command/shell
-      behaviorName: '${{ "register-prepare-" + inputs.fixture }}'
-      methodName: execute
-      inputs:
-        env:
-          FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step register prepare'
-  - name: submit
-    dependsOn: [{step: prepare, condition: {type: succeeded}}]
-    task:
-      type: behavior
-      behaviorType: command/shell
-      behaviorName: '${{ "register-submit-" + inputs.fixture }}'
-      methodName: execute
-      inputs:
-        env:
-          FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step register submit'
   - name: observe
-    dependsOn: [{step: submit, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
@@ -41,7 +19,8 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step register observe'
+        timeout: 440000
+        run: '/home/orbit/"$FIXTURE"/step register run'
   - name: check
     dependsOn: [{step: observe, condition: {type: succeeded}}]
     task:
@@ -74,12 +53,12 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
-        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step register cleanup'
+        run: '/home/orbit/"$FIXTURE"/step register cleanup'
   - name: check-cleanup
     dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
     task:
       type: assert
       expr: >-
-        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+        steps["remove-fixture"].outputs.stdout.trim() == "leftovers=0"
       message: Assert absence of all run-owned resources.
       severity: high
