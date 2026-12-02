@@ -10,7 +10,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 MANAGED = ["incus", "exec", "nested-gateway", "--force-noninteractive", "--", "runuser", "-u", "orbit", "--"]
-ENV = ["env", "SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key", "SWAMP_NO_TELEMETRY=1", "SWAMP_NO_UPDATE_CHECK=1"]
+ENV = ["env", "HOME=/home/orbit", "SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key", "SWAMP_NO_TELEMETRY=1", "SWAMP_NO_UPDATE_CHECK=1"]
 WORKFLOW = "fixture-noop-one-round-trip"
 
 
