@@ -1,9 +1,9 @@
 {
   "case_id": "migration-managed-database-destroy-paired",
-  "run_id": "0ade78f5-07e0-498b-8f57-c43d6b56f7b0",
-  "fixture": "mdbd-422d7a17eaf1cce2",
+  "run_id": "87459549-96df-410a-948c-f19f373fe79e",
+  "fixture": "mdbd-5cd3cd6350e783d7",
   "status": "succeeded",
-  "duration_ms": 158151,
+  "duration_ms": 187753,
   "jobs": [
     {
       "name": "stock",
@@ -59,8 +59,8 @@
       "matched": true,
       "php": {
         "elapsed_ms": [
-          6580,
-          8714
+          9012,
+          13479
         ],
         "observed": {
           "blocked": {
@@ -82,14 +82,14 @@
           "sibling_unchanged": true
         },
         "operations": [
-          689,
-          692
+          783,
+          784
         ]
       },
       "rust": {
         "elapsed_ms": [
-          4531,
-          7715
+          4411,
+          11982
         ],
         "observed": {
           "blocked": {
@@ -111,8 +111,8 @@
           "sibling_unchanged": true
         },
         "operations": [
-          697,
-          698
+          788,
+          789
         ]
       },
       "signed_rust_actions": [
