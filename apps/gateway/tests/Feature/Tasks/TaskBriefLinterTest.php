@@ -643,4 +643,148 @@ MARKDOWN;
         expect(array_column($dtoFlagged->json('data.todo_readiness.warnings'), 'code'))
             ->toBe([TaskBriefLinter::CodeJargonHeavy]);
     });
+
+    it('honors shell comments and runner wrappers in weak-command and pest --parallel checks', function (): void {
+        $commentedRunner = TaskBriefLinter::lint(cleanBrief(), [[
+            'id' => 'commented-pest',
+            'type' => 'command',
+            'description' => 'Test file exists with commented runner.',
+            'command' => 'test -f README.md # verify output && vendor/bin/pest',
+            'directory' => '.',
+        ]], []);
+
+        expect(array_map(static fn ($w): string => $w->code, $commentedRunner))
+            ->toBe([TaskBriefLinter::CodeWeakCommandDeliverable]);
+
+        $wrappedRunners = TaskBriefLinter::lint(cleanBrief(), [
+            [
+                'id' => 'pest-plain',
+                'type' => 'command',
+                'description' => 'Paired with pest-plain.',
+                'command' => 'test -f README.md && ../../bin/pest-plain vendor/bin/pest tests/Feature/Tasks/TaskBriefLinterTest.php',
+                'directory' => 'apps/gateway',
+            ],
+            [
+                'id' => 'npx-vitest',
+                'type' => 'command',
+                'description' => 'Paired with npx vitest.',
+                'command' => 'grep -q vitest package.json && npx vitest run',
+                'directory' => 'apps/web',
+            ],
+            [
+                'id' => 'bunx-playwright',
+                'type' => 'command',
+                'description' => 'Paired with bunx playwright.',
+                'command' => 'grep -q playwright package.json && bunx playwright test',
+                'directory' => 'apps/web',
+            ],
+        ], []);
+
+        expect($wrappedRunners)->toBe([]);
+
+        $safeParallel = TaskBriefLinter::lint(cleanBrief(), [
+            [
+                'id' => 'trailing-comment',
+                'type' => 'command',
+                'description' => 'Single path with trailing shell comment.',
+                'command' => 'vendor/bin/pest --parallel tests/Feature/Tasks/TaskBriefLinterTest.php # focused suite',
+                'directory' => 'apps/gateway',
+            ],
+            [
+                'id' => 'value-flags',
+                'type' => 'command',
+                'description' => 'Single path with exclude-filter, exclude-testsuite, runner.',
+                'command' => 'vendor/bin/pest --parallel --exclude-filter slow --exclude-testsuite Unit --runner WrapperRunner tests/Feature/Tasks/TaskBriefLinterTest.php',
+                'directory' => 'apps/gateway',
+            ],
+        ], []);
+
+        expect($safeParallel)->toBe([]);
+
+        $flaggedParallel = TaskBriefLinter::lint(cleanBrief(), [
+            [
+                'id' => 'pest-plain-multi',
+                'type' => 'command',
+                'description' => 'Two paths through pest-plain.',
+                'command' => '../../bin/pest-plain vendor/bin/pest --parallel A.php B.php',
+                'directory' => 'apps/gateway',
+            ],
+            [
+                'id' => 'testdox-summary-multi',
+                'type' => 'command',
+                'description' => 'Boolean --testdox-summary with two paths.',
+                'command' => 'vendor/bin/pest --parallel --testdox-summary A.php B.php',
+                'directory' => 'apps/gateway',
+            ],
+        ], []);
+
+        expect(array_map(static fn ($w): string => $w->code, $flaggedParallel))->toBe([
+            TaskBriefLinter::CodeWeakCommandDeliverable,
+            TaskBriefLinter::CodeWeakCommandDeliverable,
+        ]);
+    });
+
+    it('preserves nested container fences and prevents quoted fences from closing unquoted outer fences', function (): void {
+        $brief = <<<'MARKDOWN'
+## Problem
+- > ```php
+  > $x = TaskBriefContract::fromRows($group->tasks);
+  > $res->assertJsonPath('a', 'b');
+  > App\Data\Tasks\TaskTodoReadinessData::from($x);
+  > apps/gateway/app/Domain/Tasks/TaskBriefLinter.php
+  > ```
+1) ```php
+   $y = TaskBriefContract::fromRows($group->tasks);
+   $res->assertJsonPath('c', 'd');
+   App\Data\Tasks\TaskTodoReadinessData::from($y);
+   apps/gateway/app/Domain/Tasks/TaskBriefContract.php
+   ```
+
+```markdown
+> ```
+Inside outer unquoted markdown fence: TBD etc. and `fetchTasks()`, `parseResponse()`, `renderList()`, `updateState()`.
+```
+
+## Expected outcome
+- Plain English outcome with no hedges.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        expect(TaskBriefLinter::lint($brief, cleanCommandDeliverables(), []))->toBe([]);
+    });
+
+    it('excludes indented child bullets under Out of scope while keeping preceding in-scope text on the same line', function (): void {
+        $childBulletsOutOfScope = <<<'MARKDOWN'
+## Problem
+- Update apps/gateway, packages/php-sdk, and apps/cli.
+
+## Expected outcome
+- Consistent readiness warnings.
+
+## Guardrails
+- Out of scope:
+  - apps/agent
+  - apps/desktop
+MARKDOWN;
+
+        expect(TaskBriefLinter::lint($childBulletsOutOfScope, cleanCommandDeliverables(), []))->toBe([]);
+
+        $inlineInScopeBeforeOutOfScope = <<<'MARKDOWN'
+## Problem
+- Update apps/gateway, apps/agent, and apps/desktop; Out of scope: swamp/ workflows.
+
+## Expected outcome
+- Consistent behavior across the three apps.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        expect(array_map(
+            static fn ($w): string => $w->code,
+            TaskBriefLinter::lint($inlineInScopeBeforeOutOfScope, cleanCommandDeliverables(), []),
+        ))->toBe([TaskBriefLinter::CodeStandaloneOversized]);
+    });
 });

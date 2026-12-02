@@ -92,23 +92,26 @@ final class TaskBriefLinter
         $stack = [];
         $fenceChar = null;
         $fenceLength = 0;
+        $fenceQuoteDepth = 0;
 
         foreach ($lines as $line) {
-            $unquoted = (string) preg_replace('/^[ \t]*(?:>[ \t]*)+/u', '', $line);
+            $container = self::stripContainerPrefixes($line);
 
             if ($fenceChar !== null) {
-                if (preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $unquoted) === 1) {
+                if ($container['quoteDepth'] === $fenceQuoteDepth
+                    && preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $container['body']) === 1) {
                     $fenceChar = null;
                     $fenceLength = 0;
+                    $fenceQuoteDepth = 0;
                 }
 
                 continue;
             }
 
-            $fenceCandidate = (string) preg_replace('/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/u', '', $unquoted);
-            if (preg_match('/^[ \t]*(`{3,}|~{3,})/u', $fenceCandidate, $fenceMatch) === 1) {
+            if (preg_match('/^[ \t]*(`{3,}|~{3,})/u', $container['body'], $fenceMatch) === 1) {
                 $fenceChar = $fenceMatch[1][0];
                 $fenceLength = strlen($fenceMatch[1]);
+                $fenceQuoteDepth = $container['quoteDepth'];
 
                 continue;
             }
@@ -162,6 +165,35 @@ final class TaskBriefLinter
         }
 
         return $sections;
+    }
+
+    /**
+     * Strips nested Markdown container prefixes (blockquotes `>` and list markers `-`, `*`, `+`, `1.`, `1)`)
+     * while tracking blockquote depth so quoted fences inside unquoted samples do not close outer fences early.
+     *
+     * @return array{body: string, quoteDepth: int}
+     */
+    private static function stripContainerPrefixes(string $line): array
+    {
+        $rest = $line;
+        $quoteDepth = 0;
+
+        while (true) {
+            if (preg_match('/^[ \t]*>[ \t]?(.*)$/u', $rest, $match) === 1) {
+                $quoteDepth++;
+                $rest = $match[1];
+
+                continue;
+            }
+            if (preg_match('/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(.*)$/u', $rest, $match) === 1) {
+                $rest = $match[1];
+
+                continue;
+            }
+            break;
+        }
+
+        return ['body' => $rest, 'quoteDepth' => $quoteDepth];
     }
 
     /** @param  list<array{name: string, level: int}>  $stack */
@@ -258,8 +290,8 @@ final class TaskBriefLinter
             }
         }
 
-        // Ignore `Out of scope:` lines/clauses when computing which areas the task actually touches.
-        $scopedBrief = (string) preg_replace('/(?:^|\R)[^\r\n]*\bout\s+of\s+scope\s*:[^\r\n]*/iu', '', $groupBrief);
+        // Ignore `Out of scope:` clauses and their indented child bullets when computing touched areas.
+        $scopedBrief = self::stripOutOfScope($groupBrief);
 
         $corpusParts = [$scopedBrief];
         foreach ($ownDeliverables as $deliverable) {
@@ -292,6 +324,50 @@ final class TaskBriefLinter
         }
 
         return count($areas) >= 3;
+    }
+
+    /**
+     * Removes `Out of scope:` clauses (preserving any preceding in-scope text on the same line)
+     * and any indented child bullets underneath an `Out of scope:` line.
+     */
+    private static function stripOutOfScope(string $brief): string
+    {
+        $lines = preg_split('/\R/u', $brief);
+        if ($lines === false) {
+            return $brief;
+        }
+
+        $kept = [];
+        $skipChildIndent = null;
+
+        foreach ($lines as $line) {
+            $trimmed = trim($line);
+            $indent = strlen($line) - strlen(ltrim($line, " \t"));
+
+            if ($skipChildIndent !== null) {
+                if ($trimmed === '') {
+                    continue;
+                }
+                if ($indent > $skipChildIndent) {
+                    continue;
+                }
+                $skipChildIndent = null;
+            }
+
+            if (preg_match('/\bout\s+of\s+scope\s*:/i', $line, $match, PREG_OFFSET_CAPTURE) === 1) {
+                $prefix = substr($line, 0, $match[0][1]);
+                if (trim(preg_replace('/^[ \t]*(?:[-*+]|\d+[.)])[ \t]*[`*]*$/u', '', $prefix) ?? '') !== '') {
+                    $kept[] = rtrim($prefix);
+                }
+                $skipChildIndent = $indent;
+
+                continue;
+            }
+
+            $kept[] = $line;
+        }
+
+        return implode("\n", $kept);
     }
 
     /**
@@ -422,6 +498,19 @@ final class TaskBriefLinter
                 continue;
             }
 
+            if ($ch === '#' && ! $inToken) {
+                $skipRedirectTarget = false;
+                if ($current !== []) {
+                    $commands[] = $current;
+                    $current = [];
+                }
+                while ($i + 1 < $len && $command[$i + 1] !== "\n") {
+                    $i++;
+                }
+
+                continue;
+            }
+
             if ($ch === "\n" || $ch === ';') {
                 $flushCommand($commands, $current, $token, $inToken, $skipRedirectTarget);
 
@@ -476,7 +565,8 @@ final class TaskBriefLinter
     }
 
     /**
-     * Strips leading env assignments (`FOO=bar`) and wrapper prefixes (`!`, `env`, `sudo`, `command`, `exec`, `time`).
+     * Strips leading env assignments (`FOO=bar`) and wrapper/launcher prefixes
+     * (`!`, `env`, `sudo`, `command`, `exec`, `time`, `nice`, `npx`, `bunx`, `pnpm exec`, `yarn exec`, `npm exec`, `bun x`, `bin/pest-plain`).
      *
      * @param  list<string>  $tokens
      * @return list<string>
@@ -487,8 +577,27 @@ final class TaskBriefLinter
         $count = count($tokens);
         while ($i < $count) {
             $t = $tokens[$i];
-            if ($t === '!' || in_array($t, ['env', 'sudo', 'command', 'exec', 'time', 'nice'], true)) {
+            $base = basename($t);
+            if ($t === '!' || in_array($base, ['env', 'sudo', 'command', 'exec', 'time', 'nice', 'pest-plain'], true)) {
                 $i++;
+
+                continue;
+            }
+            if (in_array($base, ['npx', 'bunx'], true)) {
+                $i++;
+                while ($i < $count && str_starts_with($tokens[$i], '-')) {
+                    $i++;
+                }
+
+                continue;
+            }
+            if (in_array($base, ['pnpm', 'yarn', 'npm'], true) && ($tokens[$i + 1] ?? '') === 'exec') {
+                $i += 2;
+
+                continue;
+            }
+            if ($base === 'bun' && ($tokens[$i + 1] ?? '') === 'x') {
+                $i += 2;
 
                 continue;
             }
@@ -507,10 +616,16 @@ final class TaskBriefLinter
     private static function hasMultiPathPestParallel(array $simpleCommands): bool
     {
         $valueFlags = [
-            '--filter', '--group', '--exclude-group', '--processes', '-p',
-            '--configuration', '-c', '--testsuite', '--bootstrap', '--include-path',
-            '--printer', '--repeat', '--order-by', '--random-order-seed', '--shard',
-            '--min', '--memory-limit', '-d', '--colors', '--columns',
+            '--filter', '--exclude-filter', '--group', '--exclude-group', '--processes', '-p',
+            '--configuration', '-c', '--testsuite', '--exclude-testsuite', '--runner',
+            '--bootstrap', '--include-path', '--printer', '--repeat', '--order-by',
+            '--random-order-seed', '--shard', '--min', '--memory-limit', '-d', '--colors', '--columns',
+            '--log-junit', '--log-teamcity', '--log-events-text', '--log-events-verbose-text',
+            '--testdox-html', '--testdox-text', '--testdox-xml',
+            '--coverage-clover', '--coverage-cobertura', '--coverage-crap4j', '--coverage-html',
+            '--coverage-php', '--coverage-text', '--coverage-xml', '--coverage-filter',
+            '--cache-result-file', '--cache-directory',
+            '--passthru', '--passthru-php', '--tmp-dir', '--max-batch-size',
         ];
 
         foreach ($simpleCommands as $rawTokens) {
@@ -553,8 +668,7 @@ final class TaskBriefLinter
                 if ($arg === '--') {
                     continue;
                 }
-                if (in_array($arg, $valueFlags, true)
-                    || preg_match('/^--(?:log|coverage|testdox|cache)-[a-z0-9-]+$/', $arg) === 1) {
+                if (in_array($arg, $valueFlags, true)) {
                     $skipNext = true;
 
                     continue;
