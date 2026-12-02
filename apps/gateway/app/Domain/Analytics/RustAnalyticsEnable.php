@@ -35,7 +35,7 @@ final readonly class RustAnalyticsEnable
     {
         if (! in_array(self::Kind, config()->array('orbit.rust_receipt_plans'), true)
             || app(OperationIdempotency::class)->parent(self::Kind) !== null || OperationVersions::admit(self::Kind) !== 1
-            || $owner->publication !== RoutePublication::Private || ! str_ends_with($owner->domain, '.orbit')
+            || $owner->publication !== RoutePublication::Private
             || $input['hosts'] !== [AnalyticsTrackingHosts::defaultFor($owner->domain)] || $input['tracking_snapshot'] !== []) {
             return null;
         }

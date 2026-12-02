@@ -48,7 +48,7 @@
         "blob_sha": "5471dcae4a3957231de3e8182de5a9288c1ee9da",
         "brief_path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable-review.md",
         "path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable.mmd",
-        "scope_notes": "Existing matching Plausible site, default private tracking host, one stable Router, no Ingress, goals, prior tracking placements or DNS delta. The prerequisites are required before Rust admission.",
+        "scope_notes": "Existing matching Plausible site, default tracking host derived from a private Route on a non-reserved domain, one stable Router, no Ingress, goals, prior tracking placements or DNS delta. The ordinary Gateway rejects tracking hosts under the reserved .orbit suffix.",
         "status": "approved"
       },
       "family": "analytics",

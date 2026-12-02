@@ -507,7 +507,7 @@ pub(crate) async fn verify_site(plan: &Value) -> laravel::Result<()> {
 pub(crate) async fn verify_tracking(plan: &Value) -> laravel::Result<()> {
     let probe = &plan["analytics_probe"];
     let domain = text(probe, "domain")?;
-    if !valid_domain(domain) || !domain.ends_with(".orbit") {
+    if !valid_domain(domain) || domain.ends_with(".orbit") {
         return Err(invalid("route.domain_invalid"));
     }
     let client = pinned_client(
