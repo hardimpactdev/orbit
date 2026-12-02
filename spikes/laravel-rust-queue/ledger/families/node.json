@@ -88,8 +88,7 @@
     },
     "node.base_inventory": {
       "blockers": [
-        "The Rust transport is fixture-qualified. Gateway admission, worker ownership, strict receipt validation and terminal projection remain unbound.",
-        "The nested Gateway has no Node 17 record. A disposable services Operation fixture must exercise stock admission, native Swamp vault lifecycle and independent Doctor projection before the live pair can run."
+        "The strict receipt and pinned collector passed in the transport fixture. Live services Operation parity remains pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -103,18 +102,20 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
+        "commit": "5a27857987b25e26a51fa7d16c6f7a6760e2aa0f",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/base_inventory.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/inventory_receipt.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/ssh_operations.rs"
         ],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "node.base_inventory",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "base-inventory-services-bounded-observation",
@@ -134,6 +135,16 @@
           "run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:38:43Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/evidence/wave3-strict-receipt.json",
+          "notes": "The fixed collector and strict services receipt passed the pinned transport comparison. This transport run does not exercise Gateway admission, the native vault, or Doctor projection.",
+          "php_vs_rust_parity": false,
+          "run_id": "aa50271f-f5cb-4389-9b42-140c26022c52",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:01Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
         }
       ]
@@ -473,8 +484,7 @@
     },
     "node.ssh_access_converge": {
       "blockers": [
-        "Authenticated fresh pinned login through the existing identity holder and common account-file writer hold are open. Disposable Swamp authorization is outstanding.",
-        "Rust admission is dormant. Durable worker binding, terminal projection and disposable PHP/Rust parity remain pending."
+        "Live parity covers one pinned Linux orbit account and one recorded Swamp role key. Cancellation, executor journal loss and expiry recovery did not run in this pair. macOS and additional keys are outside the approved slice."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -488,18 +498,18 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
+        "commit": "7b979f6499e4867cf11b34177c4d4b2ce800e74b",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/ssh_operations.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.ssh_access_converge",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "ssh-access-preserves-operator-line",
@@ -510,6 +520,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/ssh_access_converge/proof.yaml"
+        },
+        {
+          "case_id": "ssh-access-preserves-operator-line",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/ssh_access_converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Both Gateways admitted and settled real Operations. Both preserved the operator key and file metadata, proved fresh pinned login and reused the matching digest. The Rust leg sent one signed append and received its bound receipt. Teardown confirmed zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "e96ba0c7-9e32-4a12-acd0-92657f31e330",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:01Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/ssh_access_converge/paired.yaml"
         }
       ]
     },
@@ -635,5 +655,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:19:39Z"
+  "updated_at": "2026-12-02T20:55:01Z"
 }
