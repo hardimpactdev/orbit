@@ -787,4 +787,97 @@ MARKDOWN;
             TaskBriefLinter::lint($inlineInScopeBeforeOutOfScope, cleanCommandDeliverables(), []),
         ))->toBe([TaskBriefLinter::CodeStandaloneOversized]);
     });
+
+    it('skips completed and cancelled subtasks when computing readiness warnings', function (): void {
+        $created = $this->postJson('/api/v1/tasks', [
+            'project_id' => $this->project->id,
+            'title' => 'Group with finished subtask',
+            'brief' => cleanBrief(),
+            'status' => 'backlog',
+            'subtasks' => [
+                [
+                    'title' => 'Open clean slice',
+                    'brief' => '**Slice:** Open slice.',
+                    'deliverables' => cleanCommandDeliverables(),
+                ],
+                [
+                    'title' => 'Finished weak slice',
+                    'brief' => '**Slice:** Finished slice.',
+                    'deliverables' => [[
+                        'id' => 'weak-finished',
+                        'type' => 'command',
+                        'description' => 'Check file exists.',
+                        'command' => 'test -f README.md',
+                        'directory' => '.',
+                    ]],
+                ],
+            ],
+        ])->assertCreated();
+
+        $groupId = $created->json('data.id');
+        $finishedSubtaskId = $created->json('data.subtasks.1.id');
+
+        \App\Models\Task::query()->whereKey($finishedSubtaskId)->update(['status' => \App\Domain\Tasks\TaskStatus::Completed]);
+        $this->getJson("/api/v1/tasks/{$groupId}")
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness.warnings', []);
+
+        \App\Models\Task::query()->whereKey($finishedSubtaskId)->update(['status' => \App\Domain\Tasks\TaskStatus::Cancelled]);
+        $this->getJson("/api/v1/tasks/{$groupId}")
+            ->assertOk()
+            ->assertJsonPath('data.todo_readiness.warnings', []);
+    });
+
+    it('unwraps launcher options and ParaTest/PHPUnit value-taking flags cleanly', function (): void {
+        $launcherCommands = [
+            'npm-exec-playwright' => 'test -f README.md && npm exec -- playwright test launch.spec.cjs --workers=1',
+            'npm-exec-vitest' => 'test -f README.md && npm exec -- vitest run',
+            'npx-package-tsc' => 'test -f README.md && npx --package typescript tsc --noEmit',
+            'bun-x-bun-vitest' => 'test -f README.md && bun x --bun vitest run',
+        ];
+        $deliverables = [];
+        foreach ($launcherCommands as $id => $cmd) {
+            $deliverables[] = [
+                'id' => $id,
+                'type' => 'command',
+                'description' => "Launcher {$id}.",
+                'command' => $cmd,
+                'directory' => '.',
+            ];
+        }
+
+        expect(TaskBriefLinter::lint(cleanBrief(), $deliverables, []))->toBe([]);
+
+        $paratestFlags = TaskBriefLinter::lint(cleanBrief(), [[
+            'id' => 'paratest-value-flags',
+            'type' => 'command',
+            'description' => 'Single path with ParaTest/PHPUnit value-taking flags.',
+            'command' => 'vendor/bin/pest --parallel --max-processes 4 --shard-test-distribution random --shard-test-distribution-seed 42 --default-time-limit 10 --retry 2 --coverage-openclover cov.xml tests/Feature/Tasks/TaskBriefLinterTest.php',
+            'directory' => 'apps/gateway',
+        ]], []);
+
+        expect($paratestFlags)->toBe([]);
+    });
+
+    it('does not let list-prefixed fence text prematurely close an active fenced code block', function (): void {
+        $brief = <<<'MARKDOWN'
+## Problem
+```markdown
+- ```
+* ```
++ ```
+1. ```
+1) ```
+Still inside the outer fence: TBD etc. and `fetchTasks()`, `parseResponse()`, `renderList()`, `updateState()`.
+```
+
+## Expected outcome
+- Plain English outcome with no hedges.
+
+## Guardrails
+- Decided: keep warnings advisory.
+MARKDOWN;
+
+        expect(TaskBriefLinter::lint($brief, cleanCommandDeliverables(), []))->toBe([]);
+    });
 });

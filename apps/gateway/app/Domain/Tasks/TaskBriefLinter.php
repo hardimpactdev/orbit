@@ -95,11 +95,10 @@ final class TaskBriefLinter
         $fenceQuoteDepth = 0;
 
         foreach ($lines as $line) {
-            $container = self::stripContainerPrefixes($line);
-
             if ($fenceChar !== null) {
-                if ($container['quoteDepth'] === $fenceQuoteDepth
-                    && preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $container['body']) === 1) {
+                $quoted = self::stripBlockquotePrefixes($line);
+                if ($quoted['quoteDepth'] === $fenceQuoteDepth
+                    && preg_match('/^[ \t]*'.preg_quote($fenceChar, '/').'{'.$fenceLength.',}[ \t]*$/u', $quoted['body']) === 1) {
                     $fenceChar = null;
                     $fenceLength = 0;
                     $fenceQuoteDepth = 0;
@@ -108,6 +107,7 @@ final class TaskBriefLinter
                 continue;
             }
 
+            $container = self::stripContainerPrefixes($line);
             if (preg_match('/^[ \t]*(`{3,}|~{3,})/u', $container['body'], $fenceMatch) === 1) {
                 $fenceChar = $fenceMatch[1][0];
                 $fenceLength = strlen($fenceMatch[1]);
@@ -165,6 +165,25 @@ final class TaskBriefLinter
         }
 
         return $sections;
+    }
+
+    /**
+     * Strips only blockquote (`>`) prefixes for closing-fence checks so list-like literal lines
+     * inside an active fenced code block (e.g. `- ````) never close the fence.
+     *
+     * @return array{body: string, quoteDepth: int}
+     */
+    private static function stripBlockquotePrefixes(string $line): array
+    {
+        $rest = $line;
+        $quoteDepth = 0;
+
+        while (preg_match('/^[ \t]*>[ \t]?(.*)$/u', $rest, $match) === 1) {
+            $quoteDepth++;
+            $rest = $match[1];
+        }
+
+        return ['body' => $rest, 'quoteDepth' => $quoteDepth];
     }
 
     /**
@@ -573,6 +592,7 @@ final class TaskBriefLinter
      */
     private static function normalizeCommandTokens(array $tokens): array
     {
+        $launcherValueFlags = ['-p', '--package', '-c', '--call', '-w', '--workspace', '--prefix', '--cwd', '--shell', '--registry'];
         $i = 0;
         $count = count($tokens);
         while ($i < $count) {
@@ -583,21 +603,35 @@ final class TaskBriefLinter
 
                 continue;
             }
+            $isLauncher = false;
             if (in_array($base, ['npx', 'bunx'], true)) {
                 $i++;
-                while ($i < $count && str_starts_with($tokens[$i], '-')) {
-                    $i++;
+                $isLauncher = true;
+            } elseif (in_array($base, ['pnpm', 'yarn', 'npm'], true) && ($tokens[$i + 1] ?? '') === 'exec') {
+                $i += 2;
+                $isLauncher = true;
+            } elseif ($base === 'bun' && ($tokens[$i + 1] ?? '') === 'x') {
+                $i += 2;
+                $isLauncher = true;
+            }
+            if ($isLauncher) {
+                while ($i < $count) {
+                    if ($tokens[$i] === '--') {
+                        $i++;
+                        break;
+                    }
+                    if (in_array($tokens[$i], $launcherValueFlags, true)) {
+                        $i += 2;
+
+                        continue;
+                    }
+                    if (str_starts_with($tokens[$i], '-')) {
+                        $i++;
+
+                        continue;
+                    }
+                    break;
                 }
-
-                continue;
-            }
-            if (in_array($base, ['pnpm', 'yarn', 'npm'], true) && ($tokens[$i + 1] ?? '') === 'exec') {
-                $i += 2;
-
-                continue;
-            }
-            if ($base === 'bun' && ($tokens[$i + 1] ?? '') === 'x') {
-                $i += 2;
 
                 continue;
             }
@@ -616,16 +650,21 @@ final class TaskBriefLinter
     private static function hasMultiPathPestParallel(array $simpleCommands): bool
     {
         $valueFlags = [
-            '--filter', '--exclude-filter', '--group', '--exclude-group', '--processes', '-p',
-            '--configuration', '-c', '--testsuite', '--exclude-testsuite', '--runner',
-            '--bootstrap', '--include-path', '--printer', '--repeat', '--order-by',
-            '--random-order-seed', '--shard', '--min', '--memory-limit', '-d', '--colors', '--columns',
-            '--log-junit', '--log-teamcity', '--log-events-text', '--log-events-verbose-text',
-            '--testdox-html', '--testdox-text', '--testdox-xml',
-            '--coverage-clover', '--coverage-cobertura', '--coverage-crap4j', '--coverage-html',
-            '--coverage-php', '--coverage-text', '--coverage-xml', '--coverage-filter',
-            '--cache-result-file', '--cache-directory',
-            '--passthru', '--passthru-php', '--tmp-dir', '--max-batch-size',
+            '--max-batch-size', '-m', '--passthru', '--passthru-php',
+            '--processes', '-p', '--max-processes', '--runner', '--tmp-dir',
+            '--shard', '--shard-test-distribution', '--shard-test-distribution-seed',
+            '--bootstrap', '--configuration', '-c', '--cache-directory', '--cache-result-file',
+            '--testsuite', '--exclude-testsuite', '--group', '--exclude-group',
+            '--filter', '--exclude-filter', '--default-time-limit', '--diff-context',
+            '--order-by', '--random-order-seed', '--repeat', '--retry', '--timeout',
+            '--log-junit', '--log-otr', '--log-teamcity', '--log-events-text', '--log-events-verbose-text',
+            '--testdox-text', '--testdox-html', '--testdox-xml',
+            '--coverage-clover', '--coverage-openclover', '--coverage-cobertura', '--coverage-crap4j',
+            '--coverage-html', '--coverage-jsonl', '--coverage-php', '--coverage-text', '--coverage-xml', '--coverage-filter',
+            '--generate-baseline', '--use-baseline', '--covers', '--uses', '--requires-php-extension',
+            '--include-path', '--list-tests-xml', '--test-suffix', '--test-files-file', '--test-id-filter-file',
+            '--run-test-id', '--extension', '--atleast-version', '--printer', '--min', '--memory-limit', '-d',
+            '--colors', '--columns',
         ];
 
         foreach ($simpleCommands as $rawTokens) {
