@@ -1,0 +1,52 @@
+sequenceDiagram
+  %% Beast 4225. Existing PHP and docs at 0517c52bf0.
+  %% status: draft
+  %% command: orbit metrics:exporter:disable <node>
+  %% kind: metrics.exporter_disable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=owner tone=purple
+  %% lane S icon=workflow pill=stock tone=green
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as Gateway<br/>public API
+  participant R as Rust Gateway<br/>SQLite transaction
+  participant S as Swamp<br/>stock workflow
+  C->>G: Disable exporter<br/>DELETE metrics/exporters/ID
+  %%> Command:
+  %%> - `orbit metrics:exporter:disable <node>` resolves the numeric Node URL.
+  G->>G: Authorize and replay
+  %%> How:
+  %%> - Preserve the active peer, Gateway access and same-key fingerprint check.
+  G->>G: Select before admission
+  %%> How:
+  %%> - Select under the same writer as Metrics role admission. Require a managed active Linux exporter and absence of any Metrics assignment or in-flight role transition.
+  alt Eligible preference change
+  G->>R: Bind owner and receipt
+  %%> How:
+  %%> - Recheck eligibility and the scoped setting, then bind the exporter as both root and target. Preserve Node-work admission and version.
+  R->>R: Record disabled<br/>read back Node setting
+  %%> How:
+  %%> - Upsert only the exporter preference, then atomically commit the verified setting and succeeded Operation with preference_only=true.
+  R-->>G: Succeeded Operation<br/>0 host orders · 0 receipts
+  %%> How:
+  %%> - Aborts leave neither write. Replay returns the committed receipt, and cancellation observes terminal state.
+  else Stock scope
+  G->>S: Start stock workflow
+  %%> How:
+  %%> - PHP owns a request with a live or transitional assignment and any scope outside the transaction contract.
+  end
+  G-->>C: 202 with Operation
+  %%> How:
+  %%> - Candidate is already terminal. Follow an open stock Operation.
+  opt Stock Operation still open
+  C->>G: Follow the Operation
+  %%> How:
+  %%> - Normal authorized receipt read through terminal.
+  S-->>G: Native terminal result
+  %%> How:
+  %%> - Publish Prometheus and wait for target absence before stopping exporters, removing package and removing allows. Terminal success reads the workflow assert.
+  G-->>C: Return stock status
+  %%> How:
+  %%> - On native failure, keep the desired preference and any host effects already applied.
+  end
