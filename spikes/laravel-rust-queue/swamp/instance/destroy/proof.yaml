@@ -49,6 +49,7 @@ jobs:
       expr: >-
         steps.observe.outputs.stdout.contains('"http_status":202') &&
         steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"receipts_matched":true') &&
         steps.observe.outputs.stdout.contains('"source_survives":true') &&
         steps.observe.outputs.stdout.contains('"clone_absent":true') &&
         steps.observe.outputs.stdout.contains('"owned_resources_absent":true') &&

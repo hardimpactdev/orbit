@@ -68,7 +68,13 @@ CONFIG
         cd "$1"
         for log in services.log driver.log; do
           if [[ -f $log ]]; then
-            grep -xE "(Runtime failed at line [0-9]+|Service readiness failed: [a-z_-]+|Fixture service exited: [a-z_-]+|Driver failed at line [0-9]+)" "$log" || true
+            grep -xE "(Runtime failed at line [0-9]+|Service readiness failed: [a-z_-]+|Fixture service exited: [a-z_-]+|Driver failed at line [0-9]+|DELETE admission failed: [1-5][0-9]{2} [a-z_.]+|Destroy state: [a-z0-9._-]+ [a-z0-9._-]+ [a-z0-9._-]+ sent [0-9]+ done [0-9]+|Destroy step: [a-z0-9._-]+ [a-z0-9._-]+ [a-z0-9._-]+)" "$log" || true
+          fi
+        done
+        for log in api.log queue.log consumer.log; do
+          if [[ -f $log ]]; then
+            grep -oE "(App\\[A-Za-z\\]+Exception|[A-Za-z]+Exception|TypeError|ErrorException|Invalid Instance removal member contract|SQLSTATE\[[A-Z0-9]+\]|/app/[A-Za-z0-9_/-]+\.php:[0-9]+)" "$log" |
+              sed -n "1,24p" || true
           fi
         done
       ' _ "$base" >&2

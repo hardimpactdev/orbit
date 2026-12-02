@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# The Gateway Swamp runner reaches this fixed command over disposable SSH.
+set -Eeuo pipefail
+umask 077
+if [[ -n ${SSH_ORIGINAL_COMMAND:-} ]]; then
+    read -r -a args <<<"$SSH_ORIGINAL_COMMAND"
+    set -- "${args[@]}"
+fi
+[[ $# -ge 3 && $1 == destroy && $3 =~ ^mig-[a-f0-9]{24}$ && $EUID == 0 ]]
+action=$2 fixture=$3
+shift 3
+base=$(dirname "$(realpath "$0")")
+[[ $base == "/var/lib/$fixture" && $(hostname -s) == nested-app-dev ]]
+exec 2>>"$base/driver.log"
+trap 'printf "Driver failed at line %s\n" "$LINENO" >&2' ERR
+exec 8>"$base/driver.lock"
+flock -w 175 8
+clone=$((1000000000 + 16#${fixture:4:7} * 3 + 1))
+unit="$fixture-services.service"
+in_fixture() { "$base/runtime" inside "$@"; }
+guest() { incus --force-local --project orbit-instances exec "instance-$1" -- "${@:2}"; }
+site() {
+    local role=$1 domain="$fixture-$2.test"
+    in_fixture curl --noproxy '*' -fsS --max-time 3 --cacert "$base/home/ca/root.pem" \
+        --resolve "$domain:443:127.0.0.2" "https://$domain/" \
+        | grep -Fxq "$fixture:$role"
+}
+http() {
+    local method=$1 path=$2 body status
+    body=$(mktemp "$base/response.XXXXXXXX")
+    if [[ $method == DELETE ]]; then
+        status=$(in_fixture curl --noproxy '*' -sS --interface 127.0.0.2 --max-time 15 \
+            -H 'Accept: application/json' -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: $fixture" --data '{"force":true}' -X DELETE \
+            -o "$body" -w '%{http_code}' "http://127.0.0.1:18082$path")
+        python3 -c '
+import json, re, sys
+try:
+    response = json.load(open(sys.argv[1]))
+except ValueError:
+    response = {}
+operation = response.get("data") or {}
+if sys.argv[2] != "202" or operation.get("kind") != "instance.destroy" or type(operation.get("id")) is not int:
+    code = response.get("error", {}).get("code")
+    code = code if isinstance(code, str) and re.fullmatch("[a-z_]+([.][a-z_]+)*", code) else "unknown"
+    sys.exit(f"DELETE admission failed: {sys.argv[2]} {code}")
+print(operation["id"])
+' "$body" "$status" >"$base/admitted"
+    else
+        status=$(in_fixture curl --noproxy '*' -sS --interface 127.0.0.2 --max-time 10 \
+            -H 'Accept: application/json' -o "$body" -w '%{http_code}' "http://127.0.0.1:18082$path")
+    fi
+    python3 -c '
+import json, sys
+response = json.load(open(sys.argv[1]))
+data = response.get("data") or {}
+result = data.get("result") or {}
+safe = {key: data.get(key) for key in ("id", "kind", "status", "target_id")}
+safe["result"] = {"removed": result.get("removed")}
+print(json.dumps({"http_status": int(sys.argv[2]), "body": {"data": safe}}, separators=(",", ":")))
+' "$body" "$status"
+    rm -f -- "$body"
+}
+prepare() {
+    "$base/incus-fixture" prepare "$fixture" >"$base/guests.json"
+    systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
+        --property="WorkingDirectory=$base" --property="StandardOutput=append:$base/services.log" \
+        --property="StandardError=append:$base/services.log" "$base/runtime" launch
+    for _ in {1..120}; do
+        [[ -f $base/ready ]] && break
+        systemctl is-active --quiet "$unit" || return 1
+        sleep 1
+    done
+    [[ -f $base/ready ]]
+    site clone copy
+    site sibling sibling
+    printf '{"isolated_fixture":true}\n'
+}
+observe() {
+    local owner rows facts clone_absent withdrawal_verified sibling_serves source_survives
+    owner=$(cat "$base/owner")
+    [[ $# == 3 && -s $base/admitted && $1 == "$(cat "$base/admitted")" && $2 == "$1" && $3 == "$clone" ]]
+    facts=$(in_fixture "$base/runtime" fixture observe "$@" "$owner")
+    rows=$("$base/incus-fixture" inventory "$fixture")
+    clone_absent=false
+    if python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+target = "instance-" + sys.argv[1]
+sys.exit(any(row[0] == target for row in rows["guests"]) or any(row[1].split("/")[0] == target for row in rows["volumes"]))
+' "$clone" <<<"$rows"; then
+        clone_absent=true
+    fi
+    source_survives=false
+    if python3 -c '
+import json, sys
+guests = json.load(sys.stdin)["guests"]
+sys.exit(len(guests) != 2 or any(state != "RUNNING" for _, state in guests))
+' <<<"$rows" \
+        && guest "$((clone - 1))" grep -Fxq "$fixture" /root/destroy-proof-origin; then
+        source_survives=true
+    fi
+    withdrawal_verified=false
+    if ! site clone copy && in_fixture "$base/runtime" withdrawn; then
+        withdrawal_verified=true
+    fi
+    sibling_serves=false
+    if site sibling sibling; then
+        sibling_serves=true
+    fi
+    local owned_resources_absent=false
+    if [[ $clone_absent == true ]] && in_fixture "$base/runtime" absent "$clone"; then
+        owned_resources_absent=true
+    fi
+    python3 -c '
+import json, sys
+facts = json.load(sys.stdin)
+for key, value in zip(("source_survives", "clone_absent", "withdrawal_verified", "sibling_serves"), sys.argv[1:5], strict=True):
+    facts[key] = facts[key] is True and value == "true"
+facts["owned_resources_absent"] = sys.argv[5] == "true"
+print(json.dumps(facts, separators=(",", ":")))
+' "$source_survives" "$clone_absent" "$withdrawal_verified" "$sibling_serves" "$owned_resources_absent" <<<"$facts"
+}
+diagnose() {
+    [[ -s $base/admitted && -f $base/gateway.sqlite ]] || return 0
+    python3 -c '
+import pathlib, re, sqlite3, sys
+base = pathlib.Path(sys.argv[1])
+id = int((base / "admitted").read_text())
+db = sqlite3.connect(f"file:{base}/gateway.sqlite?mode=ro", uri=True)
+def safe(text):
+    return text if isinstance(text, str) and re.fullmatch("[a-z0-9._-]{1,128}", text) else "-"
+op = db.execute("select status,error_code,current_step from operations where id=? and kind=?", (id,"instance.destroy")).fetchone()
+if op is None:
+    sys.exit(0)
+sent, done = db.execute(
+    "select count(first_order_expires_ms),sum(status=?) from operation_engine_steps where operation_id=?",
+    ("done",id),
+).fetchone()
+print("Destroy state:", *(safe(field) for field in op), "sent", sent, "done", done or 0, file=sys.stderr)
+for row in db.execute(
+    "select name,status,error_code from operation_engine_steps where operation_id=? and status in (?,?)",
+    (id,"failed","sent"),
+):
+    print("Destroy step:", *(safe(field) for field in row), file=sys.stderr)
+' "$base"
+}
+cleanup() {
+    local failure=0 helper="orbit-instance-power-$clone.service" command pid
+    diagnose || true
+    if [[ $(systemctl show "$helper" -p LoadState --value) != not-found ]]; then
+        pid=$(cat "$base/service-pid")
+        command=$(systemctl show "$helper" -p ExecStart --value)
+        if [[ $pid =~ ^[1-9][0-9]*$ && $command == *"nsenter -t $pid -m -n -- /usr/local/libexec/orbit-instance-power discard --instance $clone"* ]]; then
+            systemctl stop "$helper" || failure=1
+            systemctl reset-failed "$helper" 2>/dev/null || true
+        else
+            failure=1
+        fi
+        [[ $(systemctl show "$helper" -p LoadState --value) == not-found ]] || failure=1
+    fi
+    if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+        systemctl stop "$unit" || failure=1
+        systemctl reset-failed "$unit" 2>/dev/null || true
+    fi
+    [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || failure=1
+    "$base/incus-fixture" cleanup "$fixture" >/dev/null || failure=1
+    "$base/runtime" cleanup || failure=1
+    (( failure == 0 ))
+    printf '{"leftovers":0}\n'
+}
+case "$action" in
+    ping) [[ $# == 0 ]]; printf '"ready"\n' ;;
+    prepare) [[ $# == 0 ]]; prepare ;;
+    route) [[ $# == 0 ]]; printf '"/api/v1/instances/%d"\n' "$clone" ;;
+    delete) [[ $# == 1 && $1 == "/api/v1/instances/$clone" && ! -e $base/admitted ]]; http DELETE "$1" ;;
+    get) [[ $# == 1 && -s $base/admitted && $1 == "/api/v1/operations/$(cat "$base/admitted")" ]]; http GET "$1" ;;
+    observe) observe "$@" ;;
+    cleanup) [[ $# == 0 ]]; cleanup ;;
+    *) exit 2 ;;
+esac
