@@ -54,7 +54,10 @@ final readonly class AdmitMetricsExporterAction
             throw new ResourceOperationException('metrics.exporter_node_ineligible', 'Metrics exporters require managed WireGuard SSH access.', 409);
         }
 
-        return DB::transaction(function () use ($node, $enabled, $kind, $idempotency): Operation {
+        $localReady = DB::transactionLevel() === 0 && $this->qualifiesForLocalPlan($node, $kind, $enabled, $idempotency)
+            && app(RustEngineWorker::class)->supportsLocalPlan(RustLocalOperation::MetricsExporter);
+
+        return DB::transaction(function () use ($node, $enabled, $kind, $idempotency, $localReady): Operation {
             Node::query()->orderBy('id')->lockForUpdate()->firstOrFail();
             $assignments = NodeRole::query()->where('role', RoleName::Metrics)->where('status', LifecycleStatus::Active)
                 ->whereHas('node', static fn ($query) => $query->where('status', LifecycleStatus::Active))->with('node')->limit(2)->get();
@@ -67,7 +70,7 @@ final readonly class AdmitMetricsExporterAction
                 return $existing;
             }
             $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
-            $local = $metrics === null && $idempotency->parent($kind) === null && $this->usesLocalPlan($locked, $kind, $enabled);
+            $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
             $this->preferences->put($node->id, $preference);
             $runtime = null;
             if ($metrics instanceof Node) {
@@ -101,16 +104,16 @@ final readonly class AdmitMetricsExporterAction
         });
     }
 
-    private function usesLocalPlan(Node $node, string $kind, bool $enabled): bool
+    private function qualifiesForLocalPlan(Node $node, string $kind, bool $enabled, OperationIdempotency $idempotency): bool
     {
         return config()->boolean('orbit.rust_metrics_exporter_preference')
             && request()->routeIs($enabled ? 'metrics:exporter:enable' : 'metrics:exporter:disable')
+            && $idempotency->parent($kind) === null
             && OperationVersions::admit($kind) === 1
-            && $node->status === LifecycleStatus::Active && $node->platform === 'linux' && $this->eligibility->allows($node)
+            && $this->eligibility->allows($node)
             && $this->preferences->get($node->id) === ($enabled ? ExporterPreference::Disabled : ExporterPreference::Enabled)
             && ! NodeRole::query()->where('role', RoleName::Metrics)->exists()
-            && ! ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists()
-            && app(RustEngineWorker::class)->supportsLocalPlan(RustLocalOperation::MetricsExporter);
+            && ! ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists();
     }
 
     /**
