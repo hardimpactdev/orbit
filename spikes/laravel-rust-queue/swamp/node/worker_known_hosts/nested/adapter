@@ -80,6 +80,8 @@ if (base / "proof").read_text().strip() == "update":
 elif (base / "proof").read_text().strip() in {"base_inventory", "ssh_access_converge"}:
     fields = ("owner", "status", "http_status", "native_run_id", "native_job", "native_steps",
               "replay_same_operation", "observations", "signed_orders", "signed_receipts", "terminal_ms")
+    if (base / "proof").read_text().strip() == "base_inventory":
+        fields += ("verifier_retired_at_terminal",)
 else:
     fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",
           "replay_same_operation", "snapshot_matches", "worker_file_matches", "fresh_pinned_login",

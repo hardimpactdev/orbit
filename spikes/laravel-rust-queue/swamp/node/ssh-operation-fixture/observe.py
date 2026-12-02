@@ -109,6 +109,7 @@ run_id = state["swamp_run_id"]
 ssh_log = (base / "sshd.log").read_text()
 logins = ssh_log.count("Accepted publickey for orbit")
 observations = {}
+verifier_retired_at_terminal = None
 if inventory:
     data = result["result"]
     doctor = data.pop("doctor")
@@ -133,16 +134,19 @@ if inventory:
     assert not graph and logins == 1
     if owner == "rust":
         assert "verifier" not in saved["rust_ssh"]
+        verifier_retired_at_terminal = True
     else:
         copy = saved["execution_secrets"]["verifier"]
         keys = output("swamp", "vault", "list-keys", copy["vault"], "--repo-dir", str(base / "repo"), "--json")
-        assert copy["key"] not in keys
+        # Stock keeps its vault copy after success. The cleanup job removes the
+        # whole disposable vault and verifies that the fixture directory is gone.
+        verifier_retired_at_terminal = copy["key"] not in keys
     # Compare stable public observations. Uptime, apt cache age and capture timestamps vary across runs.
     for field in ("captured_at", "uptime", "apt_cache"):
         del data[field]
     observations = {
         "report_digest": hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest(),
-        "collector_logins": logins, "secret_match_only": True, "private_input_gone": True,
+        "collector_logins": logins, "secret_match_only": True,
         "target_secret_unchanged": True, "independent_doctor": True,
     }
 else:
@@ -212,4 +216,5 @@ print(json.dumps({
     "native_steps": native_steps, "native_job": native_job, "replay_same_operation": True,
     "observations": observations, "signed_orders": len(orders), "signed_receipts": len(receipts),
     "terminal_ms": terminal_ms,
+    **({"verifier_retired_at_terminal": verifier_retired_at_terminal} if inventory else {}),
 }))

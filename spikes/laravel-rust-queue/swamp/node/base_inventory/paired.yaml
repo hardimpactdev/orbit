@@ -58,6 +58,8 @@ jobs:
                   assert leg["replay_same_operation"] is True
                   assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
               assert php["observations"] == rust["observations"]
+              assert type(php["verifier_retired_at_terminal"]) is bool
+              assert rust["verifier_retired_at_terminal"] is True
               UUID(php["native_run_id"])
               assert php["native_steps"] == ['Publish the inventory']
               assert php["signed_orders"] == php["signed_receipts"] == 0
