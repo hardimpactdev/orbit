@@ -10,6 +10,7 @@ use App\Domain\Instances\Deployment\InstanceDeployExecutionCopies;
 use App\Domain\Instances\InstanceFleetOperation;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Nodes\NodeConvergePhaseDigest;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Proof\ProofSeeds;
 use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Shared\ResourceOperationException;
@@ -56,6 +57,7 @@ final readonly class OperationStore
         }
         try {
             $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $initialState): Operation {
+                RustWorkerKnownHosts::assertWriterAvailable($kind);
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);

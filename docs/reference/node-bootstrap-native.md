@@ -4,7 +4,7 @@ description: "How Orbit pushes private execution copies, converges authorized SS
 covers:
   - apps/gateway/app/Actions/Nodes/{AdmitWorkerKnownHostsAction,RecordNodeSshHostKeyAction}.php
   - swamp/extensions/behaviors/operations/node-bootstrap/**
-  - apps/gateway/app/Domain/Nodes/WorkerKnownHosts*.php
+  - apps/gateway/app/Domain/Nodes/{WorkerKnownHosts*,RustWorkerKnownHosts}.php
   - apps/gateway/app/Infrastructure/Swamp/SwampWorkerKnownHostsInput.php
 ---
 
@@ -33,3 +33,5 @@ After an authorized scan over the Node's WireGuard address, `POST /api/v1/nodes/
 ## Publish worker known-hosts
 
 Whenever a Node SSH host pin is recorded or updated, the Gateway admits `node.worker_known_hosts` with the complete set of recorded `(wireguard_ip, public_key)` pins. The workflow writes `/home/$USER/.ssh/known_hosts` (mode `0600`) locally on the Swamp Node without SSH and records `known_hosts_ready` and `digest`.
+
+In the [disposable first-pin fixture](/reference/gateway-environment#node-worker-first-pin-fixture), the Gateway binds the publication and the new pin in one transaction. An unqualified selected request returns `409 node.worker_known_hosts_unqualified`. A successful publication records `known_hosts_ready` and the digest of the admitted snapshot after verifying the file on the worker.

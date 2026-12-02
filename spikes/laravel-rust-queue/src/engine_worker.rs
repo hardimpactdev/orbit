@@ -62,6 +62,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let plans = [
         crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
         crate::families::instance_fleet::complete::PLAN,
+        crate::families::node_tool::worker_known_hosts::PLAN,
     ]
     .into_iter()
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())

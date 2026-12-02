@@ -25,10 +25,11 @@ mod ssh_fixture_tests;
 mod roles;
 mod scope;
 mod update;
-mod worker_known_hosts;
+pub(crate) mod worker_known_hosts;
+mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {

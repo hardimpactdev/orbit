@@ -24,6 +24,16 @@ pub(crate) async fn publish_step(
     input: Value,
     fence: &str,
 ) -> laravel::Result<bool> {
+    publish_step_before(id, step, input, fence, i64::MAX).await
+}
+
+pub(crate) async fn publish_step_before(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: &str,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
     let (wire, nonce, expiry) = match sign(id, step, input) {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
@@ -41,7 +51,11 @@ pub(crate) async fn publish_step(
         let mut tx = gateway_db()?.begin().await?;
         claim(&mut tx, id).await?;
         let expiry = expiry as i64;
-        if now_ms() >= expiry || !within_replay_window(step.first_order_expires_ms, expiry) {
+        let current = now_ms();
+        if current >= expiry
+            || (step.first_order_expires_ms.is_none() && current >= first_dispatch_deadline)
+            || !within_replay_window(step.first_order_expires_ms, expiry)
+        {
             return Ok(false);
         }
         let changed = tx.query("update operation_engine_steps
