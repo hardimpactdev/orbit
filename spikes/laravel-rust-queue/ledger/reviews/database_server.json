@@ -1,10 +1,14 @@
 {
   "schema_version": 1,
-  "family": "database_server",
-  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T23:17:50Z",
-  "commit": "ec57f3e0191ba53e436003747147d732421711b9",
-  "blocking_findings": [],
-  "notes": "Read-only approval on the pinned candidate. Existing signed evidence was inspected without replay. Nonblocking routing and receipt-bound close issues remain before enabling routing."
+  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+  "family": "database_server",
+  "status": "changes_requested",
+  "reviewed_at": null,
+  "blocking_findings": [
+    "Close must return to PHP on a pre-admission candidate scope or executor decline.",
+    "Server list and detail must stay on PHP because the Rust listener has no GET routes.",
+    "Create and destroy must return to PHP on a pre-admission candidate scope or executor decline."
+  ],
+  "notes": "Central review findings supplied by the user. Original review timestamp was not supplied."
 }
