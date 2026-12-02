@@ -17,6 +17,7 @@ use App\Domain\Proof\ProofCommitRange;
 use App\Domain\Proof\ProofCommitSource;
 use App\Domain\Proof\ProofCommitTrust;
 use App\Domain\Proof\ProofCopies;
+use App\Domain\Proof\ProofEqualBaseEvidence;
 use App\Domain\Proof\ProofMergeBaseReplay;
 use App\Domain\Proof\ProofPullRequest;
 use App\Domain\Proof\ProofRunIntent;
@@ -26,6 +27,7 @@ use App\Domain\Tasks\TaskVmRemoved;
 use App\Http\Mcp\ApiDispatcher;
 use App\Http\Mcp\ApiOperationTool;
 use App\Http\Mcp\ToolManifest;
+use App\Infrastructure\Proof\RustProofEqualBase;
 use App\Jobs\Proof\AdmitProofRun;
 use App\Models\Node;
 use App\Models\Operation;
@@ -82,7 +84,7 @@ function proofSource(): object
 
         public array $pathSets = [];
 
-        public function commitExists(string $sha): bool
+        public function commitExists(string $sha, ?ProofEqualBaseEvidence $evidence = null): bool
         {
             $this->reads++;
             $this->checkedCommits[] = $sha;
@@ -90,7 +92,7 @@ function proofSource(): object
             return $this->down ? throw $this->failure ?? GitHubApiException::unavailable() : $this->exists;
         }
 
-        public function branchesWithHead(string $sha): array
+        public function branchesWithHead(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
         {
             return $this->branches;
         }
@@ -137,7 +139,7 @@ function proofSource(): object
             return $this->selections[$head] ?? $this->selection;
         }
 
-        public function proofPaths(string $sha): array
+        public function proofPaths(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
         {
             return $this->pathSets[$sha] ?? $this->paths;
         }
@@ -147,7 +149,7 @@ function proofSource(): object
 
         public ?array $history = null;
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, ?ProofEqualBaseEvidence $evidence = null): ?array
         {
             return $this->history;
         }
@@ -754,6 +756,51 @@ it('has nothing to prove for equal ancestor and head', function (): void {
 
     expect($proof->result['outcome'])->toBe('nothing_to_prove');
     expect($proof->input['runs'])->toBe([]);
+});
+
+it('binds only the keyed equal-base candidate before queueing and replays its parent', function (): void {
+    Queue::fake();
+    proofWorld(proofSource());
+    app(TaskExtensionState::class)->enable();
+    $node = Node::query()->where('name', 'swamp')->firstOrFail();
+    $node->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $this->withServerVariables(['REMOTE_ADDR' => $node->wireguard_ip]);
+    config(['proof.equal_base_evaluator' => '/fixture/evaluator']);
+
+    $start = $this->postJson('/api/v1/proof/run', ['commit' => PROOF_SHA, 'base' => PROOF_SHA], ['Idempotency-Key' => 'equal-base']);
+    $id = $start->assertAccepted()->json('data.id');
+    expect(Operation::query()->findOrFail($id)->state['proof_equal_base_evaluator'])->toBe([RustProofEqualBase::Binding => '/fixture/evaluator']);
+    config(['proof.equal_base_evaluator' => '']);
+    $this->postJson('/api/v1/proof/run', ['commit' => PROOF_SHA, 'base' => PROOF_SHA], ['Idempotency-Key' => 'equal-base'])
+        ->assertAccepted()->assertJsonPath('data.id', $id);
+    Queue::assertPushed(AdmitProofRun::class, 1);
+
+    config(['proof.equal_base_evaluator' => '/fixture/evaluator']);
+    $other = $this->postJson('/api/v1/proof/run', ['commit' => PROOF_SHA], ['Idempotency-Key' => 'default-base']);
+    expect(Operation::query()->findOrFail($other->assertAccepted()->json('data.id'))->state)->not->toHaveKey('proof_equal_base_evaluator');
+});
+
+it('fails a bound branch-head admission when its evaluator is gone', function (): void {
+    Queue::fake();
+    $source = proofSource();
+    $source->history = [];
+    proofWorld($source);
+    app(TaskExtensionState::class)->enable();
+    $node = Node::query()->where('name', 'swamp')->firstOrFail();
+    $node->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $this->withServerVariables(['REMOTE_ADDR' => $node->wireguard_ip]);
+    config(['proof.equal_base_evaluator' => '/missing-fixture/evaluator']);
+
+    $id = $this->postJson('/api/v1/proof/run', ['commit' => PROOF_SHA, 'base' => PROOF_SHA], ['Idempotency-Key' => 'missing-eval'])
+        ->assertAccepted()->json('data.id');
+    config(['proof.equal_base_evaluator' => '']);
+    app(ProofRunIntent::class)->admit($id);
+    $parent = Operation::query()->findOrFail($id);
+
+    expect($parent->status)->toBe(OperationStatus::Failed)
+        ->and($parent->error_code)->toBe('proof.run_failed')
+        ->and($parent->input['runs'])->toBe([])
+        ->and($parent->result['outcome'])->toBe('failed');
 });
 
 it('admits the generated MCP range input through the typed request and queues that base', function (): void {

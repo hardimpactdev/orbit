@@ -32,6 +32,7 @@ use App\Domain\Proof\ProofCommitRange;
 use App\Domain\Proof\ProofCommitSource;
 use App\Domain\Proof\ProofCopies;
 use App\Domain\Proof\ProofCopyHosts;
+use App\Domain\Proof\ProofEqualBaseEvidence;
 use App\Domain\Proof\ProofGroup;
 use App\Domain\Proof\ProofRunIntent;
 use App\Domain\Proof\ProofRunWatch;
@@ -90,14 +91,14 @@ function copyProofSource(): object
 
         public int $trustReads = 0;
 
-        public function commitExists(string $sha): bool
+        public function commitExists(string $sha, ?ProofEqualBaseEvidence $evidence = null): bool
         {
             $this->trustReads++;
 
             return true;
         }
 
-        public function branchesWithHead(string $sha): array
+        public function branchesWithHead(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
         {
             return $this->branches;
         }
@@ -137,14 +138,14 @@ function copyProofSource(): object
             return null;
         }
 
-        public function proofPaths(string $sha): array
+        public function proofPaths(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
         {
             return ['swamp/proof/firewall/allow.cases.yaml'];
         }
 
         public ?array $history = null;
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, ?ProofEqualBaseEvidence $evidence = null): ?array
         {
             return $this->history;
         }

@@ -17,6 +17,7 @@ use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
 use App\Domain\Proof\ProofCommitRange;
 use App\Domain\Proof\ProofCommitSource;
+use App\Domain\Proof\ProofEqualBaseEvidence;
 use App\Domain\Proof\ProofPullRequest;
 use App\Domain\Proof\ProofSettings;
 use App\Infrastructure\GitHub\GitHubActionsReader;
@@ -54,19 +55,41 @@ final class GitHubProofCommitSource implements ProofCommitSource
 
     public function __construct(private readonly GitHubAppStore $store, private readonly GitHubApi $github, private readonly ProofSettings $settings, private readonly GitHubActionsReader $actions) {}
 
-    public function commitExists(string $sha): bool
+    public function commitExists(string $sha, ?ProofEqualBaseEvidence $evidence = null): bool
     {
         $response = $this->get($this->contentsToken(), 'commit', $this->path('/commits/'.$sha), expected: [404, 422]);
         if ($response->status() !== 200) {
             return false;
         }
 
-        return $response->json('sha') === $sha;
+        if ($response->json('sha') !== $sha) {
+            return false;
+        }
+        if ($evidence !== null) {
+            $evidence->commitTree = self::sha($response->json('commit.tree.sha'));
+        }
+
+        return true;
     }
 
-    public function branchesWithHead(string $sha): array
+    public function branchesWithHead(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
     {
-        $rows = $this->rows($this->get($this->contentsToken(), 'commit branches', $this->path('/commits/'.$sha.'/branches-where-head')));
+        $response = $this->get($this->contentsToken(), 'commit branches', $this->path('/commits/'.$sha.'/branches-where-head'));
+        $rows = $this->rows($response);
+        if ($evidence !== null) {
+            if (! is_array($response->object())) {
+                throw GitHubApiException::unavailable();
+            }
+            foreach ($rows as $row) {
+                if (! is_array($row) || ! is_string($row['name'] ?? null) || $row['name'] === ''
+                    || data_get($row, 'commit.sha') !== $sha) {
+                    throw GitHubApiException::unavailable();
+                }
+            }
+            if ($rows !== []) {
+                $evidence->branchHead = $sha;
+            }
+        }
 
         return array_values(array_filter(array_map(static fn (mixed $row): ?string => is_array($row) && is_string($row['name'] ?? null) ? $row['name'] : null, $rows)));
     }
@@ -156,7 +179,7 @@ final class GitHubProofCommitSource implements ProofCommitSource
         return new ProofCommitRange($status, new ProofChangedFiles($mergeBase, $this->changedFiles($rows), count($rows) < self::COMPARE_FILES));
     }
 
-    public function history(string $base, string $head): ?array
+    public function history(string $base, string $head, ?ProofEqualBaseEvidence $evidence = null): ?array
     {
         $parents = [];
         $total = null;
@@ -197,6 +220,16 @@ final class GitHubProofCommitSource implements ProofCommitSource
         }
         if (($base === $head && $parents !== []) || ($base !== $head && ! isset($parents[$head]))) {
             throw GitHubApiException::unavailable();
+        }
+        if ($evidence !== null) {
+            $comparison = $response->object();
+            if ($base !== $head || $status !== 'identical' || $total !== 0
+                || ! $comparison instanceof \stdClass || ($comparison->commits ?? null) !== []
+                || (property_exists($comparison, 'files') && $comparison->files !== [])
+                || $response->json('base_commit.sha') !== $base) {
+                throw GitHubApiException::unavailable();
+            }
+            $evidence->identical = $base;
         }
         $history = [];
         foreach ($parents as $sha => $parent) {
@@ -287,16 +320,26 @@ final class GitHubProofCommitSource implements ProofCommitSource
         return null;
     }
 
-    public function proofPaths(string $sha): array
+    public function proofPaths(string $sha, ?ProofEqualBaseEvidence $evidence = null): array
     {
-        $tree = $this->child($sha, 'swamp', 'tree');
-        $tree = $tree === null ? null : $this->child($tree, 'proof', 'tree');
+        if ($evidence !== null && $evidence->commitTree === null) {
+            throw GitHubApiException::unavailable();
+        }
+        $tree = $this->child($sha, 'swamp', 'tree', $evidence?->commitTree);
+        $tree = $tree === null ? null : $this->child($tree, 'proof', 'tree', $evidence === null ? null : $tree);
         if ($tree === null) {
+            if ($evidence !== null) {
+                throw GitHubApiException::unavailable();
+            }
+
             return [];
         }
-        $listing = $this->tree($tree, recursive: true);
+        $listing = $this->tree($tree, recursive: true, exact: $evidence === null ? null : $tree);
         if ($listing['truncated']) {
             throw GitHubApiException::unavailable();
+        }
+        if ($evidence !== null) {
+            $evidence->proofTree = $tree;
         }
 
         return array_values(array_map(static fn (array $entry): string => 'swamp/proof/'.$entry['path'],
@@ -304,15 +347,15 @@ final class GitHubProofCommitSource implements ProofCommitSource
     }
 
     /** The git SHA of one named entry of a tree, or null when the tree has none of that type. A cut listing fails. */
-    private function child(string $tree, string $name, string $type): ?string
+    private function child(string $tree, string $name, string $type, ?string $exact = null): ?string
     {
-        $listing = $this->tree($tree);
+        $listing = $this->tree($tree, exact: $exact);
         if ($listing['truncated']) {
             throw GitHubApiException::unavailable();
         }
         foreach ($listing['tree'] as $entry) {
             if (($entry['path'] ?? null) === $name && ($entry['type'] ?? null) === $type && is_string($entry['sha'] ?? null)) {
-                return $entry['sha'];
+                return $exact === null ? $entry['sha'] : self::sha($entry['sha']);
             }
         }
 
@@ -320,15 +363,29 @@ final class GitHubProofCommitSource implements ProofCommitSource
     }
 
     /** @return array{tree: list<array<mixed>>, truncated: bool} */
-    private function tree(string $sha, bool $recursive = false): array
+    private function tree(string $sha, bool $recursive = false, ?string $exact = null): array
     {
         $response = $this->get($this->contentsToken(), 'git tree', $this->path('/git/trees/'.$sha), $recursive ? ['recursive' => '1'] : []);
         $tree = $response->json('tree');
         if (! is_array($tree) || ! array_is_list($tree)) {
             throw GitHubApiException::unavailable();
         }
+        if ($exact !== null && ($response->json('sha') !== $exact || $response->json('truncated') !== false
+            || ! is_array($response->object()->tree ?? null)
+            || ! array_all($tree, static fn (mixed $entry): bool => is_array($entry)
+                && is_string($entry['path'] ?? null) && $entry['path'] !== ''
+                && in_array($entry['type'] ?? null, ['blob', 'tree', 'commit'], true)
+                && self::sha($entry['sha'] ?? null) !== null)
+            || count(array_unique(array_column($tree, 'path'))) !== count($tree))) {
+            throw GitHubApiException::unavailable();
+        }
 
         return ['tree' => array_values(array_filter($tree, is_array(...))), 'truncated' => $response->json('truncated') === true];
+    }
+
+    private static function sha(mixed $value): ?string
+    {
+        return is_string($value) && preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $value) === 1 ? $value : null;
     }
 
     private function contentsToken(): string

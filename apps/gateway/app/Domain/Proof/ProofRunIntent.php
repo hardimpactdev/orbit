@@ -20,6 +20,7 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskVmRemoved;
 use App\Domain\Tasks\TaskWait;
+use App\Infrastructure\Proof\RustProofEqualBase;
 use App\Jobs\Proof\AdmitProofRun;
 use App\Models\Instance;
 use App\Models\Node;
@@ -51,6 +52,8 @@ final readonly class ProofRunIntent
 
     public const int RetrySeconds = 20;
 
+    private const string Evaluator = 'proof_equal_base_evaluator';
+
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
         private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups) {}
 
@@ -74,7 +77,16 @@ final readonly class ProofRunIntent
                 'ci_pool' => $authenticatedCaller?->status === LifecycleStatus::Active && $authenticatedCaller->roles()
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
-        $this->store->change($proof, ['status' => OperationStatus::Running]);
+        if (! $proof->wasRecentlyCreated) {
+            return $proof;
+        }
+        $state = $proof->state ?? [];
+        $binary = config()->string('proof.equal_base_evaluator');
+        if ($authenticatedCaller !== null && $this->idempotency->key !== null && $base === $commit && ! $all
+            && $binary !== '') {
+            $state[self::Evaluator] = [RustProofEqualBase::Binding => $binary];
+        }
+        $this->store->change($proof, ['status' => OperationStatus::Running, 'state' => $state]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -106,21 +118,26 @@ final readonly class ProofRunIntent
                 $batches = ProofBatchPlan::stored($input['batches']);
                 $this->assertExecutionEnabled();
             } else {
-                $this->trust->assert($commit);
-                $selection = isset($input['base'])
-                    ? $this->selectRange(ValidatedData::string($input['base']), $commit)
-                    : $this->select($commit, ($input['all'] ?? false) === true);
+                $binding = $proof->state[self::Evaluator] ?? null;
+                $binary = $binding === null ? null : RustProofEqualBase::binary($binding);
+                $evidence = $binary === null ? null : new ProofEqualBaseEvidence;
+                $branchHead = $this->trust->assert($commit, $evidence);
+                $selection = match (true) {
+                    $branchHead && $evidence !== null && $binary !== null => $this->selectEqualBase($proof, $commit, $binary, $evidence),
+                    isset($input['base']) => $this->selectRange(ValidatedData::string($input['base']), $commit),
+                    default => $this->select($commit, ($input['all'] ?? false) === true),
+                };
                 $uncovered = $selection->uncovered;
                 $intent = [...$input, 'everything_because' => $selection->everythingBecause, 'cases' => $selection->cases, 'selected_commands' => array_values(array_unique(array_column($selection->cases, 'command'))), 'uncovered' => $selection->uncovered];
                 // A proof that was cancelled or ended as lost while the job read GitHub stays as it is.
-                if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null : $this->store->change($current, ['input' => $intent]))) {
+                if (! $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['input' => $intent]), withoutRuns: true)) {
                     return;
                 }
                 if ($selection->nothingToProve()) {
-                    $this->whileOpen($proof->id, fn (Operation $current) => ValidatedData::object($current->input)['runs'] !== [] ? null : $this->store->change($current, ['status' => OperationStatus::Succeeded, 'finished_at' => now(), 'result' => [
+                    $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Succeeded, 'finished_at' => now(), 'result' => [
                         'commit' => $commit, 'outcome' => 'nothing_to_prove', 'reason' => 'proof.nothing_to_prove', 'cases' => [],
                         'uncovered' => $selection->uncovered, 'receipt_url' => null,
-                    ]]));
+                    ]]), withoutRuns: true);
 
                     return;
                 }
@@ -340,11 +357,11 @@ final readonly class ProofRunIntent
      * @param  Closure(Operation): mixed  $write
      * @return bool whether the proof was still open
      */
-    private function whileOpen(int $id, Closure $write): bool
+    private function whileOpen(int $id, Closure $write, bool $withoutRuns = false): bool
     {
-        return DB::transaction(function () use ($id, $write): bool {
+        return DB::transaction(function () use ($id, $write, $withoutRuns): bool {
             $current = Operation::query()->lockForUpdate()->find($id);
-            if (! $current instanceof Operation || $current->status->terminal()) {
+            if (! $current instanceof Operation || $current->status->terminal() || ($withoutRuns && $current->input['runs'] !== [])) {
                 return false;
             }
             $write($current);
@@ -387,6 +404,23 @@ final readonly class ProofRunIntent
         return ['command' => $later['command'], 'file' => $later['file'],
             'only' => array_values(array_unique([...$earlier['only'], ...$later['only']])),
             'reasons' => [...($earlier['reasons'] ?? []), ...($later['reasons'] ?? [])]];
+    }
+
+    private function selectEqualBase(Operation $proof, string $commit, string $binary, ProofEqualBaseEvidence $evidence): ProofSelectionResult
+    {
+        $base = ValidatedData::string($proof->input['base'] ?? null);
+        if ($base !== $commit || ($proof->input['all'] ?? null) !== false) {
+            throw new ResourceOperationException(ProofCommandProjection::RunFailed, 'The bound proof evaluator requires an equal-base interval.', 422);
+        }
+        try {
+            $history = $this->source->history($base, $commit, $evidence)
+                ?? throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
+            $paths = $this->source->proofPaths($commit, $evidence);
+        } catch (GitHubApiException $exception) {
+            throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
+        }
+
+        return app(RustProofEqualBase::class)->evaluate($binary, $proof, $evidence, array_keys($history), $paths);
     }
 
     private function selectRange(string $base, string $commit): ProofSelectionResult

@@ -10,7 +10,9 @@ use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\GitHub\GitHubReadFailureKind;
 use App\Domain\Proof\ProofCommitSource;
 use App\Domain\Proof\ProofCommitTrust;
+use App\Domain\Proof\ProofEqualBaseEvidence;
 use App\Domain\Proof\ProofGitHubRefusal;
+use App\Domain\Shared\ResourceOperationException;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -46,6 +48,49 @@ function usedToken(int $index = 0): string
 {
     return Http::recorded()[$index][0]->header('Authorization')[0];
 }
+
+it('collects the exact branch, comparison and proof tree through the GitHub adapter', function (string $fault): void {
+    $root = str_repeat('a', 40);
+    $swamp = str_repeat('b', 40);
+    $proof = str_repeat('c', 40);
+    $tree = static fn (string $sha, array $rows): array => ['sha' => $sha, 'tree' => $rows, 'truncated' => false];
+    $api = 'api.github.com/repos/hardimpactdev/orbit';
+    Http::fake([
+        $api.'/commits/'.SOURCE_SHA => Http::response(['sha' => SOURCE_SHA, 'commit' => ['tree' => ['sha' => $root]]]),
+        $api.'/commits/'.SOURCE_SHA.'/branches-where-head' => Http::response([
+            ['name' => 'feature', 'commit' => ['sha' => $fault === 'branch' ? $root : SOURCE_SHA]],
+        ]),
+        $api.'/compare/'.SOURCE_SHA.'...'.SOURCE_SHA.'*' => Http::response([
+            'status' => 'identical', 'base_commit' => ['sha' => $fault === 'compare' ? $root : SOURCE_SHA],
+            'merge_base_commit' => ['sha' => SOURCE_SHA], 'total_commits' => 0, 'commits' => $fault === 'commits-object' ? new stdClass : [],
+        ]),
+        $api.'/git/trees/'.SOURCE_SHA => Http::response($tree($root, [['path' => 'swamp', 'type' => 'tree', 'sha' => $swamp]])),
+        $api.'/git/trees/'.$swamp => Http::response($tree($swamp, $fault === 'missing' ? [] : [['path' => 'proof', 'type' => 'tree', 'sha' => $proof]])),
+        $api.'/git/trees/'.$proof.'?recursive=1' => Http::response($tree(
+            $fault === 'tree' ? $root : $proof, [['path' => 'node/list.cases.yaml', 'type' => 'blob', 'sha' => str_repeat('d', 40)]],
+        )),
+    ]);
+    $source = githubSource();
+    $evidence = new ProofEqualBaseEvidence;
+    $collect = function () use ($evidence, $source): array {
+        expect(app(ProofCommitTrust::class, ['source' => $source])->assert(SOURCE_SHA, $evidence))->toBeTrue();
+        expect($source->history(SOURCE_SHA, SOURCE_SHA, $evidence))->toBe([]);
+
+        return $source->proofPaths(SOURCE_SHA, $evidence);
+    };
+
+    if ($fault === 'none') {
+        expect($collect())->toBe(['swamp/proof/node/list.cases.yaml'])
+            ->and($evidence->branchHead)->toBe(SOURCE_SHA)
+            ->and($evidence->identical)->toBe(SOURCE_SHA)
+            ->and($evidence->commitTree)->toBe($root)
+            ->and($evidence->proofTree)->toBe($proof);
+        Http::assertSentCount(6);
+    } else {
+        expect($collect)->toThrow($fault === 'branch' ? ResourceOperationException::class : GitHubApiException::class);
+        expect($evidence->proofTree)->toBeNull();
+    }
+})->with(['none', 'branch', 'compare', 'commits-object', 'tree', 'missing']);
 
 it('says how one commit stands to another and which files differ between them', function (): void {
     $from = str_repeat('a', 40);

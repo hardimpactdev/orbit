@@ -14,10 +14,10 @@ use App\Domain\GitHub\GitHubReview;
  */
 interface ProofCommitSource
 {
-    public function commitExists(string $sha): bool;
+    public function commitExists(string $sha, ?ProofEqualBaseEvidence $evidence = null): bool;
 
     /** @return list<string> the branches of the repository whose head is exactly this commit */
-    public function branchesWithHead(string $sha): array;
+    public function branchesWithHead(string $sha, ?ProofEqualBaseEvidence $evidence = null): array;
 
     /** @return list<ProofPullRequest> the pull requests that have this commit as their head, in any state */
     public function pullRequestsWithHead(string $sha): array;
@@ -40,7 +40,7 @@ interface ProofCommitSource
      *
      * @return array<string,ProofChangedFiles>|null
      */
-    public function history(string $base, string $head): ?array;
+    public function history(string $base, string $head, ?ProofEqualBaseEvidence $evidence = null): ?array;
 
     /** The text of one file at the commit, or null when the commit has no such file. */
     public function file(string $sha, string $path): ?string;
@@ -49,5 +49,5 @@ interface ProofCommitSource
     public function caseSelection(string $base, string $head): ?array;
 
     /** @return list<string> every file path of the commit's `swamp/proof` tree */
-    public function proofPaths(string $sha): array;
+    public function proofPaths(string $sha, ?ProofEqualBaseEvidence $evidence = null): array;
 }

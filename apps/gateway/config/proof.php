@@ -10,6 +10,8 @@ return [
     // Whether a selected proof starts a run. On by default, as in production. Set ORBIT_PROOF_RUN_EXECUTION=false (or off, no, 0) and
     // proof:run checks the commit and selects the cases, then refuses with proof.execution_disabled and starts nothing.
     'execution' => filter_var(env('ORBIT_PROOF_RUN_EXECUTION', true), FILTER_VALIDATE_BOOL),
+    // Private Rust evaluator for keyed, explicit equal-base admissions. Empty keeps the PHP evaluator for new admissions.
+    'equal_base_evaluator' => env('ORBIT_PROOF_EQUAL_BASE_EVALUATOR', ''),
     // The Project whose task groups carry a proof: the nested-fleet Project of the Orbit container. Each run is a copy of its default.
     'project' => 78,
     // One copy's peak memory in bytes, with room above the measured peak. A copy goes on a Node only when the Node's MemAvailable

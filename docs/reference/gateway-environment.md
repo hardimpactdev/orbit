@@ -47,6 +47,8 @@ Apply both firewall handoff migrations before switching the family. Set `ORBIT_R
 
 Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to opt in on a disposable Gateway. Run `engine:worker` with the same SQLite database and private `ORBIT_RUST_ENGINE_SOCKET` as PHP. Run PHP's `orbit:engine-consume` and scheduled reconciliation with that socket configured. Apply the Gateway migrations before starting the proof. Clearing the opt-in restores stock selection for new requests. Keep the engine consumer and worker available until already-bound Operations settle. [Admission and recovery](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike)
 
+For the Proof Run spike, set `ORBIT_PROOF_EQUAL_BASE_EVALUATOR` to an absolute path to the matched Rust binary on a disposable Gateway. PHP binds the path before queueing a keyed request with an explicit equal base and head. The queued job calls it only after confirming the same-repository branch HEAD and collecting the exact comparison and proof tree. Clearing the setting selects PHP for new requests. Keep the pinned binary available until the bound admissions settle.
+
 ## Activity routing in the development spike
 
 Set `ORBIT_RUST_ACTIVITY_SOCKET` in the disposable PHP Gateway to the private Unix socket that the Rust listener opens with `SPIKE_ACTIVITY_SOCKET`. Rebuild the Laravel configuration cache and reload the web workers. Both `activity:list` and `activity:show` then use Rust over the ordinary Gateway address, including calls from the CLI and both MCP dispatchers.
