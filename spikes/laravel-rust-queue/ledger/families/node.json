@@ -238,7 +238,7 @@
     },
     "node.role_add": {
       "blockers": [
-        "The local pair proves receipt and persisted effects. The chart’s post-commit NodeUpdated projection and Reverb/NATS delivery remain open."
+        "The Gateway projects the committed role state through its NodeUpdated broadcaster. Live Reverb and JetStream delivery remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -252,7 +252,7 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
+        "commit": "835b4cea57390d3b25384238f3823d5f061de2b6",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
@@ -283,6 +283,16 @@
           "run_id": "7834061d-f75c-4c26-9389-14f683e8c916",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:14:42.737Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-node-updated",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_add/evidence/php-vs-rust-node-updated.json",
+          "notes": "Live isolated PHP/Rust pair compared the committed NodeUpdated channel and complete payload through Laravel's log broadcaster, alongside receipt, replay and persisted effects. Live Reverb and JetStream transport remain open.",
+          "php_vs_rust_parity": true,
+          "run_id": "72fa16c8-7aca-4ffb-81d4-d0bae66f6b3b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:49:08.714Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_add/pair.yaml"
         }
       ]
@@ -383,7 +393,7 @@
     },
     "node.role_remove": {
       "blockers": [
-        "The local pair proves receipt and persisted effects. The chart’s post-commit NodeUpdated projection and Reverb/NATS delivery remain open."
+        "The Gateway projects the committed role state through its NodeUpdated broadcaster. Live Reverb and JetStream delivery remain unverified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -397,7 +407,7 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
+        "commit": "835b4cea57390d3b25384238f3823d5f061de2b6",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
@@ -428,6 +438,16 @@
           "run_id": "ae999484-3ecb-4369-931b-1ef4c092b0e2",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:14:54.659Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/pair.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair-node-updated",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_remove/evidence/php-vs-rust-node-updated.json",
+          "notes": "Live isolated PHP/Rust pair compared the committed NodeUpdated channel and complete payload through Laravel's log broadcaster, alongside receipt, replay and persisted effects. Live Reverb and JetStream transport remain open.",
+          "php_vs_rust_parity": true,
+          "run_id": "7663b82c-308f-498d-831a-6b3b107b5bed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:49:09.529Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_remove/pair.yaml"
         }
       ]
