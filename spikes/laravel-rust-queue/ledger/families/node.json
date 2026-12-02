@@ -514,33 +514,30 @@
       ]
     },
     "node.update": {
-      "blockers": [
-        "The shared Rust worker has no active receipt-bound dispatcher. Its core path can expire sent steps and release the Operation on cancellation before publication is settled; the bound plans cannot use that path.",
-        "PHP must bind the Rust plan and retain a cross-owner Node and exact-root writer hold until the write settles, then use stock patch completion. The qualifying isolated app-dev pair is still missing."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "c4c8f634eeb69837d5ecc5c2fac2a2fb7b0ed530",
+        "blob_sha": "061e81a135d74f8e95133e586a3612e520cb480f",
         "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-update-review.md",
         "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-update.mmd",
         "revision": "R1",
-        "scope_notes": "Explicit apps-root-only change on an active enrolled Linux app-dev Node. Record-only response documented. Combined patches, resets and other placements remain stock-owned.",
+        "scope_notes": "Standalone explicit apps-root patch on an active managed Linux app-dev Node, with existing root-owned parents and verified account. The PHP route keeps authorization, keyed replay and terminal settings projection.",
         "status": "approved"
       },
       "family": "node",
       "implementation": {
-        "commit": "b4e821cb5626993c439a8a6d54ea5bad335da245",
+        "commit": "1b2937312d629cbc4f6da8e02562805b12ef3426",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/update.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.update",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-update-explicit-apps-root",
@@ -550,6 +547,16 @@
           "run_id": "44344c42-0457-4446-8bd7-b68f50293f82",
           "verdict": "failed",
           "verified_at": "2026-12-02T14:05:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/update/proof.yaml"
+        },
+        {
+          "case_id": "node-update-explicit-apps-root",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/update/evidence/nested-gateway-live-pair.json",
+          "notes": "Paired ordinary PATCH requests matched the public result, keyed replay, persisted settings and independent directory metadata. One fenced write, one receipt and seven signed reads on Rust. Both fixtures and the outer repo were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "29ad4967-f9b9-42ca-9349-bc94b3dae08d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:19:39Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/update/proof.yaml"
         }
       ]
@@ -628,5 +635,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:35:03Z"
+  "updated_at": "2026-12-02T19:19:39Z"
 }
