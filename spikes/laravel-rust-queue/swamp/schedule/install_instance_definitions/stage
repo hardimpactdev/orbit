@@ -9,6 +9,11 @@ candidate=$(git rev-parse "${2:?Rust revision}^{commit}")
 worker=${3:?Rust worker binary}
 agent=${4:?orbit-agent binary}
 archive=${5:?NATS release archive}
+case ${6:-install} in
+    install) proof="$here"; workflow=schedule-install-paired; kind=schedule.install_instance_definitions ;;
+    run) proof="$here/../run"; workflow=schedule-run-paired; kind=schedule.run ;;
+    *) exit 2 ;;
+esac
 [[ $(sha256sum <"$archive" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
 for volume in / /srv/inner-pool; do
     test "$(df --output=pcent "$volume" | tail -1 | tr -dc 0-9)" -lt 75
@@ -46,7 +51,9 @@ for owner in php rust; do
 done
 git archive "$stock" swamp/workflows swamp/extensions/behaviors/operations/schedule-run     swamp/extensions/behaviors/operations/processes-schedules | remote tar -xf - --strip-components=1 -C "$base/stock"
 tar -C "$spike/swamp" -cf - fixture worker-routing/manager process-restart/{prepare.py,delivery.php}     | remote tar -xf - -C "$base"
-tar -C "$here" -cf - proof.yaml run-pair control observe.py fixture.php | remote tar -xf - -C "$base"
+tar -C "$here" -cf - run-pair control | remote tar -xf - -C "$base"
+tar -C "$proof" -cf - . | remote tar -xf - -C "$base"
+printf '%s\n' "$kind" | remote sh -c 'cat > "$1/kind"' _ "$base"
 remote mv "$base/worker-routing/manager" "$base/"
 remote mv "$base/process-restart/delivery.php" "$base/"
 remote python3 - "$base/delivery.php" <<'PYTHON'
@@ -59,6 +66,9 @@ source = source.replace("if ($entry['sid'] === 3)", "if (in_array($entry['sid'],
 path.write_text(source)
 PYTHON
 remote python3 "$base/process-restart/prepare.py" "$base"
+if [[ $kind == schedule.run ]]; then
+    remote python3 "$base/prepare-target.py" "$base"
+fi
 remote sed -i 's/orbit-pr-/orbit-pl-/' "$base/manager"
 remote sed -i "s|--wd=/|--wdns=/|" "$base/fixture/fx" "$base/fixture/target.sh"
 remote sed -i '/^Port 2222$/s/2222/22/; /^UsePAM no$/s/no/yes/; /^PermitRootLogin /c\PermitRootLogin no\nAllowUsers orbit\nSubsystem sftp internal-sftp' "$base/fixture/target.sh"
@@ -79,13 +89,13 @@ remote bash -ec '
     mkdir "$SWAMP_CONFIG_DIR"
     printf "initialize outer Swamp proof\n" >&2
     swamp repo init outer --tool none --no-vault --no-telemetry >runner-init.log 2>&1
-    cp proof.yaml outer/workflows/workflow-schedule-install-paired.yaml
+    cp proof.yaml "outer/workflows/workflow-$2.yaml"
     cd outer
     printf "validate outer Swamp proof\n" >&2
-    swamp workflow validate schedule-install-paired --json >../validation.json 2>../validation.log
+    swamp workflow validate "$2" --json >../validation.json 2>../validation.log
     printf "run outer Swamp proof\n" >&2
-    swamp workflow run schedule-install-paired --input "fixture=${1##*/}" --json >../pair.json 2>../pair.log
-' _ "$base" || status=$?
+    swamp workflow run "$2" --input "fixture=${1##*/}" --json >../pair.json 2>../pair.log
+' _ "$base" "$workflow" || status=$?
 remote python3 - "$base" <<'PYTHON'
 import json
 from pathlib import Path

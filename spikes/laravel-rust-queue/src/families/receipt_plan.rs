@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::core_ops::schedule_run;
 
 use crate::{
     activity_http::gateway_db,
@@ -285,6 +286,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         step,
                         spec,
                         conn_restart,
+                        (row.kind == schedule_run::KIND).then_some((
+                            stop,
+                            state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
+                        )),
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
@@ -333,7 +338,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, schedule_probe, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -343,14 +348,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart).await? {
+            if !read(id, &step, &spec, conn_restart, schedule_probe).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedule_probe: Option<(bool, bool)>) -> laravel::Result<bool> {
     let schedule = if conn_restart && step.name == "label" {
         "label-watchdog"
     } else {
@@ -375,6 +380,10 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         )
         .await;
         match result {
+            Ok(Some(line)) if schedule_probe.is_some() => {
+                let (closing, expired) = schedule_probe.unwrap_or_default();
+                schedule_run::observation(line, spec, closing, expired)
+            }
             Ok(Some(line))
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
@@ -467,7 +476,7 @@ fn mutation_result(
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
     let output = spec["receipt_expect"].is_object();
-    receipt_bound::result(
+    let result = receipt_bound::result(
         step,
         line,
         identity,
@@ -477,11 +486,24 @@ fn mutation_result(
                 restart::guard(steps).is_ok_and(|guard| {
                     restart::restart_evidence(stdout, &guard["expect_invocation"])
                 })
+            } else if step.action == "systemd.transient.exec.start" {
+                schedule_run::start_evidence(stdout, &spec["input"])
+            } else if step.action == "systemd.transient.exec.stop" {
+                let invocation = previous(steps, step, &spec["input_from"]["step"])
+                    .ok().and_then(|output| serde_json::from_str::<Value>(output).ok());
+                schedule_run::stop_evidence(stdout, &spec["input"], invocation.as_ref().and_then(|value| value["invocation_id"].as_str()))
             } else {
                 evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
             }
         },
-    )
+    );
+    match (step.action.as_str(), result) {
+        ("systemd.transient.exec.start", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.launch_unconfirmed" => {
+            Some(receipt_bound::Receipt::Done(r#"{"state":"submission_unconfirmed"}"#.to_owned()))
+        }
+        ("systemd.transient.exec.stop", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.stop_unconfirmed" => None,
+        (_, result) => result,
+    }
 }
 
 async fn apply_journal(

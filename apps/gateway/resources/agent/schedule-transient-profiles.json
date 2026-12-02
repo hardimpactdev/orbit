@@ -1,0 +1,21 @@
+{
+  "schedule-login": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-c",
+      "test \"$(/usr/bin/id -u)\" -ne 0 || exit 1; case \"$SHELL\" in /*) ;; *) exit 1 ;; esac; exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \"HOME=$HOME\" \"USER=$USER\" \"LOGNAME=$LOGNAME\" \"SHELL=$SHELL\" \"$SHELL\" \"$@\"",
+      "orbit-schedule",
+      "-l",
+      "-s"
+    ]
+  },
+  "schedule-nonlogin": {
+    "executable": "/bin/sh",
+    "arguments": [
+      "-c",
+      "test \"$(/usr/bin/id -u)\" -ne 0 || exit 1; case \"$SHELL\" in /*) ;; *) exit 1 ;; esac; exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \"HOME=$HOME\" \"USER=$USER\" \"LOGNAME=$LOGNAME\" \"SHELL=$SHELL\" \"$SHELL\" \"$@\"",
+      "orbit-schedule",
+      "-s"
+    ]
+  }
+}

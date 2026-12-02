@@ -94,7 +94,7 @@ final readonly class RustReceiptPlan
             OperationEngineStep::query()->create([
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
                 'action' => $spec['action'], 'target' => (string) $operation->node_id, 'after' => $after,
-                'budget_ms' => 180_000, 'resend_ms' => 10_000, 'optional' => $spec['optional'] ?? false,
+                'budget_ms' => 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000, 'optional' => $spec['optional'] ?? false,
                 'success' => isset($spec['expect']) || isset($spec['receipt_expect']) ? 'output' : 'applied',
             ]);
             $after = [$name];

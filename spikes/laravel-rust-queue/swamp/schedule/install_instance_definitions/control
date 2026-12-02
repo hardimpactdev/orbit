@@ -2,6 +2,8 @@
 set -euo pipefail
 umask 077
 D=$1 base=$2 owner=$3
+export FIXTURE_KIND
+FIXTURE_KIND=$(<"$base/kind")
 set -E
 phase=environment
 failure() {
@@ -60,6 +62,8 @@ touch "$DB_DATABASE"
 phase=migrate
 php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
 phase=seed
+placement=app-prod
+if [[ $FIXTURE_KIND == schedule.run ]]; then placement=app-dev; fi
 read -r key_type host_key _ <"$D/target/host.pub"
 fingerprint=$(ssh-keygen -lf "$D/target/host.pub" -E sha256 | awk '{print $2}')
 sqlite3 "$DB_DATABASE" "
@@ -69,7 +73,7 @@ sqlite3 "$DB_DATABASE" "
     INSERT INTO node_roles (node_id,role,status,created_at,updated_at)
     VALUES (1,'gateway','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
         (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-        (2,'app-prod','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        (2,'$placement','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
 "
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
 printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
@@ -80,7 +84,11 @@ timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/
 if [[ $owner == rust ]]; then
     phase=rust-worker
     export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-    export ORBIT_RUST_RECEIPT_PLANS=schedule.install_instance_definitions
+    export ORBIT_RUST_RECEIPT_PLANS="$FIXTURE_KIND"
+    if [[ $FIXTURE_KIND == schedule.run ]]; then
+        export ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS
+        ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS=$(php -r 'echo json_encode([2 => trim(file_get_contents($argv[1]))], JSON_THROW_ON_ERROR);' "$D/target/transient.pub")
+    fi
     launch rust-worker "$base/artifacts/worker" engine:worker
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
@@ -142,7 +150,7 @@ if [[ $owner == php ]]; then
         $expire = app(App\Actions\Operations\ExpireOperationAction::class);
         $until = hrtime(true) + 360_000_000_000;
         do {
-            $operations = $job::open(["schedule.install_instance_definitions"]);
+            $operations = $job::open([(string) getenv("FIXTURE_KIND")]);
             foreach ($operations->pluck("id") as $id) {
                 $job->settleOne($id, $step, $expire);
             }
@@ -173,6 +181,10 @@ php -r '
     exit(1);
 ' "$D/capability-status"
 phase=wrapper
+if [[ $FIXTURE_KIND == schedule.run ]]; then
+    source "$base/run-gateway"
+    exit
+fi
 php "$base/fixture.php" admit >"$D/admitted.json" 2>"$D/admit.log"
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operation"])' "$D/admitted.json")
 phase=operation-result

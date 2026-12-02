@@ -7,6 +7,7 @@ namespace App\Domain\Schedules;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -29,6 +30,15 @@ final readonly class ScheduleOperationAdmission
                     return $deferred;
                 }
             }
+            if ($verb === 'run') {
+                if (($existing = app(OperationIdempotency::class)->replay(RustScheduleRun::Kind)) !== null) {
+                    return $existing;
+                }
+                $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+                if ($schedule->status !== LifecycleStatus::Active) {
+                    throw new ResourceOperationException('schedule.state_invalid', 'The Schedule cannot run in its current state.', 409);
+                }
+            }
             $input = $this->inputFor($schedule, $verb, $cascade, $caller, $created);
             // UUID Schedules share their owner's target lock; Operation target IDs are integers.
             $owner = Instance::isMorphType($schedule->target_type) ? 'instance_schedules' : 'node_schedules';
@@ -36,6 +46,9 @@ final readonly class ScheduleOperationAdmission
             // owner's other Schedules stay free.
             EngineTargetFence::free(EngineTargetFence::scheduleKey($schedule->id));
             $nodeId = ValidatedData::integer($input['node_id']);
+            if ($verb === 'run' && ($native = app(RustScheduleRun::class)->admit($schedule, $input, $owner, $requestId)) !== null) {
+                return $native;
+            }
             $operation = $this->operations->execute('schedule.'.$verb, $owner, $schedule->target_id, $nodeId, $input, 'operator', $requestId);
             if (in_array($verb, ['create', 'destroy'], true)) {
                 $schedule->update(['status' => $verb === 'destroy' ? LifecycleStatus::Removing : LifecycleStatus::Provisioning, 'failed_step' => null, 'error_code' => null]);

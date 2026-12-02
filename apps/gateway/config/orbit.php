@@ -55,6 +55,7 @@ return [
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),
     'rust_receipt_plans' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_RECEIPT_PLANS', '')))),
+    'schedule_transient_recipients' => env('ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS', '{}'),
     'rust_tool_key_hosts' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_TOOL_KEY_HOSTS', '')))),
     'rust_router_apt_source' => env('ORBIT_RUST_ROUTER_APT_SOURCE', ''),
     'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),

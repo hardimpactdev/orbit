@@ -4,26 +4,30 @@ declare(strict_types=1);
 
 namespace App\Domain\Schedules;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\Deployment\ProductionContainerUnits;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\OperationOutcome;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Schedule;
 use App\Support\ValidatedData;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 /** Safe admitted input and bounded Schedule domain projection only. */
-final readonly class ScheduleControlProjection implements DirectOperationProjection, DirectOperationWorkflowChoice
+final readonly class ScheduleControlProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationWorkflowChoice
 {
     public function __construct(private DirectOperation $direct, private ScheduleOperationCompletion $completion) {}
 
@@ -130,6 +134,37 @@ final readonly class ScheduleControlProjection implements DirectOperationProject
             }
 
             return $projected;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->kind !== RustScheduleRun::Kind || $operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::string($outcome['status']);
+            $observed = OperationEngineStep::query()->where('operation_id', $operation->id)
+                ->where('name', 'observe')->where('status', 'done')->first()?->output;
+            $value = $observed === null ? [] : ValidatedData::object(json_decode($observed, true, flags: JSON_THROW_ON_ERROR));
+            $error = null;
+            if (($outcome['timed_out'] ?? false) === true) {
+                $status = 'failed';
+                $error = 'operation.timed_out';
+            } elseif ($status === 'failed') {
+                $error = 'schedule.run_failed';
+            } elseif ($status === 'succeeded' && in_array($value['state'] ?? null, ['boot_changed', 'absent', 'quiescent'], true)) {
+                $status = 'interrupted';
+                $error = 'schedule.run_failed';
+            } elseif ($status === 'succeeded' && (($value['state'] ?? null) !== 'exited' || ($value['exit_code'] ?? null) !== 0)) {
+                $status = 'failed';
+                $error = 'schedule.run_failed';
+            }
+            $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $this->apply($operation, [...$run->times(), 'status' => $status, 'error_code' => $error]);
         });
     }
 }

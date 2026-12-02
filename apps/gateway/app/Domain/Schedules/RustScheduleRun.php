@@ -1,0 +1,130 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Schedules;
+
+use App\Actions\Operations\StartOperationAction;
+use App\Domain\Shared\LifecycleStatus;
+use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Models\Instance;
+use App\Models\Operation;
+use App\Models\Schedule;
+use SensitiveParameter;
+
+/** Freezes a qualified host invocation under the ordinary Schedule admission transaction. */
+final readonly class RustScheduleRun
+{
+    public const string Kind = 'schedule.run';
+
+    private const array Actions = ['account.read', 'machine.boot.read', 'systemd.transient.exec.start', 'systemd.transient.exec.read', 'systemd.transient.exec.stop'];
+
+    public function __construct(private RustReceiptPlan $worker, private StartOperationAction $operations, private ScheduleTargetResolver $targets) {}
+
+    /** @param array<string,mixed> $input */
+    public function admit(Schedule $schedule, array $input, string $owner, ?string $requestId): ?Operation
+    {
+        if (isset($input['container']) || isset($input['production_control'])) {
+            return null;
+        }
+        if ($owner === 'instance_schedules' && ($schedule->trigger !== ScheduleTrigger::Node
+            || ! Instance::query()->with('node')->findOrFail($schedule->target_id)->placedOnAppDev())) {
+            return null;
+        }
+        $runtime = $this->certified($schedule->host_node_id);
+        if ($runtime === null) {
+            return null;
+        }
+        try {
+            $target = $this->targets->forSchedule($schedule);
+        } catch (ScheduleOperationException) {
+            return null;
+        }
+        if ($schedule->status !== LifecycleStatus::Active || $target->node->id !== $schedule->host_node_id) {
+            throw new ResourceOperationException('schedule.target_unavailable', 'The Schedule placement changed before admission.', 409);
+        }
+        $reads = $this->worker->read($target->node->id, [
+            'boot' => ['machine.boot.read', []],
+            'account' => ['account.read', ['user' => $target->user]],
+        ]);
+        $account = $reads['account'] ?? [];
+        $boot = $reads['boot']['boot_id'] ?? null;
+        if (! is_string($boot) || preg_match('/\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z/D', $boot) !== 1
+            || ($account['state'] ?? null) !== 'present' || ($account['user'] ?? null) !== $target->user
+            || ! is_int($uid = $account['uid'] ?? null) || $uid <= 0
+            || ! is_int($gid = $account['gid'] ?? null) || $gid < 0
+            || $target->shell === null || $target->workingDirectory === null || $target->group !== ($account['group'] ?? null)
+            || $target->home !== ($account['home'] ?? null)) {
+            return null;
+        }
+
+        $launch = bin2hex(random_bytes(16));
+        $operation = $this->operations->execute(self::Kind, $owner, $schedule->target_id, $target->node->id, $input,
+            'operator', $requestId, lockKey: 'schedule-run:'.$launch, start: false);
+        if (! $operation->wasRecentlyCreated) {
+            return $operation;
+        }
+        $identity = ['unit' => 'orbit-schedule-run-'.$launch.'.service', 'launch_id' => $launch, 'boot_id' => str_replace('-', '', $boot)];
+        $start = [...$identity, 'profile' => $target->loginShell ? 'schedule-login' : 'schedule-nonlogin', 'profile_sha256' => $runtime['catalogue'],
+            'account' => ['user' => $target->user, 'uid' => $uid, 'gid' => $gid, 'shell' => $target->shell],
+            'working_directory' => $target->workingDirectory, 'runtime_seconds' => $schedule->timeout_seconds,
+            'journal_identifier' => 'orbit-schedule-'.$schedule->id, 'budget_ms' => 3000,
+            'stdin' => ['recipient' => $runtime['digest'], 'command_sha256' => $input['command_hash'], 'ciphertext' => null],
+        ];
+        $start['stdin']['ciphertext'] = self::seal($operation, $start, $runtime['public'], $schedule->command);
+        $this->worker->bind($operation, [
+            'start' => ['action' => 'systemd.transient.exec.start', 'input' => $start,
+                'receipt_expect' => ['boot_id' => $identity['boot_id'], 'launch_id' => $launch]],
+            'observe' => ['action' => 'systemd.transient.exec.read', 'input' => [...$identity, 'budget_ms' => 3000],
+                'expect' => ['launch_id' => $launch], 'cleanup_after' => 'start', 'resend_ms' => 1000],
+            'retire' => ['action' => 'systemd.transient.exec.stop', 'input' => [...$identity, 'budget_ms' => 8000],
+                'receipt_expect' => ['state' => 'stopped'], 'cleanup_after' => 'observe',
+                'when' => ['step' => 'observe', 'expect' => ['launch_id' => $launch],
+                    'expect_one_of' => ['state' => ['running', 'exited', 'timed_out', 'signalled']]],
+                'input_from' => ['step' => 'observe', 'field' => 'invocation_id', 'target' => 'invocation_id']],
+        ]);
+
+        return $operation;
+    }
+
+    /** @return array{public:string,digest:string,catalogue:string}|null */
+    public function certified(int $node): ?array
+    {
+        $map = json_decode(config()->string('orbit.schedule_transient_recipients'), true);
+        $encoded = is_array($map) ? ($map[$node] ?? null) : null;
+        $public = is_string($encoded) ? base64_decode($encoded, true) : false;
+        if ($public === false || strlen($public) !== SODIUM_CRYPTO_BOX_PUBLICKEYBYTES
+            || base64_encode($public) !== $encoded || $public === str_repeat("\0", SODIUM_CRYPTO_BOX_PUBLICKEYBYTES)) {
+            return null;
+        }
+        $digest = hash('sha256', $public);
+        $catalogue = hash_file('sha256', resource_path('agent/schedule-transient-profiles.json'));
+        if ($catalogue === false || ! $this->worker->available(self::Kind, $node, self::Actions, [
+            'systemd.transient.exec.protected_stdin',
+            'systemd.transient.exec.recipient.'.$digest,
+            'systemd.transient.exec.catalogue.'.$catalogue,
+        ])) {
+            return null;
+        }
+
+        return ['public' => $public, 'digest' => $digest, 'catalogue' => $catalogue];
+    }
+
+    /** @param array<string,mixed> $input
+     * @return array{blob:array{base64:string}}
+     */
+    private static function seal(Operation $operation, array $input, string $public, #[SensitiveParameter] string $command): array
+    {
+        $context = ['action' => 'systemd.transient.exec.start', 'step' => $operation->id.':start', 'node' => (string) $operation->node_id,
+            'input' => $input];
+        $private = json_encode(['context' => $context, 'command' => $command], JSON_THROW_ON_ERROR);
+        try {
+            $sealed = base64_encode(sodium_crypto_box_seal($private, $public));
+        } finally {
+            sodium_memzero($private);
+        }
+
+        return ['blob' => ['base64' => base64_encode($sealed)]];
+    }
+}
