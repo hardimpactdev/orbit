@@ -9,6 +9,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
+use App\Infrastructure\Engine\GatewayBus;
 use App\Models\Node;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,9 +27,13 @@ final class ConnRealtimeController extends Controller
     public function show(Request $request, RealtimeConnection $realtime): JsonResponse
     {
         $connection = $realtime->resolve();
+        $data = ['url' => $connection?->url(), 'key' => $connection?->key];
+        if (($natsUrl = GatewayBus::natsUrl()) !== null) {
+            $data['nats_url'] = $natsUrl;
+        }
 
         return response()->json([
-            'data' => ['url' => $connection?->url(), 'key' => $connection?->key],
+            'data' => $data,
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ]);
     }

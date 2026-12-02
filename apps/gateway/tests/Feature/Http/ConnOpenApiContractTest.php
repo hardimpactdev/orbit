@@ -609,6 +609,15 @@ describe('Conn OpenAPI contract', function (): void {
         ]);
         assert_response_matches_openapi($settingsPatch, 'PATCH', '/api/v1/conn/profiles/{profile}/settings', 200, $covered);
 
+        $panelUpsert = openapi_http($caller, 'PUT', "/api/v1/conn/profiles/{$profileId}/panels/orbit", [
+            'name' => 'Orbit',
+            'url' => 'https://orbit-panel.orbit',
+        ]);
+        assert_response_matches_openapi($panelUpsert, 'PUT', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);
+
+        $panelDelete = openapi_http($caller, 'DELETE', "/api/v1/conn/profiles/{$profileId}/panels/orbit");
+        assert_response_matches_openapi($panelDelete, 'DELETE', '/api/v1/conn/profiles/{profile}/panels/{panel_id}', 200, $covered);
+
         // 8-9. Conn realtime show & auth (bare {auth})
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/realtime'), 'GET', '/api/v1/conn/realtime', 200, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'POST', '/api/v1/conn/broadcasting/auth', [

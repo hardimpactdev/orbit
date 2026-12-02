@@ -1,5 +1,5 @@
 //! NATS stream, bucket, consumer and subject names.
-use crate::ids::{EnvironmentId, NodeId, OperationId};
+use crate::ids::{EnvironmentId, NodeId, OperationId, ProfileEventKey};
 /// NATS name `ORBIT`.
 pub const ACCOUNT: &str = "ORBIT";
 /// NATS name `ORDERS`.
@@ -12,6 +12,8 @@ pub const ENGINE: &str = "ENGINE";
 pub const EVENTS: &str = "EVENTS";
 /// NATS name `TARGET_NOTICES`.
 pub const TARGET_NOTICES: &str = "TARGET_NOTICES";
+/// NATS name `PROFILE_NOTICES`.
+pub const PROFILE_NOTICES: &str = "PROFILE_NOTICES";
 /// NATS name `CONTENT`.
 pub const CONTENT: &str = "CONTENT";
 /// NATS name `NODES`.
@@ -26,6 +28,8 @@ pub const ENGINE_FILTER: &str = "orbit.engine.>";
 pub const EVENTS_FILTER: &str = "orbit.events.>";
 /// NATS name `orbit.conn.target.>`.
 pub const TARGET_NOTICES_FILTER: &str = "orbit.conn.target.>";
+/// NATS name `orbit.conn.profile.>`.
+pub const PROFILE_NOTICES_FILTER: &str = "orbit.conn.profile.>";
 /// NATS name `orbit.engine.start`.
 pub const ENGINE_START: &str = "orbit.engine.start";
 /// NATS name `orbit.engine.deadline`.
@@ -79,6 +83,10 @@ pub fn target_revoked(environment: &EnvironmentId, generation: u64) -> String {
     let digest = Sha256::digest(environment.as_str().as_bytes());
     format!("orbit.conn.target.{digest:x}.{generation}.revoked")
 }
+/// Exact filter and subject for one Conn profile binding event key.
+pub fn profile_updated(key: &ProfileEventKey) -> String {
+    format!("orbit.conn.profile.{key}.updated")
+}
 /// Subject for a Gateway record broadcast.
 pub fn event_subject(kind: crate::events::RecordEventType) -> String {
     format!("orbit.events.{}", kind.as_str())
@@ -130,6 +138,13 @@ mod tests {
             );
         }
         assert_eq!(TARGET_NOTICES_FILTER, "orbit.conn.target.>");
+        assert_eq!(PROFILE_NOTICES, "PROFILE_NOTICES");
+        assert_eq!(PROFILE_NOTICES_FILTER, "orbit.conn.profile.>");
+        let key: ProfileEventKey = "0123456789abcdef0123456789abcdef".parse().expect("key");
+        assert_eq!(
+            profile_updated(&key),
+            "orbit.conn.profile.0123456789abcdef0123456789abcdef.updated"
+        );
         assert_eq!(
             event_subject(RecordEventType::DeployStepUpdated),
             "orbit.events.deploy_step.updated"
