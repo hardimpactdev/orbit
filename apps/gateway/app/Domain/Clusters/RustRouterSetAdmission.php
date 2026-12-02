@@ -64,12 +64,15 @@ final readonly class RustRouterSetAdmission
             ]];
             $steps['read-'.$name] = self::read('package.read', ['package' => $name], $live[$name]);
         }
-        $url = ValidatedData::stringList($artifact['urls'])[0] ?? null;
+        // The last candidate is the upstream pinned URL. The executor checks the artifact digest after the redirect.
+        $urls = ValidatedData::stringList($artifact['urls']);
+        $url = end($urls);
         if (! is_string($url) || parse_url($url, PHP_URL_SCHEME) !== 'https') {
             return null;
         }
         $steps['stage-caddy'] = ['action' => 'file.download.ensure', 'input' => [
             'path' => $artifact['path'], 'url' => $url, 'sha256' => $artifact['sha256'],
+            'redirect_hosts' => parse_url($url, PHP_URL_HOST) === 'github.com' ? ['release-assets.githubusercontent.com', 'objects.githubusercontent.com'] : [],
             'max_bytes' => 64 * 1024 * 1024, 'budget_ms' => 90_000, 'expected' => 'absent',
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644'],
         ], 'receipt_expect' => ['sha256' => $artifact['sha256'], 'uid' => 0, 'gid' => 0, 'mode' => 0644]];
