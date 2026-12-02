@@ -56,7 +56,14 @@ final readonly class Engine
     {
         $definition = $this->kinds->definition($operation->kind);
         $specs = $definition->steps($operation);
-        DB::transaction(function () use ($operation, $specs, $bind): void {
+        $rustSync = $definition instanceof TaskSyncEngineFlow
+            && $bind !== null
+            && config()->boolean('orbit.rust_tasks_sync')
+            && config()->string('orbit.rust_engine_socket') !== '';
+        if ($rustSync) {
+            $definition->publishRustCredential($operation, $this->bus);
+        }
+        DB::transaction(function () use ($operation, $specs, $bind, $rustSync): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
@@ -66,7 +73,8 @@ final readonly class Engine
                 ]);
             }
             $state = $operation->refresh()->state ?? [];
-            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null];
+            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null,
+                ...($rustSync ? ['owner' => 'rust', 'plan' => TaskSyncEngineFlow::RustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
         try {

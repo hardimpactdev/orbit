@@ -996,6 +996,24 @@ it('refuses a sync whose copy\'s removal was admitted first, before it starts on
         ->and($operation->state['swamp_run_id'] ?? null)->toBeNull('no Swamp run was started either');
 });
 
+it('binds a qualified Rust sync and stages its credential before the first engine delivery', function (): void {
+    [$group, $copy] = syncCopyWorld();
+    $bus = syncEngineBus(SyncEngineActions);
+    config(['orbit.rust_tasks_sync' => true, 'orbit.rust_engine_socket' => '/fixture/engine.sock']);
+
+    $operation = app(StartTaskSyncAction::class)->execute($group, 'test', null);
+    app(StartSwampRun::class)->start($operation);
+    $operation->refresh();
+
+    expect($operation->state['engine']['owner'])->toBe('rust')
+        ->and($operation->state['engine']['plan'])->toBe(TaskSyncEngineFlow::RustPlan)
+        ->and($operation->state['swamp_run_id'])->toBe('engine-'.$operation->id)
+        ->and($operation->lock_key)->toBe('instance:'.$copy->id)
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'fetch')->exists())->toBeTrue()
+        ->and(array_keys($bus->content))->toBe([$operation->state['engine_credential']['sha256']])
+        ->and($bus->orders)->toBeEmpty();
+});
+
 it('mints the credential again and uploads it with the first order when the Gateway cache lost it before any publication', function (): void {
     [$group] = syncCopyWorld();
     $bus = syncEngineBus(SyncEngineActions);

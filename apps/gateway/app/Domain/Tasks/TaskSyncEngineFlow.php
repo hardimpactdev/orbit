@@ -11,6 +11,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryReadAccess;
@@ -762,6 +763,19 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
         return is_string($reference) && preg_match('/\A[0-9a-f]{64}\z/D', $reference) === 1
             ? ['sha256' => $reference] : throw new LogicException('The admitted credential of this sync is gone.');
+    }
+
+    /** Stage the admitted credential under the target Node before the Rust run can observe the graph. */
+    public function publishRustCredential(Operation $operation, MachineBus $bus): void
+    {
+        $credential = $this->credential($operation->refresh());
+        if (! isset($credential['content'])) {
+            throw new LogicException('A Rust sync must stage its credential before it binds.');
+        }
+        $digest = $bus->putContent((int) $operation->node_id, $credential['content']);
+        if (($operation->state['engine_credential']['sha256'] ?? null) !== $digest['sha256']) {
+            throw new LogicException('The staged sync credential differs from admission.');
+        }
     }
 
     private static function credentialKey(Operation $operation): string

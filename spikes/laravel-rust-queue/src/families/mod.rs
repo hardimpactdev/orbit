@@ -17,6 +17,10 @@ pub(crate) fn register(routing: &mut Routing) {
     instance_fleet::register(routing);
 }
 
+pub(crate) fn register_conn_provider(routing: &mut Routing) {
+    conn_tasks::register_conn_provider(routing);
+}
+
 type Transition = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>>;
 
 pub(super) struct EngineHandler {

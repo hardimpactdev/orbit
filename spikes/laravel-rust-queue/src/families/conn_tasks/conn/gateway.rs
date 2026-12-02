@@ -18,7 +18,6 @@ use super::{
 
 pub(in crate::families::conn_tasks) fn register(routing: &mut Routing) {
     routing.api(|router| {
-        router.post("/v1/private/conn/launch/settle", super::launch::settlement);
         router.post("/v1/private/conn/pairing-create", pairing_create);
         router.post("/v1/private/conn/terminal-attempt", terminal_attempt);
         router.post("/v1/private/conn/retire-attempts", retire_attempts);

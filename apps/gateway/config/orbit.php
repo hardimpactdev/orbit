@@ -52,6 +52,7 @@ return [
         'ai_router' => env('ORBIT_RUST_AI_ROUTER_SOCKET', ''),
     ],
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
+    'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),
     'rust_conn_operations_socket' => env('ORBIT_RUST_CONN_OPERATIONS_SOCKET'),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),

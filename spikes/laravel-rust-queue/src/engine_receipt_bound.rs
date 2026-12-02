@@ -1,30 +1,30 @@
 //! Shared receipt-bound publication and acknowledgement rules used by the signed worker.
 use orbit_executor_core::{
     executor::ORDER_EXPIRED,
-    journal::{DONE_RETENTION_MS, Outcome},
+    journal::DONE_RETENTION_MS,
     order::MAX_EXPIRY_AHEAD_MS,
-    receipt::Line,
 };
+use orbit_nats::machine::Outcome;
 use serde_json::{Value, json};
 
 use super::{
-    StepRow, WRITER, claim, ensure_node, gateway_db, headers, now, now_ms, prepare_signed, publish,
+    StepRow, WRITER, claim, ensure_node, gateway_db, headers, now, now_ms, publish, sign,
     schedule_deadline,
 };
 
-pub(super) fn within_replay_window(first: Option<i64>, next: i64) -> bool {
+pub(crate) fn within_replay_window(first: Option<i64>, next: i64) -> bool {
     first.is_none_or(|first| next <= first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64)
 }
 
 /// Keep the same step identity after any possible first publication. A send or ACK failure leaves the
 /// claim and resend deadline intact. Only a terminal receipt can clear a published step.
-pub(super) async fn publish_step(
+pub(crate) async fn publish_step(
     id: i64,
     step: &StepRow,
     input: Value,
     fence: &str,
 ) -> laravel::Result<bool> {
-    let (wire, nonce, expiry) = match prepare_signed(id, step, input)? {
+    let (wire, nonce, expiry) = match sign(id, step, input) {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
     };
@@ -72,7 +72,7 @@ pub(super) async fn publish_step(
     Ok(false)
 }
 
-pub(super) async fn fail_unpublished(step: &StepRow) -> laravel::Result<bool> {
+pub(crate) async fn fail_unpublished(step: &StepRow) -> laravel::Result<bool> {
     let _writer = WRITER.lock().await;
     let affected = gateway_db()?
         .query(
@@ -90,58 +90,40 @@ pub(super) async fn fail_unpublished(step: &StepRow) -> laravel::Result<bool> {
     Ok(affected > 0)
 }
 
-pub(super) enum Receipt {
+pub(crate) enum Receipt {
     Done(String),
     Failed {
         code: String,
-        detail: Option<String>,
     },
 }
 
-pub(super) fn result(
+pub(crate) fn result(
     step: &StepRow,
-    line: &Line,
+    line: &Value,
     identity: &str,
     success: &str,
     evidence: impl FnOnce(&str) -> bool,
 ) -> Option<Receipt> {
-    if step.first_order_expires_ms.is_none() || line.operation() != Some(identity) {
+    if step.first_order_expires_ms.is_none() || line["operation"] != identity {
         return None;
     }
-    let reply = match line {
-        Line::Ran(ran) => &ran.reply,
-        Line::Refused(refused) if refused.reason == "replayed_nonce" => {
-            &refused.first.as_ref()?.as_ref()?.reply
-        }
-        Line::Unrun(unrun)
-            if unrun
-                .action
-                .is_some_and(|action| action.to_string() == step.action)
-                && unrun
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| target.to_string() == step.target) =>
-        {
-            return failure(&unrun.code, None);
-        }
-        _ => return None,
-    };
-    if reply.operation.as_str() != identity
-        || reply.action.to_string() != step.action
-        || reply.target.to_string() != step.target
-    {
+    let mut reply = line;
+    while reply["status"] == "refused" && reply["reason"] == "replayed_nonce" {
+        reply = reply.get("first")?.as_object().map(|_| &reply["first"])?;
+    }
+    if reply["operation"] != identity || reply["action"] != step.action || reply["target"] != step.target {
         return None;
     }
-    match &reply.outcome {
+    match serde_json::from_value::<Outcome>(reply.clone()).ok()? {
         Outcome::Applied { changes } if success == "applied" => {
             Some(Receipt::Done(changes.to_string()))
         }
-        Outcome::Output { stdout } if success == "output" && evidence(stdout) => {
-            Some(Receipt::Done(stdout.clone()))
+        Outcome::Output { stdout } if success == "output" && evidence(&stdout) => {
+            Some(Receipt::Done(stdout))
         }
-        Outcome::Failed { code, detail } => failure(code, detail.as_deref()),
+        Outcome::Failed { code, .. } => failure(&code),
         Outcome::Output { .. } | Outcome::Done | Outcome::Applied { .. } => {
-            failure("engine.receipt_invalid", None)
+            failure("engine.receipt_invalid")
         }
         _ => None,
     }
@@ -151,7 +133,7 @@ fn bounded(value: &str, bytes: usize) -> String {
     value[..value.floor_char_boundary(bytes.min(value.len()))].into()
 }
 
-fn failure(code: &str, detail: Option<&str>) -> Option<Receipt> {
+fn failure(code: &str) -> Option<Receipt> {
     if code == ORDER_EXPIRED || code.starts_with("blob.") {
         return None;
     }
@@ -164,13 +146,10 @@ fn failure(code: &str, detail: Option<&str>) -> Option<Receipt> {
             },
             128,
         ),
-        detail: detail
-            .filter(|detail| !detail.is_empty())
-            .map(|text| bounded(text, 4096)),
     })
 }
 
-pub(super) async fn record(
+pub(crate) async fn record(
     tx: &mut laravel::db::AnyTransaction<'_>,
     step: &StepRow,
     receipt: Receipt,
@@ -190,12 +169,12 @@ pub(super) async fn record(
             )
             .await
         }
-        Receipt::Failed { code, detail } => {
+        Receipt::Failed { code } => {
             step_update(
                 tx,
                 step.id,
-                "status='failed', done_ms=?, error_code=?, error_detail=?",
-                vec![json!(now_ms()), json!(code), json!(detail)],
+                "status='failed', done_ms=?, error_code=?",
+                vec![json!(now_ms()), json!(code)],
             )
             .await
         }

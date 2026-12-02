@@ -17,6 +17,9 @@
 //! Rust-owned firewall Operations to the private worker. Rust uses the Gateway NKey to publish to the same bus.
 //! This spike implements the firewall flows' single executor step and SQLite transaction semantics.
 
+#[path = "engine_receipt_bound.rs"]
+pub(crate) mod receipt_bound;
+
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -42,7 +45,7 @@ const ACTION: &str = "ufw.ensure_rule";
 const BUDGET_MS: i64 = 120_000;
 const RESEND_MS: i64 = 10_000;
 /// ExecutorOrderSigner::StepExpiresAfterMs; the executor refuses more than MAX_EXPIRY_AHEAD_MS.
-const EXPIRES_AFTER_MS: u64 = 8_000;
+pub(crate) const EXPIRES_AFTER_MS: u64 = 8_000;
 const RECEIPTS_DELIVER: &str = "orbit.gw.receipts";
 const EVENTS_DELIVER: &str = "orbit.gw.events";
 static STEP_LINE: LazyLock<pcre2::bytes::Regex> =
@@ -203,52 +206,57 @@ pub(crate) fn node_id(node: i64) -> laravel::Result<NodeId> {
 }
 
 #[derive(laravel::db::FromRow)]
-struct OpRow {
-    id: i64,
-    kind: String,
-    input: String,
-    state: Option<String>,
-    status: String,
-    current_step: Option<String>,
-    cancel_requested_at: Option<String>,
+pub(crate) struct OpRow {
+    pub(crate) id: i64,
+    pub(crate) kind: String,
+    pub(crate) input: String,
+    pub(crate) state: Option<String>,
+    pub(crate) status: String,
+    pub(crate) current_step: Option<String>,
+    pub(crate) cancel_requested_at: Option<String>,
+    pub(crate) lock_key: Option<String>,
 }
 
 #[derive(laravel::db::FromRow, Clone)]
-struct StepRow {
-    id: i64,
-    name: String,
-    node_id: i64,
-    action: String,
-    target: String,
-    after: String,
-    status: String,
-    sends: i64,
-    budget_ms: i64,
-    resend_ms: i64,
-    first_sent_ms: Option<i64>,
-    resend_at_ms: Option<i64>,
-    done_ms: Option<i64>,
-    output: Option<String>,
-    error_code: Option<String>,
+pub(crate) struct StepRow {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) node_id: i64,
+    pub(crate) action: String,
+    pub(crate) target: String,
+    pub(crate) after: String,
+    pub(crate) status: String,
+    pub(crate) sends: i64,
+    pub(crate) budget_ms: i64,
+    pub(crate) resend_ms: i64,
+    pub(crate) first_sent_ms: Option<i64>,
+    pub(crate) resend_at_ms: Option<i64>,
+    pub(crate) done_ms: Option<i64>,
+    pub(crate) output: Option<String>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) first_order_expires_ms: Option<i64>,
+    pub(crate) optional: i64,
+    pub(crate) on_failure: i64,
+    pub(crate) success: Option<String>,
 }
 
-const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
+pub(crate) const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
-const LOAD_OPERATION: &str = "select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?";
+const LOAD_OPERATION: &str = "select id, kind, input, state, status, current_step, cancel_requested_at, lock_key from operations where id = ?";
 
-async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
+pub(crate) async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
     tx.query(LOAD_OPERATION).bind(id).select_one_as::<OpRow>().await
 }
 
-async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
+pub(crate) async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
     tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, resend_at_ms, done_ms, output,
-              error_code from operation_engine_steps where operation_id = ? order by id")
+              error_code, first_order_expires_ms, optional, on_failure, success from operation_engine_steps where operation_id = ? order by id")
         .bind(id)
         .select_as::<StepRow>()
         .await
 }
 
-fn state_of(row: &OpRow) -> Value {
+pub(crate) fn state_of(row: &OpRow) -> Value {
     row.state.as_deref().and_then(|s| serde_json::from_str(s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
@@ -261,7 +269,7 @@ fn owns(row: &OpRow) -> bool {
 }
 
 /// OperationStore::change: the fields, and the next sequence.
-async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, fleet: bool, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
+pub(crate) async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, fleet: bool, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
     let sql = format!("update operations set {sets}, sequence = sequence + 1, updated_at = ? where id = ?");
     let mut query = tx.query(laravel::db::sqlx::AssertSqlSafe(sql));
     for value in binds {
@@ -331,7 +339,7 @@ pub(crate) async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> 
 }
 
 /// Engine::progress: the steps in a Swamp run's progress shape, keyed by name.
-fn progress(id: i64, steps: &[StepRow]) -> Value {
+pub(crate) fn progress(id: i64, steps: &[StepRow]) -> Value {
     let mut rows = serde_json::Map::new();
     let mut active = serde_json::Map::new();
     for step in steps {
@@ -350,7 +358,7 @@ fn progress(id: i64, steps: &[StepRow]) -> Value {
     json!({"run": format!("engine-{id}"), "seq": steps.iter().map(|s| s.sends).sum::<i64>(), "active": active, "steps": rows})
 }
 
-async fn step_update(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
+pub(crate) async fn step_update(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &str, binds: Vec<Value>) -> laravel::Result<()> {
     let sql = format!("update operation_engine_steps set {sets}, updated_at = ? where id = ?");
     let mut query = tx.query(laravel::db::sqlx::AssertSqlSafe(sql));
     for value in binds {
@@ -366,7 +374,7 @@ async fn step_update(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &s
 }
 
 impl StepRow {
-    fn spec(&self) -> laravel::Result<Step> {
+    pub(crate) fn spec(&self) -> laravel::Result<Step> {
         Ok(Step {
             name: self.name.clone(), node_id: self.node_id, action: self.action.clone(),
             target: self.target.clone(), after: serde_json::from_str(&self.after).map_err(fail)?,
@@ -454,7 +462,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
-fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)>> {
+pub(crate) fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)>> {
     let Some(operation_step) = line["operation"].as_str() else { return Ok(None) };
     let Some(captures) = STEP_LINE.captures(operation_step.as_bytes()).map_err(fail)? else { return Ok(None) };
     let id = std::str::from_utf8(&captures[1]).map_err(fail)?.parse().map_err(fail)?;
@@ -655,7 +663,7 @@ async fn settle_route_step(step: &StepRow, result: laravel::Result<Option<String
     Ok(())
 }
 
-async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
+pub(crate) async fn put_content(node: i64, input: &mut Value) -> laravel::Result<()> {
     let mut pending = vec![input];
     while let Some(value) = pending.pop() {
         if let Some(content) = value["blob"]["content"].as_str() {
@@ -712,6 +720,7 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
         id: 0, name: "guard-read".into(), node_id: node, action: "file.read".into(), target: node.to_string(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
+        first_order_expires_ms: None, optional: 0, on_failure: 0, success: None,
     };
     let (wire, _, _) = sign(operation, &step, input)?;
     let (client, _) = bus().await?;
@@ -1218,7 +1227,7 @@ mod tests {
     #[test]
     fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
         let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
-            status: "running".into(), current_step: None, cancel_requested_at: None };
+            status: "running".into(), current_step: None, cancel_requested_at: None, lock_key: None };
         assert!(!owns(&row));
         row.state = Some(json!({"swamp_run_id": "engine-8", "engine":{"started_ms":1}}).to_string());
         assert!(!owns(&row), "legacy PHP run");
@@ -1243,7 +1252,7 @@ mod tests {
             tx.query("create table operation_engine_steps (id integer primary key, operation_id integer,
                 name text, node_id integer, action text, target text, after text, status text, sends integer,
                 budget_ms integer, resend_ms integer, first_sent_ms integer, resend_at_ms integer,
-                done_ms integer, output text, error_code text, updated_at text)").statement().await?;
+                done_ms integer, output text, error_code text, updated_at text, first_order_expires_ms integer, optional integer default 0, on_failure integer default 0, success text)").statement().await?;
             for (name, action, after, status, sends, output) in [
                 ("site-2-read-caddy", "file.read", json!([]), "done", 1, Some(json!({"state":"present", "type":file_type}).to_string())),
                 ("site-2-unlink-caddy", "file.ensure", json!(["site-2-read-caddy"]), "pending", 0, None),
@@ -1254,7 +1263,7 @@ mod tests {
                     .bind(name).bind(action).bind(after.to_string()).bind(status).bind(sends).bind(output).statement().await?;
             }
             let op = OpRow { id: 8, kind: "route.update".into(), input: json!({"route_update":{"plan":{"retire_nodes":[2]}}}).to_string(),
-                state: None, status: "running".into(), current_step: None, cancel_requested_at: None };
+                state: None, status: "running".into(), current_step: None, cancel_requested_at: None, lock_key: None };
             let dispatches = reserve_ready_steps(&mut tx, &op, false, 1_000).await?;
             let rows = steps(&mut tx, op.id).await?;
             assert_eq!(dispatches.len(), 1);

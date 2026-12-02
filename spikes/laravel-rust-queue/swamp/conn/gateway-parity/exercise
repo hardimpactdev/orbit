@@ -4,7 +4,7 @@ set -euo pipefail
 fixture=$1
 export HOME="$fixture/runtime" ORBIT_HOME="$fixture/runtime" APP_ENV=testing APP_DEBUG=false
 export DB_DATABASE="$HOME/gateway.sqlite" SPIKE_NATIVE_DB="$HOME/native.sqlite"
-export SPIKE_ROUTE_SOCKET="$HOME/rust.sock" ORBIT_RUST_CONN_OPERATIONS_SOCKET="$HOME/rust.sock"
+export ORBIT_RUST_CONN_OPERATIONS_SOCKET="$HOME/rust.sock"
 export CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync APP_KEY="base64:$(openssl rand -base64 32)"
 unset ORBIT_RUST_ENGINE_SOCKET
 umask 077
@@ -18,11 +18,11 @@ deno run --no-config --allow-net=127.0.0.1 "$fixture/provider.ts" >"$HOME/port" 
 provider=$!
 trap 'kill "$worker" "$provider" 2>/dev/null || true; wait "$worker" "$provider" 2>/dev/null || true' EXIT
 for ((attempt=0; attempt<100; attempt++)); do
-    [[ -S "$SPIKE_ROUTE_SOCKET" && -s "$HOME/port" ]] && break
+    [[ -S "$ORBIT_RUST_CONN_OPERATIONS_SOCKET" && -s "$HOME/port" ]] && break
     kill -0 "$worker" "$provider"
     sleep 0.05
 done
-test -S "$SPIKE_ROUTE_SOCKET"
+test -S "$ORBIT_RUST_CONN_OPERATIONS_SOCKET"
 port=$(head -1 "$HOME/port")
 [[ "$port" =~ ^[0-9]+$ ]]
 php -d display_errors=0 -d log_errors=0 "$fixture/exercise.php" "http://127.0.0.1:$port" 2>"$fixture/diagnostic"
