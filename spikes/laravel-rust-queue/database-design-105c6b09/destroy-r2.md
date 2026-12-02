@@ -1,3 +1,5 @@
+# database.destroy
+
 R1 remains at `99f4d1ec7274b731a4cd8e2cfab9aad17d7772e4`, chart blob `844c5b0e42e44fc9b11a3d19605b870d23a2a259`, brief blob `c980dc2bb7916c793cfcab70f582762d71356a7e`. Stock behavior is pinned at `e41b21770bcdcebab1299b8476b61246484a48c5`. DELETE through `DestroyDatabaseConnectionAction` removes a serverless record in PHP or accepts managed removal through `DropServerDatabaseAction`. Instance removal has its own owned-database snapshots and grouped workflow children. [R1 chart](destroy.mmd) · [R1 brief](destroy.md) · [Stock action](../../../apps/gateway/app/Actions/DatabaseConnections/DestroyDatabaseConnectionAction.php) · [Stock SQL and blockers](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseStatements.php) · [Parent child](../../../apps/gateway/app/Domain/DatabaseServers/DatabaseOwnedRemoval.php)
 
 ## Landed contract
