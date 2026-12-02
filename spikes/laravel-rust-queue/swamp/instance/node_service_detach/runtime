@@ -67,6 +67,7 @@ case "$phase" in
             php artisan migrate --force --no-interaction
         ) >migrate.log 2>&1
         php_fixture seed
+        test -s "$base/target"
         if [[ $owner == rust ]]; then
             php_fixture keys
             export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
@@ -79,9 +80,9 @@ case "$phase" in
             principal="user:$fixture"
             swamp access token mint gateway --principal "$principal" --duration 15m --json >/dev/null
             swamp access token reveal gateway --yes --json |
-                jq -er '.token // .credential // .value' >"$base/keys/api"
+                python3 -c 'import json,sys; row=json.load(sys.stdin); print(row.get("token") or row.get("credential") or row["value"])' >"$base/keys/api"
             swamp worker token create "$fixture" --duration 15m --json |
-                jq -er '.token' >"$base/keys/swamp-worker"
+                python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/keys/swamp-worker"
             cd "$base"
             openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj '/CN=Detach fixture CA' \
                 -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
@@ -97,7 +98,7 @@ case "$phase" in
         if [[ $owner == php ]]; then
             stage swamp
             cd "$product"
-            swamp serve --host 127.0.0.1 --port 443 --auth-mode token --admins "user:$fixture" --cert-file "$base/keys/tls.pem" \
+            "$base/swamp-bind" serve --host 127.0.0.1 --port 443 --auth-mode token --admins "user:$fixture" --cert-file "$base/keys/tls.pem" \
                 --key-file "$base/keys/tls.key" --no-schedule --enable-internal-api --trusted-hosts swamp.orbit >"$base/swamp.log" 2>&1 &
             wait_for api --cacert "$base/keys/ca.pem" https://swamp.orbit/ready
             swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/keys/ca.pem" \
@@ -134,19 +135,20 @@ case "$phase" in
         ;;
     act)
         stage admission
-        id=$(jq -er .id guest.json)
+        id=$(python3 -c 'import json; print(json.load(open("guest.json"))["id"])')
         target=$(cat target)
         status=$(api -X DELETE -H "Idempotency-Key: $fixture" -o accepted.json -w '%{http_code}' \
             "http://10.45.0.1:18431/api/v1/instances/$id/node-service-targets/$target")
+        printf '%s\n' "$status" >accepted.status
         [[ $status == 202 ]]
         date +%s%3N >accepted.ms
-        op=$(jq -er '.data | select(.kind=="instance.node_service_detach") | .id' accepted.json)
+        op=$(python3 -c 'import json; row=json.load(open("accepted.json"))["data"]; assert row["kind"]=="instance.node_service_detach"; print(row["id"])')
         printf '%s\n' "$op" >admitted
         stage settlement
         for attempt in {1..90}; do
             if [[ $owner == php ]]; then php_fixture settle; fi
             api --fail "http://10.45.0.1:18431/api/v1/operations/$op" >terminal.json
-            status=$(jq -er .data.status terminal.json)
+            status=$(python3 -c 'import json; print(json.load(open("terminal.json"))["data"]["status"])')
             if [[ $status == succeeded ]]; then
                 date +%s%3N >terminal.ms
                 exit 0
@@ -160,12 +162,17 @@ case "$phase" in
         stage observe
         node "/var/lib/mig-detach/$fixture/node-fixture" observe >effects.json
         php_fixture observe >outcome.json
-        jq -sce '.[0] as $op | $op + {checks:($op.checks + .[1])} | select(all(.checks[]; . == true))' \
-            outcome.json effects.json >observed.json
+        python3 -c '
+import json
+outcome = json.load(open("outcome.json"))
+outcome["checks"].update(json.load(open("effects.json")))
+assert all(value is True for value in outcome["checks"].values())
+print(json.dumps(outcome))
+' >observed.json
         ;;
     cleanup)
         node "/var/lib/mig-detach/$fixture/node-fixture" cleanup >leftovers.json
-        jq -e '.leftovers == 0' leftovers.json >/dev/null
+        python3 -c 'import json; assert json.load(open("leftovers.json"))["leftovers"]==0'
         ;;
     *) exit 2 ;;
 esac

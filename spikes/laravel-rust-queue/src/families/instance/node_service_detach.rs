@@ -362,8 +362,9 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
             "from_revision": {"sha256": marker_revision, "uid": 0, "gid": 0, "mode": "0600"}}), false));
     }
     let ports: BTreeSet<_> = container.node_services.iter().map(|endpoint| endpoint.port).collect();
-    Ok(Next::Finish(json!({"status": if acl_change.is_some() || pending_needed || socket_drift { "applied" } else { "unchanged" },
-        "ports": ports})))
+    Ok(Next::Finish(json!({"node_services": {
+        "status": if acl_change.is_some() || pending_needed || socket_drift { "applied" } else { "unchanged" }, "ports": ports,
+    }})))
 }
 
 fn valid_name(name: &str) -> bool {

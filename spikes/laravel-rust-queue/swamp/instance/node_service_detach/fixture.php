@@ -11,7 +11,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
-use App\Models\OrbitProcess;
+use App\Models\Process as OrbitProcess;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +21,10 @@ chdir($base.'/source/apps/gateway');
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
+set_exception_handler(static function (Throwable $failure) use ($phase): never {
+    fprintf(STDERR, "Fixture %s failed: %s at line %d\n", $phase, $failure::class, $failure->getLine());
+    exit(1);
+});
 
 function fact(bool $ok, string $check): void
 {
@@ -115,7 +119,8 @@ fact($owner === 'rust' ? RustReceiptPlan::owns($operation) && $run === 'engine-'
     : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'worker_owner');
 $result = $data['result'];
 fact($data['kind'] === NodeServiceTargetOperation::Kind && $data['status'] === 'succeeded' && $data['id'] === $operation->id, 'operation_terminal');
-fact($result['detached'] === true && $result['status'] === 'applied' && $result['ports'] === [32642], 'result_scope');
+fact($result['detached'] === true && $result['instance_id'] === $guest['id']
+    && $result['node_services']['status'] === 'applied' && $result['node_services']['ports'] === [32642], 'result_scope');
 fact(Instance::query()->findOrFail($guest['id'])->nodeServiceTargets()->pluck('port')->all() === [32642], 'retained_attachment');
 $evidence = [
     'operation_id' => $operation->id,

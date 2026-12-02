@@ -37,18 +37,27 @@ run() (
             orbit sh -c '
                 cd "$1"; cat stage 2>/dev/null || true
                 if test -s terminal.json; then
-                    jq -ce ".data | {status,error_code,failed_step}" terminal.json
+                    python3 -c "import json; row=json.load(open(\"terminal.json\"))[\"data\"]; print({k:row.get(k) for k in (\"status\",\"error_code\",\"failed_step\")})"
                 elif test -s accepted.json; then
-                    jq -ce "{error_code:.error.code}" accepted.json
+                    python3 -c "import json; print(json.load(open(\"accepted.json\")).get(\"error\",{}).get(\"code\"))"
                 fi
-                for file in runtime.log provision.log; do
-                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|RuntimeException: [a-z_]+" "$file" | head -8 || true; fi
+                if test -f accepted.status; then grep -xE "[0-5][0-9]{2}" accepted.status || true; fi
+                for file in runtime.log provision.log driver.log; do
+                    if test -f "$file"; then grep -E "phase [a-z-]+ failed at line [0-9]+|Fixture [a-z-]+ failed: [A-Za-z\\\\]+ at line [0-9]+" "$file" | head -8 || true; fi
+                done
+                if test -f swamp.log; then
+                    grep -oE "Permission denied|Address already in use|address in use|PermissionDenied|EACCES" swamp.log | head -8 || true
+                fi
+                for file in queue.log php.log; do
+                    if test -f "$file"; then grep -oE "Permission denied|Address already in use|address in use|SQLSTATE\[[A-Z0-9]+\]|RuntimeException|TypeError" "$file" | head -8 || true; fi
                 done
             ' _ "$base" >&2 || :
         fi
         if [[ $node_made == true ]]; then
-            node systemctl stop "$executor" || :
-            node systemctl reset-failed "$executor" || :
+            if [[ $(node systemctl show -p LoadState --value "$executor") != not-found ]]; then
+                node systemctl stop "$executor" || status=1
+                node systemctl reset-failed "$executor" >/dev/null 2>&1 || :
+            fi
             if node test -x "$node_base/node-fixture"; then
                 node "$node_base/node-fixture" cleanup | jq -e '.leftovers == 0' >/dev/null || status=1
             fi
@@ -70,8 +79,10 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
             [[ $(node systemctl show -p LoadState --value "$executor") == not-found ]] || status=1
         fi
         if [[ $gateway_made == true ]]; then
-            gateway systemctl stop "$service" || :
-            gateway systemctl reset-failed "$service" || :
+            if [[ $(gateway systemctl show -p LoadState --value "$service") != not-found ]]; then
+                gateway systemctl stop "$service" || status=1
+                gateway systemctl reset-failed "$service" >/dev/null 2>&1 || :
+            fi
             orbit rm -rf -- "$base" || status=1
             orbit test ! -e "$base" || status=1
             [[ $(gateway systemctl show -p LoadState --value "$service") == not-found ]] || status=1
@@ -85,6 +96,7 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
         exit "$status"
     }
     trap cleanup EXIT
+    trap 'printf "Detach %s launcher failed at line %s\n" "$owner" "$LINENO" >&2' ERR
     trap 'exit 130' INT
     trap 'exit 143' TERM
     df -P / /srv/inner-pool | within_disk_limit
@@ -106,17 +118,27 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
     printf 'base64:%s\n' "$(openssl rand -base64 32)" | orbit sh -ec 'umask 077; cat >"$1"' _ "$base/keys/laravel"
     orbit ssh-keygen -q -t ed25519 -N '' -C "$fixture" -f "$base/keys/client"
     key_added=true
-    orbit cat "$base/keys/client.pub" | node sh -ec '
-        printf "\nrestrict,from=\"10.45.0.1\" " >>/home/orbit/.ssh/authorized_keys
-        cat >>/home/orbit/.ssh/authorized_keys
-    '
+    orbit cat "$base/keys/client.pub" | node python3 -c '
+import pathlib, sys
+path = pathlib.Path("/home/orbit/.ssh/authorized_keys")
+key = sys.stdin.readline().rstrip("\n")
+with path.open("a+") as stream:
+    stream.seek(0)
+    held = stream.read()
+    assert not held or held.endswith("\n")
+    stream.write("restrict,from=\"10.45.0.1\" " + key + "\n")
+'
     node cat /etc/ssh/ssh_host_ed25519_key.pub | orbit tee "$base/keys/node-host.pub" >/dev/null
     { printf '10.45.0.2 '; orbit cat "$base/keys/node-host.pub"; } | orbit tee "$base/keys/known_hosts" >/dev/null
     tar -C "$here" -cf - driver fixture.php runtime proof.yaml | orbit tar -xf - -C "$base"
     node install -m 700 /dev/null "$node_base/node-fixture"
     node tee "$node_base/node-fixture" <"$here/node-fixture" >/dev/null
-    node sh -ec 'timeout -k 10 150 "$1/node-fixture" prepare 2>"$1/prepare.log"' _ "$node_base" |
-        orbit tee "$base/guest.json" >/dev/null
+    if ! node sh -ec 'timeout -k 10 150 "$1/node-fixture" prepare 2>"$1/prepare.log"' _ "$node_base" |
+        orbit tee "$base/guest.json" >/dev/null; then
+        node sh -ec 'cat "$1/node-stage" 2>/dev/null || true
+            grep -xE "Node fixture prepare failed at line [0-9]+|Error: [A-Za-z0-9 .:_-]+" "$1/prepare.log" || true' _ "$node_base" >&2
+        exit 1
+    fi
     git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
         orbit tar -xf - -C "$base/source"
     orbit sh -ec '
@@ -127,7 +149,7 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
         done
         mkdir -p "$base/deno"
         cp -a --reflink=auto /home/orbit/.swamp/deno-cache/n{pm,ever} "$base/deno/" 2>/dev/null ||
-            cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+        cp -a --reflink=auto /home/orbit/.swamp/deno-cache/npm /home/orbit/.swamp/deno-cache/remote "$base/deno/"
         for ext in ssh cfgmgmt; do
             src=swamp/.swamp/pulled-extensions/@swamp/$ext/models
             if test -d "$src"; then
@@ -137,11 +159,18 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
         done
     ' _ "$base"
     orbit sh -ec '"$1/runtime" provision >"$1/provision.log" 2>&1' _ "$base"
+    if [[ $owner == php ]]; then
+        gateway sh -ec '
+            cp --reflink=auto --dereference /usr/local/bin/swamp "$1/swamp-bind"
+            chmod 755 "$1/swamp-bind"
+            setcap cap_net_bind_service=ep "$1/swamp-bind"
+        ' _ "$base"
+    fi
     if [[ $owner == rust ]]; then
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/rust-gateway" <"$MIG_DETACH_WORKER"
         orbit sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$base/nats-server" <"$MIG_DETACH_NATS"
         node sh -ec 'umask 077; cat >"$1"; chmod 700 "$1"' _ "$node_base/executor" <"$MIG_DETACH_AGENT"
-        node install -d -m 0700 "$node_base/etc/executor" "$node_base/state" "$node_base/run"
+        node install -d -m 0700 "$node_base/etc/executor" "$node_base/state/executor" "$node_base/run"
         orbit cat "$base/keys/executor.pub" | node tee "$node_base/etc/executor/gateway.pub" >/dev/null
         node sh -ec '
             printf "host\nincus\n" >"$1/etc/executor/enabled"
@@ -154,7 +183,7 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
             unshare --mount sh -ec '
                 mount --make-rprivate /
                 mount --bind "$1/etc" /etc/orbit
-                mount --bind "$1/state" /var/lib/orbit/executor
+                mount --bind "$1/state" /var/lib/orbit
                 mount --bind "$1/run" /run
                 exec "$1/executor" execute serve
             ' _ "$node_base"
@@ -172,11 +201,15 @@ assert all(not line.endswith(marker) for line in p.read_text().splitlines())
             cd repo
             swamp workflow validate php-stock-node-service-detach --json >../validate.out 2>../validate.err
             swamp workflow run php-stock-node-service-detach --input "fixture=$2" --skip-reports --timeout 8m --json >../run.json 2>../run.err
-            id=$(jq -er "(.id // .runId) | strings" ../run.json)
+            id=$(python3 -c "import json; row=json.load(open(\"../run.json\")); print(row.get(\"id\") or row[\"runId\"])")
             swamp workflow history get "$id" --json >../history.json
-            jq -e '"'"'.status=="succeeded" and
-                ([.jobs[] | select(.name=="stock") | .steps[] | select(.name=="check-observe") | .status] == ["succeeded"]) and
-                ([.jobs[] | select(.name=="cleanup") | .steps[] | select(.name=="check-cleanup") | .status] == ["succeeded"])'"'"' ../history.json >/dev/null
+            python3 -c "
+import json
+run = json.load(open(\"../history.json\"))
+assert run[\"status\"] == \"succeeded\"
+jobs = {job[\"name\"]:{step[\"name\"]:step[\"status\"] for step in job[\"steps\"]} for job in run[\"jobs\"]}
+assert jobs[\"stock\"][\"check-observe\"] == jobs[\"cleanup\"][\"check-cleanup\"] == \"succeeded\"
+"
             printf "%s\n" "$id"
         ' _ "$base" "$fixture")
     [[ $run_id =~ ^[0-9a-f-]{36}$ ]]
@@ -191,5 +224,5 @@ if [[ $mode == rust ]]; then run rust; exit; fi
 stock=$(run php)
 rust=$(run rust)
 jq -cen --argjson php "$stock" --argjson rust "$rust" '
-    select($php.result == $rust.result and $php.leftovers == 0 and $rust.leftovers == 0) |
+    select(($php.result | del(.instance_id)) == ($rust.result | del(.instance_id)) and $php.leftovers == 0 and $rust.leftovers == 0) |
     {scenario_id:"detach-one-local-proxy-preserves-sibling",php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}'

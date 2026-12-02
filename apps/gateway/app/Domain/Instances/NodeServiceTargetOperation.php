@@ -14,8 +14,8 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WireGuard\Ipv4Subnet;
-use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceNodeServiceTarget;
 use App\Models\Operation;
@@ -146,7 +146,8 @@ final readonly class NodeServiceTargetOperation implements DirectOperationProjec
             $code = null;
             if ($status === 'succeeded') {
                 $result = ValidatedData::object($engine['receipt_result'] ?? []);
-                if (! in_array($result['status'] ?? null, ['applied', 'unchanged'], true) || ! is_array($result['ports'] ?? null)) {
+                $services = ValidatedData::object($result['node_services'] ?? []);
+                if (! in_array($services['status'] ?? null, ['applied', 'unchanged'], true) || ! is_array($services['ports'] ?? null)) {
                     throw new RuntimeException('engine.node_service_outcome_invalid');
                 }
             } elseif ($status === 'failed') {
