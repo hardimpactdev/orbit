@@ -2645,6 +2645,24 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         body_schema, body_required = direct_run_body(), True
     if route['name'] in ('conn:profile:settings:update', 'conn:profile:settings:patch', 'conn:profile:panel:upsert'):
         body_schema, body_required = conn_settings_body(route['name']), True
+    if route['name'] == 'conn:thread:usage:record' and body_schema:
+        model_usage = {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': {
+                **{k: {'type': ['integer', 'null'], 'minimum': 0} for k in (
+                    'tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens',
+                    'output_tokens', 'reasoning_tokens', 'peak_context_tokens', 'model_calls',
+                    'tool_uses', 'turn_count', 'duration_ms',
+                )},
+                'cost_usd': {'type': ['number', 'null'], 'minimum': 0},
+            },
+        }
+        body_schema['properties']['usage']['properties']['by_model'] = {
+            'type': ['object', 'null'],
+            'additionalProperties': model_usage,
+            'description': 'Per-model usage keyed by model name.',
+        }
     if route['name'] in ('process:create', 'process:update') and body_schema:
         props = body_schema['properties']
         props['environment'] = {'type': 'object', 'maxProperties': 100,

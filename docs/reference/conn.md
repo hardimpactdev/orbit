@@ -204,6 +204,35 @@ The thread index exposes the librarian's `classification`: `existing` with a Pro
 
 A model outage or invalid answer leaves the thread unfiled. The job has at most three attempts, with retries after 15 seconds and then 60 seconds. On exhaustion the index shows `given_up` with the last `error_code`, and later pushes and polls do not restart the job.
 
+### Thread usage
+
+Conn Server pushes each thread's usage with `POST /api/v1/conn/environments/{environment}/threads/{threadId}/usage` (`conn:thread:usage:record`). It reads the usage back with `GET` on the same path (`conn:thread:usage:show`). Both take the access of `conn:thread:record` and record no Activity.
+
+The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thread_id, revision, driver, provider_instance_id, model, usage}`. The `usage` object holds `status`, `tokens`, `input_tokens`, `cached_input_tokens`, `cache_creation_tokens`, `output_tokens`, `reasoning_tokens`, `peak_context_tokens`, `model_calls`, `tool_uses`, `turn_count`, `duration_ms`, `cost_usd` and `by_model`. `by_model` is an object keyed by model name holding the same counts and `cost_usd` for each model. `tokens`, `input_tokens`, `cached_input_tokens`, `output_tokens` and `model_calls` are required integers; the other counts and `cost_usd` may be null. `input_tokens` includes `cached_input_tokens`.
+
+A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
+
+The Gateway stores the snapshot as sent in `conn_thread_usages`, one row per environment and thread:
+
+- A higher `revision` replaces the row.
+- A lower revision changes nothing and answers `200` with the stored row.
+- The same body again changes nothing and answers `200`.
+- The same revision with another body fails with `conn.thread_usage_conflict` (409).
+- A thread's first snapshot answers `201`.
+- `GET` answers `conn.thread_usage_missing` (404) for a thread with no snapshot.
+
+The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost is null when a member with tokens sent no cost.
+
+Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
+
+- The agent thread of the root takes the family total. A former root whose own row names another root takes its own row.
+- The agent thread of a child takes only its own row.
+- Within an unchanged family, an agent thread keeps the highest revision it took; a membership move can legitimately lower a former root's family sum.
+
+So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
+
+An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
+
 ## Tasks panel
 
 When the `tasks` extension is enabled, Conn reads tasks and detail snapshots via `GET /api/v1/conn/tasks` and `GET /api/v1/conn/tasks/{task}` and stays current through [task realtime events](/reference/events#tasks).
@@ -297,6 +326,7 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | `GET/POST /environments/{env}/pairings`, `GET /environments/{env}/pairings/{pairing}`, `POST /environments/{env}/pairings/revoke` | Device pairing creation, lookup, and revocation |
 | `GET /environments/{env}/session`, `POST /environments/{env}/sessions/cleanup` | Held session retrieval and stale session cleanup |
 | `GET /threads`, `POST /environments/{env}/threads` | Thread index reads and recording |
+| `GET/POST /environments/{env}/threads/{thread}/usage` | [Thread usage](#thread-usage) snapshots and family totals |
 | `POST /environments/{env}/attention`, `POST /managed/attention` | Native and managed Conn Server attention event ingestion (behind `ORBIT_CONN_PUSH`) |
 | `GET /projects`, `GET /projects/{project}/branches`, `GET /projects/{project}/instances/check`, `POST /projects/{project}/instances` | Project discovery, branch listing, and clone creation |
 | `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, completion, removal, and T3 restarts |

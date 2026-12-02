@@ -681,6 +681,14 @@ describe('Conn OpenAPI contract', function (): void {
             'title' => 'Investigate OpenAPI',
         ]), 'POST', '/api/v1/conn/environments/{environment}/threads', 201, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/threads'), 'GET', '/api/v1/conn/threads', 200, $covered);
+        $usage = ['tokens' => 30, 'input_tokens' => 20, 'cached_input_tokens' => 5, 'output_tokens' => 10, 'model_calls' => 1, 'cost_usd' => 0.01,
+            'by_model' => ['claude-opus-5-5' => ['tokens' => 30, 'cost_usd' => 0.01]]];
+        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/environments/{$containerEnv->environment_id}/threads/thread-1/usage", [
+            'thread_id' => 'thread-1', 'parent_thread_id' => null, 'root_thread_id' => 'thread-1', 'revision' => 1, 'driver' => 'claudeAgent',
+            'provider_instance_id' => null, 'model' => 'claude-opus-5-5', 'usage' => $usage,
+        ]), 'POST', '/api/v1/conn/environments/{environment}/threads/{threadId}/usage', 201, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/conn/environments/{$containerEnv->environment_id}/threads/thread-1/usage"),
+            'GET', '/api/v1/conn/environments/{environment}/threads/{threadId}/usage', 200, $covered);
 
         // 22-25. Projects, branches, name check, create instance
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/projects?include_unavailable=true'), 'GET', '/api/v1/conn/projects', 200, $covered);

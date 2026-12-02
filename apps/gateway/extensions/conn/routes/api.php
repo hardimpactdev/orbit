@@ -26,6 +26,7 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnReservationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnSessionsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnTasksController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnThreadsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnThreadUsageController;
 use Orbit\Extensions\Conn\Http\Middleware\AuthenticateConnManagedTarget;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnManagedTargets;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnPush;
@@ -110,6 +111,11 @@ Route::middleware([
         });
         Route::get('threads', [ConnThreadsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:thread:list');
         Route::post('environments/{environment}/threads', [ConnThreadsController::class, 'store'])->name('conn:thread:record');
+        // Thread usage (/reference/conn#thread-usage): Conn Server pushes it after every run, so it records no activity.
+        Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
+            Route::post('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'store'])->name('conn:thread:usage:record');
+            Route::get('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'show'])->name('conn:thread:usage:show');
+        });
         Route::get('environments/{environment}/pairings', [ConnPairingsController::class, 'index'])->name('conn:pairing:list');
         Route::get('environments/{environment}/pairings/{pairing}', [ConnPairingsController::class, 'show'])->whereNumber('pairing')->name('conn:pairing:show');
         Route::post('environments/{environment}/pairings', [ConnPairingsController::class, 'store'])->name('conn:pairing:create');
