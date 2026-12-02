@@ -28,6 +28,7 @@ run bash -ec '
 put "$bundle/rust-gateway" "$binary"
 put "$bundle/network" "$swamp/websocket-sync-r2/network"
 put "$bundle/seed.php" "$swamp/websocket-sync-r2/seed.php"
+put "$bundle/TargetSocket.php" "$swamp/websocket-rotate-r2/TargetSocket.php"
 for helper in fixture services probe.php; do put "$bundle/$helper" "$swamp/websocket/$helper"; done
 run chmod 700 "$bundle"/{fixture,services,rust-gateway}
 run bash -ec 'cd "$1"; swamp repo init "$1/repo" --no-vault --tool none --json' _ "$bundle"

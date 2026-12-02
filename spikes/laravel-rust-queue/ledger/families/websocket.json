@@ -34,6 +34,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:31:22Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_create/proof.yaml"
+        },
+        {
+          "case_id": "private-websocket-app_create-socket",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_create/evidence/paired-sockets.json",
+          "notes": "Both Gateways completed admission and replay. Reverb confirmed the revision, delivered signed events, and closed revoked app sockets where expected. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "57551488-de95-48ce-ad72-7a66f979ed2b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:52:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_create/proof.yaml"
         }
       ]
     },
@@ -68,6 +78,16 @@
           "run_id": "4251e7f5-c050-47c3-a1db-44faab12ac80",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:32:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_destroy/proof.yaml"
+        },
+        {
+          "case_id": "private-websocket-app_destroy-socket",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_destroy/evidence/paired-sockets.json",
+          "notes": "Both Gateways completed admission and replay. Reverb confirmed the revision, delivered signed events, and closed revoked app sockets where expected. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "d2ea2a9f-2d16-4370-ab7f-b3e236fcadaa",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:52:57Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_destroy/proof.yaml"
         }
       ]
@@ -104,6 +124,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:33:06Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_rotate/proof.yaml"
+        },
+        {
+          "case_id": "private-websocket-app_rotate-socket",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/app_rotate/evidence/paired-sockets.json",
+          "notes": "Both Gateways completed admission and replay. Reverb confirmed the revision, delivered signed events, and closed revoked app sockets where expected. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "9caae586-013c-4794-8ec3-4b4101913e8f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:53:47Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/app_rotate/proof.yaml"
         }
       ]
     },
@@ -138,6 +168,16 @@
           "run_id": "78eafef4-d9c5-4667-b8eb-ff3cecd1978a",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:30:20Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/sync/proof.yaml"
+        },
+        {
+          "case_id": "private-websocket-sync-socket",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/websocket/sync/evidence/paired-sockets.json",
+          "notes": "Both Gateways completed admission and replay. Reverb confirmed the revision, delivered signed events, and closed revoked app sockets where expected. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "11eb7c4b-0994-4e0d-abf4-eac76b69f6d8",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:50:59Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/websocket/sync/proof.yaml"
         }
       ]

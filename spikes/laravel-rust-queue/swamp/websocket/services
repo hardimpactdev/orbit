@@ -73,7 +73,21 @@ FPM
         export REVERB_REGISTRY_URL=https://gateway.orbit/api/v1/websocket-registry
         export LARAVEL_STORAGE_PATH="$dir/reverb/storage" CACHE_STORE=array APP_CONFIG_CACHE="$dir/reverb/cache/config.php"
         export APP_PACKAGES_CACHE="$dir/reverb/cache/packages.php" APP_SERVICES_CACHE="$dir/reverb/cache/services.php"
-        launch reverb php -d "openssl.cafile=$dir/ca/root.pem" artisan orbit:reverb:start --host=10.232.0.2 --port=18080
+        launch reverb php -d "openssl.cafile=$dir/ca/root.pem" artisan orbit:reverb:start --host=127.0.0.1 --port=18080
+        cat >"$dir/Reverbfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://reverb.orbit {
+    bind 10.232.0.2
+    tls $dir/ca/root.pem $dir/ca/key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+        launch reverb-caddy /usr/bin/caddy run --config "$dir/Reverbfile" --adapter caddyfile
+        timeout 15 bash -c 'until curl --cacert "$1/ca/root.pem" -sS -o /dev/null --max-time 2 https://reverb.orbit/ 2>/dev/null; do sleep .2; done' _ "$dir"
         ;;
     ready)
         timeout 30 bash -c "until sqlite3 -cmd '.timeout 1000' '$DB_DATABASE' \"select 1 from websocket_runtimes where state='serving' and boot_id is not null\" | grep -qx 1; do sleep .2; done" \

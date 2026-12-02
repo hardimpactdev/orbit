@@ -1,6 +1,6 @@
 # Paired WebSocket proofs
 
-The PHP and Rust legs use the same Gateway revision and separate databases, NATS stores, WireGuard peers, and Reverb processes. Both enter through the PHP API. The Rust leg checks the private listener trace before comparing Operation replay, Reverb's applied revision, and the HTTP result of signed events using the fixture credentials. The final job removes both fixture trees and verifies both scopes stopped.
+The PHP and Rust legs use the same Gateway revision and separate databases, NATS stores, WireGuard peers, and Reverb processes. Both enter through the PHP API. The Rust leg checks the private listener trace before comparing Operation replay, Reverb's applied revision, signed event delivery over trusted WebSockets, and the close codes for deleted or rotated apps. The final job removes both fixture trees and verifies both scopes stopped.
 
 Stage a fresh bundle from a successful Route stage and provide the current Rust Gateway executable.
 
