@@ -27,4 +27,4 @@ For each leg place `fixture.json` in its owner-only evidence directory on the di
 
 ## Fixture status
 
-The shared Beast 4225 inventory has Swamp running on `nested-gateway` with `orbit-executor.service` absent. The shared app guests do not run Swamp or the executor. The proven Schedule fixture put Swamp and app-dev on separate Nodes. The existing private runner is reserved for Proof Run, and a disposable co-role worker that passes the checks above has yet to be verified. Native comparison pending.
+Executor Proof holds the native reservation. The fixture relay specifies the co-role placement, product Swamp authorization and bus-enabled executor required for this pair. Native comparison pending. [Fixture relay](preflight.md)
