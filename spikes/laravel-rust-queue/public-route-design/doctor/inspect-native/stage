@@ -58,6 +58,10 @@ caller bash -euc '
     for entry in "$reference"/vendor/*; do
         case "${entry##*/}" in
             composer|autoload.php) cp -a "$entry" "$cli/vendor/" ;;
+            nckrtl)
+                mkdir "$cli/vendor/nckrtl"
+                ln -s "$base/release/packages/php-sdk" "$cli/vendor/nckrtl/orbit-php-sdk"
+                ;;
             *) ln -s "$entry" "$cli/vendor/" ;;
         esac
     done
@@ -65,7 +69,10 @@ caller bash -euc '
     php -r '\''$loader = require "apps/cli/vendor/autoload.php";
         foreach (["App\\Commands\\Doctor\\DoctorCommand", "Orbit\\Sdk\\Requests\\Doctor\\RunDoctorRequest", "Orbit\\Sdk\\Responses\\Doctor\\DoctorReportResponse"] as $class) {
             $path = realpath($loader->findFile($class));
-            if ($path === false || !str_starts_with($path, getcwd()."/")) exit(1);
+            if ($path === false || !str_starts_with($path, getcwd()."/")) {
+                fwrite(STDERR, "CLI class is outside the pinned release: ".$class.PHP_EOL);
+                exit(1);
+            }
         }'\''
     sha256sum apps/cli/{orbit,composer.lock,app/Commands/Doctor/DoctorCommand.php} \
         packages/php-sdk/src/{Requests/Doctor/RunDoctorRequest.php,Responses/Doctor/DoctorReportResponse.php} > "$base/cli.sha256"
