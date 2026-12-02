@@ -6,10 +6,8 @@ sequenceDiagram
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane GH icon=server pill=target tone=amber
   participant CLI as Caller<br/>HTTP / MCP
   participant GW as Gateway<br/>Laravel API
-  participant GH as GitHub<br/>App installation
   CLI->>GW: task:cancel GROUP
   %%> Command:
   %%> - POST /api/v1/tasks/{task}/cancel with the existing key and discard semantics. Subtask cancellation follows its own controller branch.
