@@ -135,6 +135,8 @@ A task group maps onto the tree. The task group keeps its board record: plan, gr
 
 A Schedule is a cadence plus a task template: `name`, `target`, `calendar`, `kind`, `input`, `budget` and `enabled`. It holds no run state. Its last run is its newest task.
 
+Container Schedule amendment. A development container owns its own systemd timer and service for every cadence, including per-minute application schedulers. The service runs as `www-data` with the workspace environment. Automatic fires trigger local work without creating a Swamp workflow or a Gateway task. Manual Run tracks submission without waiting for the work. Container Schedules skip missed slots and never wake the container. Release handover disables the outgoing timers before enabling the incoming timers and proceeds independently of work already started.
+
 - The end-state trigger is a native Swamp schedule, for user Schedules as well. A Swamp workflow holds one trigger, so each Schedule is its own small workflow `schedule-<id>`, with its cron trigger and its template fixed inside, that runs `task-command-run` nested (Nick, 2026-11-02). Create and destroy create and delete that workflow; enable and disable set and remove its trigger.
 - Each fire is a Swamp root run of `schedule-<id>`. The Gateway's shared run reader records a task for it when the run ends (`trigger: schedule`, the Schedule id and the run id, idempotency key `schedule-fire:<run id>`). Steps never call the Gateway.
 - `schedule:run` admits a task from the template through normal admission.

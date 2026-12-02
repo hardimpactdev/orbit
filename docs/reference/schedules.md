@@ -1,6 +1,6 @@
 ---
 title: "Schedules"
-description: "How the Gateway stores a Schedule as its own Swamp workflow with a cron trigger, records each fire as a task, and removes it."
+description: "How Orbit creates, runs and removes host and container Schedules."
 covers:
   - apps/gateway/app/{Actions,Domain}/Schedules/**
   - apps/gateway/app/Infrastructure/Schedules/**
@@ -27,7 +27,7 @@ Each Schedule is identified publicly by an immutable UUID.
 | `id` | Immutable UUID. |
 | `target_type`, `target_id` | Either `node` or `instance` with its numeric ID. |
 | `name` | Unique within the target: 1–63 lowercase ASCII letters or digits, with single hyphens between them. |
-| `calendar` | Standard 5-field or 6-field (seconds first) cron expression, or shorthand such as `@daily` (UTC). Node-timer Schedules use a systemd `OnCalendar` expression. |
+| `calendar` | Standard 5-field or 6-field (seconds first) cron expression, or shorthand such as `@daily` (UTC). Node and container timers use a systemd `OnCalendar` expression. |
 | `command` | One non-empty UTF-8 line of at most 4,096 bytes, with no NUL, CR, or LF. |
 | `timeout_seconds` | 1 through 86,400 (default 3,600). |
 | `desired_timer_state` | `enabled` or `disabled`. |
@@ -43,12 +43,12 @@ All routes under `/api/v1/schedules` require an access grant to the target's Nod
 | Operation | Request | Result |
 | --- | --- | --- |
 | List | `GET /api/v1/schedules` | Lists Schedules on reachable Nodes, ordered by name, omitting `command`. |
-| Create | `POST /api/v1/schedules` | Records the Schedule, publishes its workflow and trigger, and returns an Operation (202). |
+| Create | `POST /api/v1/schedules` | Records the Schedule, installs its trigger, and returns an Operation (202). |
 | Show | `GET /api/v1/schedules/{uuid}` | Shows one Schedule, including `command`. |
 | Run | `POST /api/v1/schedules/{uuid}/run` | Starts one immediate run and returns its Operation (202) without changing trigger state. |
 | Logs | `GET /api/v1/schedules/{uuid}/logs?lines=N` | Returns recent journal lines (1–1,000, default 100). |
 | Enable | `POST /api/v1/schedules/{uuid}/activate` | Enables the trigger and returns an Operation (202). |
-| Disable | `POST /api/v1/schedules/{uuid}/disable` | Removes the trigger of a cron-workflow Schedule and returns an Operation (202). |
+| Disable | `POST /api/v1/schedules/{uuid}/disable` | Stops the development container timer or removes the cron trigger and returns an Operation (202). |
 | Destroy | `DELETE /api/v1/schedules/{uuid}` | Removes the trigger, workflow (or timer units), and record (202). |
 | Complete | `POST /api/v1/schedules/{uuid}/complete` | Node-timer completion callback (204). |
 
@@ -62,7 +62,7 @@ Orbit derives the host Node, user, working directory, and shell from the target:
 | --- | --- | --- | --- |
 | Node | Node's managed user | That user's home | User's login shell (login mode, protected stdin) |
 | Instance on `app-dev` | Node's managed user | Instance [application directory](/reference/projects#application-directory) in checkout | User's login shell (login mode, protected stdin) |
-| Instance in a development container | `orbit` | Application directory under `/srv/workspace` | `/bin/bash` (login mode, protected stdin) |
+| Instance in a development container | `www-data` | Application directory under `/srv/workspace` | `/bin/bash` with the workspace environment file |
 | Instance in a production container | `orbit` | Application directory under `/home/orbit` | `/bin/bash` |
 | Instance on `app-prod` | Instance's production user | Application directory under `<production-home>/current` | `/bin/bash -s` (non-login) |
 
@@ -98,7 +98,7 @@ Enable publishes the trigger and records `enabled` (creating the workflow first 
 - **Engine:** an eligible Node-timer enable without `container` or `production_control` can run on the Gateway engine as one signed strict `systemd.unit.ensure` order with `report`, on a Node that reports `systemd.unit.strict` and `systemd.unit.strict_parity` ([schedule.enable](/reference/gateway-engine#scheduleenable)).
 - **Deleted timer action:** a step bound to `schedule.ensure_timer` before its deletion fails without an order, with the base run's `timer` failure.
 - **Engine result:** the same `ready: true` result as Swamp; a cancelled engine run records no error code, as on Swamp.
-- **Disable:** Only cron-workflow Schedules support `disable`; Node-timer Schedules return `schedule.state_invalid` (409).
+- **Disable:** Cron-workflow Schedules and development container timers support `disable`. Node-timer Schedules return `schedule.state_invalid` (409).
 
 ## Node timers
 
@@ -123,9 +123,11 @@ Commands migrated into a container must be a single literal invocation of `php`,
 
 ### Container timers
 
-Inside a container, `orbit-schedule-<uuid>.timer` and `.service` run as `User=orbit` with `/bin/bash`, the container `PATH`, and the application environment file, preserving the source timezone explicitly. `Persistent=false` prevents catch-up runs after sleep or stop, and `DeferReactivation=true` skips overlapping ticks.
+A development container Schedule uses a local `orbit-schedule-<uuid>.timer` and `.service`. Use a systemd calendar such as `minutely`. The service runs as `www-data` in the workspace application directory with its `.env` and Project runtime path. The protected command file uses the literal invocation rules above.
 
-Automatic container fires do not create Gateway Operations; `schedule:list`, `schedule:show`, and `schedule:logs` read observed state and journal lines from the container. Stopped containers report an inactive timer and return `schedule.target_inactive` for `schedule:logs` without waking. Clones do not inherit ad hoc container Schedules.
+The timer uses `Persistent=false` to skip elapsed slots when it starts and `DeferReactivation=true` to prevent overlapping timer invocations. Create, enable, disable, manual Run and destroy use signed executor receipts on development Gateways configured with `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`. A stopped or sleeping development container returns `schedule.target_inactive` without a wake. Manual Run acknowledges submission to systemd. The service outcome and output come from the container journal.
+
+Automatic timer fires run without a Gateway Operation or Swamp workflow. A production release handover disables the previous release's timers before enabling the candidate's timers and leaves in-flight services independent. Clones strip ad hoc Schedule units and command files before first boot.
 
 ## Logs
 
@@ -154,8 +156,8 @@ Malformed input returns `validation.failed` (422).
 | `schedule.platform_unsupported` | The target Node is macOS (422). |
 | `schedule.name_invalid`, `schedule.calendar_invalid`, `schedule.command_invalid`, `schedule.timeout_invalid` | Field violates the Schedule contract or calendar syntax. |
 | `schedule.target_invalid` | Target does not exist, operation does not apply (such as enabling a Node-targeted Node timer), or completion callback came from the wrong Node (403). |
-| `schedule.target_inactive` | The target container is stopped; logs cannot be read without waking. |
-| `schedule.target_unsupported` | Live log streaming is not supported for this Schedule. |
+| `schedule.target_inactive` | The target container is stopped or sleeping. Schedule commands and logs require a running container. |
+| `schedule.target_unsupported` | The requested mutation requires a development container placement, or live log streaming is unavailable for this Schedule. |
 | `schedule.follow_unavailable` | `schedule:logs --follow` is not supported. |
 | `schedule.target_unavailable` | Target Node, user, working directory, or command copy is unavailable. |
 | `schedule.retry_conflict` | Target already has a Schedule with this name and a different specification (409). |

@@ -37,6 +37,10 @@ final readonly class ScheduleOperationCompletion
         if ($schedule->status === LifecycleStatus::Removing || $outcome->status === OperationStatus::Cancelled) {
             return;
         }
+        if ($operation->kind === 'schedule.run' && ($operation->input['container_schedule'] ?? false) === true) {
+            // A successful submission queues work. Its service result comes from the container.
+            return;
+        }
         if ($operation->kind === 'schedule.run') {
             $automatic = $operation->triggered_by === 'schedule';
             $finished = $automatic ? ($operation->finished_at ?? now()) : now();
@@ -48,7 +52,11 @@ final readonly class ScheduleOperationCompletion
         } else {
             $schedule->update(['status' => $outcome->status === OperationStatus::Succeeded ? LifecycleStatus::Active : ($operation->kind === 'schedule.create' ? LifecycleStatus::Failed : $schedule->status),
                 'failed_step' => null, 'error_code' => $outcome->errorCode,
-                ...($operation->kind === 'schedule.enable' && $outcome->status === OperationStatus::Succeeded ? ['desired_timer_state' => DesiredTimerState::Enabled] : [])]);
+                ...($outcome->status === OperationStatus::Succeeded ? match ($operation->kind) {
+                    'schedule.enable' => ['desired_timer_state' => DesiredTimerState::Enabled],
+                    'schedule.disable' => ['desired_timer_state' => DesiredTimerState::Disabled],
+                    default => [],
+                } : [])]);
         }
         $this->broadcaster->broadcast(($operation->input['created'] ?? false) ? RecordEventType::ScheduleCreated : RecordEventType::ScheduleUpdated,
             $schedule->id, ScheduleData::fromModel($schedule)->toArray());

@@ -112,6 +112,8 @@ A switch-back, and the restoration receipt after a failure before cutover, apply
 
 The first deploy of an undeployed clone runs in the release controller on the Node. An existing app-prod Node adopts a clone only after the Gateway is updated and the Node is converged with `orbit node:converge <node> --roles=app-prod`, which installs the new controller. Until then its first deploy fails at `Build the Instance release` with `deployment.step_failed`.
 
+Release handover disables the outgoing Schedule timers before enabling the candidate's timers. Enabled ad hoc container Schedules are included with retained timers. A Schedule service already started runs independently of the trigger switch. [Container timers](/reference/schedules#container-timers)
+
 ### A checkout production Instance
 
 The first container deploy of a host checkout builds the commit that the checkout serves (see the cases above), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.

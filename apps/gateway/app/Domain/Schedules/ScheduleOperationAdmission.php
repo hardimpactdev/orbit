@@ -25,7 +25,15 @@ final readonly class ScheduleOperationAdmission
     {
         return DB::transaction(function () use ($schedule, $verb, $cascade, $caller, $requestId, $created): Operation {
             if (Instance::isMorphType($schedule->target_type)) {
-                Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
+                $instance = Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
+                if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
+                    if (($replay = app(OperationIdempotency::class)->replay('schedule.'.$verb)) !== null) {
+                        return $replay;
+                    }
+                    $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+
+                    return app(RustContainerSchedule::class)->admit($schedule, $instance, $verb, $caller, $requestId, $created);
+                }
                 if ($verb === 'run' && ($deferred = app(DeferredMigrationScheduleRuns::class)->admit($schedule, $caller, $requestId)) !== null) {
                     return $deferred;
                 }
@@ -69,10 +77,6 @@ final readonly class ScheduleOperationAdmission
     /** @return array<string, mixed> */
     public function inputFor(Schedule $schedule, string $verb, bool $cascade = false, ?Node $caller = null, bool $created = false): array
     {
-        if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
-            throw new ResourceOperationException('schedule.target_unsupported',
-                'Container Schedule mutations are not available yet; list, show and logs remain available.', 409);
-        }
         $target = match ($verb) {
             'create' => $this->targets->forInstallation($schedule),
             'destroy' => $this->targets->forRemoval($schedule),

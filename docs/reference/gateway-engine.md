@@ -798,6 +798,10 @@ With `process.upgrade` selected, eligible Node-owned development systemd Process
 
 The worker verifies the current link and reads the service twice at least ten seconds apart after restart. A failed activation triggers the same checks after restoration. Pruning requires another complete store read and a canonical current target. PHP records the installed version only after verified activation.
 
+#### Development container Schedules
+
+With `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`, the worker accepts development container Schedule plans on a Node with the required Incus and host actions. The Gateway fences the Schedule UUID and binds the written unit paths to its recorded Incus project and instance. The worker first reads the guest's power state and then applies file or timer changes. Manual Run settles once the local one-shot timer is armed.
+
 #### Schedule definition installation
 
 With `schedule.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS`, the internal Schedule installation wrapper can bind the Rust worker for a retained AppProd checkout. PHP captures disabled timer members in UUID order and qualifies the worker and executor. The parent holds the Instance and its captured Schedule UUIDs. The worker installs the public unit files, checks manager reload and stopped timer receipts, and verifies the unit digests, ownership, modes and timer state. PHP then settles the parent and projects the same result to its members. The Gateway refuses admission if a unit file or obsolete path holds an unowned revision.

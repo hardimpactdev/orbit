@@ -282,14 +282,15 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         vec![json!(step.name)],
                     )
                     .await?;
+                    let schedule_probe = (row.kind == schedule_run::KIND && step.action == "systemd.transient.exec.read").then_some((
+                        stop,
+                        state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
+                    ));
                     Some((
                         step,
                         spec,
                         conn_restart,
-                        (row.kind == schedule_run::KIND).then_some((
-                            stop,
-                            state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
-                        )),
+                        schedule_probe,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }

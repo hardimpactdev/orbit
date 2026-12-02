@@ -129,13 +129,18 @@ final readonly class MigrateSchedules
             && preg_match('~[\x00-\x1f]|(?:^|/)(?:\.|\.\.)(?:/|$)|//~', $path) !== 1;
     }
 
+    public function compileContainerCommand(Schedule $schedule, Instance $instance, string $directory): string
+    {
+        return $this->command($schedule, $instance, $directory, InstanceHostIntent::Workspace)['command'];
+    }
+
     /** Compile one literal invocation, with an optional null-output redirect. Never interpret shell programs.
      * @return array{command:string,paths:list<string>}
      */
-    private function command(Schedule $schedule, Instance $instance, string $directory): array
+    private function command(Schedule $schedule, Instance $instance, string $directory, ?string $checkout = null): array
     {
         $command = $this->runtimeName($schedule, $instance, $schedule->command);
-        $checkout = $instance->checkout_path;
+        $checkout ??= $instance->checkout_path;
         $invocation = preg_replace('~\s+>>?\s*/dev/null(?:\s+2>&1)?\s*$~', '', $command) ?? $command;
         if (preg_match('~[$`\\\\]|(?:^|[\s"\x27=])\~|(?:^|[\s"\x27=/])\.\.?(?:/|[\s"\x27|;&()<>]|$)~', $invocation) === 1) {
             $this->refuse($schedule, 'command_unsupported', 'its command uses shell expansion, escaping or a dot-segment path that cannot be mapped literally');

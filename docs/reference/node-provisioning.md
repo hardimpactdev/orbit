@@ -303,6 +303,8 @@ Roles install Ubuntu archive packages (running `apt update` only when `dpkg-quer
 
 ### Role prerequisites
 
+The app-prod role installs the release controller that switches application timers. Its handover disables outgoing Schedule timers before enabling the candidate's timers. [Production release handover](/reference/production-containers#rollout)
+
 `node:role:add` and `node:role:add --converge` run through one Swamp workflow (`node.role_add` / `node.role_converge`) on the Swamp Node. They verify Ubuntu release compatibility, install role packages (retaining healthy Docker CE installations instead of replacing them with `docker.io`), install recipe JavaScript runtimes (Node, Vite+, pnpm, Bun) and Composer homes on app roles, and install Caddy on `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`.
 
 The `swamp` role installs the pinned `/usr/local/bin/swamp` symlink under `/usr/local/lib/orbit-swamp/<version>/` without overwriting a running binary in place. It runs `orbit-swamp-serve.service` and three workers (`orbit-swamp-worker@a`, `@b`, `@c`) using operator-placed tokens under `/etc/orbit/swamp-role-worker/<a|b|c>/`. It also installs `orbit-swamp-worker-renewal.service` to rotate workers before Swamp's 8-hour WebSocket cap, plus hourly `orbit-swamp-housekeeping.timer` for journal, apt, and Git GC maintenance.

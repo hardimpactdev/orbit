@@ -141,12 +141,28 @@ final readonly class ScheduleControlProjection implements DirectOperationProject
     {
         DB::transaction(function () use ($operation): void {
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-            if ($operation->kind !== RustScheduleRun::Kind || $operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {
+            $container = ($operation->input['container_schedule'] ?? false) === true;
+            if ((! $container && $operation->kind !== RustScheduleRun::Kind) || $operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {
                 return;
             }
             $engine = ValidatedData::object($operation->state['engine'] ?? []);
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $status = ValidatedData::string($outcome['status']);
+            if ($container) {
+                $error = match (true) {
+                    ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                    $status !== 'failed' => null,
+                    ($outcome['failed_step'] ?? null) === 'check-container' => 'schedule.target_inactive',
+                    $operation->kind === 'schedule.create' => 'schedule.install_failed',
+                    $operation->kind === 'schedule.destroy' => 'schedule.remove_failed',
+                    $operation->kind === 'schedule.run' => 'schedule.run_failed',
+                    default => 'schedule.activation_failed',
+                };
+                $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+                $this->apply($operation, [...$run->times(), 'status' => $error === null ? $status : 'failed', 'error_code' => $error]);
+
+                return;
+            }
             $observed = OperationEngineStep::query()->where('operation_id', $operation->id)
                 ->where('name', 'observe')->where('status', 'done')->first()?->output;
             $value = $observed === null ? [] : ValidatedData::object(json_decode($observed, true, flags: JSON_THROW_ON_ERROR));

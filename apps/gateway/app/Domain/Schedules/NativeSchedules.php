@@ -73,6 +73,9 @@ final readonly class NativeSchedules
     /** Removes the trigger; the workflow stays, and a fire that already started finishes. */
     public function disable(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
+        if ($schedule->trigger === ScheduleTrigger::Container) {
+            return app(ScheduleOperationAdmission::class)->execute($schedule, 'disable', caller: $caller, requestId: $requestId);
+        }
         if (RustScheduleCron::owns($schedule)) {
             return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Disabled, $caller, $requestId);
         }

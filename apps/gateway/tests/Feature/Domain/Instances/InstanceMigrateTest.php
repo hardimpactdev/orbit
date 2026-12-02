@@ -3078,7 +3078,7 @@ describe('migrate registered Schedule timers', function (): void {
         expect($instance->runtime()->exists())->toBeFalse();
     });
 
-    it('maps carried container inspection to orbit without resolving a host account', function (): void {
+    it('maps carried container inspection to www-data without resolving a host account', function (): void {
         $instance = migrateCheckout(containerDefaultProject(), containerDefaultNode());
         $instance->update(['source_is_laravel' => true, 'root' => 'apps/site/public']);
         $schedule = migrationSchedule($instance);
@@ -3086,21 +3086,22 @@ describe('migrate registered Schedule timers', function (): void {
         $instance->refresh()->update(['provisioning_step' => 'active']);
         $instance->node->update(['user' => 'nick']);
         $target = app(ScheduleTargetResolver::class)->forInspection($schedule->refresh());
-        expect($target->user)->toBe('orbit')->and($target->workingDirectory)->toBe('/srv/workspace/apps/site');
+        expect($target->user)->toBe('www-data')->and($target->workingDirectory)->toBe('/srv/workspace/apps/site');
     });
-    it('refuses container mutations until their local-unit path is available', function (string $verb): void {
+    it('refuses container mutations without waking a stopped container', function (string $verb): void {
         $instance = migrateCheckout(containerDefaultProject(), containerDefaultNode());
         $schedule = migrationSchedule($instance, ['desired_timer_state' => 'disabled']);
         migrateEnd(migrateStart($instance), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
         $instance->refresh()->update(['provisioning_step' => 'active']);
+        $instance->runtime()->update(['power_state' => InstanceRuntimePowerState::Stopped]);
         $before = $schedule->refresh()->getAttributes();
         $count = Operation::query()->count();
         expect(containerRefusal(fn () => $verb === 'create'
             ? app(CreateScheduleAction::class)->admit(new AddScheduleData(ScheduleTargetType::Instance, $instance->id,
                 $schedule->name, $schedule->calendar, $schedule->command, $schedule->timeout_seconds))
-            : app(ScheduleOperationAdmission::class)->execute($schedule, $verb)))->toBe('schedule.target_unsupported');
+            : app(ScheduleOperationAdmission::class)->execute($schedule, $verb)))->toBe('schedule.target_inactive');
         expect($schedule->refresh()->getAttributes())->toBe($before)->and(Operation::query()->count())->toBe($count);
-    })->with(['run', 'enable', 'destroy', 'create']);
+    })->with(['run', 'enable', 'disable', 'destroy', 'create']);
 });
 
 /** A Schedule journal read's real event, history and sensitive-value protocol, without contacting Swamp. */
