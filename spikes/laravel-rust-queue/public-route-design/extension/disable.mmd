@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% Target design: the existing Extension Disable contract and a Gateway-only candidate.
+  %% status: draft
+  %% command: extension:disable
+  %% kind: extension.disable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>extension settings
+  CLI->>GW: extension:disable EXT
+  %%> Command:
+  %%> - orbit extension:disable EXTENSION
+  %%> - syntax: extension:disable <extension> [--json]
+  Note over GW: Check enabled dependents
+  %%> Requirements:
+  %%> - Gateway access, a known slug and no enabled extension requiring it.
+  alt Switch change admitted
+    Note over GW: Remove the enabled switch
+    %%> Result:
+    %%> - The switch is off once the setting deletion succeeds. Absence of the row is a valid repeat.
+    Note over GW: Run the disable hook
+    %%> How:
+    %%> - This follows the switch write. Providers with an empty hook only need the setting deletion.
+    alt Teardown succeeds
+      GW-->>CLI: Return disabled state
+      %%> Result:
+      %%> - Return the extension name, enabled false and the request ID.
+    else Teardown fails
+      GW--xCLI: Return the hook error
+      %%> Result:
+      %%> - The setting remains off. The hook must be safe to repeat.
+    end
+  else Disable refused
+    GW--xCLI: Return the disable error
+    %%> Result:
+    %%> - Preserve the setting on access, validation or enabled-dependent refusal.
+  end
