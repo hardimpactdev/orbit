@@ -19,11 +19,11 @@ final class UpsertConnProfilePanelRequest extends GatewayRequest implements HasB
     #[\Override]
     protected Method $method = Method::PUT;
 
-    public function __construct(private readonly string $profile, private readonly stdClass $item) {}
+    public function __construct(private readonly int|string $profile, private readonly stdClass $item) {}
 
     public function resolveEndpoint(): string
     {
-        return '/api/v1/conn/profiles/'.rawurlencode($this->profile).'/panels';
+        return '/api/v1/conn/profiles/'.rawurlencode((string) $this->profile).'/panels';
     }
 
     public function createDtoFromResponse(#[\SensitiveParameter] Response $response): ConnProfilePanelsResponse

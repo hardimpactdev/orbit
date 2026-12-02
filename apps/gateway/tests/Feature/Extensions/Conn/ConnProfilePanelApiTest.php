@@ -76,7 +76,7 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
             ->assertJsonPath('data.items', [])->assertJsonPath('data.version', null);
         $items = [
             ['id' => 'orbit', 'driver' => 'builtin', 'name' => 'Orbit', 'settings' => (object) []],
-            ['id' => 'logs', 'driver' => 'new', 'extra' => (object) [], 'url' => ''],
+            ['id' => 'logs', 'driver' => 'builtin', 'extra' => (object) [], 'empty' => ''],
         ];
         foreach ($items as $index => $item) {
             panel_api_call($this->beast, 'PUT', "{$base}/panels", ['item' => $item])->assertOk()
@@ -99,6 +99,13 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
         $deleteActivity = Activity::query()->where('command', 'conn:profile:panel:delete')->latest('id')->firstOrFail();
         expect($upsertActivity->properties['input'])->toBe(['panel_id' => 'orbit', 'action' => 'upsert'])
             ->and($deleteActivity->properties['input'])->toBe(['panel_id' => 'missing', 'action' => 'delete']);
+    });
+
+    it('rejects an upsert with an unknown driver', function (): void {
+        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->name}/panels", ['item' => ['id' => 'radar', 'driver' => 'oribt']])
+            ->assertUnprocessable()
+            ->assertJsonPath('error.code', 'validation.failed')
+            ->assertJsonStructure(['error' => ['details' => ['item.driver']]]);
     });
 
     it('reads stored driverless descriptors as Orbit panels and enforces the cap on insert only', function (): void {
@@ -128,7 +135,7 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
         $rpc = fn (string $tool, array $args) => $this->withServerVariables(['REMOTE_ADDR' => $this->beast->wireguard_ip])->postJson('/mcp', [
             'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => $tool, 'arguments' => $args],
         ])->assertOk()->json('result.content.0.text');
-        $item = (object) ['id' => 'future', 'driver' => 'future', 'field' => (object) ['0' => (object) []], 'empty' => '', 'profile' => 'local'];
+        $item = (object) ['id' => 'tasks', 'driver' => 'builtin', 'field' => (object) ['0' => (object) []], 'empty' => '', 'profile' => 'local'];
         $profile = ['profile' => $this->profile->name];
         $saved = json_decode($rpc('conn-profile-panel-upsert', $profile + ['item' => $item]));
         expect($saved->data->settings->panels->items)->toEqual([$item]);
@@ -137,7 +144,7 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
 
         $changed = json_decode($rpc('conn-profile-settings-patch', $profile + ['sections' => ['panels' => ['version' => 1, 'value' => ['schema' => 2, 'items' => [$item]]]]]));
         expect($changed->data->settings->panels->items)->toEqual([$item]);
-        $removed = json_decode($rpc('conn-profile-panel-delete', $profile + ['panel_id' => 'future']));
+        $removed = json_decode($rpc('conn-profile-panel-delete', $profile + ['panel_id' => 'tasks']));
         expect($removed->data->settings->panels->items)->toBe([]);
     });
 

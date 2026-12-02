@@ -25,7 +25,7 @@ final class ConnPanelRules
         $item = get_object_vars($raw);
         $rules = [
             'id' => ['required', 'string', 'regex:'.self::Id],
-            'driver' => ['required', 'string'],
+            'driver' => ['required', 'string', 'in:builtin,orbit'],
         ];
         $driver = $item['driver'] ?? null;
         if ($driver === 'builtin' || $driver === 'orbit') {

@@ -1845,6 +1845,10 @@ ACTIVITY_LIST_EXAMPLES = {
 }
 
 
+def conn_panel_driver():
+    return {'type': 'string', 'enum': ['builtin', 'orbit']}
+
+
 def conn_panel_item():
     common = {
         'name': {'type': 'string'}, 'icon': {'type': 'string'},
@@ -1866,11 +1870,10 @@ def conn_panel_item():
     builtin = {'driver': {'const': 'builtin'}, **common, **dict.fromkeys(('url', 'previewUrl', 'orbitProject', 'tools'), False)}
     return {'type': 'object', 'required': ['id', 'driver'], 'additionalProperties': True,
             'description': 'Unknown fields round-trip for every driver. IDs are unique in the panel list.',
-            'properties': {'id': {'type': 'string', 'pattern': r'^[a-z0-9-]{1,64}$(?![\s\S])'}, 'driver': {'type': 'string', 'minLength': 1}},
+            'properties': {'id': {'type': 'string', 'pattern': r'^[a-z0-9-]{1,64}$(?![\s\S])'}, 'driver': conn_panel_driver()},
             'oneOf': [
                 {'properties': builtin},
                 {'properties': orbit, 'required': ['name', 'orbitProject', 'url']},
-                {'properties': {'driver': {'not': {'enum': ['builtin', 'orbit']}}}},
             ]}
 
 
@@ -2960,7 +2963,7 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
                 'One answer per Instance; a restarting answer names its Operation, whose result says restarted, skipped or failed.')
         elif route['name'] == 'conn:profile:panel:list':
             responses['200'] = envelope({'type': 'object', 'required': ['items', 'version'], 'properties': {
-                'items': {'type': 'array', 'items': {'type': 'object', 'required': ['id', 'driver'], 'additionalProperties': True}},
+                'items': {'type': 'array', 'items': {'type': 'object', 'required': ['id', 'driver'], 'properties': {'driver': conn_panel_driver()}, 'additionalProperties': True}},
                 'version': {'type': ['integer', 'null']}}}, 'Panel items and their section version.')
         elif route['name'] == 'conn:environment:session':
             responses['200'] = envelope(ref('ConnHeldSessionData'), "The calling Node's held session; no Operation runs. Cache-Control: no-store.")

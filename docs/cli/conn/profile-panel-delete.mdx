@@ -7,7 +7,7 @@ covers:
   - packages/php-sdk/src/Requests/Conn/DeleteConnProfilePanelRequest.php
 ---
 
-Remove a panel from a shared Conn profile. The `profile` argument accepts its name or numeric ID.
+Remove a panel from a shared Conn profile. The `profile` argument accepts its name or numeric ID. The PHP SDK accepts the ID as an integer or a string.
 
 ```sh
 orbit conn:profile:panel:delete Nick tasks --yes
