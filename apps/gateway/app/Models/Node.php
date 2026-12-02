@@ -43,6 +43,7 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
  * @property bool $converge_digests_full
  * @property array<string, mixed>|null $release_inputs
  * @property bool $ci_nested_hosting
+ * @property int|null $tasks_max
  * @property int|null $t3_port_last
  * @property string|null $ssh_host_fingerprint
  * @property array<string, mixed>|null $settings
@@ -95,6 +96,7 @@ final class Node extends Model
         'lan_ip',
         'reboot_hold',
         'primary_agent',
+        'tasks_max',
         'wireguard_public_key',
         'dns_server_override',
         'ssh_host_key_type',

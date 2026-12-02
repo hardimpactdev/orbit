@@ -24,8 +24,10 @@ final class ConnManagedTargetsController extends Controller
         $connection = $realtime->resolve();
         $channel = $authority->withCurrentChannel($request->target(), static fn (string $channel): string => $channel);
 
+        // `relay_url` is a temporary alias of `nats_url` that `conn-server 0.6.6` reads. Remove it once no Node runs
+        // `conn-server 0.6.6`.
         return $this->respond($request, ['url' => $connection?->url(), 'key' => $connection?->key, 'channel' => $channel,
-            ...(($url = GatewayBus::relayUrl()) !== null ? ['relay_url' => $url] : [])]);
+            ...(($url = GatewayBus::natsUrl()) !== null ? ['nats_url' => $url, 'relay_url' => $url] : [])]);
     }
 
     /** @return array{auth: string} */

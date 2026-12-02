@@ -35,7 +35,7 @@ Each stage of an Instance's lifecycle has a dedicated command:
 
 ## Create a development Instance
 
-Pick an active Linux Node with the `app-dev` role. Create the Project's `default` Instance first; every other development container on that Node clones from it. Passing the Project's `default_branch` as the name (such as `main`) automatically maps to `default` (see [A default-branch name means default](#a-default-branch-name-means-default)).
+Pick an active Linux Node with the `app-dev` role. Create the Project's `default` Instance first; every other development container clones from it on that Node, or on another active `app-dev` Node holding the default's current [proof seed](/reference/development-containers#the-seed-on-each-ci-node). Passing the Project's `default_branch` as the name (such as `main`) automatically maps to `default` (see [A default-branch name means default](#a-default-branch-name-means-default)).
 
 ```bash
 orbit instance:create <project> <node> default
@@ -93,7 +93,7 @@ Orbit refuses invalid create requests before changing anything:
 | `instance.node_not_app_dev` | 409 | The Node has no active `app-dev` role. |
 | `instance.candidate_required` | 409 | The Node has `app-prod`; use [`instance:clone`](/reference/instance-cloning) instead. |
 | `instance.placement_unavailable` | 409 | The Node does not hold exactly one active `app-dev` or `app-prod` role. |
-| `instance.default_missing` | 409 | A non-default container create found no active `default` container with a seed snapshot on that Node. |
+| `instance.default_missing` | 409 | A non-default container create found no active `default` container with a seed snapshot on that Node (or a current [proof seed](/reference/development-containers#the-seed-on-each-ci-node) of it). |
 | `instance.container_required` | 409 | The `default` Instance on that Node is a host checkout; migrate it to a container first. |
 | `instance.default_seed_in_flight` | 409 | A nested-fleet `default` container is currently retaking its seed snapshot. |
 | `instance.path_taken` | 409 | Another managed Instance already uses the target path. |

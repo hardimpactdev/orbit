@@ -334,3 +334,45 @@ export function formatCardDuration(value: number | null | undefined): string | n
     const hours = Math.floor(minutes / 60);
     return hours ? `${hours}h${minutes % 60 ? ` ${minutes % 60}m` : ""}` : `${minutes}m`;
 }
+
+type ResolvedAgentValue = { value: string; source: string };
+type ResolvedAgentRole = {
+    provider: ResolvedAgentValue;
+    model: ResolvedAgentValue;
+    effort: ResolvedAgentValue;
+};
+
+function isResolvedAgentValue(value: unknown): value is ResolvedAgentValue {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        typeof (value as { value?: unknown }).value === "string" &&
+        typeof (value as { source?: unknown }).source === "string"
+    );
+}
+
+function isResolvedAgentRole(value: unknown): value is ResolvedAgentRole {
+    if (typeof value !== "object" || value === null) return false;
+    const role = value as Record<string, unknown>;
+    return (
+        isResolvedAgentValue(role.provider) &&
+        isResolvedAgentValue(role.model) &&
+        isResolvedAgentValue(role.effort)
+    );
+}
+
+/** One role's resolved copy turn agent, as the CLI renders it: `claude / claude-opus-5-5 / high (group)`. */
+export function formatResolvedAgent(
+    agents: TaskGroup["resolved_agents"] | null | undefined,
+    role: "implementer" | "reviewer",
+): string | null {
+    if (typeof agents !== "object" || agents === null) return null;
+    const entry = (agents as Record<string, unknown>)[role];
+    if (!isResolvedAgentRole(entry)) return null;
+    const sources = new Set([entry.provider.source, entry.model.source, entry.effort.source]);
+    const origin =
+        sources.size === 1
+            ? entry.provider.source
+            : `${entry.provider.source} / ${entry.model.source} / ${entry.effort.source}`;
+    return `${entry.provider.value} / ${entry.model.value} / ${entry.effort.value} (${origin})`;
+}

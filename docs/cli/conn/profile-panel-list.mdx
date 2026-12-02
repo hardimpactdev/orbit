@@ -1,0 +1,20 @@
+---
+title: "orbit conn:profile:panel:list"
+sidebarTitle: "conn:profile:panel:list"
+description: "Read a shared Conn profile’s panel list."
+covers:
+  - apps/cli/app/Commands/Conn/ListConnProfilePanelsCommand.php
+  - packages/php-sdk/src/Requests/Conn/ListConnProfilePanelsRequest.php
+  - apps/cli/app/Commands/Conn/ConnProfilePanelCommand.php
+  - packages/php-sdk/src/Responses/Conn/ConnProfilePanelsResponse.php
+---
+
+Read a shared Conn profile’s panel list. The `profile` argument accepts its name or numeric ID. The PHP SDK accepts the ID as an integer or a string.
+
+```sh
+orbit conn:profile:panel:list Nick --json
+```
+
+Panels appear in stored order. Before the first panel write, a profile returns `{"items": [], "version": null}`.
+
+The command shows panel IDs, drivers, names, and the section version. With `--json`, it returns `{"items": [...], "version": ...}`, including every item field. See [profile panels](/reference/conn#panels) for driver fields, limits, and route requirements.

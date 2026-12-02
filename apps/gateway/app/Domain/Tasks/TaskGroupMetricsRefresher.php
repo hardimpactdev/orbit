@@ -27,9 +27,27 @@ final readonly class TaskGroupMetricsRefresher
      */
     public function refreshMany(Collection $groups): void
     {
-        // A group's tokens are the sum of its started threads' usage; a group without a thread that reports usage keeps its stored total.
-        $tokens = AgentThread::query()->whereIn('task_group_id', $groups->modelKeys())->started()->groupBy('task_group_id')
-            ->selectRaw('task_group_id, sum(case when tokens < 0 then 0 else tokens end) as tokens')->toBase()->pluck('tokens', 'task_group_id');
+        // A group's tokens are the sum of its started threads' usage, skipping matched Conn children whose root is in the same group on
+        // the same Node so each token counts once; a group without a thread that reports usage keeps its stored total.
+        $threadRows = AgentThread::query()->whereIn('task_group_id', $groups->modelKeys())->started()
+            ->toBase()->get(['task_group_id', 'node_id', 'external_id', 'tokens', 'usage_revision', 'usage_root_thread_id']);
+        $families = [];
+        foreach ($threadRows as $thread) {
+            if ($thread->usage_revision !== null && $thread->usage_root_thread_id === null) {
+                $families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->external_id] = true;
+            }
+        }
+        $tokens = [];
+        foreach ($threadRows as $thread) {
+            if (! is_numeric($thread->tokens)) {
+                continue;
+            }
+            if ($thread->usage_root_thread_id !== null && isset($families[$thread->task_group_id.'|'.$thread->node_id.'|'.$thread->usage_root_thread_id])) {
+                continue;
+            }
+            $groupId = (int) $thread->task_group_id;
+            $tokens[$groupId] = ($tokens[$groupId] ?? 0) + max(0, (int) $thread->tokens);
+        }
         foreach ($groups as $group) {
             $total = $tokens[$group->id] ?? null;
             if (is_numeric($total)) {

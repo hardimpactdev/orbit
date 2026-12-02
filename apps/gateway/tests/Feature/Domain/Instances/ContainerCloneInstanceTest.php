@@ -55,6 +55,7 @@ use App\Models\Process;
 use App\Models\ProcessDefinition;
 use App\Models\Project;
 use App\Models\ProjectDevelopmentDeployStep;
+use App\Models\ProofSeed;
 use App\Models\Route;
 use App\Models\WebSocketApp;
 use App\Models\WebSocketAppTarget;
@@ -349,6 +350,77 @@ describe('a clone of the container default', function (): void {
         'no seed snapshot yet' => [fn (Instance $default) => InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => null]) && false ?: null, 'instance.default_missing'],
         'a failed default' => [fn (Instance $default) => $default->update(['status' => InstanceState::Reserved]) && false ?: null, 'instance.default_missing'],
     ]);
+
+    it('creates a standalone clone on another active app-dev Node holding the proof default\'s current seed, while still refusing stale seeds and CI-only Nodes', function (): void {
+        $beast = containerDefaultNode('beast', '10.44.0.7');
+        $beast->update(['settings' => [...$beast->settings, 'nested_fleet' => true]]);
+        $project = containerDefaultProject(ProjectType::Monorepo);
+        $project->update(['nested_fleet' => true, 'root' => 'public']);
+        config(['proof.project' => $project->id]);
+
+        $commit = str_repeat('a', 40);
+        $takenAt = '2026-12-02 05:18:00';
+        $default = Instance::query()->findOrFail(containerCreate($project->refresh(), $beast->refresh())->target_id);
+        $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->firstOrFail()->update([
+            'seed_commit' => $commit,
+            'seed_taken_at' => $takenAt,
+            'power_state' => InstanceRuntimePowerState::Running,
+        ]);
+
+        $sabre = containerDefaultNode('sabre', '10.44.0.10');
+        $sabre->update(['settings' => [...$sabre->settings, 'nested_fleet' => true, 'ci' => ['places' => 5, 'proof_only' => false]]]);
+        $sabre->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+
+        // Without a ProofSeed row on Sabre, cross-node create is still refused.
+        expect(containerRefusal(fn () => containerCreate($project, $sabre->refresh(), 'mig-sabre')))->toBe('instance.default_missing');
+
+        // A stale ProofSeed row is also refused.
+        $seed = ProofSeed::query()->create([
+            'node_id' => $sabre->id,
+            'holder' => 'proof-seed',
+            'commit' => str_repeat('b', 40),
+            'taken_at' => $takenAt,
+            'operation_id' => 1,
+        ]);
+        expect(containerRefusal(fn () => containerCreate($project, $sabre->refresh(), 'mig-sabre')))->toBe('instance.default_missing');
+
+        // Once Sabre holds the current ProofSeed, standalone instance.create clones from proof-seed and proof-seed-inner.
+        $seed->update(['commit' => $commit]);
+        $operation = containerCreate($project, $sabre->refresh(), 'mig-sabre');
+        $runtime = InstanceRuntime::query()->where('instance_id', $operation->target_id)->sole();
+        $container = containerIntentOf($operation);
+
+        expect($runtime->node_id)->toBe($sabre->id)
+            ->and($runtime->clone_source_instance_id)->toBe($default->id)
+            ->and($runtime->incus_project)->toBe('orbit-instances-nested')
+            ->and($runtime->inner_volume)->toBe('inner-'.$operation->target_id)
+            ->and(ValidatedData::object($container['clone']))->toMatchArray([
+                'source' => 'proof-seed',
+                'snapshot' => 'seed-'.$commit,
+                'seed_commit' => $commit,
+                'inner_volume' => 'proof-seed-inner',
+            ]);
+
+        // A CI-only Node (no app-dev role) still refuses standalone clones even with a current ProofSeed.
+        $ciOnly = Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'ci-only', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+            'wireguard_ip' => '10.44.0.12', 'public_ssh_host' => '10.44.0.12', 'user' => 'orbit',
+            'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-public-key',
+            'settings' => ['ci' => ['places' => 3, 'proof_only' => false]],
+            'ci_nested_hosting' => true,
+        ]));
+        $ciOnly->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+        ProofSeed::query()->create([
+            'node_id' => $ciOnly->id,
+            'holder' => 'proof-seed',
+            'commit' => $commit,
+            'taken_at' => $takenAt,
+            'operation_id' => 2,
+        ]);
+
+        expect(containerRefusal(fn () => containerCreate($project, $ciOnly->refresh(), 'mig-ci')))->toBe('instance.node_ci_only');
+    });
 
     it('lets the default and its clones reach their Database server; a clone clones on the default\'s server only', function (): void {
         $node = containerDefaultNode();

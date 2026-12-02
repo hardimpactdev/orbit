@@ -75,7 +75,10 @@ final readonly class TaskGroupDone
         }
 
         return Operation::query()->where('kind', OperationKinds::TasksCopyTurn)->where('target_type', OperationKinds::TaskGroupTarget)
-            ->where('target_id', $group->id)->where('input->thread_id', $group->reviewer_agent_thread_id)->orderByDesc('id')->first();
+            ->where('target_id', $group->id)
+            ->where(static fn ($query) => $query->where('result->agent_id', $group->reviewer_agent_thread_id)
+                ->orWhere('input->thread_id', $group->reviewer_agent_thread_id))
+            ->orderByDesc('id')->first();
     }
 
     /**

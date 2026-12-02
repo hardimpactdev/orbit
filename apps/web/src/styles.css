@@ -402,7 +402,10 @@ body {
 
 /* Property lists sit a step looser than the 20px grid so each line has room around it. */
 .frame-body.properties .row {
-    height: 28px;
+    min-height: 28px;
+    height: auto;
+    padding-top: 4px;
+    padding-bottom: 4px;
 }
 
 /* The activity log keeps its own scroll anchor. The browser's anchor would shift a prepend twice. */

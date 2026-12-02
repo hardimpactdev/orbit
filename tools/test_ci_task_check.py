@@ -55,27 +55,218 @@ GATEWAY_PIN_NAMES = ('GatewayRuntimeFilesTest, NestedFleetHostingTest, ConnThrea
 
 class PestSelectionTest(unittest.TestCase):
     def test_a_selected_job_runs_its_changed_tests_and_pin_tests_and_leaves_its_suite_to_ci(self):
-        plan = pest_plan({'gateway-tests': True}, [GATEWAY_TEST, 'apps/gateway/app/Domain/Tasks/TaskTurn.php'])
+        plan = pest_plan({'gateway-tests': True}, [GATEWAY_TEST, 'apps/gateway/app/Domain/Nodes/NodeConfig.php'])
         self.assertEqual(plan['pest apps/gateway'], (sorted([GATEWAY_TEST, *GATEWAY_PINS]), 'run',
-                                                     f'1 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'1 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
         self.assertEqual(plan['pest apps/gateway suite'], ([], 'skipped', 'CI runs the full suite'))
 
     def test_a_change_to_app_code_alone_runs_the_pin_tests_of_its_selected_job(self):
-        plan = pest_plan({'gateway-tests': True}, ['apps/gateway/app/Domain/Tasks/TaskTurn.php'])
+        plan = pest_plan({'gateway-tests': True}, ['apps/gateway/app/Domain/Nodes/NodeConfig.php'])
         self.assertEqual(plan['pest apps/gateway'], (GATEWAY_PINS, 'run',
-                                                     f'0 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'0 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
         self.assertEqual(plan['pest apps/cli'], ([], 'not selected', 'CI does not select the cli-tests job'))
 
     def test_a_changed_pin_test_runs_once(self):
         plan = pest_plan({'gateway-tests': True}, [GATEWAY_PINS[0]])
         self.assertEqual(plan['pest apps/gateway'], (GATEWAY_PINS, 'run',
-                                                     f'0 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'0 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
 
     def test_the_cli_pin_test_comes_with_the_cli_job(self):
         plan = pest_plan({'cli-tests': True}, [])
         self.assertEqual(plan['pest apps/cli'], (['apps/cli/tests/Feature/CommandSurfaceTest.php'], 'run',
-                                                 '0 changed or contract-mapped, 1 pin test files: CommandSurfaceTest'))
+                                                 '0 changed or mapped, 1 pin test files: CommandSurfaceTest'))
         self.assertEqual(plan['pest apps/gateway'], ([], 'not selected', 'CI does not select the gateway-tests job'))
+
+    def test_tasks_production_files_map_to_gateway_and_cli_tasks_suites(self):
+        cases = [
+            ('apps/gateway/app/Models/Task.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskCheckPartsTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php',
+              'apps/gateway/tests/Feature/Http/TaskCompleteTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php',
+              'apps/gateway/tests/Feature/Database/RepairTaskCheckStartCommitsTest.php']),
+            ('apps/gateway/routes/api/tasks.php',
+             ['apps/gateway/tests/Feature/Http/TaskCompleteTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
+            ('apps/gateway/app/Domain/Tasks/TaskTurn.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
+            ('apps/gateway/app/Domain/Tasks/direct-operations.php',
+             ['apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestContractTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPublishTest.php',
+              'apps/gateway/tests/Feature/Tasks/ScheduledCollectorOutputTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskSyncTest.php']),
+            ('apps/gateway/app/Http/Controllers/Api/AgentThreadsController.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Feature/Http/TaskFamilyTest.php']),
+            ('apps/gateway/app/Models/AgentThread.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php']),
+            ('apps/gateway/app/Http/Controllers/Api/DependencyBatchMergeController.php',
+             ['apps/gateway/tests/Feature/Tasks/TaskMergeRoundTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskGitHubTokensTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestGateTest.php']),
+            ('apps/gateway/config/task_pull_requests.php',
+             ['apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestContractTest.php']),
+            ('apps/gateway/database/migrations/2027_01_31_000000_repair_task_check_start_commits.php',
+             ['apps/gateway/tests/Feature/Database/RepairTaskCheckStartCommitsTest.php']),
+        ]
+        for path, expected_tests in cases:
+            with self.subTest(path=path):
+                files, status, detail = pest_plan({'gateway-tests': True}, [path])['pest apps/gateway']
+                self.assertEqual(status, 'run')
+                for expected in expected_tests:
+                    self.assertIn(expected, files)
+                for pin in GATEWAY_PINS:
+                    self.assertIn(pin, files)
+                self.assertIn('changed or mapped, 6 pin test files', detail)
+        cli_cases = [
+            ('apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php', []),
+            ('apps/cli/app/Commands/Concerns/ReadsTaskAgentOptions.php', []),
+            ('apps/cli/app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',
+             ['apps/cli/tests/Feature/Projects/ProjectCommandsTest.php']),
+            ('apps/cli/app/Commands/AiRouter/TaskGuardAiRouterCommand.php',
+             ['apps/cli/tests/Feature/AiRouter/AiRouterCommandsTest.php']),
+        ]
+        for cli_path, extra in cli_cases:
+            with self.subTest(path=cli_path):
+                cli_files, cli_status, _detail = pest_plan({'cli-tests': True}, [cli_path])['pest apps/cli']
+                self.assertEqual(cli_status, 'run')
+                self.assertIn('apps/cli/tests/Feature/Tasks/TaskCommandsTest.php', cli_files)
+                self.assertIn('apps/cli/tests/Feature/Extensions/TasksExtensionTest.php', cli_files)
+                self.assertIn('apps/cli/tests/Feature/CommandSurfaceTest.php', cli_files)
+                for expected in extra:
+                    self.assertIn(expected, cli_files)
+
+    def test_mcp_manifest_test_runs_build_api_when_docs_impact_did_not_run(self):
+        calls = []
+        mcp_test = 'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=False)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(part.seconds, 3.0)
+        self.assertEqual(calls[0], ['bin/build-api'])
+        self.assertIn('vendor/bin/pest', calls[1])
+        calls.clear()
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=True)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(part.seconds, 1.5)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('vendor/bin/pest', calls[0])
+
+    def test_parallel_pest_does_not_admit_workers_when_deadline_elapsed_after_build_api(self):
+        mcp_test = 'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'
+        files = [mcp_test, GATEWAY_PINS[0]]
+        with patch.dict(check['pest'].__globals__, {
+            'pest_workers': lambda: 2,
+            'timed': lambda name, *_args, **_kwargs: Part(name, 'passed', 5.0),
+            'run': self.fail,
+        }):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() - 1, api_built=False)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertEqual(part.seconds, 5.0)
+        self.assertIn('budget: not started, no time left', part.detail)
+
+    def test_renaming_a_tasks_file_out_of_tasks_still_selects_tasks_tests(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            git = lambda *args: subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True,
+                                               env={**os.environ, **IDENTITY})
+            git('init', '-q')
+            (repo / 'apps/gateway/app/Domain/Tasks').mkdir(parents=True)
+            (repo / 'apps/gateway/app/Support').mkdir(parents=True)
+            (repo / 'apps/gateway/app/Domain/Tasks/TaskTurn.php').write_text('<?php\n// ' + 'x' * 200 + '\n')
+            git('add', '.')
+            git('commit', '-qm', 'start')
+            base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+            git('mv', 'apps/gateway/app/Domain/Tasks/TaskTurn.php', 'apps/gateway/app/Support/Turn.php')
+            for committed in (False, True):
+                if committed:
+                    git('commit', '-qm', 'rename')
+                with patch.dict(check['policy_paths'].__globals__, {'ROOT': repo}):
+                    all_paths = check['policy_paths'](base, committed, ['apps/gateway/app/Support/Turn.php'])
+                self.assertIn('apps/gateway/app/Domain/Tasks/TaskTurn.php', all_paths)
+                files, status, _detail = pest_plan({'gateway-tests': True}, all_paths)['pest apps/gateway']
+                self.assertEqual(status, 'run')
+                self.assertIn('apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php', files)
+
+    def test_parallel_pest_prioritizes_failing_worker_output_over_passing_noise(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1]]
+        noise = '\n'.join(f'passing line {index}' for index in range(200))
+
+        def fake_run(argv, *_args, **_kwargs):
+            if str(Path(GATEWAY_PINS[0]).relative_to('apps/gateway')) in argv:
+                return 1, 'ASSERTION_FAILED: expected true to be false\n'
+            return 0, noise
+
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2, 'run': fake_run}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertIn('ASSERTION_FAILED: expected true to be false', part.output)
+        self.assertNotIn('passing line 199', part.output)
+
+    def test_parallel_pest_cancellation_stops_active_workers_and_prevents_queued_work(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1], GATEWAY_PINS[2]]
+        with tempfile.TemporaryDirectory() as scratch:
+            started_flag = Path(scratch) / 'started'
+            script = ['python3', '-c', f'import pathlib, time; pathlib.Path({str(started_flag)!r}).write_text("1"); time.sleep(30)']
+            previous = signal.getsignal(signal.SIGTERM)
+            self.addCleanup(signal.signal, signal.SIGTERM, previous)
+            check['exit_on_sigterm']()
+
+            def trigger():
+                deadline = time.monotonic() + 5
+                while not started_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            import threading
+            t0 = time.monotonic()
+            killer = threading.Thread(target=trigger, daemon=True)
+            killer.start()
+            with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2,
+                                                        'pest_argv': lambda *_args, **_kwargs: script}):
+                with self.assertRaises(SystemExit):
+                    check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 60)
+            self.assertLess(time.monotonic() - t0, 10)
+
+    def test_exact_selected_tests_run_under_one_and_multiple_workers(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1], GATEWAY_PINS[2]]
+        # 1 worker: single sequential invocation with all exact files and no --parallel.
+        calls = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('--parallel', calls[0])
+        self.assertEqual(calls[0][-3:], [str(Path(file).relative_to('apps/gateway')) for file in files])
+        # >1 workers: partitions exact files across concurrent non-ParaTest invocations (no single-path limit).
+        ran = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2,
+                                                    'run': lambda argv, *_args, **_kwargs: ran.append(argv) or (0, '')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(len(ran), 2)
+        for argv in ran:
+            self.assertNotIn('--parallel', argv)
+        seen = sorted(arg for argv in ran for arg in argv if arg.startswith('tests/'))
+        self.assertEqual(seen, sorted(str(Path(file).relative_to('apps/gateway')) for file in files))
+        # Whole suite with >1 workers uses --parallel --processes=N.
+        whole = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 3,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: whole.extend(commands) or Part(name, 'passed')}):
+            check['pest']('pest packages/php-sdk', 'packages/php-sdk', None, 'the whole suite', time.monotonic() + 30)
+        self.assertIn('--parallel', whole[0])
+        self.assertIn('--processes=3', whole[0])
 
     def test_every_pin_test_file_exists_in_a_project_of_a_pest_job(self):
         for project, files in check['PIN_TESTS'].items():
@@ -107,7 +298,7 @@ class PestSelectionTest(unittest.TestCase):
         self.assertIn('apps/cli/tests/Feature/Nodes/NodeContractTest.php', files)
 
     def test_the_pest_line_names_its_changed_and_pin_test_files(self):
-        detail = '0 changed or contract-mapped, 1 pin test files: CommandSurfaceTest'
+        detail = '0 changed or mapped, 1 pin test files: CommandSurfaceTest'
         with patch.dict(check['pest'].__globals__, {'timed': lambda name, *_args, **_kwargs: Part(name, 'passed', 3.0)}):
             part = check['pest']('pest apps/cli', 'apps/cli', ['apps/cli/tests/Feature/CommandSurfaceTest.php'], detail,
                                  time.monotonic() + 30)
@@ -126,16 +317,29 @@ class PhpstanSelectionTest(unittest.TestCase):
 
 
 class BudgetTest(unittest.TestCase):
-    def test_the_budget_stops_a_fixed_part_and_names_it(self):
+    def test_the_budget_stops_a_fixed_part_and_fails_it(self):
         started = time.monotonic()
         part = check['timed']('docs-lint', [['sleep', '30']], started + 1)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(part.status, 'skipped')
+        self.assertEqual(part.status, 'FAILED')
         self.assertEqual(part.detail, 'budget: stopped after 1s')
 
-    def test_a_part_without_time_left_does_not_start(self):
+    def test_a_part_without_time_left_does_not_start_and_fails(self):
         part = check['timed']('check-flows', [['false']], time.monotonic() - 1)
-        self.assertEqual((part.status, part.detail), ('skipped', 'budget: not started, no time left'))
+        self.assertEqual((part.status, part.detail), ('FAILED', 'budget: not started, no time left'))
+
+    def test_a_budget_cut_core_part_exits_one_while_fixtures_deferral_exits_zero(self):
+        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': False, 'cli-tests': True}
+        plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+        stubs = {'changes': lambda _root, _base: (True, 'a' * 40, 'origin/main', []),
+                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
+                 'ci_plan': lambda _base, _head: (jobs, plan, ''), 'capacity_errors': lambda _plan, _table: []}
+        with patch.object(check['contract'], 'changed_fixtures', return_value=[]), \
+                patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
+            self.assertEqual(check['main'](['--only', 'pest', '--budget', '0']), 1)
+        with patch.dict(check['main'].__globals__, {**stubs, 'fixtures': lambda *_args: Part('fixtures', 'skipped', 0, 'deferred to CI: 1 units, 60s declared: a.ts')}), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(check['main'](['--only', 'fixtures', '--budget', '0']), 0)
 
     def test_a_failure_within_the_budget_fails(self):
         part = check['timed']('pint apps/cli', [['true'], ['false']], time.monotonic() + 30)
@@ -383,10 +587,22 @@ class CollectionTimeoutTest(unittest.TestCase):
         with patch.object(units, 'configuration', return_value=({}, fixtures, [])), patch.object(units, 'collect', side_effect=error):
             return check['fixture_population'](plan, time.monotonic() + 60)
 
-    def test_a_collection_timeout_is_a_named_budget_skip(self):
+    def test_a_collection_timeout_fails_fixture_population(self):
         part = self.population(subprocess.TimeoutExpired(['deno'], 15))
-        self.assertEqual(part.status, 'skipped')
+        self.assertEqual(part.status, 'FAILED')
         self.assertIn('budget skipped: swamp/tests/maintenance_resources_test.ts (collection over 15s)', part.detail)
+
+    def test_partial_collection_fails_fixture_population(self):
+        fixtures = {'swamp/tests/maintenance_resources_test.ts': {'cases': ['a']},
+                    'swamp/tests/frankenphp_proxy_test.ts': {'cases': ['b']}}
+        plan = {'shards': [{'units': ['swamp/tests/maintenance_resources_test.ts', 'swamp/tests/frankenphp_proxy_test.ts']}],
+                'self_hosted_shards': []}
+        units = check['units']
+        with patch.object(units, 'configuration', return_value=({}, fixtures, [])), \
+                patch.object(units, 'collect', side_effect=[{'cases': ['a']}, subprocess.TimeoutExpired(['deno'], 15)]):
+            part = check['fixture_population'](plan, time.monotonic() + 60)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertIn('1 of 2 planned fixtures collected; budget skipped: swamp/tests/frankenphp_proxy_test.ts (collection over 15s)', part.detail)
 
     def test_a_collection_error_fails(self):
         part = self.population(subprocess.CalledProcessError(1, ['deno']))
@@ -614,10 +830,32 @@ class CiPolicyTest(unittest.TestCase):
         output = io.StringIO()
         with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
             code = check['main'](['--only', 'ci-policy'])
-        self.assertEqual(ran, check['CI_POLICY'])
+        self.assertEqual(ran, check['ci_policy_commands'](['.agents/swamp-upstream/skills/swamp/SKILL.md']))
         self.assertEqual(code, 0)
         self.assertIn('  passed       ci-policy (', output.getvalue())
         self.assertIn('selected by .agents/swamp-upstream/skills/swamp/SKILL.md, which a policy test reads', output.getvalue())
+
+    def test_ci_policy_scopes_only_explicit_tasks_allowlist_and_runs_full_suite_otherwise(self):
+        discover = lambda name: ['python3', '-m', 'unittest', 'discover', '-s', 'tools', '-p', name]
+        self.assertEqual(check['ci_policy_commands'](['bin/task-check']), check['CI_POLICY'])
+        # Allowlisted Tasks files run their complete audited set of policy test files via unittest discover.
+        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php']),
+                         [discover('test_ci_task_check.py')])
+        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php']),
+                         [discover('test_ci_build_plan.py'), discover('test_ci_table.py'), discover('test_ci_task_check.py')])
+        # Any non-allowlisted policy-read path runs full CI_POLICY.
+        for path in ('swamp/proof/selection.txt',
+                     'swamp/proof/batches.yaml',
+                     'apps/docs/phpunit.xml',
+                     'packages/php-sdk/phpunit.xml.dist',
+                     '.agents/swamp-upstream/skills/swamp/SKILL.md',
+                     '.agents/swamp-upstream/skills/swamp-getting-started/references/tracks.md',
+                     'apps/agent/scripts/source-commit'):
+            with self.subTest(path=path):
+                self.assertEqual(check['ci_policy_commands']([path]), check['CI_POLICY'])
+                # Mixed diffs (allowlisted Tasks file + non-allowlisted policy-read file) also run full CI_POLICY.
+                self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php', path]),
+                                 check['CI_POLICY'])
 
     def test_a_docs_page_that_no_policy_test_reads_leaves_the_part_to_ci(self):
         ran = []
@@ -709,7 +947,7 @@ class CiPolicyTest(unittest.TestCase):
                          'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
                          'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
                          'timed': lambda name, *_args, **_kwargs: ran.append(name) or Part(name, 'passed'),
-                         'ci_policy': lambda _deadline, _input: ran.append('ci-policy') or Part('ci-policy', 'passed')}
+                         'ci_policy': lambda _deadline, _input, _paths=(): ran.append('ci-policy') or Part('ci-policy', 'passed')}
                 with patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
                     code = check['main'](['--only', 'ci-policy,docs-lint,check-flows'])
                 self.assertEqual(code, 0)
@@ -720,26 +958,30 @@ class CiPolicyTest(unittest.TestCase):
         part = self.policy([['true'], ['false']])
         self.assertEqual((part.status, part.detail), ('FAILED', 'exit 1: false'))
 
-    def test_the_budget_stops_it_and_names_it(self):
+    def test_the_budget_stops_it_and_fails_it(self):
         started = time.monotonic()
         part = self.policy([['sleep', '30']], seconds=1)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual((part.status, part.detail), ('skipped', 'budget: stopped after 1s'))
+        self.assertEqual((part.status, part.detail), ('FAILED', 'budget: stopped after 1s'))
 
-    def test_it_runs_before_pest_and_the_fixtures(self):
+    def test_pest_runs_before_swamp_shape_policy_and_fixtures(self):
         order = []
-        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': False}
+        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': True}
         stubs = {'changes': lambda _root, _base: (True, 'a' * 40, 'origin/main', ['tools/test_ci_units.py']),
-                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths, 'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
-                 'ci_policy': lambda _deadline, _input: order.append('ci-policy') or Part('ci-policy', 'passed'),
+                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
+                 'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
+                 'timed': lambda name, *_args, **_kwargs: order.append(name) or Part(name, 'passed'),
+                 'ci_policy': lambda _deadline, _input, _paths=(): order.append('ci-policy') or Part('ci-policy', 'passed'),
                  'fixture_population': lambda _plan, _deadline, _table: order.append('fixture-population') or Part('fixture-population', 'passed'),
                  'pest_plan': lambda _jobs, _paths, _base: order.append('pest') or [],
                  'fixtures': lambda _plan, _deadline, _table, _paths: order.append('fixtures') or Part('fixtures', 'passed'),
                  'capacity_errors': lambda _plan, _table: []}
         output = io.StringIO()
         with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
-            check['main'](['--only', 'fixtures,pest,fixture-population,ci-policy'])
-        self.assertEqual(order, ['ci-policy', 'fixture-population', 'pest', 'fixtures'])
+            check['main'](['--only', 'fixtures,pest,fixture-population,ci-policy,swamp-shape'])
+        self.assertEqual(order, ['pest', 'swamp-shape', 'fixture-population', 'ci-policy', 'fixtures'])
+        self.assertLess(check['PARTS'].index('fixture-population'), check['PARTS'].index('ci-policy'))
+        self.assertEqual(check['DEFAULT_BUDGET'], 420)
         # The run starts by naming CI's per-unit time caps.
         self.assertEqual(output.getvalue().splitlines()[1], check['ci_caps']())
 
@@ -836,6 +1078,371 @@ class CiLimitTest(unittest.TestCase):
         caps = check['ci_caps']()
         self.assertIn(f"declares at most {budget['shard_seconds']}s and is stopped at {budget['unit_ceiling_seconds']}s", caps)
         self.assertIn('apps/gateway 5s', caps)
+
+
+VALID_OPENAPI = '{"openapi": "3.1.0", "info": {"title": "Orbit", "version": "1.0.0"}, "paths": {"/api/v1/health": {}}}\n'
+
+
+class WebCheckTest(unittest.TestCase):
+    def _stubs(self, paths, jobs, run_fn, root=None):
+        plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+        stubs = {
+            'changes': lambda _root, _base: (True, '0' * 40, 'origin/main', paths),
+            'candidate_head': lambda _committed: '1' * 40,
+            'policy_paths': lambda _base, _committed, changed: changed,
+            'ci_plan': lambda _base, _head: (jobs, plan, ''),
+            'capacity_errors': lambda _plan, _table: [],
+            'run': run_fn,
+        }
+        if root is not None:
+            stubs['ROOT'] = root
+            stubs['write_receipt'] = lambda *_a, **_kw: None
+            stubs['review'] = {
+                **check['review'],
+                'working_tree': lambda _root: '2' * 40,
+                'git': lambda _root, *args: str(root / '.git'),
+                'docs_impact_command': lambda _root, _base, _common: ['bin/docs-impact'],
+            }
+        return stubs
+
+    def test_web_check_runs_on_web_only_diff_generating_openapi_and_reuses_it_after_docs_impact(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text(VALID_OPENAPI)
+
+            # Web-only diff: api-reference is False, web is True -> runs bin/docs-openapi, bun run types, tsc --noEmit
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = self._stubs(['apps/web/src/App.tsx'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 0)
+            self.assertIn('==> web-check: passed', output.getvalue())
+            self.assertEqual(calls, [
+                (['bin/docs-openapi'], root),
+                (['bun', 'run', 'types'], root / 'apps/web'),
+                (['./node_modules/.bin/tsc', '--noEmit'], root / 'apps/web'),
+            ])
+
+            # API diff with docs-impact + web-check: docs-impact runs bin/build-api, web-check reuses docs/openapi.json
+            calls.clear()
+            jobs = {**JOBS, 'api-reference': True, 'web': True}
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'docs-impact,web-check'])
+            self.assertEqual(code, 0)
+            self.assertIn('==> web-check: passed', output.getvalue())
+            argvs = [argv for argv, _cwd in calls]
+            self.assertEqual(argvs.count(['bin/build-api']), 1)
+            self.assertNotIn(['bin/docs-openapi'], argvs)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+            self.assertIn(['./node_modules/.bin/tsc', '--noEmit'], argvs)
+
+    def test_web_check_is_not_selected_when_ci_does_not_select_web_job(self):
+        calls = []
+        jobs = {**JOBS, 'api-reference': False, 'web': False}
+        stubs = self._stubs(['docs/reference/tasks.md'], jobs, lambda *a, **kw: (calls.append(a), (0, ''))[1])
+        output = io.StringIO()
+        with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
+            code = check['main'](['--only', 'web-check'])
+        self.assertEqual(code, 0)
+        self.assertIn('==> web-check: not selected', output.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_web_check_fails_with_setup_hint_when_bun_or_node_modules_missing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'apps/web').mkdir(parents=True)
+            with patch.dict(check['web_check'].__globals__, {'ROOT': root}), patch('shutil.which', return_value=None):
+                part = check['web_check'](time.monotonic() + 30)
+            self.assertEqual(part.status, 'FAILED')
+            self.assertIn('bun', part.detail)
+
+            with patch.dict(check['web_check'].__globals__, {'ROOT': root}), \
+                    patch('shutil.which', return_value='/usr/bin/bun'):
+                part = check['web_check'](time.monotonic() + 30)
+            self.assertEqual(part.status, 'FAILED')
+            self.assertIn('bun install', part.detail)
+
+    def test_web_check_exits_one_on_typescript_compiler_error(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text(VALID_OPENAPI)
+
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                if argv == ['./node_modules/.bin/tsc', '--noEmit']:
+                    return 2, "src/App.tsx(10,5): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = self._stubs(['apps/web/src/App.tsx'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 1)
+            self.assertIn('==> web-check: FAILED', output.getvalue())
+            self.assertIn('TS2322', output.getvalue())
+
+    def test_docs_openapi_load_routes_bypasses_cached_routes(self):
+        import ast
+        source = (ROOT / 'bin/docs-openapi').read_text()
+        tree = ast.parse(source, filename=str(ROOT / 'bin/docs-openapi'))
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'load_routes')
+        seen = {}
+
+        def fake_run_json(args, cwd, env=None):
+            seen['args'], seen['cwd'], seen['env'] = args, cwd, env
+            return []
+
+        namespace = {'os': os, 'pathlib': __import__('pathlib'), 'tempfile': tempfile,
+                     'GW': ROOT / 'apps/gateway', 'run_json': fake_run_json}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(ROOT / 'bin/docs-openapi'), 'exec'), namespace)
+        self.assertEqual(namespace['load_routes'](), [])
+        self.assertEqual(seen['args'], ['php', 'artisan', 'route:list', '--json', '--path=api'])
+        self.assertIn('APP_ROUTES_CACHE', seen['env'])
+        cache_path = Path(seen['env']['APP_ROUTES_CACHE'])
+        self.assertNotEqual(cache_path, ROOT / 'apps/gateway/bootstrap/cache/routes-v7.php')
+        self.assertFalse(cache_path.exists())
+
+    def test_web_check_launch_error_fails_cleanly_and_updates_delivery_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'test'], cwd=root, check=True)
+            subprocess.run(['git', 'config', 'user.email', 'test@orbit.invalid'], cwd=root, check=True)
+            (root / 'README.md').write_text('seed\n')
+            subprocess.run(['git', 'add', 'README.md'], cwd=root, check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'seed'], cwd=root, check=True)
+
+            # Seed a prior passing delivery receipt for the same commit/tree.
+            receipt_path = root / '.git' / check['RECEIPT']
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_path.write_text(json.dumps({'commit': '1' * 40, 'tree': '2' * 40,
+                                                'parts': [{'name': 'web-check', 'result': 'passed', 'seconds': 0.1}]}) + '\n')
+
+            # Non-executable tsc + executable stub bun + valid openapi.json.
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            tsc.chmod(0o644)
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text(VALID_OPENAPI)
+            fake_bin = root / 'fake-bin'
+            fake_bin.mkdir()
+            fake_bun = fake_bin / 'bun'
+            fake_bun.write_text('#!/bin/sh\nexit 0\n')
+            fake_bun.chmod(0o755)
+            fake_openapi = root / 'bin/docs-openapi'
+            fake_openapi.parent.mkdir(parents=True)
+            fake_openapi.write_text('#!/bin/sh\nexit 0\n')
+            fake_openapi.chmod(0o755)
+
+            plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = {
+                'ROOT': root,
+                'changes': lambda _root, _base: (True, '0' * 40, 'origin/main', ['apps/web/src/App.tsx']),
+                'candidate_head': lambda _committed: '1' * 40,
+                'policy_paths': lambda _base, _committed, changed: changed,
+                'ci_plan': lambda _base, _head: (jobs, plan, ''),
+                'capacity_errors': lambda _plan, _table: [],
+            }
+            output = io.StringIO()
+            env_path = f"{fake_bin}:{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {'PATH': env_path}), patch.dict(check['main'].__globals__, stubs), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 1)
+            self.assertIn('==> web-check: FAILED', output.getvalue())
+            self.assertIn('./node_modules/.bin/tsc', output.getvalue())
+            receipt = json.loads(receipt_path.read_text())
+            web_parts = [part for part in receipt['parts'] if part['name'] == 'web-check']
+            self.assertEqual(len(web_parts), 1)
+            self.assertEqual(web_parts[0]['result'], 'FAILED')
+
+    def test_web_check_reuses_openapi_after_pest_build_api_and_partial_docs_failures(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text(VALID_OPENAPI)
+
+            pest_stub = {
+                'pest_plan': lambda *_a, **_kw: [(
+                    'pest apps/gateway', 'apps/gateway',
+                    ['apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'], 'run', '1 mapped',
+                )],
+                'ci_time_limit': lambda _job: 5,
+                'pest_workers': lambda: 1,
+            }
+
+            # 1. --only=docs-lint,pest,web-check: docs-lint runs bin/docs-openapi once, pest runs bin/build-api with ORBIT_REUSE_OPENAPI=1, web-check reuses it
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, env))
+                return 0, ''
+
+            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
+            stubs = {**self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fake_run, root=root), **pest_stub}
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'docs-lint,pest,web-check'])
+            self.assertEqual(code, 0)
+            argvs = [argv for argv, _env in calls]
+            self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+            self.assertIn((['bin/build-api'], {'ORBIT_REUSE_OPENAPI': '1'}), calls)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
+            # 2. --only=docs-impact,web-check when bin/build-api writes fresh docs/openapi.json and then fails in MCP step
+            calls.clear()
+            openapi.unlink()
+            def fail_mcp_inside_build_api(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, env))
+                if argv == ['bin/build-api']:
+                    openapi.write_text(VALID_OPENAPI)
+                    return 1, 'mcp tools failed\n'
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': True, 'web': True}
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fail_mcp_inside_build_api, root=root)
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'docs-impact,web-check'])
+            self.assertEqual(code, 1)
+            argvs = [argv for argv, _env in calls]
+            self.assertEqual(argvs.count(['bin/build-api']), 1)
+            self.assertNotIn(['bin/docs-openapi'], argvs)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
+            # 3. --only=pest,web-check when bin/build-api writes fresh docs/openapi.json and then fails in MCP step
+            calls.clear()
+            openapi.unlink()
+            jobs = {**JOBS, 'gateway-tests': True, 'api-reference': True, 'web': True}
+            stubs = {**self._stubs(['apps/gateway/app/Models/Task.php'], jobs, fail_mcp_inside_build_api, root=root), **pest_stub}
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(io.StringIO()):
+                code = check['main'](['--only', 'pest,web-check'])
+            self.assertEqual(code, 1)
+            argvs = [argv for argv, _env in calls]
+            self.assertEqual(argvs.count(['bin/build-api']), 1)
+            self.assertNotIn(['bin/docs-openapi'], argvs)
+            self.assertIn(['bun', 'run', 'types'], argvs)
+
+            # 4. Failing bin/build-api (e.g. exit 19 without writing openapi) fails both docs-impact and manifest-dependent pest
+            for only in ('docs-impact', 'pest'):
+                calls.clear()
+                def broken_build_api(argv, cwd=root, env=None, timeout=None, tracker=None):
+                    calls.append(argv)
+                    if argv == ['bin/build-api']:
+                        return 19, 'bin/build-api broken\n'
+                    return 0, ''
+
+                stubs = {**self._stubs(['apps/gateway/app/Models/Task.php'], jobs, broken_build_api, root=root), **pest_stub}
+                with patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
+                    code = check['main'](['--only', only])
+                self.assertEqual(code, 1)
+                self.assertIn(['bin/build-api'], calls)
+
+    def test_docs_lint_skips_openapi_generation_when_missing_on_docs_or_tooling_or_mixed_web_only_docs_lint(self):
+        cases = [
+            (['docs/reference/tasks.md'], False),
+            (['bin/task-check'], False),
+            (['docs/reference/tasks.md', 'apps/web/src/App.tsx'], True),
+            (['bin/task-check', 'apps/web/src/App.tsx'], True),
+        ]
+        for changed, web_selected in cases:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                calls = []
+                def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                    calls.append(argv)
+                    return 0, ''
+
+                jobs = {**JOBS, 'api-reference': False, 'web': web_selected}
+                stubs = self._stubs(changed, jobs, fake_run, root=root)
+                with patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
+                    code = check['main'](['--only', 'docs-lint'])
+                self.assertEqual(code, 0)
+                self.assertNotIn(['bin/docs-openapi'], calls)
+                self.assertEqual(calls, [['composer', 'docs-build'], ['composer', 'docs-lint']])
+
+    def test_truncated_or_empty_openapi_is_regenerated_before_docs_build_and_reused_by_web_check(self):
+        for bad_content in ('{', '{}\n'):
+            with self.subTest(bad_content=bad_content), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                tsc = root / 'apps/web/node_modules/.bin/tsc'
+                tsc.parent.mkdir(parents=True)
+                tsc.write_text('#!/bin/sh\nexit 0\n')
+                openapi = root / 'docs/openapi.json'
+                openapi.parent.mkdir(parents=True)
+                openapi.write_text(bad_content)
+
+                calls = []
+                def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                    calls.append((argv, Path(cwd)))
+                    if argv == ['bin/docs-openapi']:
+                        openapi.write_text(VALID_OPENAPI)
+                    return 0, ''
+
+                jobs = {**JOBS, 'api-reference': False, 'web': True}
+                stubs = self._stubs(['docs/reference/tasks.md', 'apps/web/src/App.tsx'], jobs, fake_run, root=root)
+                with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                        redirect_stdout(io.StringIO()):
+                    code = check['main'](['--only', 'docs-lint,web-check'])
+                self.assertEqual(code, 0)
+                argvs = [argv for argv, _cwd in calls]
+                self.assertEqual(argvs.count(['bin/docs-openapi']), 1)
+                self.assertLess(argvs.index(['bin/docs-openapi']), argvs.index(['composer', 'docs-build']))
+                self.assertIn(['bun', 'run', 'types'], argvs)
+
+    def test_build_api_artifacts_clears_inherited_reuse_openapi_when_not_built_in_this_run(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            seen_env = root / 'seen-env.txt'
+            fake_build_api = root / 'bin/build-api'
+            fake_build_api.parent.mkdir(parents=True)
+            fake_build_api.write_text(f'#!/bin/sh\nprintf "%s" "${{ORBIT_REUSE_OPENAPI:-unset}}" > {shlex.quote(str(seen_env))}\n')
+            fake_build_api.chmod(0o755)
+            with patch.dict(os.environ, {'ORBIT_REUSE_OPENAPI': '1'}), \
+                    patch.dict(check['build_api_artifacts'].__globals__, {'ROOT': root}):
+                failed, _seconds, openapi_built, mcp_built = check['build_api_artifacts'](
+                    'docs-impact', time.monotonic() + 30, openapi_built=False, mcp_built=False, need_mcp=True)
+            self.assertIsNone(failed)
+            self.assertTrue(openapi_built)
+            self.assertTrue(mcp_built)
+            self.assertEqual(seen_env.read_text(), '0')
+
+            with patch.dict(os.environ, {'ORBIT_REUSE_OPENAPI': '0'}), \
+                    patch.dict(check['build_api_artifacts'].__globals__, {'ROOT': root}):
+                failed, _seconds, openapi_built, mcp_built = check['build_api_artifacts'](
+                    'pest apps/gateway', time.monotonic() + 30, openapi_built=True, mcp_built=False, need_mcp=True)
+            self.assertIsNone(failed)
+            self.assertTrue(openapi_built)
+            self.assertTrue(mcp_built)
+            self.assertEqual(seen_env.read_text(), '1')
 
 
 if __name__ == '__main__':

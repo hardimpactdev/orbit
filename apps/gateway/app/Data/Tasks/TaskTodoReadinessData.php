@@ -12,9 +12,13 @@ use Spatie\LaravelData\Mappers\SnakeCaseMapper;
 #[MapOutputName(SnakeCaseMapper::class)]
 final class TaskTodoReadinessData extends Data
 {
-    /** @param  list<TaskTodoReadinessIssueData>  $issues */
+    /**
+     * @param  list<TaskTodoReadinessIssueData>  $issues
+     * @param  list<TaskTodoReadinessWarningData>  $warnings
+     */
     public function __construct(
         public bool $ready,
         public array $issues,
+        public array $warnings = [],
     ) {}
 }
