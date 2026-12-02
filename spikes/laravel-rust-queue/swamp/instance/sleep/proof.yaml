@@ -23,7 +23,7 @@ jobs:
           set -eu
           ulimit -c 0
           test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
-          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver sleep "$FIXTURE" setup 2>/dev/null)"
+          verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep setup 2>/dev/null)"
           test "$verdict" = "incus_running marker_absent matcher_loaded"
           printf '%s\n' "incus_running marker_absent matcher_loaded"
   - name: assert-setup
@@ -47,7 +47,7 @@ jobs:
           set -eu
           ulimit -c 0
           test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
-          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver sleep "$FIXTURE" request-and-poll 2>/dev/null)"
+          verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep request-and-poll 2>/dev/null)"
           test "$verdict" = "http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped"
           printf '%s\n' "http_202 kind_sleep succeeded php_owner frozen_outcome runtime_stopped"
   - name: assert-request-and-poll
@@ -71,7 +71,7 @@ jobs:
           set -eu
           ulimit -c 0
           test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
-          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver sleep "$FIXTURE" observe 2>/dev/null)"
+          verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep observe 2>/dev/null)"
           test "$verdict" = "incus_frozen same_init marker_present receipt_bound fence_released"
           printf '%s\n' "incus_frozen same_init marker_present receipt_bound fence_released"
   - name: assert-observe
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver sleep "$FIXTURE" cleanup 2>/dev/null)"
+          verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" sleep cleanup 2>/dev/null)"
           test "$verdict" = "fixture_absent rows_absent resources_absent files_absent"
           printf '%s\n' "fixture_absent rows_absent resources_absent files_absent"
   - name: assert-cleanup

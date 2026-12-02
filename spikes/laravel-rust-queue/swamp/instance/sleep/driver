@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $base =~ ^/var/lib/mig-power-([a-f0-9]{12})$ ]]
+hex=${BASH_REMATCH[1]}
+id=$(( 800000000 + 16#${hex:0:7} ))
+name=instance-$id
+unit=$fixture.service
+project=orbit-instances
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+read -r case_name step extra <<<"${SSH_ORIGINAL_COMMAND:-$*}"
+[[ $case_name =~ ^(sleep|wake)$ && -z $extra ]]
+exec 2>>"$base/driver.stderr"
+inc() { incus --project "$project" "$@"; }
+inside() {
+    local pid
+    pid=$(cat "$base/service-pid")
+    if [[ ! $pid =~ ^[1-9][0-9]*$ ]] || ! grep -zFxq -- "$base/services" "/proc/$pid/cmdline"; then
+        printf '%s\n' 'Fixture service PID mismatch' >&2
+        return 1
+    fi
+    nsenter -t "$pid" -m -n "$@"
+}
+trap 'printf "Failed at line %s\n" "$LINENO" >>"$base/driver.log"' ERR
+exec 8>"$base/driver.lock"
+flock -w 175 8
+case "$step" in
+    setup)
+        guests=$(inc list -f csv -c n)
+        if grep -Fxq "$name" <<<"$guests"; then exit 1; fi
+        inc init "$image" "$name" --no-profiles --storage orbit-instances \
+            -c security.idmap.isolated=true -c limits.memory=128MiB \
+            -c user.orbit.power-proof="$fixture" >"$base/incus.log" 2>&1
+        inc start "$name" >>"$base/incus.log" 2>&1
+        for _ in {1..100}; do
+            ready=$(timeout 2 incus --project "$project" exec "$name" -- systemctl is-system-running || true)
+            [[ $ready == running || $ready == degraded ]] && break
+            sleep .5
+        done
+        [[ $ready == running || $ready == degraded ]]
+        systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min \
+            --property="WorkingDirectory=$base" --property="StandardOutput=append:$base/services.log" \
+            --property="StandardError=append:$base/services.log" \
+            unshare --net --mount -- "$base/services" "$base" "$id" "$case_name"
+        for _ in {1..180}; do
+            [[ -f $base/ready ]] && break
+            systemctl is-active --quiet "$unit" || break
+            sleep .25
+        done
+        [[ -f $base/ready ]]
+        if [[ $case_name == wake ]]; then
+            guest=$(incus query "/1.0/instances/$name/state?project=$project" | python3 -c 'import json,sys; pid=json.load(sys.stdin)["pid"]; assert pid > 0; print(pid)')
+            inside ip link add pn type veth peer name ethproof
+            inside ip link set ethproof netns "$guest"
+            inside ip addr add 10.253.99.1/24 dev pn
+            inside ip link set pn up
+            # The stock executor takes the app address from eth0 in Incus state.
+            nsenter -t "$guest" -n ip link set ethproof name eth0
+            nsenter -t "$guest" -n ip addr add 10.253.99.2/24 dev eth0
+            nsenter -t "$guest" -n ip link set eth0 up
+            incus query "/1.0/instances/$name/state?project=$project" |
+                python3 -c 'import json,sys; assert any(
+                    a["address"] == "10.253.99.2" and a["scope"] == "global"
+                    for a in json.load(sys.stdin)["network"]["eth0"]["addresses"])'
+            inc exec "$name" -- sh -ec '
+                command -v python3 >/dev/null
+                mkdir -p /run/power-fixture
+                printf "power fixture\n" >/run/power-fixture/index.html
+                systemd-run --quiet --unit=power-fixture-web python3 -m http.server 8080 --bind 10.253.99.2 --directory /run/power-fixture
+            '
+            for _ in {1..30}; do
+                inside curl --noproxy "*" -fsS --max-time 1 http://10.253.99.2:8080/ >/dev/null 2>&1 && break
+                sleep .25
+            done
+            inside curl --noproxy "*" -fsS --max-time 1 http://10.253.99.2:8080/ >/dev/null
+        fi
+        inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
+        ;;
+    request-and-poll|observe)
+        inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
+        ;;
+    cleanup)
+        failed=0
+        if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+            systemctl stop "$unit" || failed=1
+        fi
+        systemctl reset-failed "$unit" 2>/dev/null || true
+        [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]] || failed=1
+        if guests=$(inc list -f csv -c n); then
+            if grep -Fxq "$name" <<<"$guests"; then
+                if [[ $(inc config get "$name" user.orbit.power-proof) == "$fixture" ]]; then
+                    inc delete "$name" --force >/dev/null || failed=1
+                else
+                    failed=1
+                fi
+            fi
+        else
+            failed=1
+        fi
+        guests=$(inc list -f csv -c n) || failed=1
+        volumes=$(inc storage volume list orbit-instances -f csv -c tn) || failed=1
+        if grep -Fxq "$name" <<<"$guests" || grep -Fxq "container,$name" <<<"$volumes"; then
+            failed=1
+        fi
+        rm -rf -- "$base"/{gateway.sqlite*,orbit-data,orbit-etc,markers,run,home,storage,signing,websocket.json} || failed=1
+        [[ ! -e $base/gateway.sqlite && ! -e $base/orbit-data && ! -e $base/markers ]] || failed=1
+        (( failed == 0 ))
+        printf '%s\n' 'fixture_absent rows_absent resources_absent files_absent'
+        ;;
+    ping) printf "%s\n" ready ;;
+    evidence)
+        cat "$base/$case_name-evidence.json"
+        ;;
+    *) exit 2 ;;
+esac
