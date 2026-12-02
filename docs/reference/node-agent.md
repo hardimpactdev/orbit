@@ -100,6 +100,8 @@ The observer listens on no network port. To build and test the agent workspace, 
 
 Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard. The `wireguard.link.read` action reports the administrative link state and installed public key. The `machine.kernel.read` action reports the running kernel release. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)
 
+The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
+
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. It can also restart a local guest unit guarded by its active invocation and require the cgroup membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs

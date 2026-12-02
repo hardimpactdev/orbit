@@ -160,6 +160,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
+| `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
@@ -225,6 +226,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -740,6 +742,13 @@ Only an account or group that neither NSS nor its local file holds is absent and
 An `absent` order that also names a `gid` fails `host.input_invalid`. An older executor refuses `state: group`. Accounts the order does not name, such as `root` and `www-data`, stay on every outcome: existing, absent and conflict.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one account and its primary group, or one standalone group. The name holds no Orbit path. The Gateway sends every name, path and numbered id. It reads, changes only a difference, and reads back. The shadow tools are fixed in Rust. When the order omits a number, the shadow tool assigns it and the read-back records that id.
+
+#### Bounded host reads
+
+| Action | Input | Answer |
+| --- | --- | --- |
+| `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
+| `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
 #### The machine boot id
 

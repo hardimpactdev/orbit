@@ -285,3 +285,15 @@ it('signs sleep and discard on Instance targets', function (string $action): voi
     expect($payload)->toMatchArray(['action' => $action, 'target' => '23'])
         ->and(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue();
 })->with(['sleep', 'wake', 'discard']);
+
+it('signs the held reboot assessment reads for the selected Node', function (string $action, array $input): void {
+    [$secret, $public] = executor_test_keypair();
+    $order = (new ExecutorOrderSigner($secret))->signRead(7, $action, '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => $action, 'node' => '7', 'target' => '7', 'input' => $input]);
+})->with([
+    'marker time' => ['file.stat', ['path' => '/var/run/reboot-required']],
+    'failed units' => ['systemd.unit.failed_list', ['timeout_seconds' => 4]],
+]);
