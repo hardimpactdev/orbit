@@ -1,5 +1,21 @@
 # `instance.sync_environment` review
 
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** Development host checkout with a single planned .env write, no testing database and no requested runtime refresh. Production and container dispatch are excluded.
+
+**Landed contracts.** account.ensure with state group (#4453) converges orbit-env and verifies NSS internally, but returns only a change count. Use the group name in the writer and establish numeric GID equivalence for final readback. Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/sync_environment/proof.yaml) and [fixture contract](../swamp/instance/sync_environment/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
 **Existing.** `docs/cli/env/sync.mmd` at `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`, blob `1df7ef93f59cc213e5188919c78ebcf0f2153c75`. Trace `StartInstanceEnvironmentSyncAction`, `NativeInstanceEnvironmentSync`, `NativeInstanceEnvironmentProjection` and `swamp/workflows/workflow-operation-instance-environment.yaml`. The host workflow ensures `orbit-env`, writes each planned file as the Instance account, sets the group without following a link, checks the file behavior's digest and refreshes the runtime only when planned. The candidate chart covers the development host checkout. The AppProd container branch uses `production-environment-sync` and a release-control receipt. A development container with a runtime row selects `instance.connection_environment` instead.
 
 **Optimized R2.** `sync-environment.mmd` blocks before any private content upload or file write. Confirm `orbit-env` on the target through a typed NSS group ensure with a membership-independent identity readback, creating that exact system group only if absent. The spike has no such standalone group action. Separately require a writer that acts with the checkout account's permissions and preserves the stock link and ownership behavior, or a verified equivalent. The pinned privileged `file.ensure` guarded rename does not establish that equivalence. A preinstalled group does not remove either gate. Preserve the post-write digest, UID, group and mode check. The chart keeps a separate `file.read` per file unless the eventual writer receipt proves those same facts.

@@ -1,5 +1,21 @@
 # instance.destroy
 
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** Forced removal of one non-default development clone with distinct source, private exclusive withdrawal where present, and no Schedule, DB, Process or teardown work.
+
+**Landed contracts.** The existing PHP engine handles this subset with reported typed Incus, discard, UFW, file and Route actions. #4441 adds linked-worktree removal and #4431 adds DB object convergence for other shapes. Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** None identified for the selected PHP engine subset. General publication, database fencing and teardown, and Swamp Schedule lifecycle remain outside this approval.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/destroy/proof.yaml) and [fixture contract](../swamp/instance/destroy/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
 Schedule dependency clarification for parent review. The previously cleared draft remains at `2054a9ab60a96dc534bf2193ea147e5bc3db2bcb`, chart `6044015e6b32a57563729fc6db3ce31634f97dd1`, brief `8012b274c443f9abd04eb27c5dbaeff2ff35e637`. [Optimized sequence](destroy.mmd).
 
 **Schedule branch.** After dry-run preflight and replication-slot checks, stock `StartInstanceDestroyAction::admit` calls `NativeSchedules::removeForInstances` on the captured member IDs, or the target ID when no member list exists. For each `trigger=Swamp` row, PHP removes the Swamp trigger, deletes the workflow if its ID was recorded, and deletes the command vault copy. A fire already started can finish. This runs before the transaction that records the removal. Inventory the whole set and qualify the candidate before trigger removal or target mutation. A Schedule requiring that cleanup blocks the Swamp-independent candidate. The selected forced routed clone case is already Schedule-free under the stock engine eligibility and makes zero Swamp Schedule calls. [Shared admission](../../../apps/gateway/app/Actions/Instances/StartInstanceDestroyAction.php) · [Native Schedules](../../../apps/gateway/app/Domain/Schedules/NativeSchedules.php)

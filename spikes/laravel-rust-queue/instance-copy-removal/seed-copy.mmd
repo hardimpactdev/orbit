@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: none · ci-runner role convergence
   %% kind: instance.seed_copy
   autonumber
@@ -24,10 +24,10 @@ sequenceDiagram
   %%> Check the reported actions and features for both sides of each transfer before binding Rust. Include listener identity, TLS-bound remote, push/refresh for each applicable half, conditional renames and release deletes when reachable. Missing support on any participant excludes the whole plan before any remote setup or push.
   Note over EN: Take the default seed hold<br/>instance_seed:ID
   %%> Refuse a deploy's waiting or held claim or an open copy's lock. Record an independent Operation, target default Instance, root source Node, triggered_by=node_role, null request/parent for this callback. Bind one Rust plan with a budget of 900 + 2500 × target count seconds.
-  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
-  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
   par Snapshot inventories
   EN->>S: Read source base snapshots<br/>pinned · incus.instance.read
   %%> Read the nested source once for this bound seed and cohort. Its base name determines whether to inspect the target holders for a matching previous seed.
@@ -63,10 +63,12 @@ sequenceDiagram
   opt Release authorized and all targets passed
   EN->>S: Recheck source snapshots<br/>pinned · one read per owner
   %%> Read the source instance and applicable volume in parallel. Require the admitted seed still present by name on the source instance. Select each named base from its own fresh inventory.
-  EN->>S: Release eligible bases<br/>blocked · one named delete each
-  %%> Each source instance or volume base needs its own snapshot-delete contract. Await the applicable deletes. A failed target prevents release.
+  EN->>S: Release eligible bases<br/>one snapshot order per owner
+  %%> Use incus.snapshot.ensure or incus.volume.snapshot.ensure with state absent for each selected source base. Await the applicable deletes. A failed target prevents release.
   end
   Note over EN: Project each target once<br/>proof_seeds · failed Activity
   %%> Under the copy Operation lock upsert surviving passed Nodes with holder, commit, taken_at and this ID. Failed or missing outputs retain any previous proof_seeds row. The physical holder can already be partially refreshed, for example when the volume push succeeded and the container push failed. Store passed and failed lists. Free the hold. After commit record redacted per-failure Activities and request admitAfter for a moved seed or untried Nodes.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured cohort budget and cancellation policy. Reconcile already dispatched pushes before releasing the seed-copy lock and preserve confirmed per-target results.
   EN-->>GW: Expose copy Operation<br/>its own ID and seed rows
   %%> Ordinary Operation reads and the current proof-place view observe the result. Correlate to the triggering role run by callback, Node, target set and seed identity. The role and copy have distinct terminal states.

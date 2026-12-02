@@ -1,6 +1,22 @@
 # instance.migrate
 
-R2 draft for parent review. Nick’s approval is pending. [Optimized sequence](migrate.mmd).
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** Default development host checkout to a fresh container with first seed; retain the old checkout only after readiness and cutover. Non-default T3 registration is outside the proof scope.
+
+**Landed contracts.** Named snapshot creation and independent instance readback are available (#4449). #4442/#4466/#4476/#4478 cover export evidence; #4454 covers guest dotenv and #4451 covers host manager reload. Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/migrate/proof.yaml) and [fixture contract](../swamp/instance/migrate/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
+R2 draft for parent review. Historical approval status at the draft pin. [Optimized sequence](migrate.mmd).
 
 **Placement and dependencies.** The pinned admission accepts development host checkouts. It reserves a runtime on the same Node, so source and guest orders reach one executor with different scopes. An attached server database stays in place. A SQLite source must be inside the checkout. The named Project default may still own the common repository of another checkout. Retirement eligibility is recomputed against live Git identities immediately before moving anything. The production-container alternate is a design document outside the pinned admission. Pass shared create/complete/server work to the parent for coordination. No independent create, complete, sleep, wake or start Operation arises from the stock migration phases.
 
