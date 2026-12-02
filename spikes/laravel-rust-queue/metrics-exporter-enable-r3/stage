@@ -57,7 +57,7 @@ php)
     [[ $(jq -er .php_archive_sha256 "$manifest") == "$expected" ]]
     [[ $(sha256sum "$archive" | cut -d' ' -f1) == "$expected" ]]
     [[ $(gzip -dc "$archive" | git get-tar-commit-id) == "$commit" ]]
-    remote bash -ec 'umask 077; mkdir -m700 "$1"' _ "$stage_path"
+    remote bash -ec 'umask 077; mkdir -p -m700 "$1"; mkdir -m700 "$2"' _ "$base/candidate" "$stage_path"
     remote tar -xzf - -C "$stage_path" <"$archive"
     remote bash -ec 'cat > "$1/source.json"' _ "$stage_path" <"$manifest"
     gzip -dc "$archive" | python3 -c 'import hashlib,sys,tarfile
@@ -77,6 +77,36 @@ with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
         cat source.json
         sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
     ' _ "$base" "$stage_path"
+    ;;
+worker)
+    manifest=${2:?ready manifest}
+    php_pin=${3:?PHP commit}
+    rust_pin=${4:?Rust source commit}
+    binary=${5:?release binary}
+    expected=${6:?binary SHA-256}
+    [[ $php_pin =~ ^[0-9a-f]{40}$ && $rust_pin =~ ^[0-9a-f]{40}$ && $expected =~ ^[0-9a-f]{64}$ ]]
+    for pin in "$php_pin" "$rust_pin" "$expected"; do
+        jq --arg value "$pin" -e 'any(.. | strings; . == $value)' "$manifest" >/dev/null
+    done
+    [[ -x $binary && $(sha256sum "$binary" | cut -d' ' -f1) == "$expected" ]]
+    remote bash -ec '
+        test "$(cat "$1/candidate/php-path")" = "$1/candidate/php-$2"
+        test ! -f "$1/candidate/ready.json"
+        umask 077
+        cat > "$1/candidate/rust-gateway"
+        echo "$3  $1/candidate/rust-gateway" | sha256sum -c
+        chmod 500 "$1/candidate/rust-gateway"
+    ' _ "$base" "$php_pin" "$expected" <"$binary"
+    {
+        printf 'ME3_WORKER_SHA256=%s\n' "$expected"
+        printf 'ME3_WORKER_PATH=%s/candidate/rust-gateway\n' "$base"
+        cat <<'LAUNCH'
+export ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1
+export ORBIT_RUST_ENGINE_SOCKET="$D/engine.sock"
+worker=(env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$ME3_WORKER_PATH" engine:worker)
+LAUNCH
+    } | remote bash -ec 'umask 077; cat > "$1/candidate/launch"' _ "$base"
+    remote bash -ec 'umask 077; cat > "$1/candidate/ready.json"; sha256sum "$1/candidate/ready.json" "$1/candidate/launch"' _ "$base" <"$manifest"
     ;;
 tools)
     tar -cf - namespace run-step runtime probe.py observe.php native.yaml correlation.yaml pair.yaml |
