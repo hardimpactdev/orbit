@@ -53,7 +53,7 @@ sequenceDiagram
   opt Human CLI success
     C->>G: Read tracking status<br/>GET instances/ID/analytics
     %%> How:
-    %%> - The CLI performs the existing display read. The JSON path uses the Operation response.
+    %%> - The CLI performs the existing display read. The JSON path makes one final Operation GET and prints that response.
     G-->>C: Tracking is disabled
     %%> Result:
     %%> - The selected scope has no tracking host and makes no Plausible call. Instance application Routes and Plausible history stay intact.
