@@ -36,7 +36,7 @@ class FixtureCostEvidenceTest(unittest.TestCase):
         publish = fixtures['swamp/tests/task_copy_publish_test.py']
         current = units.collect(publish['file'])
         self.assertEqual(publish['cases'], current['cases'])
-        self.assertEqual(len(current['cases']), 25)
+        self.assertEqual(len(current['cases']), 27)
         self.assertFalse(set(seen) & set(current['cases']))
         self.assertLessEqual(publish['cost'] + budget['slice_startup_seconds'], 90)
         harness = runpy.run_path(str(ROOT / 'swamp/tests/_support/task_instance_workspace.py'))

@@ -34,7 +34,7 @@ const workspace = { runtime: { project: "orbit-instances", name: "task-41" }, br
 const publish = (group: number) => ({ operation_id: 900 + group, intent: { group_id: group, instance_id: 500 + group, node_id: node, workspace, ssh_execution: ssh } });
 
 Deno.test("a publish names its group only for the content check, the import and the push", () => {
-  assertEquals(scoped("workflow-operation-task-publish.yaml", publish(41), publish(42)), ["Check the .env content", "Import the bundle", "Push the branch"]);
+  assertEquals(scoped("workflow-operation-task-publish.yaml", publish(41), publish(42)), ["Check the .env content", "Fetch the start commit", "Import the bundle", "Push the branch"]);
 });
 
 Deno.test("the publish passes its group to every workspace phase", () => {

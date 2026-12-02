@@ -34,10 +34,8 @@
       - intent.approved | default('') is match('^([0-9a-f]{40}([0-9a-f]{24})?)?$')
       # The copy's scratch is named by its Instance, so the next sync of the copy finds what a cancelled one left.
       - workspace_phase not in workspace_base_phases or (intent.instance_id | default(0) is integer and intent.instance_id | default(0) > 0)
-      # The copy check of a publication reads the range from the copy's recorded start.
-      - workspace_phase != 'scan' or intent.start | default('') is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
-      # A publication export bounds its bundle to start..candidate.
-      - workspace_phase != 'export' or intent.worker_bundle is not defined or intent.start | default('') is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
+      # The copy check and bounded publication export read the range from the copy's recorded start.
+      - (workspace_phase != 'scan' and not (workspace_phase == 'export' and intent.worker_bundle is defined)) or intent.start | default('') is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
       # The handoff check of a copy merges the default head it brought in; uncommitted work goes first, with the check's message.
       - workspace_phase != 'base-merge' or intent.message | default(none) is string
     fail_msg: tasks.workspace_target_invalid
