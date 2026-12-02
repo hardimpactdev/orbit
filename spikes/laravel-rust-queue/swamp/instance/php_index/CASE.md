@@ -10,3 +10,5 @@ Provisioning and wiring the fixture driver to stock PHP and the Nodes are pendin
 - **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
 
 Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+
+The executor exposes `incus.snapshot.rename` for one snapshot identified by its creation timestamp. This covers promotion of a staged instance snapshot on a non-nested default without dependent disks. The Rust operation still needs a bounded Phpactor build as the guest agent and an atomic pending-fingerprint promotion by that account. The proof driver remains pending.
