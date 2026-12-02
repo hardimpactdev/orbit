@@ -449,7 +449,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key` or `existing`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
@@ -1237,6 +1237,8 @@ They meet the [five conditions](#what-a-primitive-may-be):
 - Typed input: the commands are fixed in the Rust code, and the order supplies only checked values.
 
 They join the host family and the Gateway's signable actions. No flow sends them yet, and none answers `conn.pairing_create`. The Gateway admits a kind only on Nodes that report it, from agent 0.42.0.
+
+With feature `file.ensure_metadata`, state `metadata` takes an absolute Node path and `owner` with `user`, `group` and `mode`. The path must resolve without symlinks to an existing regular file owned by the named user. The executor changes group and mode through the open file descriptor and checks that the live entry still has the same device, inode and UID and the requested group and mode. File content and hard links stay in place. The action answers 1 for a repair and 0 when the metadata already matches. An absent path, symlink, other file type, wrong owner or failed read-back answers `file.ensure_failed`.
 
 A `file.ensure` file with `from_sha256` that holds neither that digest nor the desired content refuses `owned_revision_conflict` and changes nothing.
 

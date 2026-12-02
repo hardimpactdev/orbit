@@ -1,4 +1,6 @@
 mod complete;
+mod node_steps;
+mod register;
 mod run_steps;
 mod sleep;
 mod sleep_bus;
@@ -18,6 +20,7 @@ pub(super) fn register(routing: &mut Routing) {
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     sleep::ENGINE_HANDLER,
     run_steps::HANDLER,
+    register::HANDLER,
     super::EngineHandler {
         supports: |kind| kind == unregister::KIND,
         advance: |id, deadline| Box::pin(unregister::advance(id, deadline)),

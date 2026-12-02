@@ -8,10 +8,10 @@ case_name=$1
 progress() { printf '%s\n' "$*" >>"$base/progress"; }
 failure() {
     progress "runtime failed at line $1 (caller $2)"
-    for log in stock-init.stderr ssh-pull.stderr cfgmgmt-pull.stderr vault.stderr access.stderr access-secret.stderr serve.log token.stderr worker.log ssh-preflight.log peer-dbus.log peer-resolved.log public-dns.log private-dns.log sshd.log migrate.log seed.log queue.log poll.log; do
+    for log in stock-init.stderr ssh-pull.stderr cfgmgmt-pull.stderr vault.stderr access.stderr access-secret.stderr serve.log token.stderr worker.log ssh-preflight.log peer-dbus.log peer-resolved.log public-dns.log private-dns.log sshd.log migrate.log seed.log queue.log poll.log nats.log consumer.log rust-worker.log executor.log http.log; do
         if [[ -s $state/$log ]]; then
             local codes
-            codes=$(grep -Eo 'Fixture check failed: [a-zA-Z _]+|auth_gate_blocked|no_credential|invalid_version|extension_not_found|not found|Failed to download|no matching worker|no ready worker|tls handshake failed|registered worker|could not enroll|Host key verification failed|Permission denied \(publickey\)|SSH command failed|execution error|[a-z_]+_failed|unreachable|Connection refused|Permission denied|NotFound|Unauthorized|UnauthorizedAccess|Unexpected server response|AccessDenied|Unknown option|Invalid argument|Address already in use|operation not supported|Operation not permitted|kex_exchange_identification|Connection reset by peer|No route to host|Bad owner or permissions|not in the sudoers|a password is required|Account is locked|Could not chdir|client loop|mux_client|Connection closed|Failed to bind|ServiceUnknown|AccessDenied|No such file or directory|InvalidCertificate\([A-Za-z]+\)|UnknownIssuer|NotValidForName|EndEntityUsedAsCa|unable to get local issuer certificate|certificate|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|swamp\.[a-z_]+|operation\.[a-z_]+' "$state/$log" | sort -u || true)
+            codes=$(grep -Eo 'Fixture check failed: [a-zA-Z _]+|auth_gate_blocked|no_credential|invalid_version|extension_not_found|not found|Failed to download|no matching worker|no ready worker|tls handshake failed|registered worker|could not enroll|Host key verification failed|Permission denied \(publickey\)|SSH command failed|execution error|[a-z_]+_failed|unreachable|Connection refused|Permission denied|NotFound|Unauthorized|UnauthorizedAccess|Unexpected server response|AccessDenied|Unknown option|Invalid argument|Address already in use|operation not supported|Operation not permitted|kex_exchange_identification|Connection reset by peer|No route to host|Bad owner or permissions|not in the sudoers|a password is required|Account is locked|Could not chdir|client loop|mux_client|Connection closed|Failed to bind|ServiceUnknown|AccessDenied|No such file or directory|InvalidCertificate\([A-Za-z]+\)|UnknownIssuer|NotValidForName|EndEntityUsedAsCa|unable to get local issuer certificate|certificate|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|swamp\.[a-z_]+|operation\.[a-z_]+|engine\.[a-z_]+|peer\.identity_unknown' "$state/$log" | sort -u || true)
             if [[ -n $codes ]]; then progress "$log: $codes"; fi
         fi
     done
@@ -129,6 +129,10 @@ mkdir -p "$guest/dev/shm/orbit/hibernation" "$guest/data/caddy/orbit/hibernation
 for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
     printf 'fixture\n' >"$guest/$path"
 done
+if [[ $case_name == register-rust ]]; then
+    source "$base/rust-runtime"
+    exit
+fi
 progress stock-repo
 export SWAMP_HOME=$state/swamp-home DENO_DIR=$state/swamp-home/deno-cache
 as_orbit cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
