@@ -99,18 +99,9 @@ async fn admit(
                     "The Database server is not active.",
                 ));
             }
-            // A missing stored password is decisive. Confirming a populated ciphertext is
-            // deferred to the supported ACL execution path, where the credential is needed.
-            if tx
-                .query(
-                    "select id from database_connections where database_server_id=?
-            and (password is null or trim(password)='') limit 1",
-                )
-                .bind(server.id)
-                .scalar::<i64>()
-                .await?
-                .is_some()
-            {
+            let connections = tx.query("select password from database_connections where database_server_id=?")
+                .bind(server.id).select_as::<ConnectionPassword>().await?;
+            if connections.into_iter().any(|row| !row.filled()) {
                 return Ok(reject(
                     StatusCode::CONFLICT,
                     "database.server_in_use",
@@ -200,6 +191,23 @@ const ACTIONS: [&str; 3] = [
     "valkey.endpoint.read",
 ];
 const LABELS: [&str; 3] = ["orbit.managed", "orbit.container.kind", "orbit.process.id"];
+
+#[derive(laravel::db::FromRow)]
+struct ConnectionPassword {
+    password: Option<String>,
+}
+
+impl ConnectionPassword {
+    fn filled(self) -> bool {
+        self.password
+            .and_then(|ciphertext| laravel::crypt::decrypt_string(&ciphertext).ok())
+            .is_some_and(|password| {
+                !password
+                    .trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
+                    .is_empty()
+            })
+    }
+}
 
 #[derive(laravel::db::FromRow)]
 struct Target {

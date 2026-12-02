@@ -1,9 +1,9 @@
 {
   "case_id": "migration-database-server-close-signed",
-  "run_id": "8c585e67-8ceb-48e8-8dcc-240df2207398",
-  "fixture": "mdbd-11c66be3f07b8b2b",
+  "run_id": "7f88baed-81c3-4ea9-a82e-efa4d1849b1c",
+  "fixture": "mdbd-7f7e6ee817292f06",
   "status": "succeeded",
-  "duration_ms": 65144,
+  "duration_ms": 78860,
   "jobs": [
     {
       "name": "stock",
@@ -58,6 +58,7 @@
     "comparison": {
       "candidate": {
         "authenticated_ping": true,
+        "blank_password_refused": true,
         "http": 202,
         "keyed_replay": true,
         "kind": "database_server.close",
@@ -69,8 +70,8 @@
       },
       "matched": true,
       "operation_ids": {
-        "php": 685,
-        "rust": 690
+        "php": 775,
+        "rust": 777
       },
       "owners": {
         "candidate": "rust",
@@ -84,6 +85,7 @@
       "scenario": "close",
       "stock": {
         "authenticated_ping": true,
+        "blank_password_refused": true,
         "http": 202,
         "keyed_replay": true,
         "kind": "database_server.close",
@@ -97,5 +99,10 @@
     "cleanup": {
       "leftovers": 0
     }
+  },
+  "build": {
+    "php_checkout": "ee77b47808d0d502603eb206c1c86c93c5fb02f6",
+    "rust_gateway_sha256": "906af99468695ec0d9112a7ae1fabaffc7fbe6dad99cf643c63267938304eb9c",
+    "executor_sha256": "864d4189930d6aca578bf116550c5e4593b66fbfd2bcc8a44c39d2ecc249a8f6"
   }
 }

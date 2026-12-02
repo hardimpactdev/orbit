@@ -163,6 +163,17 @@ def close(base, slug):
 
     assert ping("PING\n") == ["PONG"]
     route = f"database-servers/{slug}"
+    encrypt = r'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo Illuminate\Support\Facades\Crypt::encryptString(" ");'
+    blank = subprocess.run(["php", "-r", encrypt], cwd=Path.home() / "orbit/apps/gateway",
+                           capture_output=True, text=True, timeout=15, check=True).stdout
+    dependent = f"{slug}-dependent"
+    with db:
+        db.execute("insert into database_connections (slug,driver,database_server_id,password) values (?,'redis',?,?)",
+                   (dependent, identifier, blank))
+    assert api(base, "PATCH", route, {"require_password": True}) == (409, "database.server_in_use")
+    assert ping("PING\n") == ["PONG"]
+    with db:
+        db.execute("delete from database_connections where slug=?", (dependent,))
     status, admitted = api(base, "PATCH", route, {"require_password": True}, key=slug)
     assert status == 202, ("close admission", status, admitted if isinstance(admitted, str) else None)
     receipt = operation(admitted["id"])
@@ -178,7 +189,7 @@ def close(base, slug):
                        (admitted["id"],)).fetchone()[0]
     result = {"http": status, "kind": receipt["kind"], "status": receipt["status"],
               "result": receipt["result"], "published_noauth": True, "authenticated_ping": True,
-              "keyed_replay": True}
+              "keyed_replay": True, "blank_password_refused": True}
     evidence = {"server": result, "operation_id": admitted["id"], "owner": owner or "php"}
     if base == candidate:
         assert owner == "rust"
