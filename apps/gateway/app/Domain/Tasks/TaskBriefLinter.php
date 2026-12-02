@@ -368,7 +368,7 @@ final class TaskBriefLinter
         $skipRedirectTarget = false;
         $len = strlen($command);
 
-        $flushToken = static function () use (&$current, &$token, &$inToken, &$skipRedirectTarget): void {
+        $flushToken = static function (array &$current, string &$token, bool &$inToken, bool &$skipRedirectTarget): void {
             if (! $inToken) {
                 return;
             }
@@ -381,8 +381,8 @@ final class TaskBriefLinter
             $inToken = false;
         };
 
-        $flushCommand = static function () use (&$commands, &$current, $flushToken, &$skipRedirectTarget): void {
-            $flushToken();
+        $flushCommand = static function (array &$commands, array &$current, string &$token, bool &$inToken, bool &$skipRedirectTarget) use ($flushToken): void {
+            $flushToken($current, $token, $inToken, $skipRedirectTarget);
             $skipRedirectTarget = false;
             if ($current !== []) {
                 $commands[] = $current;
@@ -423,7 +423,7 @@ final class TaskBriefLinter
             }
 
             if ($ch === "\n" || $ch === ';') {
-                $flushCommand();
+                $flushCommand($commands, $current, $token, $inToken, $skipRedirectTarget);
 
                 continue;
             }
@@ -432,7 +432,7 @@ final class TaskBriefLinter
                 if ($i + 1 < $len && $command[$i + 1] === $ch) {
                     $i++;
                 }
-                $flushCommand();
+                $flushCommand($commands, $current, $token, $inToken, $skipRedirectTarget);
 
                 continue;
             }
@@ -443,7 +443,7 @@ final class TaskBriefLinter
                     $token = '';
                     $inToken = false;
                 } else {
-                    $flushToken();
+                    $flushToken($current, $token, $inToken, $skipRedirectTarget);
                 }
                 if ($i + 1 < $len && $command[$i + 1] === $ch) {
                     $i++;
@@ -461,7 +461,7 @@ final class TaskBriefLinter
             }
 
             if (ctype_space($ch)) {
-                $flushToken();
+                $flushToken($current, $token, $inToken, $skipRedirectTarget);
 
                 continue;
             }
@@ -470,7 +470,7 @@ final class TaskBriefLinter
             $inToken = true;
         }
 
-        $flushCommand();
+        $flushCommand($commands, $current, $token, $inToken, $skipRedirectTarget);
 
         return $commands;
     }
