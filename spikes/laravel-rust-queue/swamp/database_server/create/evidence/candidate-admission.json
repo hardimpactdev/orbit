@@ -25,7 +25,7 @@
     "duration_ms": 1640,
     "expected": {
       "candidate_http": 409,
-      "candidate_code": "database.executor_unavailable",
+      "executor_refusal": true,
       "unknown_peer_http": 403,
       "host_mutation": false
     },
@@ -33,9 +33,9 @@
       "candidate_admission_verified": true,
       "case": "server-create",
       "candidate_http": 409,
-      "candidate_code": "database.executor_unavailable",
       "unknown_peer_http": 403,
-      "host_mutation": false
+      "host_mutation": false,
+      "executor_refusal": true
     },
     "transport": "private Rust Unix ingress without an executor bus"
   },

@@ -1,0 +1,50 @@
+{
+  "scenario": "database_server.destroy",
+  "run_id": "c3db77b9-c9ab-4409-a2d2-31f5fd4fefa8",
+  "workflow": "migration-database-server-destroy-pair",
+  "status": "succeeded",
+  "started_at": "2026-12-02T14:03:39.170Z",
+  "duration_ms": 279373,
+  "stock": {
+    "job": "exercise",
+    "assert_step": "verify-effect",
+    "duration_ms": 138953,
+    "expected": "succeeded",
+    "observed": {
+      "kind": "database_server.destroy",
+      "operation_id": 545,
+      "result": {
+        "backend": "absent"
+      },
+      "status": "succeeded"
+    }
+  },
+  "candidate": {
+    "job": "candidate",
+    "assert_step": "verify-admission",
+    "duration_ms": 111174,
+    "expected": {
+      "candidate_http": 409,
+      "executor_refusal": true,
+      "unknown_peer_http": 403,
+      "host_mutation": false
+    },
+    "observed": {
+      "candidate_admission_verified": true,
+      "case": "server-destroy",
+      "candidate_http": 409,
+      "unknown_peer_http": 403,
+      "host_mutation": false,
+      "executor_refusal": true
+    },
+    "transport": "private Rust Unix ingress without an executor bus",
+    "record_only_destroy": {
+      "record_only_verified": true,
+      "operation_id": 560
+    }
+  },
+  "cleanup_leftovers": {
+    "cleanup": 0,
+    "cleanup-candidate": 0
+  }
+}
