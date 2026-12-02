@@ -2,6 +2,14 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+proof=${NODE_NESTED_PROOF:-worker_known_hosts}
+case "$proof" in
+    worker_known_hosts) scenario=worker-known-hosts-first-pin-stable-worker ;;
+    update) scenario=node-update-explicit-apps-root ;;
+    *) exit 2 ;;
+esac
+proof_dir="$here/../../$proof"
+workflow_name="node-${proof//_/-}-paired"
 root=$(git -C "$here" rev-parse --show-toplevel)
 cd "$root"
 base_commit=$(git rev-parse "${1:?Gateway source commit}^{commit}")
@@ -22,7 +30,7 @@ cleanup() {
     rm -rf -- "$stage"
     if remote test -x "$base/bundle/adapter"; then
         for owner in stock-php rust; do
-            remote "$base/bundle/adapter" down worker-known-hosts-first-pin-stable-worker "$fixture" "$owner" >/dev/null || return 1
+            remote "$base/bundle/adapter" down "$scenario" "$fixture" "$owner" >/dev/null || return 1
         done
     fi
     remote rm -rf -- "$base"
@@ -31,11 +39,27 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$stage/grants"
 cp "$here"/{adapter,launch.sh,runtime.sh,seed.php,bus.php,scope.py,observe.py} "$stage/"
+printf '%s\n' "$scenario" >"$stage/scenario"
+printf '%s\n' "$proof" >"$stage/proof"
+if [[ $proof == update ]]; then
+    cp "$proof_dir/nested/observe.py" "$stage/"
+fi
 spike="$root/spikes/laravel-rust-queue"
 cp "$spike/swamp/fixture/tls-front.php" "$stage/"
 sed -e 's/10\.231\.0\.1/127.0.0.1/' -e 's/orbit\.node\.2\.orders/orbit.node.1.orders/' \
     "$spike/swamp/process-restart/delivery.php" >"$stage/delivery.php"
-git show "$base_commit:swamp/workflows/workflow-operation-node-worker-known-hosts.yaml" >"$stage/workflow.yaml"
+if [[ $proof == update ]]; then
+    python3 - "$stage/delivery.php" <<'PYTHON'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+source = path.read_text().replace(r"\r\nPING", r"\r\nSUB orbit.node.1.reads 4\r\nPING")
+source = source.replace("if ($entry['sid'] === 3)", "if (in_array($entry['sid'], [3, 4], true))")
+path.write_text(source)
+PYTHON
+fi
+git show "$base_commit:swamp/workflows/workflow-operation-node-${proof//_/-}.yaml" >"$stage/workflow.yaml"
 git show "$base_commit:swamp/config/serve-grants.json" >"$stage/serve-grants.json"
 git show "$base_commit:swamp/config/gateway-workflow-grants.json" >"$stage/gateway-workflow-grants.json"
 mkdir "$stage/config"
@@ -74,7 +98,7 @@ remote bash -ec '
     cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
     ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
 ' _ "$base"
-remote sh -c 'cat >"$1/paired.yaml"' _ "$base" <"$here/../paired.yaml"
+remote sh -c 'cat >"$1/paired.yaml"' _ "$base" <"$proof_dir/paired.yaml"
 remote bash -ec '
     cd "$1"
     export SWAMP_HOME="$1/runner-home" SWAMP_CONFIG_DIR="$1/runner-config"
@@ -83,10 +107,10 @@ remote bash -ec '
     mkdir outer "$SWAMP_CONFIG_DIR"
     cd outer
     swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
-    cp ../paired.yaml workflows/workflow-node-worker-known-hosts-paired.yaml
-    swamp workflow validate node-worker-known-hosts-paired --json >../validation.json 2>../validation.log
-    swamp workflow run node-worker-known-hosts-paired --input "fixture=$2" --input "adapter=$1/bundle/adapter" --json >../pair.json 2>../pair.log
-' _ "$base" "$fixture" || status=$?
+    cp ../paired.yaml "workflows/workflow-$3.yaml"
+    swamp workflow validate "$3" --json >../validation.json 2>../validation.log
+    swamp workflow run "$3" --input "fixture=$2" --input "adapter=$1/bundle/adapter" --json >../pair.json 2>../pair.log
+' _ "$base" "$fixture" "$workflow_name" || status=$?
 remote python3 - "$base" <<'PYTHON'
 import json
 import sys

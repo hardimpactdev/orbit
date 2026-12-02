@@ -20,7 +20,12 @@ $target = $create('target', '127.0.0.3');
 foreach (['gateway', 'vpn', 'swamp'] as $role) {
     $worker->roles()->create(['role' => $role, 'status' => 'active']);
 }
-$pin = explode(' ', trim(file_get_contents($argv[2].'/worker-host.pub')));
+$update = trim(file_get_contents($argv[2].'/proof')) === 'update';
+if ($update) {
+    $worker->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+    $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps']]])->saveQuietly();
+}
+$pin = explode(' ', trim(file_get_contents($argv[2].($update ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([
     'ssh_host_key_type' => $pin[0],
     'ssh_host_key' => $pin[1],

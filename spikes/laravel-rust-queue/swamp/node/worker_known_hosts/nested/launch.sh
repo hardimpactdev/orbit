@@ -10,7 +10,8 @@ export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh" "$base/executor"
 cd "$base/repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
-cp "$base/workflow.yaml" workflows/workflow-operation-node-worker-known-hosts.yaml
+proof=$(<"$base/proof")
+cp "$base/workflow.yaml" "workflows/workflow-operation-node-${proof//_/-}.yaml"
 mkdir -p grants
 cp "$base/grants/"*.yaml grants/
 for name in serve-driver user-run user-read worker-access; do
@@ -50,8 +51,16 @@ chown orbit:orbit "$base/host.pub"
 runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/worker-host"
 runuser -u orbit -- bash -c 'umask 077; read -r type key _ <"$1/worker-host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
 runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/id"
+ssh_host=127.0.0.3
+if [[ $(<"$base/proof") == update ]]; then
+    ssh_host=127.0.0.1
+    mount -t tmpfs -o mode=0755 node-update-fixture /mnt
+    mkdir -m 0755 /mnt/fixture
+    mkdir -p /etc/orbit/swamp-role-worker
+    install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
+fi
 cat >"$base/sshd.conf" <<SSHD
-ListenAddress 127.0.0.3
+ListenAddress $ssh_host
 Port 22
 HostKey $base/host
 PidFile $base/sshd.pid

@@ -6,6 +6,7 @@ namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ReleaseToolProjection;
@@ -82,6 +83,26 @@ final readonly class RustReceiptSettlement
             }
             $projection = $this->direct->projection($operation);
             $succeeded = $status === 'succeeded';
+            if ($projection instanceof NodeSettingsProjection) {
+                $projection->applyReceipts($operation, [
+                    ...(new EngineRun($id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+                    'status' => $status,
+                    'error_code' => match (true) {
+                        $timedOut => 'operation.timed_out',
+                        $status === 'failed' => 'node.settings_root_failed',
+                        default => null,
+                    },
+                    ...($status === 'failed' && ! $timedOut ? ['failure' => [
+                        'failed_step' => match ($outcome['failed_step']) {
+                            'verify-apps-root' => 'Check owner and mode',
+                            default => 'Create the apps folder',
+                        },
+                        'stderr_recorded' => false,
+                    ]] : []),
+                ]);
+
+                return;
+            }
             $step = $outcome['failed_step'];
             $code = $succeeded ? null : match ($operation->kind) {
                 'tool.apt_repository_add' => $step === 'refresh-index' ? 'tool.repository_unavailable' : 'tool.repository_failed',
