@@ -424,26 +424,161 @@ mod tests {
         }
     }
 
+    async fn serve_mock_profile_nats(
+        listener: tokio::net::TcpListener,
+        port: u16,
+        old_scope: String,
+        new_scope: String,
+        mut old_pull_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (socket, _) = listener.accept().await.expect("accept");
+        let (reader, mut writer) = socket.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let info = format!(
+            "INFO {{\"server_id\":\"MOCK1\",\"server_name\":\"mock\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":{port},\"max_payload\":1048576,\"client_id\":1,\"headers\":true}}\r\n"
+        );
+        writer.write_all(info.as_bytes()).await.expect("write info");
+        writer.flush().await.expect("flush info");
+
+        let mut subscriptions: Vec<(String, String)> = Vec::new();
+        let mut active_scope = String::new();
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == "PING" {
+                writer.write_all(b"PONG\r\n").await.expect("write pong");
+                writer.flush().await.expect("flush pong");
+            } else if let Some(rest) = trimmed.strip_prefix("SUB ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    subscriptions.push((parts[0].to_owned(), parts[parts.len() - 1].to_owned()));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("PUB ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let (topic, reply_to, len): (&str, Option<&str>, usize) = match parts.as_slice() {
+                    [topic, reply, len] => (topic, Some(*reply), len.parse().unwrap_or(0)),
+                    [topic, len] => (topic, None, len.parse().unwrap_or(0)),
+                    _ => continue,
+                };
+                let mut body = vec![0_u8; len + 2];
+                reader.read_exact(&mut body).await.expect("read pub body");
+
+                let Some(reply_to) = reply_to else {
+                    continue;
+                };
+                let sid = subscriptions.iter().find_map(|(sub, sid)| {
+                    if sub == reply_to
+                        || sub
+                            .strip_suffix('>')
+                            .is_some_and(|prefix| reply_to.starts_with(prefix))
+                    {
+                        Some(sid.clone())
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(rest_open) = topic.strip_prefix("nats.open.PROFILE_NOTICES.") {
+                    if let Some((name, scope)) = rest_open.split_once('.') {
+                        active_scope = scope.to_owned();
+                        if let Some(sid) = sid {
+                            let payload = format!("{{\"name\":\"{name}\"}}");
+                            let msg = format!(
+                                "MSG {reply_to} {sid} {}\r\n{payload}\r\n",
+                                payload.len()
+                            );
+                            writer.write_all(msg.as_bytes()).await.expect("write open");
+                            writer.flush().await.expect("flush open");
+                        }
+                    }
+                } else if topic.starts_with("nats.MSG.NEXT.PROFILE_NOTICES.") {
+                    if active_scope == old_scope {
+                        if let Some(tx) = old_pull_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    } else if active_scope == new_scope {
+                        if let Some(sid) = sid {
+                            let payload = r#"{"profile_id":1,"version":2}"#;
+                            let msg = format!(
+                                "MSG {reply_to} {sid} {}\r\n{payload}\r\n",
+                                payload.len()
+                            );
+                            writer
+                                .write_all(msg.as_bytes())
+                                .await
+                                .expect("write notice");
+                            writer.flush().await.expect("flush notice");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_pending_profile_pull_on_key_rotation_drops_cleanly() {
         let old_key: ProfileEventKey = "0123456789abcdef0123456789abcdef".parse().expect("old key");
         let new_key: ProfileEventKey = "fedcba9876543210fedcba9876543210".parse().expect("new key");
-        assert_ne!(old_key, new_key);
-
-        let (rotate_tx, mut rotate_rx) = tokio::sync::oneshot::channel::<ProfileEventKey>();
-        let pull_task = tokio::spawn(async move {
-            let pending_pull = std::future::pending::<Result<Option<ProfileUpdatedNotice>, NatsError>>();
-            tokio::select! {
-                _ = pending_pull => None,
-                rotated = &mut rotate_rx => rotated.ok(),
-            }
-        });
-
-        rotate_tx.send(new_key.clone()).expect("send rotated key");
-        let replacement_key = tokio::time::timeout(Duration::from_secs(1), pull_task)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("cancel must not hang")
-            .expect("task must not panic");
-        assert_eq!(replacement_key, Some(new_key));
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (old_pull_tx, old_pull_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(serve_mock_profile_nats(
+            listener,
+            port,
+            subjects::profile_updated(&old_key),
+            subjects::profile_updated(&new_key),
+            Some(old_pull_tx),
+        ));
+
+        let client = async_nats::connect(format!("nats://127.0.0.1:{port}"))
+            .await
+            .expect("connect mock nats");
+        let nats = NatsClient::new(client);
+
+        let mut old_sub = nats.profile_notices(&old_key).await.expect("open old sub");
+        assert_eq!(old_sub.event_key(), &old_key);
+
+        // Start old_sub.next() and wait until the mock server confirms the pull is in-flight,
+        // then cancel/drop the pending future and old_sub to simulate key rotation.
+        {
+            let pull_fut = old_sub.next();
+            tokio::pin!(pull_fut);
+            tokio::select! {
+                _ = &mut pull_fut => panic!("old pull should remain pending until cancelled"),
+                res = old_pull_rx => res.expect("server observed old pull"),
+            }
+        }
+        drop(old_sub);
+
+        let mut new_sub = nats.profile_notices(&new_key).await.expect("open new sub");
+        assert_eq!(new_sub.event_key(), &new_key);
+
+        let (notice, _msg) = tokio::time::timeout(Duration::from_secs(2), new_sub.next())
+            .await
+            .expect("new_sub.next() must not hang")
+            .expect("new_sub.next() must succeed")
+            .expect("expected ProfileUpdatedNotice");
+        assert_eq!(
+            notice,
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 2,
+            }
+        );
+
+        drop(new_sub);
+        drop(nats);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
     }
 }
