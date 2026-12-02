@@ -99,7 +99,9 @@ Orders for the same target execute serially under a per-target lock; different t
 
 ## Primitives
 
-The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway's PHP composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
+The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
+
+For Rust-owned systemd controls, the Gateway can read a terminal journal record by Operation step, action and target. The same receipt validation applies to recovered results. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 `ufw.ensure_rule` is the model for the shape. `firewall:allow` is one step that sends one typed rule. The executor reads the Node's ufw table, changes only what differs, reads the table again, and answers how many changes it made.
 

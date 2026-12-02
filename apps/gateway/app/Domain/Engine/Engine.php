@@ -591,7 +591,7 @@ final readonly class Engine
             ->whereNotNull('state->engine->finished_ms')->first();
         if ($operation === null || ! self::requiresReceipt($operation)
             || (! RustHostControl::owns($operation) && ($operation->kind !== TaskSyncEngineFlow::Kind
-                || ($operation->state['engine']['plan'] ?? null) !== TaskSyncEngineFlow::RustPlan))) {
+                || (ValidatedData::object($operation->state['engine'] ?? null)['plan'] ?? null) !== TaskSyncEngineFlow::RustPlan))) {
             return false;
         }
         if (! $operation->status->terminal()) {

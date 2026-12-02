@@ -19,6 +19,7 @@ use App\Models\Operation;
 use App\Models\Process;
 use App\Models\RouteCustomProxy;
 use App\Models\Schedule;
+use App\Support\ValidatedData;
 use DateTimeImmutable;
 
 final readonly class RustHostControl
@@ -31,7 +32,7 @@ final readonly class RustHostControl
     {
         $plan = self::plan($operation->kind);
 
-        return $plan !== null && RustEngineWorker::owns($operation) && ($operation->state['engine']['plan'] ?? null) === $plan;
+        return $plan !== null && RustEngineWorker::owns($operation) && (ValidatedData::object($operation->state['engine'] ?? null)['plan'] ?? null) === $plan;
     }
 
     public static function selects(Operation $operation, RustEngineWorker $worker): ?string
