@@ -82,40 +82,31 @@
       ]
     },
     "database_server.create": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Public route uses the PHP domain action even with a Rust family socket configured"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "f1b2b2811706f637a9ae41f64169fc84790285e2",
+        "blob_sha": "490e9c3ced83fd1f046015940141be9b8a3eb5cc",
         "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/server-create.md",
         "path": "spikes/laravel-rust-queue/database-design-105c6b09/server-create.mmd",
         "revision": "R1",
-        "scope_notes": "Fresh private Valkey Docker server with newly reserved Server and Process and a dedicated local volume. SQL initialization, retry, repair and adoption stay on stock PHP.",
+        "scope_notes": "Fresh private Valkey 8.1 on an explicitly approved Node and image digest, with newly reserved Server and Process and a dedicated local volume. SQL, other images, retries, repair and adoption stay on stock PHP.",
         "status": "approved"
       },
       "family": "database_server",
       "implementation": {
-        "commit": "21db4b17ea",
-        "missing_primitives": [
-          "Volume mount-root and provenance attestation",
-          "Sealed exclusive ACL-file creation",
-          "Typed Valkey container configuration",
-          "Exact-run spec and health readback",
-          "Authenticated and unauthenticated Valkey endpoint probes"
-        ],
+        "commit": "f025120d05",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/server_create.rs"
+          "spikes/laravel-rust-queue/src/families/database/server_create.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database_server.create",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-create-php",
@@ -156,6 +147,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:16:29.090Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/public-pair.yaml"
+        },
+        {
+          "case_id": "migration-database-server-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/signed-public.json",
+          "notes": "Both public routes returned backend active. The Rust worker recorded seven signed receipts, including health, authenticated PONG and unauthenticated NOAUTH. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "e987bbe1-7b58-48fb-b4ec-ae3d5499c8ed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:49:21Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/signed.yaml"
         }
       ]
     },
@@ -241,5 +242,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T19:08:15Z"
+  "updated_at": "2026-12-02T20:49:21Z"
 }
