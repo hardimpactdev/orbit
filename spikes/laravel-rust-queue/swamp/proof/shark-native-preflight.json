@@ -1,0 +1,42 @@
+{
+  "instance": "mig-conn-shark",
+  "instance_id": 4271,
+  "source_commit": "d7c164da7469d8decefe3b90de62e2d3b1a6df3b",
+  "observed_at": "2026-12-02T21:12:40Z",
+  "cases": {
+    "proof.command": "one-assigned-ci-shard",
+    "proof.verify": "standalone-node-list-verdict"
+  },
+  "verdict": "blocked_before_admission",
+  "php_vs_rust_parity": false,
+  "swamp_workflow_run": false,
+  "inventory": {
+    "gateway": "nested-gateway",
+    "task_owned_instances": 0,
+    "nested_fleet_projects": 0,
+    "active_nodes_with_nested_fleet_enabled": 0,
+    "undropped_warm_copies": 0,
+    "warm_candidates": [],
+    "recorded_ready_standalone_candidates": [],
+    "ordinary_instances_on_nested_app_dev": 1,
+    "shared_fleet_base_snapshots": 3
+  },
+  "storage_probe": {
+    "node": "nested-app-dev",
+    "incus_project": "orbit-instances",
+    "pool": "orbit-instances",
+    "driver": "btrfs",
+    "requested_size": "64MiB",
+    "stock_required_option": "zfs.block_mode=true",
+    "admitted": false,
+    "error": "Invalid option for volume: zfs.block_mode",
+    "remaining_probe_volumes": 0,
+    "zfs_device_present_on_nested_app_dev": false
+  },
+  "disk_used_percent": {
+    "/": 8,
+    "/srv/inner-pool": 56
+  },
+  "created_task_copies": 0,
+  "remaining": "Qualify a disposable nested-fleet default with stock-compatible storage, two standalone copies, and two current-seed CI warm copies with a trusted CI selection."
+}

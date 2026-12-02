@@ -4,8 +4,8 @@
   "operations": {
     "proof.command": {
       "blockers": [
-        "A qualified CI warm copy pair is required. The Wave 4 preflight found no undropped warm copies or nested-fleet Projects.",
-        "Parent 665356872e readiness check blocked before admission. Qualify two current-seed warm copies and provide a trusted CI selection for the assigned shard. Evidence at spikes/laravel-rust-queue/swamp/proof/command/evidence/parent-665356872e-preflight.json."
+        "Shark native preflight found no nested-fleet default and the nested app-dev btrfs pool rejected zfs.block_mode, which stock default creation requires. Evidence at spikes/laravel-rust-queue/swamp/proof/shark-native-preflight.json.",
+        "Qualify two current-seed CI warm copies and a trusted CI selection for the assigned shard."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -155,8 +155,8 @@
     },
     "proof.verify": {
       "blockers": [
-        "A qualified standalone task copy pair is required. The Wave 4 preflight found no task-owned Instances or nested-fleet Projects.",
-        "Parent 665356872e readiness check blocked before admission. Qualify two disposable task copies with retained nested fleets for the standalone Node List case. Evidence at spikes/laravel-rust-queue/swamp/proof/verify/evidence/parent-665356872e-preflight.json."
+        "Shark native preflight found no nested-fleet default and the nested app-dev btrfs pool rejected zfs.block_mode, which stock default creation requires. Evidence at spikes/laravel-rust-queue/swamp/proof/shark-native-preflight.json.",
+        "Qualify two disposable task copies with retained nested fleets for the standalone Node List case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
