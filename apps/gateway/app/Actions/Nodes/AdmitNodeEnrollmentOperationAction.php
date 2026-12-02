@@ -10,6 +10,7 @@ use App\Domain\Nodes\NativeNodeEnrollmentInput;
 use App\Domain\Nodes\NodeEnrollmentPolicy;
 use App\Domain\Nodes\NodeProvisioningLock;
 use App\Domain\Nodes\NodeProvisioningLockException;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
@@ -32,7 +33,7 @@ final readonly class AdmitNodeEnrollmentOperationAction
 
     public function __construct(private StartOperationAction $operations, private OperationKinds $kinds, private OperationIdempotency $idempotency,
         private OperationStore $store, private NodeProvisioningLock $lock, private NodeEnrollmentPolicy $policy,
-        private NativeNodeEnrollmentInput $native) {}
+        private NativeNodeEnrollmentInput $native, private RustNodeSshPlan $rust) {}
 
     public function execute(ProvisionNodeData $data, ?string $requestId = null): Operation
     {
@@ -65,12 +66,14 @@ final readonly class AdmitNodeEnrollmentOperationAction
         if ($node->exists && $node->instances()->exists()) {
             throw new ResourceOperationException('node.has_instances', 'A Node with Instances cannot be enrolled again.', 409);
         }
+        $rust = $this->rust->selectsEnrollment($node, $spec);
         if (! $existed) {
             $node->fill([...$candidate, 'status' => LifecycleStatus::Provisioning]);
             $node->save();
         }
-        $operation = $this->operations->execute('node.add', 'node', $node->id, $node->id,
-            ['name' => $node->name], 'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id));
+        $operation = $rust ? $this->rust->createEnrollment($this->store, $node, $requestId)
+            : $this->operations->execute('node.add', 'node', $node->id, $node->id,
+                ['name' => $node->name], 'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id));
         if ($operation->wasRecentlyCreated) {
             $native = $this->native->capture($node, $operation, $spec, $data);
             $leaves = [];
@@ -80,13 +83,18 @@ final readonly class AdmitNodeEnrollmentOperationAction
                     $leaves[] = $leaf;
                 }
             }
-            $this->store->change($operation, ['input' => [...$operation->input,
+            $input = [...$operation->input,
                 'intent' => $native['intent'], 'execution_secrets' => $native['execution_secrets'],
                 'participant_node_ids' => $native['participant_node_ids'],
                 '_node_enrollment' => ['existed' => $existed, 'prior_state' => $prior, 'candidate' => $candidate,
                     'role_snapshots' => $native['role_snapshots'], 'certificates' => $leaves,
                     'agent_secret_hash' => $native['agent_secret_hash'],
-                    'settings_provided' => $data->settingsProvided, 'settings' => app(NodeSettingsNormalizer::class)->storedOver($node->settings, $data->settings)]]]);
+                    'settings_provided' => $data->settingsProvided, 'settings' => app(NodeSettingsNormalizer::class)->storedOver($node->settings, $data->settings)]];
+            if ($rust) {
+                $this->rust->bind($this->store, $operation, $input);
+            } else {
+                $this->store->change($operation, ['input' => $input]);
+            }
         }
 
         return $operation;

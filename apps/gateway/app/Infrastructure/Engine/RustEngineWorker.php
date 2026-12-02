@@ -86,7 +86,11 @@ final readonly class RustEngineWorker
             }
         }
         try {
-            $reply = $this->client($socket)->timeout(RustNodeSshPlan::owns($operation) ? 105 : 10)
+            $reply = $this->client($socket)->timeout(match (true) {
+                RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
+                RustNodeSshPlan::owns($operation) => 105,
+                default => 10,
+            })
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
         } catch (ConnectionException) {
             throw new RuntimeException('engine.rust_worker_unavailable');

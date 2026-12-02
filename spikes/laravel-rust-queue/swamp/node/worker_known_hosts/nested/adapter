@@ -87,7 +87,7 @@ elif (base / "proof").read_text().strip() in {"base_inventory", "ssh_access_conv
               "replay_same_operation", "observations", "signed_orders", "signed_receipts", "terminal_ms")
     if (base / "proof").read_text().strip() == "base_inventory":
         fields += ("verifier_retired_at_terminal",)
-elif (base / "proof").read_text().strip() in {"agent_rekey", "converge"}:
+elif (base / "proof").read_text().strip() in {"add", "agent_rekey", "converge"}:
     fields = tuple(verdict)
 else:
     fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",

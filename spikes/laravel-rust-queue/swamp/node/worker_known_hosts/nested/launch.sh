@@ -26,7 +26,7 @@ if [[ ( $proof == update || $proof == agent_rekey || $proof == converge ) && $ow
     swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
     swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
 fi
-if [[ $proof == base_inventory || $proof == ssh_access_converge || $proof == converge ]]; then
+if [[ $proof == add || $proof == base_inventory || $proof == ssh_access_converge || $proof == converge ]]; then
     mkdir -p "$SWAMP_HOME" .swamp
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     sed -i '/^trustedCollectives:/d' .swamp.yaml
@@ -43,6 +43,11 @@ if [[ $proof == base_inventory || $proof == ssh_access_converge || $proof == con
         if [[ $owner == stock-php ]]; then
             cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
         fi
+    fi
+    if [[ $proof == add ]]; then
+        cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml,workflows} .
+        timeout 45 deno bundle --platform deno --no-lock extensions/behaviors/operations/node-enrollment-plan/plan.ts             --output "$base/enrollment.bundle.js" >"$base/deno-prime.log" 2>&1
+        rm "$base/enrollment.bundle.js"
     fi
     if [[ $proof == base_inventory && $owner == stock-php ]]; then
         cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
@@ -132,6 +137,9 @@ LogLevel VERBOSE
 PermitRootLogin no
 AllowUsers orbit
 SSHD
+if [[ $(<"$base/proof") == add ]]; then
+    printf 'ListenAddress %s:22517\nForceCommand %s/mac-read\nDisableForwarding yes\nPermitTTY no\n'         "$ssh_host" "$base" >>"$base/sshd.conf"
+fi
 ip link set lo up
 if [[ -f $base/setup.sh ]]; then
     install -o root -g orbit -m 0640 /dev/null "$base/sshd.log"

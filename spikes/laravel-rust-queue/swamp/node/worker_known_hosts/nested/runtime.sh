@@ -72,6 +72,9 @@ ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
 ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
 APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
 proof=$(<"$base/proof")
+if [[ $proof == add ]]; then
+    cp "$base/gateway-id.pub" "$ORBIT_HOME/ssh/id_ed25519.pub"
+fi
 if [[ $proof == base_inventory ]]; then
     mkdir "$ORBIT_HOME/ca"
     openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=InventoryFixture \
@@ -99,6 +102,9 @@ if [[ $owner == rust ]]; then
         export ORBIT_RUST_NODE_SSH_CONTROL_NODE=1
         [[ $proof != ssh_access_converge ]] || export ORBIT_RUST_NODE_SSH_ACCESS_NODE=1
     fi
+    if [[ $proof == add ]]; then
+        export ORBIT_RUST_NODE_SSH_CONTROL_NODE=1 ORBIT_RUST_NODE_ADD_NAME=mac-fixture
+    fi
     export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
@@ -125,8 +131,10 @@ if [[ -f $base/target.sh ]]; then
     done
 fi
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
-sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
-php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
+if [[ $proof != add ]]; then
+    sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
+    php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
+fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'

@@ -11,8 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
 
-#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
-mod add;
+pub(crate) mod add;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
 mod base_inventory;
 mod inventory_receipt;
@@ -34,7 +33,7 @@ pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[add::HANDLER, worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {

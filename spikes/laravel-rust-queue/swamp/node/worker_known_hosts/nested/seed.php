@@ -38,6 +38,11 @@ $worker->forceFill([
 ])->saveQuietly();
 assert($worker->id === 1 && $target->id === 2);
 
+if ($proof === 'add') {
+    $target->deleteQuietly();
+    app(App\Domain\WireGuard\VpnSettings::class)->configure('127.0.0.0/24');
+}
+
 if ($proof === 'base_inventory') {
     $target->deleteQuietly();
     $pin = explode(' ', trim(file_get_contents($argv[2].'/host.pub')));

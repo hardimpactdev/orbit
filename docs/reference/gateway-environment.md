@@ -54,6 +54,8 @@ Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE` and `ORBIT_RUST_WORKER_KNOWN_HOSTS_
 
 Set `ORBIT_RUST_NODE_SSH_CONTROL_NODE` on PHP and the Rust engine worker to the Node ID of the Swamp role identity holder. Run the worker on that holder with access to `/etc/orbit/swamp-role-worker/ssh-identity` and the same Gateway SQLite store and application key. This qualifies services inventory on Node 17. To qualify SSH access convergence, also set `ORBIT_RUST_NODE_SSH_ACCESS_NODE` on PHP to the pinned Linux Node with the `orbit` account, its standard home directory, and the authorized-key executor action. Both settings default to empty. Keep the identity holder and worker available until admitted work settles.
 
+Set `ORBIT_RUST_NODE_ADD_NAME` on PHP to select one Node name for queued, roleless macOS enrollment with the same identity holder. [Read-only macOS enrollment candidate](/reference/gateway-engine#read-only-macos-enrollment-candidate)
+
 
 ### Vault, Analytics, and Metrics
 

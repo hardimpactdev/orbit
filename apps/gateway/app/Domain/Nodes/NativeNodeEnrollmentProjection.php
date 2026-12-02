@@ -66,7 +66,7 @@ final readonly class NativeNodeEnrollmentProjection implements DirectOperationPr
                 default => 'node.enrollment_failed',
             };
             if (! $proven && ($data['status'] ?? null) === 'failed') {
-                $data['error_code'] = $error;
+                $data['error_code'] = ($data['error_code'] ?? null) === 'operation.timed_out' ? 'operation.timed_out' : $error;
             }
             $result = $proven ? ['id' => $operation->target_id, 'enrolled' => true]
                 : ['id' => $operation->target_id, 'enrolled' => false, 'failed_step' => $failed];
