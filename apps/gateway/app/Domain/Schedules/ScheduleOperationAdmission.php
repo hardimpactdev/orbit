@@ -26,11 +26,11 @@ final readonly class ScheduleOperationAdmission
         return DB::transaction(function () use ($schedule, $verb, $cascade, $caller, $requestId, $created): Operation {
             if (Instance::isMorphType($schedule->target_type)) {
                 $instance = Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
+                $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
                 if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
                     if (($replay = app(OperationIdempotency::class)->replay('schedule.'.$verb)) !== null) {
                         return $replay;
                     }
-                    $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
 
                     return app(RustContainerSchedule::class)->admit($schedule, $instance, $verb, $caller, $requestId, $created);
                 }
