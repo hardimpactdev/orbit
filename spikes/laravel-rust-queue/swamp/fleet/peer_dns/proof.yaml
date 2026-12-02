@@ -1,137 +1,56 @@
 id: f24f5df5-d9ab-4e9b-b02f-db216eee4bf7
 name: stock-fleet-peer-dns
 version: 1
-description: Stock PHP proof scaffold for peer-dns-split-policy.
+description: Stock PHP split DNS reconciliation and same-key replay on an isolated WireGuard peer.
 inputs:
   type: object
   properties:
-    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+    fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
   required: [fixture]
   additionalProperties: false
 jobs:
-- name: setup
+- name: stock
   steps:
-  - name: create
+  - name: observe
     task:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
-      behaviorName: '${{ "stock-fleet-peer-dns-create-" + inputs.fixture }}'
+      behaviorName: '${{ "peer-dns-observe-" + inputs.fixture }}'
       inputs:
         env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
-        timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" create'
-- name: check
-  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
-  steps:
-  - name: before
-    task:
-      <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-before-" + inputs.fixture }}'
-      inputs:
-        env: *fixture
-        timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" before'
-  - name: assert-before
-    dependsOn: [{step: before, condition: *ok}]
+        timeout: 440000
+        run: '/home/orbit/"$FIXTURE"/step peer_dns run'
+  - name: check
+    dependsOn: [{step: observe, condition: &ok {type: succeeded}}]
     task:
       type: assert
       expr: >-
-        "stale_hook_and_live_policy" in steps.before.outputs.stdout.trim().split("\n") &&
-        "uplink_works" in steps.before.outputs.stdout.trim().split("\n")
-      message: peer-dns-split-policy before observations did not match.
-      severity: high
-  - name: request
-    dependsOn: [{step: assert-before, condition: *ok}]
-    task:
-      <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-request-" + inputs.fixture }}'
-      inputs:
-        env: *fixture
-        timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" request'
-  - name: assert-request
-    dependsOn: [{step: request, condition: *ok}]
-    task:
-      type: assert
-      expr: >-
-        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
-        "one_peer_dns_operation" in steps.request.outputs.stdout.trim().split("\n")
-      message: peer-dns-split-policy request observations did not match.
-      severity: high
-  - name: terminal
-    dependsOn: [{step: assert-request, condition: *ok}]
-    task:
-      <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-terminal-" + inputs.fixture }}'
-      inputs:
-        env: *fixture
-        timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" terminal'
-  - name: assert-terminal
-    dependsOn: [{step: terminal, condition: *ok}]
-    task:
-      type: assert
-      expr: >-
-        "succeeded" in steps.terminal.outputs.stdout.trim().split("\n") &&
-        "exact_server_and_domains" in steps.terminal.outputs.stdout.trim().split("\n")
-      message: peer-dns-split-policy terminal observations did not match.
-      severity: high
-  - name: observe
-    dependsOn: [{step: assert-terminal, condition: *ok}]
-    task:
-      <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-observe-" + inputs.fixture }}'
-      inputs:
-        env: *fixture
-        timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" observe'
-  - name: assert-observe
-    dependsOn: [{step: observe, condition: *ok}]
-    task:
-      type: assert
-      expr: >-
-        "hook_exact" in steps.observe.outputs.stdout.trim().split("\n") &&
-        "unrelated_bytes_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
-        "marker_exact_root_0600" in steps.observe.outputs.stdout.trim().split("\n") &&
-        "live_per_link_policy" in steps.observe.outputs.stdout.trim().split("\n") &&
-        "uncached_private_on_orbit" in steps.observe.outputs.stdout.trim().split("\n") &&
-        "uncached_public_off_orbit" in steps.observe.outputs.stdout.trim().split("\n")
-      message: peer-dns-split-policy observe observations did not match.
-      severity: high
-  - name: replay
-    dependsOn: [{step: assert-observe, condition: *ok}]
-    task:
-      <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-replay-" + inputs.fixture }}'
-      inputs:
-        env: *fixture
-        timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" replay'
-  - name: assert-replay
-    dependsOn: [{step: replay, condition: *ok}]
-    task:
-      type: assert
-      expr: >-
-        "same_key_same_operation" in steps.replay.outputs.stdout.trim().split("\n") &&
-        "no_second_run_or_writes" in steps.replay.outputs.stdout.trim().split("\n")
-      message: peer-dns-split-policy replay observations did not match.
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"exact_server_and_domains":true') &&
+        steps.observe.outputs.stdout.contains('"stale_hook_and_live_policy":true') &&
+        steps.observe.outputs.stdout.contains('"hook_exact_with_unrelated_bytes_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"marker_exact_root_0600":true') &&
+        steps.observe.outputs.stdout.contains('"live_per_link_policy":true') &&
+        steps.observe.outputs.stdout.contains('"uncached_private_on_orbit":true') &&
+        steps.observe.outputs.stdout.contains('"uncached_public_on_uplink":true') &&
+        steps.observe.outputs.stdout.contains('"same_key_same_operation":true') &&
+        steps.observe.outputs.stdout.contains('"no_second_run_or_writes":true')
+      message: The stock Operation must converge the exact split policy and replay without new work.
       severity: high
 - name: cleanup
-  dependsOn:
-  - {job: setup, condition: &always {type: always}}
-  - {job: check, condition: *always}
+  dependsOn: [{job: stock, condition: {type: always}}]
   steps:
-  - name: cleanup
+  - name: remove-fixture
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-peer-dns-cleanup-" + inputs.fixture }}'
+      behaviorName: '${{ "peer-dns-cleanup-" + inputs.fixture }}'
       inputs:
         env: *fixture
-        timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-peer-dns "$FIXTURE" cleanup'
-  - name: assert-empty
-    dependsOn: [{step: cleanup, condition: *ok}]
+        run: '/home/orbit/"$FIXTURE"/step peer_dns cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: *ok}]
     task:
       type: assert
-      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
-      message: Fixture cleanup did not establish zero leftovers.
+      expr: 'steps["remove-fixture"].outputs.stdout.trim() == "leftovers=0"'
+      message: Assert absence of all run-owned resources.
       severity: high
