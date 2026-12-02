@@ -9,6 +9,7 @@ mount -t tmpfs -o mode=0755 analytics-run /run
 mount -t tmpfs -o mode=1777 analytics-tmp /tmp
 mount -t tmpfs -o mode=0755 analytics-data /data
 mount -t tmpfs -o mode=1777 analytics-shm /dev/shm
+install -d -m 0755 /data/caddy /data/caddy/orbit /dev/shm/orbit
 install -d -o caddy -g caddy -m 0755 /data/caddy/orbit/hibernation
 install -d -o orbit -g orbit -m 0755 /dev/shm/orbit/hibernation
 mount --bind "$group" /sys/fs/cgroup

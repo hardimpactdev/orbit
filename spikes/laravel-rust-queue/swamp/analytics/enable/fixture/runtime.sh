@@ -62,9 +62,11 @@ scope=$(<"$base/shop-scope")
 [[ $scope =~ ^(route|app-instance)-[0-9]+(-router)?$ ]]
 install -o orbit -g orbit -m 0644 /dev/null /dev/shm/orbit/hibernation/app-instance-1.awake
 leaf="/etc/caddy/orbit-certificates/$scope"
-install -d -o root -g caddy -m 0750 "$leaf" "$leaf/versions" "$leaf/versions/fixture"
+install -d -o root -g caddy -m 0750 /etc/caddy/orbit-certificates "$leaf" "$leaf/versions" "$leaf/versions/fixture"
 issue_fixture_leaf shop.fixture.test "$leaf/versions/fixture/key.pem" "$leaf/versions/fixture/cert.pem" 3
 ln -s versions/fixture "$leaf/current"
+setpriv --reuid=caddy --regid=caddy --init-groups -- test -w /data/caddy/orbit/hibernation
+setpriv --reuid=caddy --regid=caddy --init-groups -- test -r "$leaf/current/key.pem"
 install -o root -g caddy -m 0640 "$base/base-caddyfile" /etc/caddy/Caddyfile
 install -d -m 0755 /etc/systemd/system/caddy.service.d
 cat >/etc/systemd/system/caddy.service.d/analytics-fixture.conf <<CADDY
