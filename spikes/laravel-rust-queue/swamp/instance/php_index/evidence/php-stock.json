@@ -1,0 +1,34 @@
+{
+  "scenario_id": "php-index-retakes-same-commit-seed",
+  "run_id": "a7acc893-e23d-4a18-a119-5b5ab090d9b2",
+  "php_build": "62d1f93c2941a9efe40a38f732cdf7e69b893168",
+  "owner": "php",
+  "php_vs_rust_parity": false,
+  "status": "succeeded",
+  "steps": {
+    "stock": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "66084973-853d-45e9-aa90-7e54fe8bb28a",
+  "accepted_to_terminal_ms": 33044,
+  "checks": {
+    "stock_owner": true,
+    "stock_terminal_status": true,
+    "exact_seed_commit": true,
+    "seed_record_updated": true,
+    "index_seed_promoted": true,
+    "guest_checks": true
+  },
+  "leftovers": 0
+}

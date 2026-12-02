@@ -1,0 +1,60 @@
+{
+  "scenario": "refresh",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "scenario_id": "proof-seed-copy",
+    "admission": "proof-seeds-admit",
+    "run_id": "362250b8-7f50-46ac-a434-4163ca6ebb6b",
+    "elapsed_ms": 50905,
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 1,
+      "operation_succeeded": true,
+      "seed_projected": true,
+      "seed_hold_released": true,
+      "holder_stopped": true,
+      "guest_snapshot": true,
+      "volume_snapshot": true,
+      "devices_remapped": true,
+      "base_creation_times_preserved": true,
+      "source_bases_released": true
+    },
+    "leftovers": 0,
+    "owner": "php",
+    "scenario": "refresh",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1"
+  },
+  "rust": {
+    "scenario_id": "proof-seed-copy",
+    "admission": "proof-seeds-admit",
+    "run_id": "26ef91f6-fc0e-4add-9ed8-1632e98e3e04",
+    "elapsed_ms": 24144,
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 1,
+      "operation_succeeded": true,
+      "seed_projected": true,
+      "seed_hold_released": true,
+      "holder_stopped": true,
+      "guest_snapshot": true,
+      "volume_snapshot": true,
+      "devices_remapped": true,
+      "base_creation_times_preserved": true,
+      "source_bases_released": true
+    },
+    "leftovers": 0,
+    "owner": "rust",
+    "scenario": "refresh",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "rust_worker_sha256": "0d4fe04a7bd0ff3806b7bbc0311a131591920be0f4dfe0a7428f57cc4f55e90c",
+    "executor_sha256": "9dd8c7e5110813e95ee973b26e9ba3b744014df516c90064963d872edba06bb3",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  }
+}
