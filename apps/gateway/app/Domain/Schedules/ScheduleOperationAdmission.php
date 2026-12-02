@@ -77,6 +77,10 @@ final readonly class ScheduleOperationAdmission
     /** @return array<string, mixed> */
     public function inputFor(Schedule $schedule, string $verb, bool $cascade = false, ?Node $caller = null, bool $created = false): array
     {
+        if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
+            throw new ResourceOperationException('schedule.target_unsupported',
+                'Container Schedules require the local unit plan.', 409);
+        }
         $target = match ($verb) {
             'create' => $this->targets->forInstallation($schedule),
             'destroy' => $this->targets->forRemoval($schedule),

@@ -3088,6 +3088,19 @@ describe('migrate registered Schedule timers', function (): void {
         $target = app(ScheduleTargetResolver::class)->forInspection($schedule->refresh());
         expect($target->user)->toBe('www-data')->and($target->workingDirectory)->toBe('/srv/workspace/apps/site');
     });
+    it('keeps migrated container Schedules out of stock intent builders', function (): void {
+        $instance = migrateCheckout(containerDefaultProject(), containerDefaultNode());
+        $schedule = migrationSchedule($instance, ['desired_timer_state' => 'disabled']);
+        migrateEnd(migrateStart($instance), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
+        $instance->refresh()->update(['provisioning_step' => 'active']);
+        $schedule->refresh();
+        $admission = app(ScheduleOperationAdmission::class);
+
+        expect(containerRefusal(fn () => $admission->inputFor($schedule, 'run')))->toBe('schedule.target_unsupported')
+            ->and(containerRefusal(fn () => $admission->inputFor($schedule, 'create')))->toBe('schedule.target_unsupported')
+            ->and($admission->inputFor($schedule, 'destroy', cascade: true)['cascade'])->toBeTrue();
+    });
+
     it('refuses container mutations without waking a stopped container', function (string $verb): void {
         $instance = migrateCheckout(containerDefaultProject(), containerDefaultNode());
         $schedule = migrationSchedule($instance, ['desired_timer_state' => 'disabled']);
