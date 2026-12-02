@@ -49,9 +49,7 @@
       ]
     },
     "route.create": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -71,8 +69,19 @@
         "uses_orbit_nats": true
       },
       "kind": "route.create",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/create/evidence/paired.json",
+          "notes": "Created a new private root Route and served its Instance bytes over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "d91d8e04-c55b-480e-8de6-9c667eb2fce7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:58:25Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/create/proof.yaml"
+        }
+      ]
     },
     "route.destroy": {
       "blockers": [],
@@ -193,5 +202,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:57:30Z"
+  "updated_at": "2026-12-02T14:58:25Z"
 }
