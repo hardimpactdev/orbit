@@ -52,7 +52,7 @@ sequenceDiagram
     EN-->>GW: Commit successful result<br/>ordered Nodes and error_code
     %%> Result:
     %%> - Project the shared finish shape and retain the recorded skip reasons.
-  else a Node failed or was cancelled
+  else failure, cancel or timeout
     EN-->>GW: Project the failed pass<br/>untouched later Nodes stay pending
     %%> Result:
     %%> - A successful link switch can remain after a profile failure. Classify any unknown receipt before releasing the fence.

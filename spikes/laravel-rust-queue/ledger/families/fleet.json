@@ -1,0 +1,225 @@
+{
+  "branch": "migration/instance-fleet",
+  "family": "fleet",
+  "operations": {
+    "fleet.cli_converge": {
+      "blockers": [
+        "Needs disposable eligible CI fixtures, pinned artifact and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "842a6dea9799d37381bfe99c4ee45b45fba4ed3f",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Manual versioned CLI and root profile convergence for enrolled eligible Linux CI Nodes, with ordered skip/unchanged/changed/failure projection. Excludes observer delivery and automatic release continuation. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "fleet",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Bounded signed artifact download",
+          "Fixed unprivileged CLI version and self-update-help inspection",
+          "Guarded atomic symlink publication",
+          "Cross-writer CLI publication lease"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "fleet.cli_converge",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "cli-converge-versioned-profile",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/proof.yaml"
+        }
+      ]
+    },
+    "fleet.conn_server_rollout": {
+      "blockers": [
+        "Needs an enrolled disposable Conn Server fixture and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d8eb0b76bca062c3b3ba937994d11a35d7b1957e",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/conn-server-rollout.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/conn-server-rollout.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Explicit Nodes-scope Linux x64 dry run with admitted Tool and serving catalogue pin. Excludes application, canary, promotion, withdrawal, notices, rollback and macOS. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "fleet",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Bounded signed artifact download and archive member listing",
+          "Typed loaded ExecStart/address evidence",
+          "Qualified bounded direct health JSON identity/version evidence"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "fleet.conn_server_rollout",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "conn-linux-explicit-dry-run",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/proof.yaml"
+        }
+      ]
+    },
+    "fleet.peer_dns": {
+      "blockers": [
+        "First proof needs an isolated stock PHP worker/database, enrolled disposable peer, resolver pair and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "767507bdb585e4855237662e12e586e52454e021",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/peer-dns-r2.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/peer-dns-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Bodyless target-authorized POST and explicit local sweep, one root per peer. Candidate scope is enrolled managed Linux with an existing canonical hook, independent uplink and qualified #4462-capable Gateway/executor pair. Excludes embedded node.remove and node.converge flows, native doctor/repair and unmanaged peers. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "fleet",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed live WireGuard link/public-key read",
+          "Section-aware digest-guarded replacement of one managed Interface PostUp",
+          "Authoritative cross-writer peer configuration fence"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "fleet.peer_dns",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "peer-dns-split-policy",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof.yaml"
+        }
+      ]
+    },
+    "fleet.reboot": {
+      "blockers": [
+        "Needs disposable held ordinary Linux Nodes with separate due and absent markers and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "00aae5a697f78e127cfcd30535cb1208a0b75122",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/reboot.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/reboot.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Explicit manual read-only assessment of held ordinary Linux Nodes. Excludes scheduled passes, unheld targets, CI/task/control paths, drain, actual reboot and delayed Swamp confirmation. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "fleet",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Due-marker stat including UTC mtime and authoritative absence",
+          "Typed running kernel release read",
+          "Bounded systemd failed-unit list"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "fleet.reboot",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "held-boot-assessment",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/proof.yaml"
+        }
+      ]
+    },
+    "fleet.rollout": {
+      "blockers": [
+        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "e69cdd7dc517a45ffcbb163c03b8f0715f808a3f",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/rollout.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/rollout.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Explicit manual observer-only delivery to eligible enrolled non-control Linux Nodes, preserving order and restart decisions. Excludes CLI child, automatic visitor and node.converge. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "fleet",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Bounded signed artifact download",
+          "Running executable digest bound to one systemd invocation and process",
+          "Cross-writer publication lease"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "fleet.rollout",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "observer-delivery-in-order",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-instance-fleet",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:25:43Z"
+}

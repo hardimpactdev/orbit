@@ -14,6 +14,12 @@ The release owner validates the immutable asset pin. Existing KV_CONTENT accepts
 
 Authenticate receipts by Node subject and match action, target, step and fence. An uncertain write stays in reconciliation with journal and live readback. Once cancellation stops new dispatch, settle outstanding effects before release. Earlier succeeded rows stay committed. Preserve native finish/result mapping, including pending later rows. Whole-root stock/candidate selection occurs before admission. Shared delivery contracts belong to Fleet and host executor owners, with the artifact and compatibility policy held by Release and CLI.
 
+## Phase 1 audit
+
+Reviewed PHP, workflow and executor contracts at `f9f06d2cb1917ed750371897a5805e0af5b797fe`. ADR 0275 assigns signed orders, receipts, nonces and subject builders to `orbit-nats`. Stock PHP retains its wire-compatible engine bus and each selected root retains its bound owner through terminal settlement.
+
+The pinned stock finish projection consumes native finish captures for ordered nodes and error_code. Landed #4461 supplies symlink target readback, but no guarded atomic link writer. #4438 is archive extraction and does not supply download. Keep the bounded artifact downloader, fixed unprivileged CLI inspection, guarded link publication and cross-writer lease as prerequisites. Bind the asset to the published architecture and digest, preserve the native self-update-help/version decision, and stop later dispatch on cancellation or timeout while settling any outstanding effect.
+
 ## Planned comparison · cli-converge-versioned-profile
 
 Use equivalent disposable enrolled CI-host fixtures with an older valid CLI. Freeze one published pin and profile through ordinary PHP. Include a later eligible Node and an earlier already-current Node in that same case to check no-change and increasing participant order, with exactly one POST per leg and poll by Operation ID. Assert exact public row outcomes and order, actual versioned digest/mode, relative link and active version, root directory and profile bytes/permissions, and unchanged observer unit invocation. Inspect authenticated candidate step receipts and independent SSH observations. Clean up the fixtures in the native Swamp final job and assert absence. Requires qualifying disposable Nodes and the missing host contracts. Planned and unrun.

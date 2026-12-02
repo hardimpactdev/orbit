@@ -29,11 +29,11 @@ sequenceDiagram
   %%> - one root, two signed reads, three fenced orders and two pinned SSH reads on an uninterrupted pass
   EN->>N: Check peer identity<br/>signed reads · pinned SSH
   %%> Requirements:
-  %%> - match the live link and public key with one signed WireGuard read and obtain the file digest with one signed file read
+  %%> - match the live link and public key with the required typed WireGuard read and obtain the file digest without reading content
   %%> - use one pinned SSH preflight for the managed hook, recovery state and independent uplink
   EN->>N: Keep the boot hook<br/>one guarded configuration line
   %%> What it does:
-  %%> - require the typed selector for exactly one managed PostUp in Interface and the from_sha256 guard
+  %%> - require the missing typed selector for exactly one managed PostUp in Interface and the from_sha256 guard
   %%> - replace that line while preserving the other bytes and metadata
   EN->>N: Keep the DNS marker<br/>file.ensure · root:root 0600
   %%> Checks:
@@ -58,7 +58,7 @@ sequenceDiagram
   else a step fails or remains unconfirmed
     EN-->>GW: Record the bound outcome<br/>stop dependent steps
     %%> Result:
-    %%> - retain known changes and the actual failure or interruption
+    %%> - stop new dispatch on cancel or timeout and retain known changes and the observed terminal outcome
     %%> - settle an unconfirmed write under the same owner and fence before another step can act
   end
   loop until terminal

@@ -1,0 +1,51 @@
+{
+  "branch": "migration/instance-fleet",
+  "family": "gateway",
+  "operations": {
+    "gateway.release": {
+      "blockers": [
+        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver.",
+        "Native validation requires an authorized Swamp session for the isolated proof repository."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "f8ec83515da26d84576a74b1462c056b9fc73e05",
+        "brief_path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/release.md",
+        "path": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/release.mmd",
+        "revision": "R2",
+        "scope_notes": "Phase 1 design approval at f9f06d2cb1917ed750371897a5805e0af5b797fe. Admitted stopped-old rollback that fails the pinned retained protocol guard, with no attempt-owned preparation or switch state. Excludes successful rollback, forward deployment, reconciliation, Swamp publication and activation. Runtime qualification and Phase 2 excluded.",
+        "status": "approved"
+      },
+      "family": "gateway",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Bounded immutable Git blob read",
+          "Cross-process release-generation lease with authoritative preparation and switch state"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "gateway.release",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "retained-recovery-protocol-refusal",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/validation.json",
+          "notes": "Local YAML/graph checks passed. Native Swamp workflow validation blocked by auth_gate_blocked/no_credential. No stock or candidate operation ran.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/gateway/release/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-instance-fleet",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:25:43Z"
+}

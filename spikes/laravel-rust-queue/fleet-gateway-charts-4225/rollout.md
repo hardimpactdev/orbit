@@ -16,6 +16,12 @@ Release infrastructure verifies the immutable pin. The proposed signed file.down
 
 Cancel stops later dispatch. For uncertain writes, preserve the current Node and fence and reconcile a matching receipt, journal or authoritative live read before classification. Failed rows stop delivery, later rows stay pending, and alerts occur once per Node, commit and fault. Keep the stock download, restart and verify failures distinct as agent.download_failed, agent.restart_failed and agent.observer_unhealthy. A new eligible pass starts from history.
 
+## Phase 1 audit
+
+Reviewed PHP, workflow and executor contracts at `f9f06d2cb1917ed750371897a5805e0af5b797fe`. ADR 0275 assigns signed orders, receipts, nonces and subject builders to `orbit-nats`. Stock PHP retains its wire-compatible engine bus and each selected root retains its bound owner through terminal settlement.
+
+Existing systemd.unit.read and systemd.unit.restart provide invocation evidence and the restart building block. Neither reports an executable digest bound to one live process. #4459 cgroup/listener/session reports cannot establish that digest. The signed artifact downloader, invocation-bound executable digest and cross-writer lease remain prerequisites. Cancel or timeout stops later dispatch and keeps any uncertain current effect fenced. The selected manual observer-only pass excludes the CLI child and the automatic release visitor.
+
 ## Planned comparison · observer-delivery-in-order
 
 Use equivalent disposable signed fixtures with two non-control Linux members, observer-only intent and a published known digest. Set one to the preceding live build. Give the second a stock-supported no-change condition that remains eligible for a visit. Submit one fresh-key bounded manual request per owner. Assert stock public row order and outcomes, matching disk and live digests, active service, one restart on the changed Node, no needless restart on the unchanged Node, and absence of CLI/profile or converge changes. Candidate evidence records authenticated receipts and that the second child begins after the first commit. Always clean up and check absence. Fixture and capability qualification pending. Planned and unrun.

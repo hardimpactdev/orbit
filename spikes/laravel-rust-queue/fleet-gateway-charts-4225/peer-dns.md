@@ -1,5 +1,7 @@
 # Peer DNS reconciliation
 
+The [R2 pair](peer-dns-r2.md) supersedes this historical design.
+
 ## Stock path
 
 The public POST requires an active WireGuard caller with target access. Explicit Gateway artisan maintenance walks Nodes in ID order, compares SHA-256 of JSON [server, peer public key, domains] with the last succeeded intent and skips target-busy errors. Namespace changes schedule no pass. Policy requires active managed Linux, a non-record-only role, WireGuard and pinned SSH identities, and excludes VPN and Gateway roles. The selected server is Node override, then global setting, then VPN Node. It must be usable in the WireGuard subnet. The Gateway canonicalizes and sorts suffixes, removes descendants already covered, and refuses invalid or oversized policy. StartOperation admits target type **peer_dns** with both numeric IDs and pinned SSH intent. The action supplies no explicit lock key. Replay returns the existing Operation.
