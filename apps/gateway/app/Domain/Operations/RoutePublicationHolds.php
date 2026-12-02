@@ -49,12 +49,12 @@ final class RoutePublicationHolds
     private const array RefreshedKinds = ['instance.create', 'instance.complete', 'instance.clone', 'instance.restore', 'route.create'];
 
     /**
-     * Kinds that are no Route write but publish Caddyfiles the Gateway rendered at their admission: an Ingress move. Admission takes
+     * Kinds outside Route admission that publish Caddyfiles rendered at their admission. Admission takes
      * the Nodes through `holdRun` or refuses; the terminal state frees them, as for a Route write.
      *
      * @var list<string>
      */
-    private const array RunKinds = ['node.role_relocate'];
+    private const array RunKinds = ['analytics.enable', 'node.role_relocate'];
 
     /** A timed-out write that Swamp never confirmed stopped gives its Nodes back after this long. */
     private const int UnconfirmedMinutes = 15;

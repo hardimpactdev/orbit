@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+[[ $base =~ ^/home/orbit/wave4-[a-zA-Z0-9]{8}$ ]]
+export FX_ROOT="$base/runs" FX_ARTIFACTS
+FX_ARTIFACTS=$(cat "$base/artifacts")
+export PATH="$FX_ARTIFACTS/bin:$PATH" LD_LIBRARY_PATH="$FX_ARTIFACTS/lib"
+export FX_GATEWAY_BIN="$base/worker"
+cd "$base"
+tag=$(printf '%s' "${base##*-}" | tr '[:upper:]' '[:lower:]')
+fx() { "$base/fixture/fx" "$@"; }
+cleanup() {
+    for owner in php rust; do
+        name="w4-$tag-$owner"
+        [[ ! -e "$FX_ROOT/$name" ]] || [[ $(fx down "$name") == "down $name left=0" ]] || return 1
+        ! sudo -n systemctl is-active --quiet "orbit-$name.scope" || return 1
+    done
+    sudo -n rm -rf -- "$FX_ROOT"
+    test ! -e "$FX_ROOT"
+}
+if [[ ${2:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+trap cleanup EXIT
+set -E
+trap 'printf "proof shell failed at line %s\n" "$LINENO" >&2' ERR
+
+for owner in php rust; do
+    name="w4-$tag-$owner"
+    dir="$FX_ROOT/$name"
+    fx up "$name" >&2
+    fx target "$name" -- getent passwd orbit >"$dir/account"
+    fx target "$name" -- id -gn orbit >"$dir/group"
+    ssh-keygen -lf "$dir/target/host.pub" -E sha256 | awk '{print $2}' >"$dir/host-fingerprint"
+    python3 "$base/schedule-enable/install.py" "$dir" "$base/unit-templates.json"
+    checkout=$(jq -er .checkout "$dir/fixture.json")
+    fx target "$name" -- install -d -o orbit -g orbit "$checkout"
+    for role in schedule sibling; do
+        id=$(jq -er ".$role" "$dir/fixture.json")
+        for type in service timer; do
+            unit="orbit-schedule-$id.$type"
+            fx target "$name" -- sh -ec 'cat >"/etc/systemd/system/$1"' _ "$unit" <"$dir/$unit"
+        done
+    done
+    fx target "$name" -- systemctl daemon-reload
+    printf '[10.231.0.2]:2222 %s\n' "$(cat "$dir/target/host.pub")" >"$dir/known_hosts"
+    fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+    python3 "$base/observe.py" "$base" "$name" "$owner"
+done
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert [row["parity"] for row in php] == [row["parity"] for row in rust]
+print("parity=passed")
+PY

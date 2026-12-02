@@ -8,11 +8,12 @@
         "The candidate needs protected Schedule material and immutable per-fire custody."
       ],
       "chart": {
-        "blob_sha": "69748e0d17a63b38170e9eb84251f39823b330fb",
+        "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/create.mmd",
-        "scope_notes": "Fresh Node-owned native cron or exact repeat under one candidate owner.",
-        "status": "draft"
+        "scope_notes": "Fresh Node-owned native cron and exact replay only. Candidate admission requires authoritative due ownership, atomic effective trigger publication and protected per-fire custody. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -31,11 +32,12 @@
         "The candidate cron owner and protected material store are absent. Destroy needs to share the fire-admission fence and verify exact definition, trigger and material removal."
       ],
       "chart": {
-        "blob_sha": "30e7f67144fd9a29a6408559e34b18c549b55e0f",
+        "blob_sha": "3028c7fac1adf5f3f9aca3274f012bd5c8594a59",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/destroy.mmd",
-        "scope_notes": "Candidate-owned Node-native definition only, with existing fires retaining their private snapshots and history.",
-        "status": "draft"
+        "scope_notes": "Candidate-owned Node-native definitions only. Retirement shares the fire-claim fence and preserves already-admitted fire snapshots and history. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -87,31 +89,39 @@
       ]
     },
     "schedule.enable": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a855c9a551e3b7696992067d1e9b8080e658e5cf",
         "path": "spikes/laravel-rust-queue/schedule-enable/enable.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar.",
         "status": "approved"
       },
       "family": "schedule",
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/schedule_enable.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_enable.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "schedule.enable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:36:40.047Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        }
+      ]
     },
     "schedule.install_instance_definitions": {
       "blockers": [
@@ -119,11 +129,12 @@
         "The empty set still needs a private wrapper admission and settlement seam plus a paired fixture that invokes ScheduleInstanceOperation::execute."
       ],
       "chart": {
-        "blob_sha": "33318471ddd72f492386724532b53324bf210237",
+        "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
-        "scope_notes": "Registered internal wrapper with a qualified non-container AppProd plan. Clone retains its own capture and projection.",
-        "status": "draft"
+        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Clone owns its own capture and projection. Non-empty admission requires expected-absent creation and revision-guarded unlink. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -145,11 +156,12 @@
         "The landed seal delivers private output to the Gateway. The candidate needs recipient-bound private input to the Node and signed transient execution that can identify, observe and stop the exact invocation."
       ],
       "chart": {
-        "blob_sha": "4c987bc3644367164bfbc3b35be67617d7dd1242",
+        "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/run.mmd",
-        "scope_notes": "Qualified ordinary Linux Node or retained app-dev host. Deferred release stays with its current migration owner.",
-        "status": "draft"
+        "scope_notes": "Ordinary authorized Linux Node or retained app-dev host only. Deferred release stays with its current owner. Candidate admission requires Node-bound private input and exact invocation start, observation and stop. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -171,5 +183,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:41:17Z"
+  "updated_at": "2026-12-02T17:36:40.047Z"
 }

@@ -1443,7 +1443,7 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
     fake.write("/etc/app.conf", b"listen = 9000\n");
     fs::set_permissions(fake.path("/etc/app.conf"), fs::Permissions::from_mode(0o4640)).expect("mode");
     let (uid, gid) = me();
-    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None, listing: None };
+    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), link_sha256: None, uid, gid, mode: "4640".to_owned(), content: None, size: None, listing: None };
     let first = file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read");
     assert_eq!(first, expected);
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("repeat"), first);
@@ -1490,11 +1490,11 @@ fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let (uid, gid) = me();
     for path in ["/etc/link.conf", "/etc/dangling.conf"] {
         // The link itself, never the file it names: no digest, and the link's own mode.
-        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None, listing: None }, "{path}");
+        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, link_sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None, listing: None }, "{path}");
     }
     fs::create_dir_all(fake.path("/srv/site")).expect("folder");
     fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o2750)).expect("mode");
-    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None, listing: None });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, link_sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None, listing: None });
 }
 
 #[test]
@@ -1505,7 +1505,7 @@ fn file_read_entries_answers_a_stored_target_and_bounded_directory_names_without
     std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
     std::os::unix::fs::symlink("../outside", fake.path("/etc/up.conf")).expect("stored");
     let link = file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 4}})).expect("link");
-    assert_eq!(link, Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".into(), content: None, size: None, listing: Some(super::read::Listing::Target { target: "app.conf".into() }) });
+    assert_eq!(link, Read::Present { kind: "symlink", sha256: None, link_sha256: None, uid, gid, mode: "0777".into(), content: None, size: None, listing: Some(super::read::Listing::Target { target: "app.conf".into() }) });
     assert_eq!(fake.read("/etc/app.conf"), b"listen = 9000\n", "the target is not opened");
     let up = file_read(&fake, &json!({"path": "/etc/up.conf", "entries": {"limit": 1}})).expect("stored");
     assert!(matches!(up, Read::Present { kind: "symlink", listing: Some(super::read::Listing::Target { target }), .. } if target == "../outside"));
@@ -1515,8 +1515,8 @@ fn file_read_entries_answers_a_stored_target_and_bounded_directory_names_without
         fake.write(&format!("/srv/site/{name}"), b"x");
     }
     let listed = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("directory");
-    assert_eq!(listed, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
-    assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "entries": {"limit": 1}})).expect("file"), Read::Present { kind: "file", sha256: None, uid, gid, mode: "0640".into(), content: None, size: None, listing: Some(super::read::Listing::Absent) });
+    assert_eq!(listed, Read::Present { kind: "directory", sha256: None, link_sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "entries": {"limit": 1}})).expect("file"), Read::Present { kind: "file", sha256: None, link_sha256: None, uid, gid, mode: "0640".into(), content: None, size: None, listing: Some(super::read::Listing::Absent) });
     assert_eq!(file_read(&fake, &json!({"path": "/srv/gone", "entries": {"limit": 1}})).expect("absent"), Read::Absent);
     for path in ["/etc/../app.conf", "/etc/./app.conf"] {
         assert_eq!(file_read(&fake, &json!({"path": path, "entries": {"limit": 1}})).expect_err(path).code, "host.input_invalid", "{path}");
@@ -1540,10 +1540,10 @@ fn file_read_entries_continues_after_a_name_and_keeps_the_directory_access_time(
     let before = fs::metadata(fake.path("/srv/site")).expect("meta");
     assert_eq!(before.atime(), 946_684_800);
     let page = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("page");
-    assert_eq!(page, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(page, Read::Present { kind: "directory", sha256: None, link_sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
     assert_eq!(fs::metadata(fake.path("/srv/site")).expect("meta").atime(), before.atime(), "listing does not touch the access time");
     let next = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2, "after": "b"}})).expect("next");
-    assert_eq!(next, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["c".into()], truncated: false }) });
+    assert_eq!(next, Read::Present { kind: "directory", sha256: None, link_sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["c".into()], truncated: false }) });
     fake.write("/etc/app.conf", b"listen = 9000\n");
     std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
     assert_eq!(file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 1, "after": "b"}})).expect_err("after on a link").code, "host.input_invalid");
@@ -2981,4 +2981,91 @@ fn metadata_only_file_ensure_keeps_inode_bytes_and_hard_links() {
     fs::remove_file(&path).expect("unlink");
     std::os::unix::fs::symlink(&link, &path).expect("symlink");
     assert_eq!(file_ensure(&fake, &input).expect_err("refuse link").code, "file.ensure_failed");
+}
+
+mod staged_caddy {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const LIVE: &str = "/etc/caddy/site.conf";
+    const LOCK: &str = "/etc/caddy/.publish.lock";
+
+    fn publication(fake: &mut Fake, guard: serde_json::Value, replace: &str) -> serde_json::Value {
+        fs::set_permissions(fake.path("/etc/caddy"), fs::Permissions::from_mode(0o755)).unwrap();
+        json!({"caddy_publication":{
+            "path":LIVE,"lock":LOCK,"content":fake.put(b"new"),"guard":guard,
+            "owner":{"user":"root","group":"caddy","mode":"0640"},
+            "validator_user":"caddy","unit":"caddy.service","replace":replace
+        }})
+    }
+
+    fn inode(fake: &Fake) -> u64 {
+        fs::symlink_metadata(fake.path(LIVE)).expect("live file").ino()
+    }
+
+    fn candidate(fake: &Fake) -> std::path::PathBuf {
+        fake.path(&format!("/etc/caddy/.candidate-{}", sha256(LIVE.as_bytes())))
+    }
+
+    #[test]
+    fn matching_inode_is_retained_or_replaced_after_validation_and_reload() {
+        let mut fake = Fake::new();
+        fake.write(LIVE, b"new");
+        let before = fs::File::open(fake.path(LIVE)).unwrap();
+        let guard = json!({"state":"present","type":"file","sha256":sha256(b"new")});
+        let manual = publication(&mut fake, guard.clone(), "always");
+        let target = publication(&mut fake, guard, "if_different");
+        assert_eq!(config_apply(&fake, &target), Ok(0));
+        assert_eq!(inode(&fake), before.metadata().unwrap().ino());
+        assert_eq!(config_apply(&fake, &manual), Ok(1));
+        assert_ne!(inode(&fake), before.metadata().unwrap().ino());
+        assert!(!candidate(&fake).exists());
+        for calls in fake.ran.borrow().chunks_exact(2) {
+            assert_eq!(calls[0][..7], ["/usr/sbin/runuser", "-u", "caddy", "--", "/usr/bin/caddy", "validate", "--config"]);
+            assert!(calls[0][7].starts_with("/etc/caddy/.candidate-"));
+            assert_eq!(calls[1], ["/usr/bin/systemctl", "reload", "caddy.service"]);
+        }
+        assert_eq!(fake.ran.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_guarded_symlink_survives_validation_failure_and_its_referent_survives_promotion() {
+        let mut fake = Fake::new();
+        fake.write("/etc/caddy/referent", b"referent");
+        symlink("referent", fake.path(LIVE)).unwrap();
+        let before = inode(&fake);
+        let receipt = file_read(&fake, &json!({"path":LIVE,"link_revision":true})).unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap()["link_sha256"], sha256(b"referent"));
+        let wrong = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"other")}), "always");
+        assert_eq!(config_apply(&fake, &wrong).unwrap_err().code, "owned_revision_conflict");
+        assert!(fake.ran.borrow().is_empty());
+        let signed = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"referent")}), "always");
+        fake.fail.borrow_mut().push("/usr/sbin/runuser");
+        assert_eq!(config_apply(&fake, &signed).unwrap_err().code, "config.validate_failed");
+        assert_eq!(inode(&fake), before);
+        assert!(fs::symlink_metadata(fake.path(LIVE)).unwrap().is_symlink());
+        assert!(!candidate(&fake).exists());
+        fake.fail.borrow_mut().clear();
+        fake.fail.borrow_mut().push("/usr/bin/systemctl");
+        assert_eq!(config_apply(&fake, &signed).unwrap_err().code, "config.load_failed");
+        assert_eq!(fake.read(LIVE), b"new");
+        assert_eq!(fake.read("/etc/caddy/referent"), b"referent");
+        assert_eq!(fs::metadata(fake.path(LIVE)).unwrap().mode() & 0o777, 0o640);
+        assert!(!candidate(&fake).exists());
+        fake.fail.borrow_mut().clear();
+        assert_eq!(config_apply(&fake, &signed), Ok(1));
+    }
+
+    #[test]
+    fn a_later_attempt_cleans_a_candidate_left_by_an_interrupted_stage() {
+        let mut fake = Fake::new();
+        fake.write("/etc/caddy/unrelated", b"unrelated");
+        fs::write(candidate(&fake), b"unfinished").unwrap();
+        fs::set_permissions(candidate(&fake), fs::Permissions::from_mode(0o600)).unwrap();
+        let signed = publication(&mut fake, json!({"state":"absent"}), "always");
+        assert_eq!(config_apply(&fake, &signed), Ok(1));
+        assert_eq!(fake.read(LIVE), b"new");
+        assert_eq!(fake.read("/etc/caddy/unrelated"), b"unrelated");
+        assert!(!candidate(&fake).exists());
+    }
 }

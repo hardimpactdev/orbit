@@ -84,85 +84,109 @@
       "swamp_proofs": []
     },
     "process.restart": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a6a2909a9c991d63873a562374977bc03a18181b",
         "path": "spikes/laravel-rust-queue/process-control/restart.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
       "family": "process",
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/process_control.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "process.restart",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:36:40.047Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        }
+      ]
     },
     "process.start": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "1bedbaab12442277ca664e27ab420a83e8d5973c",
         "path": "spikes/laravel-rust-queue/process-control/start.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
       "family": "process",
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/process_control.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "process.start",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:36:40.047Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        }
+      ]
     },
     "process.stop": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "fed46097a114af122104ae94377b56fc1fdb6ad0",
         "path": "spikes/laravel-rust-queue/process-control/stop.mmd",
-        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
       "family": "process",
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/process_control.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "process.stop",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:36:40.047Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+        }
+      ]
     },
     "process.update": {
       "blockers": [
@@ -225,5 +249,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:59:03Z"
+  "updated_at": "2026-12-02T17:36:40.047Z"
 }

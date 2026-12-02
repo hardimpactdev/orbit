@@ -36,6 +36,20 @@ jobs:
             fx() { "$BUNDLE/fx" "$1" "$name" "${@:2}"; }
             artisan() { fx in "$BUNDLE/gateway" "$dir" artisan orbit:caddy-build cc-target "$@"; }
             site() { fx in curl --noproxy '*' -fsS --max-time 5 --cacert "$dir/ca/root.pem" https://site.caddy.test/; }
+            diagnose() {
+              local status=$?
+              if [[ -n ${projector:-} ]]; then wait "$projector" || true; fi
+              if (( status != 0 )) && [[ $BACKEND == php && ${id:-} =~ ^[0-9]+$ ]]; then
+                local run
+                run=$(sqlite3 "$dir/gateway.sqlite" "SELECT json_extract(state,'$.swamp_run_id') FROM operations WHERE id=$id") || return "$status"
+                if [[ $run =~ ^[0-9a-f-]{36}$ ]]; then
+                  (cd "$dir/serve-repo"; SWAMP_NO_TELEMETRY=1 SWAMP_HOME="$dir/swamp-home" swamp workflow history get "$run" --json) 2>/dev/null |
+                    jq -c '{id,status,jobs:[.jobs[]|{name,status,steps:[.steps[]|{name,status}]}]}' >&2 || true
+                fi
+              fi
+              return "$status"
+            }
+            trap diagnose EXIT
             fx up
             fx in "$BUNDLE/gateway" "$dir" start
             artisan --dry-run | fx target sh -c 'cat >/etc/caddy/Caddyfile && systemctl reload caddy.service'
@@ -47,6 +61,7 @@ jobs:
             [[ $id =~ ^[0-9]+$ ]]
             if [[ $BACKEND == php ]]; then
               fx in "$BUNDLE/gateway" "$dir" "$BUNDLE/observe.php" "$id" >"$dir/projector.log" 2>&1 &
+              projector=$!
             fi
             deadline=$((SECONDS + 80))
             while (( SECONDS < deadline )); do

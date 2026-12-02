@@ -14,10 +14,10 @@ Use a fresh bundle name for staging and a fresh fixture name on every run. The o
 
 ## Manual Caddy publication and web-root retargeting
 
-These workflows use separate Gateway and target namespaces for both legs. The PHP leg runs the stock Swamp workflow with a private worker. The Rust leg starts the private Route listener and the Rust engine. A target for either Rust operation must report `config.caddy_staged_publication`. The current executor does not report that feature.
+These workflows use separate Gateway and target namespaces for both legs. The PHP leg runs the stock Swamp workflow with a private worker. The Rust leg starts the private Route listener and the Rust engine. A target for either Rust operation must report `config.caddy_staged_publication`.
 
 ```sh
-bash spikes/laravel-rust-queue/swamp/route/caddy_converge/stage-parity core-cc-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue
+bash spikes/laravel-rust-queue/swamp/route/caddy_converge/stage-parity core-cc-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue caddy_converge /home/agent/cargo-target/debug/orbit-agent
 incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
   bash -c 'cd "$1/repo"; exec swamp workflow run core-route-caddy-converge-paired --timeout 150 --input bundle="$1" --input fixture=ccexample --json' _ /home/orbit/core-cc-example
 ```

@@ -18,6 +18,8 @@ The agent binary also serves signed executor orders in a separate service mode. 
 
 The executor's PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key still verifies order authority. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 
+A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
+
 The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).
 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:

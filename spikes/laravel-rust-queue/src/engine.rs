@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::families::core_ops::{route_caddy, route_target_set};
+use crate::families::core_ops::{host_control, process_control, schedule_enable};
 use crate::route_engine::{self, Outputs, Step, StepOutput};
 
 use crate::activity_http::gateway_db;
@@ -263,7 +264,7 @@ pub(crate) fn state_of(row: &OpRow) -> Value {
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
     let state = state_of(row);
-    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind))
+    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind) || host_control(&row.kind))
         && state["engine"]["owner"] == "rust"
         && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
@@ -411,6 +412,12 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
         if !ready && !overdue {
             continue;
         }
+        if host_control(&row.kind)
+            && ((row.cancel_requested_at.is_some() && step.first_order_expires_ms.is_none())
+                || !receipt_bound::within_replay_window(step.first_order_expires_ms, now + EXPIRES_AFTER_MS as i64))
+        {
+            continue;
+        }
         let route_input = if let Some(plan) = plan.filter(|_| step.node_id > 0) {
             match route_engine::host_input(&row.kind, plan, &spec, &outputs) {
                 Ok(None) => {
@@ -524,12 +531,12 @@ pub(crate) async fn advance_core(id: i64, deadline: bool) -> laravel::Result<()>
             change(&mut tx, id, false, "state = ?", vec![state.clone()]).await?;
         }
         for step in steps(&mut tx, id).await? {
-            if step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
+            if !host_control(&row.kind) && step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'engine.step_budget_exceeded'", vec![json!(now)]).await?;
             }
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
-        if !failed && row.cancel_requested_at.is_none() {
+        if !failed && (row.cancel_requested_at.is_none() || host_control(&row.kind)) {
             sends = reserve_ready_steps(&mut tx, &row, deadline, now).await?;
         }
         let all = steps(&mut tx, id).await?;
@@ -537,7 +544,9 @@ pub(crate) async fn advance_core(id: i64, deadline: bool) -> laravel::Result<()>
             Some("failed")
         } else if all.iter().all(|s| s.status == "done") {
             Some("succeeded")
-        } else if row.cancel_requested_at.is_some() {
+        } else if row.cancel_requested_at.is_some()
+            && !(host_control(&row.kind) && all.iter().any(|s| s.status == "sent" && s.first_order_expires_ms.is_some()))
+        {
             Some("cancelled")
         } else {
             None
@@ -566,20 +575,41 @@ pub(crate) async fn advance_core(id: i64, deadline: bool) -> laravel::Result<()>
 /// Engine::send: the deadline first, then the signed order. An order that cannot be made fails its step; a publish that
 /// fails returns it to pending and fails the event, which comes back.
 async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
-    let (input, outputs, kind) = {
+    let (input, outputs, kind, fence) = {
         let mut tx = gateway_db()?.begin().await?;
         let row = operation(&mut tx, id).await?.ok_or_else(|| fail("engine.operation_missing"))?;
-        let outputs = if route_engine::for_kind(&row.kind) {
+        let outputs = if route_engine::for_kind(&row.kind) || row.kind == process_control::RESTART {
             completed_outputs(&steps(&mut tx, id).await?)
         } else {
             Default::default()
         };
         tx.commit().await?;
-        (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind)
+        (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind, row.lock_key)
     };
     let mut invalid = false;
     for Dispatch { step, route_input } in sends {
         let step = &step;
+        if host_control(&kind) {
+            let order = match kind.as_str() {
+                process_control::RESTART => {
+                    let read = outputs.get(process_control::READ_STEP).and_then(|step| step.output.as_deref());
+                    process_control::restart_input(&step.name, &input, read)
+                }
+                schedule_enable::KIND if schedule_enable::future_at(&input, now_ms() + EXPIRES_AFTER_MS as i64) =>
+                    schedule_enable::order_input(&step.spec()?, &input),
+                schedule_enable::KIND => Err(fail("schedule.calendar_elapsed")),
+                _ => process_control::order_input(&kind, &input),
+            };
+            invalid |= match order {
+                Ok(order) => receipt_bound::publish_step(id, step, order, fence.as_deref().ok_or_else(|| fail("engine.fence_missing"))?).await?,
+                Err(_) if step.first_order_expires_ms.is_none() => receipt_bound::fail_unpublished(step).await?,
+                Err(_) => {
+                    schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
+                    false
+                }
+            };
+            continue;
+        }
         if let Some(plan) = route_engine::plan(&kind, &input).filter(|_| step.node_id == 0) {
             let spec = step.spec()?;
             if kind == "route.update" && step.action == "route.cutover" {
@@ -775,7 +805,8 @@ pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<(
         }
         // PHP can end a run when its global budget expires. A late line must not settle an
         // open step on that run. Preserve the existing late counter for already settled steps.
-        let Some(step) = steps(&mut tx, id).await?.into_iter().find(|s| s.name == name) else { return Ok(()) };
+        let all = steps(&mut tx, id).await?;
+        let Some(step) = all.iter().find(|s| s.name == name) else { return Ok(()) };
         if TERMINAL.contains(&row.status.as_str()) && !matches!(step.status.as_str(), "done" | "failed") {
             return Ok(());
         }
@@ -795,7 +826,26 @@ pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<(
         } else {
             &line
         };
-        if row.kind == route_caddy::KIND && name == route_caddy::POST_CHECK
+        if host_control(&row.kind) {
+            let read = all.iter().find(|s| s.name == process_control::READ_STEP && s.status == "done")
+                .and_then(|s| s.output.as_deref());
+            let success = if step.action == "systemd.unit.ensure" && process_control::for_kind(&row.kind) {
+                "applied"
+            } else {
+                "output"
+            };
+            let evidence = |output: &str| {
+                if row.kind == schedule_enable::KIND {
+                    schedule_enable::evidence(output)
+                } else {
+                    process_control::evidence(&step.action, output, read)
+                }
+            };
+            let Some(receipt) = receipt_bound::result(step, &line, &format!("{id}:{name}"), success, evidence) else {
+                return Ok(());
+            };
+            receipt_bound::record(&mut tx, step, receipt).await?;
+        } else if row.kind == route_caddy::KIND && name == route_caddy::POST_CHECK
             && step.status == "sent"
             && matches!(reply["status"].as_str(), Some("applied" | "output" | "done" | "slept"))
         {
@@ -859,7 +909,7 @@ async fn finish(id: i64) -> laravel::Result<()> {
     if !owns(&row) {
         return Err(fail("engine.owner_mismatch"));
     }
-    if TERMINAL.contains(&row.status.as_str()) {
+    if TERMINAL.contains(&row.status.as_str()) || host_control(&row.kind) {
         return Ok(());
     }
     let all = steps(&mut tx, id).await?;
@@ -1252,7 +1302,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
+    fn only_a_marked_core_operation_bound_to_its_own_run_can_advance() {
         let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
             status: "running".into(), current_step: None, cancel_requested_at: None, lock_key: None };
         assert!(!owns(&row));
@@ -1265,7 +1315,7 @@ mod tests {
             row.kind = kind.into();
             assert!(owns(&row));
         }
-        row.kind = "process.start".into();
+        row.kind = "process.create".into();
         assert!(!owns(&row), "unported kind");
     }
 

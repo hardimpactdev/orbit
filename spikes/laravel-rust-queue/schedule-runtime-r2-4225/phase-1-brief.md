@@ -12,4 +12,4 @@ Reviewed against Orbit main `f9f06d2cb1917ed750371897a5805e0af5b797fe`. Keep the
 
 [Native publication and removal](../../../apps/gateway/app/Domain/Schedules/NativeSchedules.php) · [Run admission](../../../apps/gateway/app/Actions/Schedules/RunScheduleAction.php) · [Internal wrapper](../../../apps/gateway/app/Domain/Schedules/ScheduleInstanceOperation.php) · [Host primitives](../../../apps/agent/crates/host/src/file.rs)
 
-All five candidate charts remain draft pending those contracts. Integration needs the PHP selection and capture seam, private Rust registration, and worker dispatch for order input, receipts and terminal projection. Use the existing owner fence for any admitted Rust work. A paired Swamp run needs both releases and disposable fixtures, with a final cleanup check for the effects each release owns.
+Create, destroy, install and run are approved as scoped designs. The ledger records the capability gates for each. Candidate admission remains blocked until its listed contracts are available. The retained timer enable slice uses a separate receipt-bound engine plan.

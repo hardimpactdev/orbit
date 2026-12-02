@@ -1,0 +1,124 @@
+{
+  "scenario": "route.target_set",
+  "fixture": "wave4ts11",
+  "run_id": "dce3a1ba-4fa0-4bc2-913a-3be2f6488bbb",
+  "status": "succeeded",
+  "duration_ms": 40831,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 40122
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 3
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 7788
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 12
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded",
+          "duration_ms": 88
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded",
+          "duration_ms": 3
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 586
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 1
+        }
+      ]
+    }
+  ],
+  "completed_at": "2026-12-02T17:46:28.411Z",
+  "expected": "Both owners produce the same successful Operation and serve backend B over trusted HTTPS.",
+  "observed": {
+    "php": {
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B",
+      "terminal": {
+        "kind": "route.target_set",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "route_id": 1
+        }
+      },
+      "admission": 202,
+      "replay": true,
+      "association": [
+        2,
+        0
+      ]
+    },
+    "rust": {
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B",
+      "terminal": {
+        "kind": "route.target_set",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "route_id": 1
+        }
+      },
+      "admission": 202,
+      "replay": true,
+      "association": [
+        2,
+        0
+      ]
+    }
+  },
+  "assertion": {
+    "job": "parity",
+    "step": "same live result",
+    "verdict": "passed"
+  },
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

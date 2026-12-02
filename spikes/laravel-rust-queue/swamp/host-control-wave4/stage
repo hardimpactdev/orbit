@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+spike=$(cd -- "$here/../.." && pwd)
+cd "$spike/../.."
+stock=$(git rev-parse "${1:?PHP revision}^{commit}")
+candidate=$(git rev-parse "${2:?Rust revision}^{commit}")
+binary=${3:?Rust worker binary}
+artifacts=${4:?nested executor and NATS artifact directory}
+remote() {
+    sudo -n incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+for filesystem in / /srv/inner-pool; do
+    test "$(df --output=pcent "$filesystem" | tail -1 | tr -dc 0-9)" -lt 75
+done
+base=$(remote mktemp -d /home/orbit/wave4-XXXXXXXX)
+cleanup() {
+    if remote test -f "$base/run-pair"; then
+        remote bash "$base/run-pair" "$base" cleanup >/dev/null || return 1
+    fi
+    remote rm -rf -- "$base"
+    remote test ! -e "$base"
+}
+trap cleanup EXIT
+remote mkdir "$base/releases" "$base/runs"
+for owner in php rust; do
+    revision=$stock
+    [[ $owner != rust ]] || revision=$candidate
+    remote mkdir "$base/releases/$owner"
+    git archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/releases/$owner"
+    remote bash -ec '
+        app="$1/releases/$2/apps/gateway"
+        vendor="$3/php/apps/gateway"
+        cmp "$app/composer.lock" "$vendor/composer.lock"
+        cp -a --reflink=auto "$vendor/vendor" "$app/"
+    ' _ "$base" "$owner" "$artifacts"
+done
+tar -C "$spike/swamp" -cf - fixture worker-routing/manager process-restart/{prepare.py,delivery.php} \
+    schedule-enable/{seed.php,install.py} | remote tar -xf - -C "$base"
+tar -C "$here" -cf - proof.yaml run-pair control observe.py | remote tar -xf - -C "$base"
+remote mv "$base/worker-routing/manager" "$base/"
+remote mv "$base/process-restart/delivery.php" "$base/"
+remote python3 "$base/process-restart/prepare.py" "$base"
+remote sed -i 's/orbit-pr-/orbit-w4-/' "$base/manager"
+remote sed -i "s|--wd=/|--wdns=/|" "$base/fixture/fx" "$base/fixture/target.sh"
+remote sed -i '/^units=/a for target in sysinit timers shutdown network-online; do mkdir -p "$units"; printf "[Unit]\\nDefaultDependencies=no\\n" >"$units/$target.target"; done' "$base/manager"
+remote chmod 700 "$base/fixture/fx" "$base/control"
+remote sh -c 'cat >"$1/worker"; chmod 700 "$1/worker"; printf "%s\n" "$2" >"$1/artifacts"' _ "$base" "$artifacts" <"$binary"
+remote sh -c 'cat >"$1/unit-templates.json"' _ "$base" <swamp/extensions/behaviors/operations/processes-schedules/unit-templates.json
+remote bash -ec '
+    cd "$1"
+    swamp repo init repo --tool none --no-vault --no-telemetry >init.log 2>&1
+    cp proof.yaml repo/workflows/workflow-wave4-host-control.yaml
+    swamp workflow validate wave4-host-control --repo-dir repo --json
+    status=0
+    swamp workflow run wave4-host-control --repo-dir repo --input "fixture=${1##*/}" --json || status=$?
+    swamp data get wave4-host-pair result --repo-dir repo --json | python3 -c "
+import json,sys
+data=json.load(sys.stdin)
+def extract(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in (\"stdout\", \"stderr\") and isinstance(value, str):
+                print(value)
+            else:
+                extract(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            extract(value)
+extract(data)
+"
+    exit "$status"
+' _ "$base"

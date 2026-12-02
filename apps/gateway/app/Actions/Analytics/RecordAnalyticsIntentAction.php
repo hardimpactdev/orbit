@@ -12,6 +12,7 @@ use App\Domain\Analytics\AnalyticsPlausibleCredentials;
 use App\Domain\Analytics\AnalyticsTrackingHosts;
 use App\Domain\Analytics\AnalyticsTrackingIntent;
 use App\Domain\Analytics\AnalyticsTrackingUpstream;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\PrivateDnsPublicationNodes;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
@@ -78,6 +79,10 @@ final readonly class RecordAnalyticsIntentAction
             $operation = $this->operations->execute($kind, 'instance', $instance->id, $nodeId, $input,
                 'operator', request()->attributes->getString('orbit.request_id'));
             if ($enabled && $operation->wasRecentlyCreated) {
+                $nodes = ValidatedData::integerList(ValidatedData::object($input['tracking'])['caddy_node_ids']);
+                if (! app(RoutePublicationHolds::class)->holdRun($operation, $nodes)) {
+                    throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node that serves the tracking host. Enable analytics again once it ends.', 409);
+                }
                 $reference = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'])['plausible_credentials']);
                 $credentials = app(AnalyticsPlausibleCredentials::class)->forSite(ValidatedData::string(ValidatedData::object($input['site'])['domain']), $goals !== []);
                 app(SwampCommandStep::class)->executionCopy(ValidatedData::string($reference['vault']), ValidatedData::string($reference['key']),

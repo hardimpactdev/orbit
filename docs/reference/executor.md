@@ -99,7 +99,9 @@ Orders for the same target execute serially under a per-target lock; different t
 
 ## Primitives
 
-The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway's PHP composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
+The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
+
+For Rust-owned systemd controls, the Gateway can read a terminal journal record by Operation step, action and target. The same receipt validation applies to recovered results. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 `ufw.ensure_rule` is the model for the shape. `firewall:allow` is one step that sends one typed rule. The executor reads the Node's ufw table, changes only what differs, reads the table again, and answers how many changes it made.
 
@@ -1514,6 +1516,16 @@ A unit is recorded as reached before it loads; when that write fails, the unit i
 Any other order that finds a pending record refuses `config.recovery_pending` and touches nothing, so it never restores over a later writer; the Gateway retries the same step with the same input. Nothing is kept beside a managed file. Temporary files take a new name the run creates exclusively, so scratch work never touches a file it did not make.
 
 A failed write, read-back or validation puts every file back to its recorded prior state: its exact bytes, owner and mode, or absence (`config.write_failed`, `config.validate_failed`). A failed reload or restart puts the files back and loads again the units the run reached (`config.load_failed`). A restore or reload that fails during recovery answers `config.restore_failed`. A scope-by-scope pool merge is the Gateway's: it renders the whole file.
+
+#### Staged Caddy publication
+
+A Node that reports `config.caddy_staged_publication` accepts a `config.apply` order with a single member, `caddy_publication`. This form manages one Caddyfile. The order supplies the absolute live `path`, an absolute sibling `lock`, a `content` blob, an `owner` with mode `0640`, a `validator_user`, a service `unit` and a `replace` policy. The containing folder must belong to the requested file owner and allow writes only by its owner.
+
+The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. Send `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
+
+Under the lock, publication accepts the guarded revision or a regular file that already has the desired digest, owner and mode. It validates a reserved sibling with the fixed Caddy validator, checks the candidate and live revision again, and promotes by rename. `replace: "if_different"` preserves an already matching inode. `replace: "always"` promotes the validated file even when its bytes and metadata match. Both policies reload the named unit and verify the installed inode, bytes and metadata. The answer counts promotions.
+
+A validation failure leaves the live entry in place. A reload failure leaves the validated file installed and returns `config.load_failed`. A later delivery can accept the installed revision and retry the reload. A changed live revision fails with `owned_revision_conflict` before promotion, and drift detected after reload fails with `config.verify_failed`.
 
 An executor with the `route` family reports the `tls.csr_input` feature. With it, `tls.ensure_csr` takes `directory`, `key`, `user`, `group`, `directory_mode`, `key_mode` and `subject`; the Gateway sends `<directory>/key.pem`, root, `caddy`, `0750`, `0640` and `/CN=Orbit`.
 

@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\DB;
@@ -69,6 +73,9 @@ final readonly class RustEngineWorker
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
+            if (RustHostControl::owns($operation) && ! $operation->status->terminal()) {
+                $this->observeHostJournal($operation, $socket);
+            }
         }
         try {
             $reply = $this->client($socket)->timeout(10)
@@ -86,6 +93,27 @@ final readonly class RustEngineWorker
         app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
 
         return true;
+    }
+
+    private function observeHostJournal(Operation $operation, string $socket): void
+    {
+        $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('status', 'sent')
+            ->whereNotNull('first_order_expires_ms')->first();
+        if ($step === null || $step->first_sent_ms === null || Engine::nowMs() < $step->first_sent_ms + $step->budget_ms) {
+            return;
+        }
+        try {
+            $line = app(ExecutorJournalLookup::class)->find(
+                $operation, $step->action, $step->first_sent_ms, $step->first_sent_ms,
+                $operation->id.':'.$step->name, $step->target,
+            );
+        } catch (RuntimeException) {
+            return;
+        }
+        if (is_array($line) && $this->client($socket)->timeout(10)
+            ->post('http://127.0.0.1/engine/receipt', ['node' => $step->node_id, 'line' => $line])->status() !== 204) {
+            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        }
     }
 
     private function client(string $socket): PendingRequest
