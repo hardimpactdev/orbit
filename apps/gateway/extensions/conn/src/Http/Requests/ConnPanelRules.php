@@ -42,7 +42,7 @@ final class ConnPanelRules
         }
 
         if ($driver === 'builtin') {
-            foreach (['url', 'previewUrl', 'orbitProject', 'tools'] as $field) {
+            foreach (['url', 'previewUrl', 'orbitProject', 'tools', 'dev'] as $field) {
                 $rules[$field] = ['missing'];
             }
         }
@@ -57,6 +57,16 @@ final class ConnPanelRules
                 'tools.*.name' => ['required', 'string', 'distinct:strict', 'regex:/\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}\z/'],
                 'tools.*.description' => ['sometimes', 'string', 'max:500'],
             ];
+            if (array_key_exists('dev', $item)) {
+                if (! $raw->dev instanceof stdClass) {
+                    throw ValidationException::withMessages(["{$path}.dev" => 'Panel dev must be a JSON object.']);
+                }
+                $rules += [
+                    'dev.node' => ['bail', 'required', 'string', 'exists:nodes,name'],
+                    'dev.path' => ['required', 'string', 'regex:~\A/[^\x00]*\z~'],
+                    'dev.url' => ['required', 'string'],
+                ];
+            }
             if (array_key_exists('tools', $item) && ! is_array($raw->tools)) {
                 throw ValidationException::withMessages(["{$path}.tools" => 'Panel tools must be a list.']);
             }
@@ -81,6 +91,9 @@ final class ConnPanelRules
 
         if ($driver === 'orbit') {
             self::validateRoutes($raw, $path);
+            if (isset($raw->dev) && ! self::isLoopbackUrl($raw->dev->url, requirePort: true)) {
+                throw ValidationException::withMessages(["{$path}.dev.url" => 'Use an HTTP loopback URL with an explicit port and no credentials.']);
+            }
         }
 
         return $item;
@@ -99,15 +112,30 @@ final class ConnPanelRules
             }
 
             $url = $item->{$field};
+            if ($field === 'previewUrl' && self::isLoopbackUrl($url, requirePort: false)) {
+                continue;
+            }
             $parts = parse_url($url);
             if (filter_var($url, FILTER_VALIDATE_URL) === false || ! is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https'
                 || ! isset($parts['host']) || isset($parts['user']) || str_contains($url, '\\')) {
-                throw ValidationException::withMessages(["{$path}.{$field}" => 'Use an HTTPS URL without embedded credentials.']);
+                throw ValidationException::withMessages(["{$path}.{$field}" => $field === 'previewUrl'
+                    ? 'Use an HTTPS Instance route or an HTTP loopback URL without credentials.'
+                    : 'Use an HTTPS URL without embedded credentials.']);
             }
 
             if (! $project->instances()->whereHas('routes', fn ($query) => $query->where('domain', strtolower($parts['host'])))->exists()) {
                 throw ValidationException::withMessages(["{$path}.{$field}" => "The host must be a route domain of an Instance of Project {$project->slug}."]);
             }
         }
+    }
+
+    private static function isLoopbackUrl(string $url, bool $requirePort): bool
+    {
+        if (filter_var($url, FILTER_VALIDATE_URL) === false || str_contains($url, '\\')
+            || ! preg_match('~\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]+))?(?=[/?#]|\z)~i', $url, $matches)) {
+            return false;
+        }
+
+        return isset($matches[1]) ? (int) $matches[1] > 0 && (int) $matches[1] <= 65535 : ! $requirePort;
     }
 }

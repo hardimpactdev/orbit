@@ -124,6 +124,7 @@ describe('ConnProfile panels section', function (): void {
                 'name' => 'Orbit',
                 'url' => 'https://default.radar.test',
                 'previewUrl' => 'https://feature.radar.test',
+                'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://localhost:5173'],
                 'orbitProject' => 'radar',
                 'icon' => 'orbit',
                 'needsProject' => false,
@@ -240,6 +241,22 @@ describe('ConnProfile panels section', function (): void {
             ->and($read['sections']['panels']['version'])->toBe(1);
     });
 
+    it('upserts an Orbit panel with local development and preview URLs', function (string $devUrl, string $previewUrl): void {
+        panel_project_routes($this->beast);
+        $item = [
+            'id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar',
+            'url' => 'https://default.radar.test', 'previewUrl' => $previewUrl,
+            'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => $devUrl],
+        ];
+        $panels = "profiles/{$this->profile->name}/panels";
+        panel_call($this->beast, 'PUT', $panels, ['item' => $item])->assertOk();
+        panel_call($this->phone, 'GET', $panels)->assertOk()->assertJsonPath('data.items.0', $item);
+    })->with([
+        ['http://127.0.0.1:5173', 'http://127.0.0.1:8080/preview'],
+        ['http://localhost:80', 'http://localhost'],
+        ['http://[::1]:65535/panel', 'http://[::1]/preview?mode=dev'],
+    ]);
+
     it('refuses invalid panel fields without changing the section', function (array $item, string $field): void {
         if (($item['driver'] ?? null) === 'orbit') {
             panel_project_routes($this->beast);
@@ -251,6 +268,7 @@ describe('ConnProfile panels section', function (): void {
     })->with(function (): array {
         $builtin = ['id' => 'a', 'driver' => 'builtin'];
         $orbit = ['id' => 'a', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', 'url' => 'https://default.radar.test'];
+        $dev = ['node' => 'desktop', 'path' => '/Users/dev/radar', 'url' => 'http://localhost:5173'];
         $cases = [
             'unknown driver' => [['id' => 'a', 'driver' => 'oribt'], 'driver'],
             'missing driver' => [['id' => 'a'], 'driver'],
@@ -262,6 +280,15 @@ describe('ConnProfile panels section', function (): void {
             'missing project' => [array_diff_key($orbit, ['orbitProject' => true]), 'orbitProject'],
             'missing URL' => [array_diff_key($orbit, ['url' => true]), 'url'],
             'unknown project' => [[...$orbit, 'orbitProject' => 'absent'], 'orbitProject'],
+            'dev null' => [[...$orbit, 'dev' => null], 'dev'],
+            'dev list' => [[...$orbit, 'dev' => []], 'dev'],
+            'unknown dev node' => [[...$orbit, 'dev' => [...$dev, 'node' => 'absent']], 'dev.node'],
+            'dev node ID' => [[...$orbit, 'dev' => [...$dev, 'node' => 1]], 'dev.node'],
+            'relative dev path' => [[...$orbit, 'dev' => [...$dev, 'path' => 'radar/app']], 'dev.path'],
+            'dev path with NUL' => [[...$orbit, 'dev' => [...$dev, 'path' => "/tmp/\0"]], 'dev.path'],
+            'dev URL without port' => [[...$orbit, 'dev' => [...$dev, 'url' => 'http://localhost/app']], 'dev.url'],
+            'HTTPS dev URL' => [[...$orbit, 'dev' => [...$dev, 'url' => 'https://default.radar.test:5173']], 'dev.url'],
+            'local serving URL' => [[...$orbit, 'url' => $dev['url']], 'url'],
             'name type' => [[...$builtin, 'name' => 7], 'name'],
             'icon type' => [[...$builtin, 'icon' => false], 'icon'],
             'enabled type' => [[...$builtin, 'enabled' => 1], 'enabled'],
@@ -278,11 +305,18 @@ describe('ConnProfile panels section', function (): void {
             'tool overflow' => [[...$orbit, 'tools' => array_fill(0, 33, ['name' => 'x'])], 'tools'],
             'tools object' => [[...$orbit, 'tools' => (object) []], 'tools'],
         ];
-        foreach (['url', 'previewUrl', 'orbitProject', 'tools'] as $field) {
+        foreach (array_keys($dev) as $field) {
+            $cases["missing dev.{$field}"] = [[...$orbit, 'dev' => array_diff_key($dev, [$field => true])], "dev.{$field}"];
+        }
+        foreach (['http://default.radar.test:5173', 'http://127.0.0.2:5173', 'http://[::2]:5173', 'http://localhost.example:5173', 'http://user:pass@localhost:5173', 'http://localhost:5173@other.test', 'http://localhost:0', 'http://localhost:65536', 'http://localhost:1.5', 'http://localhost:'] as $invalidUrl) {
+            $cases["dev.url {$invalidUrl}"] = [[...$orbit, 'dev' => [...$dev, 'url' => $invalidUrl]], 'dev.url'];
+            $cases["previewUrl {$invalidUrl}"] = [[...$orbit, 'previewUrl' => $invalidUrl], 'previewUrl'];
+        }
+        foreach (['url', 'previewUrl', 'orbitProject', 'tools', 'dev'] as $field) {
             $cases["builtin {$field}"] = [[...$builtin, $field => null], $field];
         }
         foreach (['url', 'previewUrl'] as $field) {
-            foreach (['http://default.radar.test', 'http://localhost', 'https://default.other.test', 'https://unrelated.test', 'https://user@default.radar.test', 'https://default.radar.test.invalid'] as $url) {
+            foreach (['http://default.radar.test', 'https://default.other.test', 'https://unrelated.test', 'https://user@default.radar.test', 'https://default.radar.test.invalid'] as $url) {
                 $cases["{$field} {$url}"] = [[...$orbit, $field => $url], $field];
             }
         }
@@ -326,7 +360,11 @@ describe('ConnProfile panels section', function (): void {
         ] as $source => $sections) {
             expect(array_keys($sections['properties']))->toContain(ConnProfileSections::Panels);
             [$value, $null] = $sections['properties'][ConnProfileSections::Panels]['properties']['value']['oneOf'];
+            [$builtin, $orbit] = $value['properties']['items']['items']['oneOf'];
             expect($null)->toBe(['type' => 'null'], $source)
+                ->and($builtin['properties']['dev'])->toBeFalse()
+                ->and($orbit['properties']['dev']['required'])->toBe(['node', 'path', 'url'])
+                ->and($orbit['properties']['previewUrl']['oneOf'][0])->toBe($orbit['properties']['url'])
                 ->and($value['required'])->toBe(['schema', 'items'], $source)
                 ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source)
                 ->and($value['properties']['schema']['const'])->toBe(2)

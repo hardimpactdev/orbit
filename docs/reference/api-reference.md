@@ -56,7 +56,7 @@ The generator applies these schema rules:
 - **Enum rules:** `Rule::in(...)` resolves class constants, also a whole array constant such as `Rule::in(ConnPush::EventTypes)`.
 - **Hand-written schemas:** Complex conditional bodies (`conn_settings_body()`, `ConnLaunchSnapshot`, `TaskAgentSnapshot`, and `agent:facts`) are maintained manually in `bin/docs-openapi` rather than derived from runtime validators.
 
-The settings patch and panel upsert use the same schema for a [Conn panel item](/reference/conn#panels). Its `driver` must be `builtin` or `orbit` and selects the required and forbidden fields while leaving additional item properties open.
+The settings patch and panel upsert use the same schema for a [Conn panel item](/reference/conn#panels). Its `driver` must be `builtin` or `orbit` and selects the required and forbidden fields while leaving additional item properties open. For an Orbit panel, the schema distinguishes the deployed HTTPS URL from the optional preview URL and the local development settings in `dev`.
 
 Manual schemas can lag behind runtime validators: for example, `agent:facts` currently hard-codes five `kind` values (`host`, `units`, `checkout`, `checkouts`, `packages`), while `NodeFactKind` also accepts `metrics`, `ufw`, `env_keys`, and `accounts`.
 
