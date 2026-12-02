@@ -317,5 +317,7 @@ async fn receipt_failure_maps_executor_code_before_projection() {
             .scalar::<String>().await.unwrap().as_deref(), Some("Check it is gone"));
         assert_eq!(db.query("select error_code from resource").scalar::<String>().await.unwrap().as_deref(),
             Some(REMOVE_INCOMPLETE));
+        assert_eq!(db.query("select result from operations").scalar::<String>().await.unwrap(),
+            Some(json!({"error_code":REMOVE_INCOMPLETE}).to_string()));
     }).await;
 }

@@ -414,10 +414,7 @@ async fn fail_run(
         None => run.spec.name,
     };
     let failed = (status == "failed").then_some(public_step);
-    let result = failed.map_or_else(
-        || json!([]),
-        |step| json!({"failed_step":step,"error_code":code}),
-    );
+    let result = failed.map_or_else(|| json!([]), |_| json!({"error_code":code}));
     finish(tx, id, run, status, Some(code), failed, result).await
 }
 
