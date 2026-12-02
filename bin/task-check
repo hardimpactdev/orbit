@@ -60,8 +60,8 @@ contract = module('task_check_contract', ROOT / 'bin/cli-contract')
 
 # The executor's Rust, which bin/check-executor-actions reads: the enum of its actions and the literals of its crates.
 EXECUTOR_CRATES = 'apps/agent/crates/'
-PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'swamp-shape', 'ci-policy',
-         'fixture-population', 'fixtures')
+PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'web-check', 'swamp-shape',
+         'ci-policy', 'fixture-population', 'fixtures')
 PHP_PROJECTS = review['PHP_PROJECTS']
 # The CI jobs that run a project's Pest suite or its static analysis. CI runs no PHPStan on apps/docs.
 PEST_JOBS = {'gateway-tests': 'apps/gateway', 'cli-tests': 'apps/cli', 'sdk-tests': 'packages/php-sdk', 'docs': 'apps/docs'}
@@ -141,7 +141,7 @@ OVER_BUDGET = 'over budget, not run to the end (warning)'
 # The most bytes of one output or summary line; a longer line keeps its start and names its size.
 LINE_BYTES = 300
 NOT_IN_CHECK = ('Not in this check: Rector, the full PHPStan analysis, the full Gateway, CLI and docs Pest suites, web app '
-                'checks, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
+                'browser tests and Vite builds, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
 DEFAULT_BUDGET = 270
 # The delivery receipt that every run leaves under the Git directory, never committed (docs/reference/tasks.md#handoffs).
 RECEIPT = 'orbit-handoff/delivery.json'
@@ -480,6 +480,28 @@ def pest(name, project, files, detail, deadline, api_built=False):
     return Part(name, 'passed', seconds, detail)
 
 
+def web_check(deadline, openapi_built=False):
+    """Ensure docs/openapi.json is fresh, generate web API types, and run tsc --noEmit in apps/web."""
+    if shutil.which('bun') is None:
+        return Part('web-check', 'FAILED', 0,
+                    'missing prerequisite: bun not found on PATH; install bun (see bin/bootstrap)')
+    web_dir = ROOT / 'apps/web'
+    tsc = web_dir / 'node_modules/.bin/tsc'
+    if not (web_dir / 'node_modules').is_dir() or not tsc.is_file():
+        return Part('web-check', 'FAILED', 0,
+                    'missing prerequisite: apps/web/node_modules is missing; run `cd apps/web && bun install`')
+    build_seconds = 0.0
+    if not openapi_built or not (ROOT / 'docs/openapi.json').is_file():
+        build = timed('web-check', [['bin/docs-openapi']], deadline, cwd=ROOT)
+        if build.status != 'passed':
+            return build
+        build_seconds = build.seconds
+    part = timed('web-check', [['bun', 'run', 'types'], ['./node_modules/.bin/tsc', '--noEmit']],
+                 deadline, cwd=web_dir)
+    part.seconds += build_seconds
+    return part
+
+
 def fixture_population(plan, deadline, fixtures=None):
     """A planned Deno fixture's registered cases must equal its stored cases: CI fails its PR unit before any case otherwise."""
     started = time.monotonic()
@@ -797,6 +819,7 @@ def main(argv=None):
     policy_input = ci_policy_input(all_paths)
     docs_inputs = tooling or input_jobs['docs'] or input_jobs['api-reference']
     api_built = False
+    openapi_built = False
     if want('docs-impact'):
         common = Path(review['git'](ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
         # As CI's Docs job runs bin/build-api first: the impact gate checks the ignored docs/openapi.json and MCP manifest
@@ -804,6 +827,7 @@ def main(argv=None):
         build = [['bin/build-api']] if jobs['api-reference'] else []
         docs_impact = timed('docs-impact', [*build, review['docs_impact_command'](ROOT, base, common)], deadline)
         api_built = bool(build) and docs_impact.status == 'passed'
+        openapi_built = api_built
         record(docs_impact)
     if want('check-flows'):
         # Executor Rust is a docs input too: a new action's catalogue row and a crate's literals are what
@@ -815,8 +839,11 @@ def main(argv=None):
         # Root composer check writes docs/openapi.json before the docs build, so the lint never reads a stale one.
         commands = [['bin/docs-openapi']] if jobs['api-reference'] else []
         commands += [['composer', 'docs-build'], ['composer', 'docs-lint']]
-        record(timed('docs-lint', commands, deadline) if docs_inputs
-               else Part('docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed'))
+        docs_lint = timed('docs-lint', commands, deadline) if docs_inputs else Part(
+            'docs-lint', 'not selected', 0, 'no tooling, docs or API reference input changed')
+        if docs_inputs and jobs['api-reference'] and docs_lint.status == 'passed':
+            openapi_built = True
+        record(docs_lint)
     if want('pint'):
         projects = [project for project in PHP_PROJECTS if php_files(paths, project)]
         for project in projects:
@@ -836,6 +863,9 @@ def main(argv=None):
     if want('pest'):
         for name, project, files, status, detail in pest_plan(jobs, all_paths, base):
             record(pest(name, project, files, detail, deadline, api_built=api_built) if status == 'run' else Part(name, status, 0, detail))
+    if want('web-check'):
+        record(web_check(deadline, openapi_built=openapi_built) if jobs.get('web')
+               else Part('web-check', 'not selected', 0, 'CI does not select the web job'))
     if want('swamp-shape'):
         if jobs['swamp']:
             with candidate_checkout(head, committed) as checkout:

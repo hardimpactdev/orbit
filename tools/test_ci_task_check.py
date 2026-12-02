@@ -1078,5 +1078,123 @@ class CiLimitTest(unittest.TestCase):
         self.assertIn('apps/gateway 5s', caps)
 
 
+class WebCheckTest(unittest.TestCase):
+    def _stubs(self, paths, jobs, run_fn, root=None):
+        plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+        stubs = {
+            'changes': lambda _root, _base: (True, '0' * 40, 'origin/main', paths),
+            'candidate_head': lambda _committed: '1' * 40,
+            'policy_paths': lambda _base, _committed, changed: changed,
+            'ci_plan': lambda _base, _head: (jobs, plan, ''),
+            'capacity_errors': lambda _plan, _table: [],
+            'run': run_fn,
+        }
+        if root is not None:
+            stubs['ROOT'] = root
+            stubs['write_receipt'] = lambda *_a, **_kw: None
+            stubs['review'] = {
+                **check['review'],
+                'working_tree': lambda _root: '2' * 40,
+                'git': lambda _root, *args: str(root / '.git'),
+                'docs_impact_command': lambda _root, _base, _common: ['bin/docs-impact'],
+            }
+        return stubs
+
+    def test_web_check_runs_on_web_only_diff_generating_openapi_and_reuses_it_after_docs_impact(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text('{}\n')
+
+            # Web-only diff: api-reference is False, web is True -> runs bin/docs-openapi, bun run types, tsc --noEmit
+            calls = []
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                calls.append((argv, Path(cwd)))
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = self._stubs(['apps/web/src/App.tsx'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 0)
+            self.assertIn('==> web-check: passed', output.getvalue())
+            self.assertEqual(calls, [
+                (['bin/docs-openapi'], root),
+                (['bun', 'run', 'types'], root / 'apps/web'),
+                (['./node_modules/.bin/tsc', '--noEmit'], root / 'apps/web'),
+            ])
+
+            # API diff with docs-impact + web-check: docs-impact runs bin/build-api, web-check reuses docs/openapi.json
+            calls.clear()
+            jobs = {**JOBS, 'api-reference': True, 'web': True}
+            stubs = self._stubs(['apps/gateway/routes/api/tasks.php'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'docs-impact,web-check'])
+            self.assertEqual(code, 0)
+            self.assertIn('==> web-check: passed', output.getvalue())
+            self.assertNotIn((['bin/docs-openapi'], root), calls)
+            self.assertIn((['bun', 'run', 'types'], root / 'apps/web'), calls)
+            self.assertIn((['./node_modules/.bin/tsc', '--noEmit'], root / 'apps/web'), calls)
+
+    def test_web_check_is_not_selected_when_ci_does_not_select_web_job(self):
+        calls = []
+        jobs = {**JOBS, 'api-reference': False, 'web': False}
+        stubs = self._stubs(['docs/reference/tasks.md'], jobs, lambda *a, **kw: (calls.append(a), (0, ''))[1])
+        output = io.StringIO()
+        with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
+            code = check['main'](['--only', 'web-check'])
+        self.assertEqual(code, 0)
+        self.assertIn('==> web-check: not selected', output.getvalue())
+        self.assertEqual(calls, [])
+
+    def test_web_check_fails_with_setup_hint_when_bun_or_node_modules_missing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'apps/web').mkdir(parents=True)
+            with patch.dict(check['web_check'].__globals__, {'ROOT': root}), patch('shutil.which', return_value=None):
+                part = check['web_check'](time.monotonic() + 30)
+            self.assertEqual(part.status, 'FAILED')
+            self.assertIn('bun', part.detail)
+
+            with patch.dict(check['web_check'].__globals__, {'ROOT': root}), \
+                    patch('shutil.which', return_value='/usr/bin/bun'):
+                part = check['web_check'](time.monotonic() + 30)
+            self.assertEqual(part.status, 'FAILED')
+            self.assertIn('bun install', part.detail)
+
+    def test_web_check_exits_one_on_typescript_compiler_error(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tsc = root / 'apps/web/node_modules/.bin/tsc'
+            tsc.parent.mkdir(parents=True)
+            tsc.write_text('#!/bin/sh\nexit 0\n')
+            openapi = root / 'docs/openapi.json'
+            openapi.parent.mkdir(parents=True)
+            openapi.write_text('{}\n')
+
+            def fake_run(argv, cwd=root, env=None, timeout=None, tracker=None):
+                if argv == ['./node_modules/.bin/tsc', '--noEmit']:
+                    return 2, "src/App.tsx(10,5): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+                return 0, ''
+
+            jobs = {**JOBS, 'api-reference': False, 'web': True}
+            stubs = self._stubs(['apps/web/src/App.tsx'], jobs, fake_run, root=root)
+            output = io.StringIO()
+            with patch.dict(check['main'].__globals__, stubs), patch('shutil.which', return_value='/usr/bin/bun'), \
+                    redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
+            self.assertEqual(code, 1)
+            self.assertIn('==> web-check: FAILED', output.getvalue())
+            self.assertIn('TS2322', output.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()
