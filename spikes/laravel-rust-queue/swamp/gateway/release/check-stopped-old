@@ -44,53 +44,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# The dispatcher and the signed Incus orders use this fixed project name.
-# Refuse to use an existing project. All its instance identities are run-specific.
-incus project list --format json | jq -e --arg project "$project" 'all(.[]; .name != $project)' >/dev/null
-# Incus project creation is atomic. Only a successfully created project is ours.
-incus project create "$project" -c features.images=false >/dev/null
-owns_project=1
-work=$base/work
-home=$base/home
-journal=$base/journal
-mkdir -p "$work/swamp/scripts" "$work/swamp/workflows" "$home/shared" "$home/.orbit" "$journal"
-git -C "$work" init -q
-git -C "$work" config user.name 'Gateway release proof'
-git -C "$work" config user.email 'fixture@invalid'
-git -C "$work" config commit.gpgsign false
-script=swamp/scripts/gateway-release-container.sh
-workflow=swamp/workflows/workflow-production-release-activate.yaml
-cp "$repo/$script" "$repo/swamp/scripts/release-container.py" "$work/swamp/scripts/"
-sed 's/^# orbit-gateway-recovery-protocol: 4$/# orbit-gateway-recovery-protocol: 3/' "$repo/$workflow" >"$work/$workflow"
-grep -qx '# orbit-gateway-recovery-protocol: 3' "$work/$workflow"
-printf '%s\n' "$fixture" >"$work/fixture"
-git -C "$work" add .
-git -C "$work" commit -qm 'Retained release with obsolete activation protocol'
-old=$(git -C "$work" rev-parse HEAD)
-cp "$repo/$workflow" "$work/$workflow"
-git -C "$work" commit -qam 'Serving release with current activation protocol'
-live=$(git -C "$work" rev-parse HEAD)
-git clone -q --bare --no-local "$work" "$home/shared/orbit.git"
-printf '{"version":2,"live":"%s","old":"%s","host_retired":true}\n' "$live" "$old" >"$home/.orbit/gateway-containers.json"
-touch "$home/.orbit/gateway-release.lock"
-sudo -n chown -R orbit:orbit "$home"
-# The host executor runs Git as root with system and global Git configuration disabled.
-sudo -n chown -R root:root "$home/shared/orbit.git"
-# No network device or copied credentials. Both candidates have distro
-# userspace and a revision marker. The retained release never starts.
-for revision in "$old" "$live"; do
-    name=gateway-${revision:0:12}
-    owned+=("$name")
-    incus --project "$project" init --empty "$name" --no-profiles -s inner \
-        -c boot.autostart=false -c "user.orbit.release.commit=$revision" \
-        -c user.orbit.release.target=gateway -c user.orbit.release.role=candidate </dev/null >/dev/null
-    root="/srv/inner-pool/pool/containers/${project}_$name/rootfs"
-    sudo -n test -d "$root"
-    sudo -n bash -s "$root" /srv/inner-pool/pool/containers/nested-app-dev/rootfs "$name" <"$here/../../fleet/reboot/nested/rootfs"
-    printf '%s\n' "$revision" | sudo -n tee "$root/home/orbit/REVISION" >/dev/null
-done
-live_name=gateway-${live:0:12}
-incus --project "$project" start "$live_name"
+source "$here/stopped-old-layout"
+provision_layout
 disk /home/agent/cargo-target /srv/inner-pool
 observe() {
     incus --project "$project" list --format json | jq -ce --arg old "gateway-${old:0:12}" --arg live "$live_name" '

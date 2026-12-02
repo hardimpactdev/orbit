@@ -1,7 +1,7 @@
 id: 41863c02-74ad-410d-a554-a57032161e0d
 name: stock-gateway-release
 version: 1
-description: Stock PHP proof scaffold for retained-recovery-protocol-refusal.
+description: Paired proof for retained-recovery-protocol-refusal, run once per Gateway owner.
 inputs:
   type: object
   properties:
