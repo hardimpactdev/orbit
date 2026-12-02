@@ -31,6 +31,7 @@ final class CreateTaskGroupCommand extends TaskCommand
         {--deliverables= : JSON file with typed deliverables of a standalone task or subtask; todo tasks need a command deliverable unless the group brief has a Proof section}
         {--brief= : Structured brief (for todo: **Problem:**, **Expected outcome:**, **Guardrails:** with list items; optional **Proof:**; subtask **Slice:**)}
         {--status= : backlog (default; returns todo_readiness) or todo (enforces brief and verification contract)}
+        {--mode= : automatic (default; eligible for FIFO claim) or manual}
         {--orchestration= : external (default; Swamp executes task groups)}
         {--subtasks= : JSON file with an ordered array of objects (prefer standalone tasks; never 1 subtask), each holding title, brief (with **Slice:** for todo), and optional deliverables}
         {--preview : Keep the sandbox running during review}
@@ -73,7 +74,7 @@ HELP;
     public function handle(GatewayConfigRepository $repository, GatewayConnectorFactory $connectors): int
     {
         if ($this->option('parent') !== null) {
-            foreach (['status', 'orchestration', 'subtasks', 'review', 'preview', 'current-recipe', 'implementer-provider', 'implementer-model', 'implementer-effort',
+            foreach (['status', 'mode', 'orchestration', 'subtasks', 'review', 'preview', 'current-recipe', 'implementer-provider', 'implementer-model', 'implementer-effort',
                 'reviewer-provider', 'reviewer-model', 'reviewer-effort', 'pr-mode', 'issue'] as $option) {
                 if (! in_array($this->option($option), [null, false], true)) {
                     return $this->renderGatewayFailure('task.option_invalid', "--{$option} is only available when creating a parent task.");
@@ -90,6 +91,10 @@ HELP;
         $review = $this->option('review');
         if ($review !== null && ! in_array($review, ['manual', 'automatic'], true)) {
             return $this->renderGatewayFailure('task.review_invalid', 'Review must be manual or automatic.');
+        }
+        $mode = $this->taskModeOption('mode');
+        if ($mode === false) {
+            return self::FAILURE;
         }
         $prMode = $this->prModeOption('pr-mode');
         if ($prMode === false) {
@@ -173,6 +178,7 @@ HELP;
                 agents: $agents,
                 prMode: $prMode,
                 issue: $issue,
+                mode: $mode,
             ),
             TaskRecordResponse::class,
             ['Create task group', 'Creating task group', 'Created task group'],

@@ -17,6 +17,8 @@ Loading task group...
 │
 ├  Status                settling
 │
+├  Task mode             automatic
+│
 ├  Preview               no
 │
 ├  Last activity         —

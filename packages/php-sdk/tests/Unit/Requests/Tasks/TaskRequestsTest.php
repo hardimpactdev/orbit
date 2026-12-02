@@ -950,3 +950,29 @@ it('maps inline todo_readiness on backlog task groups and omits it when null', f
         ->and($todo->todoReadiness)->toBeNull()
         ->and($todo->toArray())->not->toHaveKey('todo_readiness');
 });
+
+it('sends task mode on create and update requests and maps mode on task group responses', function (): void {
+    $createRequest = new CreateTaskRequest(
+        projectId: 7,
+        title: 'Add export',
+        brief: 'Export task data.',
+        mode: 'manual',
+    );
+    $updateRequest = new UpdateTaskRequest(
+        groupId: 42,
+        mode: 'automatic',
+    );
+
+    expect(json_decode($createRequest->body()->all(), true, 512, JSON_THROW_ON_ERROR))
+        ->toMatchArray(['project_id' => 7, 'title' => 'Add export', 'brief' => 'Export task data.', 'mode' => 'manual'])
+        ->and(json_decode($updateRequest->body()->all(), true, 512, JSON_THROW_ON_ERROR))
+        ->toBe(['mode' => 'automatic']);
+
+    $manual = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'manual'], 'request-id');
+    $automatic = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'automatic'], 'request-id');
+
+    expect($manual->mode)->toBe('manual')
+        ->and($manual->toArray()['mode'])->toBe('manual')
+        ->and($automatic->mode)->toBe('automatic')
+        ->and($automatic->toArray()['mode'])->toBe('automatic');
+});

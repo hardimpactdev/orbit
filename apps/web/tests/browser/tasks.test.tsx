@@ -12,6 +12,7 @@ function group(id: number, status: TaskGroup["status"]): TaskGroup {
         parent_id: null,
         project_id: 999,
         orchestration: "external",
+        mode: "automatic",
         capacity_wait_reason: null,
         current_recipe: false,
         review: "manual",
