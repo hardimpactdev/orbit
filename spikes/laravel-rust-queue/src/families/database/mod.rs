@@ -73,12 +73,16 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandl
 }];
 
 async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::Definition>> {
-    let kind = crate::activity_http::gateway_db()?
-        .query("select kind from operations where id=?")
+    let binding = crate::activity_http::gateway_db()?
+        .query("select kind, case when kind=? then json_type(input, '$.recovery_binding') end from operations where id=?")
+        .bind(destroy::KIND)
         .bind(id)
-        .scalar::<String>()
+        .select_one_as::<(String, Option<String>)>()
         .await?;
-    kind.map(|kind| {
+    binding.map(|(kind, recovery)| {
+        if recovery.as_deref() == Some("object") {
+            return Ok(&destroy::RECOVERY);
+        }
         engine_definition(&kind).ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
     })
     .transpose()

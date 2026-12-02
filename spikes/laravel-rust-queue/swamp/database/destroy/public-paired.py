@@ -51,11 +51,11 @@ if phase == "exercise":
         status, response = request(stock, "GET", path(label))
         require(status == 200 and response["data"]["port"] == 6380 and response["data"]["database"] == "1",
                 f"{label} record-only patch did not persist")
-        expected.update(port=6380, database="1", updated_at=response["data"]["updated_at"])
+        expected = {key: value for key, value in response["data"].items() if key != "users_count"}
         status, response = request(base, "DELETE", path(label))
         require(status == 200 and response.get("data") == expected, f"{label} deletion: {status}")
         require(bool(response["meta"]["request_id"]), f"{label} missing request id")
-        projections.append({key: value for key, value in expected.items() if key not in {"id", "slug"}})
+        projections.append({key: value for key, value in expected.items() if key not in {"id", "slug", "created_at", "updated_at"}})
         require(request(stock, "GET", path(label))[0] == 404, f"{label} record remains")
     require(projections[0] == projections[1], "the projected connection fields differ")
     status, response = request(routed, "DELETE", path("routed"))

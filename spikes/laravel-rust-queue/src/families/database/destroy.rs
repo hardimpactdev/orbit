@@ -22,7 +22,7 @@ use crate::{
     firewall_ingress::PhpIngress,
 };
 
-const KIND: &str = "database.destroy";
+pub(super) const KIND: &str = "database.destroy";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -96,6 +96,12 @@ async fn destroy(
         let exclusively_recorded = tx.query("select c.id from database_connections c where c.id=?
             and exists (select 1 from database_users u where u.database_connection_id=c.id and u.username=?)
             and not exists (select 1 from database_users u where u.database_connection_id=c.id and u.username<>?)
+            and not exists (select 1 from operations create_op
+                where create_op.kind='database.create' and create_op.target_type='database_server'
+                  and create_op.target_id=c.database_server_id and create_op.status='failed'
+                  and create_op.error_code='database.name_conflict'
+                  and json_extract(create_op.state,'$.engine.owner')='rust'
+                  and json_extract(create_op.input,'$.connection_id')=c.id)
             and not exists (select 1 from database_connections other where other.id<>c.id and other.database_server_id=c.database_server_id
                 and (other.database=c.database or other.username=? or exists
                     (select 1 from database_users u where u.database_connection_id=other.id and u.username=?)))")
@@ -130,12 +136,34 @@ async fn destroy(
             return Ok(problem(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
         }
         let recipient = credentials::recipient(node);
-        let intent = json!({"server_id":server,"process_id":process,"connection_id":target.id,
+        let mut intent = json!({"server_id":server,"process_id":process,"connection_id":target.id,
             "container":container,"image":image,"database":database,"owner":owner,"recipient":recipient});
-        if recipient.is_none() || !executor_ready(node, &ACTIONS).await {
+        let previous_drop = tx.query(
+            "select dropped.output from operations operation
+             join operation_engine_steps dropped on dropped.operation_id=operation.id
+             where operation.kind='database.destroy' and operation.target_type='database_server'
+               and operation.target_id=? and operation.node_id=? and operation.status in ('failed','cancelled','interrupted')
+               and json_extract(operation.state,'$.engine.owner')='rust'
+               and json_extract(operation.input,'$.connection_id')=?
+               and json_extract(operation.input,'$.process_id')=?
+               and json_extract(operation.input,'$.database')=?
+               and json_extract(operation.input,'$.owner')=?
+               and dropped.name='drop-database' and dropped.action='postgres.database.drop'
+               and dropped.status='done' and dropped.first_order_expires_ms is not null
+               and dropped.output is not null order by operation.id desc limit 1")
+            .bind(server).bind(node).bind(target.id).bind(process).bind(database).bind(&owner)
+            .scalar::<String>().await?;
+        let (definition, actions) = if let Some(previous_drop) = previous_drop {
+            intent["recovery_binding"] = serde_json::from_str::<Value>(&previous_drop).map_err(|_| intent_invalid())?;
+            (&RECOVERY, RECOVERY_ACTIONS.as_slice())
+        } else {
+            (&ENGINE, ACTIONS.as_slice())
+        };
+        if recipient.is_none() || !executor_ready(node, actions).await {
             tx.rollback().await?;
             drop(writer);
-            return Ok(blocked(node, &ACTIONS.map(Action::name), "sealed PostgreSQL identity and guarded drop").await);
+            let action_names = actions.iter().map(|action| action.name()).collect::<Vec<_>>();
+            return Ok(blocked(node, &action_names, "sealed PostgreSQL identity and guarded drop").await);
         }
         let now = engine::now();
         let keyed = key(&headers, &ingress);
@@ -146,7 +174,7 @@ async fn destroy(
             .bind(KIND).bind(server).bind(node).bind(intent.to_string()).bind(&request)
             .bind(keyed.map(|(key, _)| key)).bind(keyed.map(|(_, digest)| digest))
             .bind(&fence).bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(intent_invalid)?;
-        worker::record_start(&mut tx, operation, &ENGINE).await?;
+        worker::record_start(&mut tx, operation, definition).await?;
         crate::firewall_notices::operation(&mut tx, operation, true, true).await?;
         let data = firewall::operation_data(&mut tx, operation, false).await?;
         tx.commit().await?;
@@ -242,6 +270,27 @@ mod tests {
             assert!(!valid_identifier(bad));
         }
     }
+    #[test]
+    fn role_recovery_requires_the_original_container_run() {
+        let id = "a".repeat(64);
+        let mut observed = json!({
+            "id":id, "started_at":"2026-12-02T00:00:00Z",
+            "labels":{"orbit.managed":"true","orbit.container.kind":"process","orbit.process.id":"42"},
+            "status":"running","image":"postgres:17"
+        });
+        let prior = json!({
+            "run":{"id":id,"started_at":observed["started_at"],"port":5432,"user":"postgres"},
+            "identity":{"system_id":"42","epoch":1000,"database_oid":16384,"role_oid":16385}
+        });
+        let intent = json!({"process_id":42,"image":"postgres:17","recovery_binding":prior});
+        let verify = RECOVERY.steps[0].evidence;
+        let output = |observed: &Value| Outcome::Output {
+            stdout: observed.to_string(),
+        };
+        assert_eq!(verify(&intent, None, output(&observed)), Some(prior));
+        observed["started_at"] = json!("2026-12-02T00:00:01Z");
+        assert!(verify(&intent, None, output(&observed)).is_none());
+    }
 }
 
 pub(super) const LABELS: [&str; 3] = ["orbit.managed", "orbit.container.kind", "orbit.process.id"];
@@ -271,30 +320,71 @@ pub(super) async fn executor_ready(node: i64, actions: &[Action]) -> bool {
         })
 }
 
+const RECOVERY_ACTIONS: [Action; 2] = [Action::DockerContainerRead, Action::PostgresRoleDrop];
+
+const INSPECT_STEP: worker::StepDefinition = worker::StepDefinition {
+    name: "inspect-run",
+    action: Action::DockerContainerRead,
+    budget_ms: 30_000,
+    resend_ms: 10_000,
+    order_input: |intent, _| {
+        Ok(json!({
+            "name": intent["container"].as_str().ok_or_else(intent_invalid)?,
+            "labels": LABELS, "timeout_seconds": 5, "replay": "first"
+        }))
+    },
+    evidence: run_evidence,
+    failure_code: failure,
+};
+
+const DROP_ROLE_STEP: worker::StepDefinition = worker::StepDefinition {
+    name: "drop-role",
+    action: Action::PostgresRoleDrop,
+    budget_ms: 90_000,
+    resend_ms: 40_000,
+    order_input: postgres_input,
+    evidence: drop_evidence,
+    failure_code: failure,
+};
+
+pub(super) static RECOVERY: worker::Definition = worker::Definition {
+    steps: &[
+        worker::StepDefinition {
+            evidence: |intent, previous, outcome| {
+                let live = run_evidence(intent, previous, outcome)?;
+                let approved = intent.get("recovery_binding")?;
+                (live.get("run")? == approved.get("run")? && approved.get("identity")?.is_object())
+                    .then(|| approved.clone())
+            },
+            ..INSPECT_STEP
+        },
+        worker::StepDefinition {
+            order_input: |intent, previous| {
+                let mut input = postgres_input(intent, previous)?;
+                input["confirm_role_absence"] = json!(true);
+                Ok(input)
+            },
+            ..DROP_ROLE_STEP
+        },
+    ],
+    ..ENGINE
+};
+
 pub(super) static ENGINE: worker::Definition = worker::Definition {
     kind: KIND,
     fence: |intent| Some(format!("database_server:{}", intent["server_id"].as_i64()?)),
     steps: &[
-        worker::StepDefinition {
-            name: "inspect-run",
-            action: Action::DockerContainerRead,
-            budget_ms: 30_000,
-            resend_ms: 10_000,
-            order_input: |intent, _| {
-                Ok(json!({
-                    "name": intent["container"].as_str().ok_or_else(intent_invalid)?,
-                    "labels": LABELS, "timeout_seconds": 5, "replay": "first"
-                }))
-            },
-            evidence: run_evidence,
-            failure_code: failure,
-        },
+        INSPECT_STEP,
         worker::StepDefinition {
             name: "guard-database",
             action: Action::PostgresDatabaseGuard,
             budget_ms: 90_000,
             resend_ms: 40_000,
-            order_input: postgres_input,
+            order_input: |intent, previous| {
+                let mut input = postgres_input(intent, previous)?;
+                input["fence_before_check"] = json!(true);
+                Ok(input)
+            },
             evidence: guard_evidence,
             failure_code: failure,
         },
@@ -303,19 +393,16 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
             action: Action::PostgresDatabaseDrop,
             budget_ms: 90_000,
             resend_ms: 40_000,
-            order_input: postgres_input,
+            order_input: |intent, previous| {
+                let mut input = postgres_input(intent, previous)?;
+                input["fence_journal"] =
+                    json!({"schema":"orbit_admin", "table":"database_removal_fences"});
+                Ok(input)
+            },
             evidence: drop_evidence,
             failure_code: failure,
         },
-        worker::StepDefinition {
-            name: "drop-role",
-            action: Action::PostgresRoleDrop,
-            budget_ms: 90_000,
-            resend_ms: 40_000,
-            order_input: postgres_input,
-            evidence: drop_evidence,
-            failure_code: failure,
-        },
+        DROP_ROLE_STEP,
     ],
     project: |tx, intent, _| {
         Box::pin(async move {

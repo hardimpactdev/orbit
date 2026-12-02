@@ -1,0 +1,165 @@
+{
+  "case_id": "migration-database-public-ingress",
+  "run_id": "ccaefe14-0b39-4a66-9803-7a9362c1c700",
+  "status": "succeeded",
+  "duration_ms": 2539,
+  "observations": {
+    "database.create": {
+      "candidate": [
+        422,
+        "validation.failed"
+      ],
+      "missing_socket": [
+        422,
+        "validation.failed"
+      ],
+      "stock": [
+        422,
+        "validation.failed"
+      ]
+    },
+    "database.destroy": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database.import": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database.read": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database.update": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database.write": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database_server.close": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        503,
+        "database_server.gateway_unavailable"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database_server.create": {
+      "candidate": [
+        422,
+        "validation.failed"
+      ],
+      "missing_socket": [
+        422,
+        "validation.failed"
+      ],
+      "stock": [
+        422,
+        "validation.failed"
+      ]
+    },
+    "database_server.destroy": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        503,
+        "database_server.gateway_unavailable"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    },
+    "database_user.create": {
+      "candidate": [
+        404,
+        "http.404"
+      ],
+      "missing_socket": [
+        404,
+        "http.404"
+      ],
+      "stock": [
+        404,
+        "http.404"
+      ]
+    }
+  },
+  "staging_removed": true,
+  "jobs": [
+    {
+      "name": "public_ingress",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "compare_responses",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ]
+}

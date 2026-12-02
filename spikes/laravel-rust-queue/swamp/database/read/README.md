@@ -73,8 +73,9 @@ the listeners, socket, and disposable repository after the run.
 
 All ten absent-target or invalid-input requests must return the same public
 status and code on stock and routed PHP. The missing-socket control proves
-that four requests reach the family listener. PHP rejects the other six
-before they can contact the listener.
+that the two absent-target database server mutations reach their family
+listener. The other eight requests are rejected in PHP before they can
+contact the listener.
 The proof covers rejection only.
 
 ## Signed public PHP and Rust proofs

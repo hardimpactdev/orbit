@@ -1,7 +1,7 @@
 id: 20ab6ce0-4aeb-4bc1-83f4-1cb54d36347d
 name: migration-database-destroy-record-paired
 version: 1
-description: Compare unmanaged connection deletion through stock and Rust-configured public PHP Gateway routes.
+description: Compare unmanaged connection updates and deletion through stock and Rust-configured public PHP Gateway routes.
 inputs:
   type: object
   properties:
@@ -29,7 +29,7 @@ jobs:
     task:
       type: assert
       expr: 'steps.compare.outputs.stdout.contains("paired-record-removal=passed routing-control=passed")'
-      message: Both public routes must delete the record and project the same connection fields.
+      message: Both public routes must update and delete the record with matching fields and preserve PHP 404 for the removed record.
       severity: high
 - name: cleanup
   dependsOn:

@@ -1,0 +1,169 @@
+{
+  "case_id": "migration-managed-database-destroy-paired",
+  "run_id": "2ea87cf7-732b-46b4-85a1-984b3d18689c",
+  "fixture": "mdbd-fb74196803b1e027",
+  "status": "succeeded",
+  "duration_ms": 113123,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": [
+          4489,
+          8436
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "connection_setting_restored": true,
+          "fence_journal_cleared": true,
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          524,
+          525
+        ],
+        "partial_recovery": {}
+      },
+      "rust": {
+        "elapsed_ms": [
+          2384,
+          2348
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "connection_setting_restored": true,
+          "fence_journal_cleared": true,
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          529,
+          532
+        ],
+        "partial_recovery": {
+          "connection_remained_until_role_retry": true,
+          "operation_id": 530,
+          "partial": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.server_admin_failed"
+            },
+            "status": "failed"
+          },
+          "replacement_and_role_preserved": true,
+          "replacement_operation_id": 531,
+          "replacement_refused": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.ownership_unproven"
+            },
+            "status": "failed"
+          },
+          "role_only_actions": [
+            "docker.container.read",
+            "postgres.role.drop"
+          ]
+        }
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.database.guard",
+        "postgres.database.drop",
+        "postgres.role.drop"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "gateway_binary_sha256": "2833a9f6653097a77e4e9b5cdcb840fed69faa6ee5acc420edcfb53730a0692d",
+  "executor_binary_sha256": "bdf3850817475fad657313cd29de62e3593b23e2f0c9020da01e8db6c9c42a2a",
+  "staging_removed": true,
+  "source_blobs": {
+    "apps/agent/crates/host/src/postgres_removal.rs": "a051b1f7ff72c496a018632f9a00bddbed56d5f8",
+    "spikes/laravel-rust-queue/src/families/database/destroy.rs": "17d1cdfb02664c22dba1af5b1be584f15caa4a4e",
+    "spikes/laravel-rust-queue/src/families/database/mod.rs": "80b18a7575c46a282caf76fa9ea72c3fe8c53f75",
+    "spikes/laravel-rust-queue/swamp/database/destroy/fixture.py": "39ed184c5e3e929ce44b636a5586cb68e35c82cc"
+  }
+}

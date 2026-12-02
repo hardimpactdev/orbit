@@ -169,6 +169,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:20:54Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/paired.yaml"
+        },
+        {
+          "case_id": "migration-database-destroy-fence-and-role-recovery",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/signed-fence-recovery.json",
+          "notes": "Both live legs matched an in-use refusal and restored datallowconn with an empty fence journal. After a definitive PostgreSQL role-catalog lock failure, Rust refused the replacement identity and resumed through only the exact container read and role drop. The sibling survived and no fixtures remained.",
+          "php_vs_rust_parity": true,
+          "run_id": "2ea87cf7-732b-46b4-85a1-984b3d18689c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:32:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/paired.yaml"
+        },
+        {
+          "case_id": "migration-database-unmanaged-public-scope",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/routed-record-scope.json",
+          "notes": "Paired stock and socket-configured PHP updated and deleted unmanaged records identically, then returned PHP 404 for the removed record with the Rust socket unavailable. Both records and staging were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "beb0f549-7858-49f0-b623-c9b45d64ee76",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:32:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/public-paired.yaml"
         }
       ]
     },
@@ -328,6 +348,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T23:18:34Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-current-absent-targets",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/routed-absent-targets.json",
+          "notes": "The six database requests retained their stock error with Rust selected and with its socket unavailable. The two database server route controls still returned the unavailable-handler error only when their socket was absent.",
+          "php_vs_rust_parity": true,
+          "run_id": "ccaefe14-0b39-4a66-9803-7a9362c1c700",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:32:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
         }
       ]
     },
