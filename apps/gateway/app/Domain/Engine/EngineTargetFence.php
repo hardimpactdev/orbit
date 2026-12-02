@@ -7,6 +7,7 @@ namespace App\Domain\Engine;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\ProcessControlEngineFlow;
+use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -29,14 +30,15 @@ final readonly class EngineTargetFence
      */
     public static function alone(Operation $operation): void
     {
+        $processKind = in_array($operation->kind, [...ProcessControlEngineFlow::Kinds, ...RustProcessLifecycle::Kinds], true);
         $query = Operation::query()->where('target_type', $operation->target_type)->where('target_id', $operation->target_id)
             ->whereKeyNot($operation->id)->whereIn('status', OperationStatus::openValues());
         if ($operation->kind === ScheduleEnableEngineFlow::Kind) {
             $query->where('kind', 'like', 'schedule.%')->where('input->id', ValidatedData::string($operation->input['id'] ?? null));
-        } elseif (! in_array($operation->kind, ProcessControlEngineFlow::Kinds, true)) {
+        } elseif (! $processKind) {
             return;
         }
-        if ($query->lockForUpdate()->exists() || (in_array($operation->kind, ProcessControlEngineFlow::Kinds, true) && self::parentRemoving($operation->target_id))) {
+        if ($query->lockForUpdate()->exists() || ($processKind && self::parentRemoving($operation->target_id))) {
             throw new ResourceOperationException('operation.target_busy', 'Another Operation acts on this target.', 409);
         }
     }
