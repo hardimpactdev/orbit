@@ -6,7 +6,7 @@ covers:
   - apps/gateway/app/Http/{Controllers/Api/RoutesController.php,Requests/Routes/**}
   - apps/gateway/{app/Models/{Route,RouteTarget,RouteCustomProxy}.php,database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,*_route_withdrawal_holds_table.php}}
   - apps/gateway/app/Infrastructure/{AppDev/{DevelopmentCaddyConfigRenderer,DevelopmentSiteRepository,NativeDevelopmentProjectionOperationLock,RemoteAppDevCertificateManager,RemoteAppDevRouteFirewallManager},Certificates/GatewayLeafCertificateSigner}.php
-  - apps/gateway/app/{Domain/AppDev/{DevelopmentServerEndpoint,PrivateDnsAnswerExpiry}.php,Infrastructure/Clusters/NativeClusterRouterOperationLock.php}
+  - apps/gateway/app/{Domain/AppDev/{DevelopmentServerEndpoint,PrivateDnsAnswerExpiry}.php,Infrastructure/Clusters/{NativeClusterRouterOperationLock,RustRouterUnsetWriter}.php}
   - apps/gateway/app/Infrastructure/Instances/{NativeDevelopmentRouteProjector,NativeDevelopmentSourceAccess}.php
   - apps/gateway/{app/Domain/Instances/DevelopmentSourceAccess.php,database/migrations/*_instance_path_proxies_table.php}
   - swamp/{ansible/route-create-site.yml,ansible/library/orbit_route_site.py,ansible/{library,module_utils}/orbit_route_withdraw.py,workflows/workflow-{operation-route-create,route-create-site,route-create-csr,route-certificate-publish,node-role-certificate-publish}.yaml}
@@ -320,9 +320,9 @@ Node/Cluster TLD changes, Cluster activation/deactivation, and Node attach/detac
 
 ### Replace a Cluster Router
 
-The [receipt-bound Router plan](/reference/gateway-engine#receipt-bound-tool-and-router-plans) can prepare the first Router for a Cluster with no TLD, Routes or eligible LAN rule. It verifies the installed Caddy and OpenSSL versions and holds the candidate Node against Route publication until settlement.
+The [receipt-bound Router plan](/reference/gateway-engine#receipt-bound-tool-and-router-plans) can prepare the first Router for a Cluster with no TLD, Routes or eligible LAN rule. It refreshes APT and applies the Caddy and OpenSSL candidates under a Node publication hold. The hold lasts until settlement.
 
-Replacing a Router prepares certificates, Caddy sites, firewall rules, and private DNS on the new Router while both Routers serve simultaneously, then waits the [withdrawal grace period](#withdrawal-grace-period) before retiring the old Router. Clearing a Router while the Cluster owns Routes returns `route.reconciliation_required` or `cluster.routes_require_router`.
+Replacing a Router prepares certificates, Caddy sites, firewall rules, and private DNS on the new Router while both Routers serve simultaneously, then waits the [withdrawal grace period](#withdrawal-grace-period) before retiring the old Router. Clearing a Router while the Cluster owns Routes returns `route.reconciliation_required` or `cluster.routes_require_router`. A keyed clear of a dormant Router with no Node work can use the [record-only writer](/reference/gateway-engine#record-only-router-removal).
 
 ### Change an explicit domain
 

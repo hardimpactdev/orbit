@@ -108,7 +108,7 @@ final readonly class AdmitClusterRouterOperationAction
             return DB::transaction(function () use ($clusterId, $requestId, $capture): Operation {
                 [$nodeId, $input] = $capture();
                 // R1: a Router that left no site, certificate or LAN rule on any Node clears with no run.
-                if ($input['cluster_router_plan']['check_nodes'] === []) {
+                if (data_get($input, 'cluster_router_plan.check_nodes') === []) {
                     $result = ['ready' => true, 'selected' => true, 'cleanup_complete' => true];
                     $operation = $this->operations->record('cluster.router_unset', 'cluster_router', $clusterId, $nodeId, $input, $result, 'operator', $requestId);
                     if ($operation->wasRecentlyCreated) {
