@@ -297,7 +297,9 @@ final readonly class HttpGitHubApi implements GitHubApi
         if (! $response->successful() || ! is_array($payload) || (isset($payload['errors']) && $payload['errors'] !== [])) {
             throw GitHubApiException::unavailable();
         }
-        $pull = $payload['data']['repository']['pullRequest'] ?? null;
+        $data = $payload['data'] ?? null;
+        $repoData = is_array($data) ? ($data['repository'] ?? null) : null;
+        $pull = is_array($repoData) ? ($repoData['pullRequest'] ?? null) : null;
         if (! is_array($pull) || ! array_key_exists('mergeQueueEntry', $pull)) {
             throw GitHubApiException::unavailable();
         }
