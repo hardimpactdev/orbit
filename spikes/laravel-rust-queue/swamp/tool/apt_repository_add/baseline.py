@@ -177,6 +177,10 @@ def main():
                 leg = adapter(fixture_path(name), "proof")
                 require(leg["owner"] == owner and leg["case"] == case, "Wrong proof leg")
                 legs[owner] = leg
+                observation = {field: leg[field] for field in (
+                    "case", "owner", "http", "terminal", "replay", "effects_verified", "wire", "elapsed_seconds"
+                )}
+                (Path(__file__).resolve().parent / f"observed-{owner}.json").write_text(json.dumps(observation))
             except subprocess.CalledProcessError:
                 print(f"{owner} fixture did not pass", file=sys.stderr)
         require(len(legs) == 2, "Both Gateway legs must pass")

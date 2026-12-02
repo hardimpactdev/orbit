@@ -3,10 +3,14 @@ trap 'printf "runtime error at line %s\n" "$LINENO" >&2' ERR
 umask 077
 base=$1
 owner=$2
+test -x /opt/orbit/ansible/venv/bin/ansible-playbook
+test -r /etc/ssl/certs/ca-certificates.crt
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+    -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 sudo -n true >"$base/ssh-ready.log" 2>&1
 cd "$base/repo"
 swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
 serve=$!
-for i in {1..55}; do
+for i in {1..90}; do
     if curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
     kill -0 "$serve" 2>/dev/null || { echo private-serve-exited; exit 1; }
     sleep 1
@@ -27,6 +31,9 @@ sudo -n install -m 0644 "$base/cert.pem" /etc/ssl/certs/router-tool-proof.pem
 sudo -n install -m 0644 "$base/cert.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
 sudo -n sh -c 'cat "$1" >>/etc/ssl/certs/ca-certificates.crt' _ "$base/cert.pem"
 export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+mkdir "$base/php-conf"
+printf 'openssl.cafile=%s\ncurl.cainfo=%s\n' "$SSL_CERT_FILE" "$SSL_CERT_FILE" >"$base/php-conf/artifact-ca.ini"
+export PHP_INI_SCAN_DIR=":$base/php-conf"
 cat >"$base/Caddyfile" <<CADDY
 {
     admin off
@@ -34,6 +41,7 @@ cat >"$base/Caddyfile" <<CADDY
     persist_config off
 }
 https://fixture.test {
+    log
     bind 127.0.0.1
     tls $base/cert.pem $base/tls.key
     root * $base/public
@@ -55,6 +63,9 @@ CADDY
 XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
 export FIXTURE_CA="$base/cert.pem"
 timeout 10 bash -c 'until curl --noproxy "*" --cacert "$FIXTURE_CA" -fsS -o /dev/null https://fixture.test/repository.gpg; do sleep .2; done' >"$base/artifact-ready.log" 2>&1
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+    -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 \
+    sudo -n curl -fsS --max-time 8 -o /dev/null https://fixture.test/repository.gpg >"$base/ssh-artifact.log" 2>&1
 sudo -n "$base/apt-setup" "$base" >"$base/apt-setup.log" 2>&1
 php "$base/tls-front.php" 127.0.0.2:443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
 cd "$base/source/apps/gateway"
@@ -96,7 +107,8 @@ php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"
 timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
-sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
+sudo -n env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    "$base/agent" execute serve >"$base/executor.log" 2>&1 &
 php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"

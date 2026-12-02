@@ -57,4 +57,5 @@ deb_name=${url##*/}
 curl -fsSL --max-time 90 "$url" -o "public/$deb_name"
 printf '%s  %s\n' "$sha512" "public/$deb_name" | sha512sum -c
 test "$(dpkg-deb -f "public/$deb_name" Package)" = caddy
+ln "public/$deb_name" "public/caddy_$sha512.deb"
 chmod -R a+rX public

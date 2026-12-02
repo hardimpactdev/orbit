@@ -24,7 +24,8 @@ for name in serve-driver user-run user-read worker-access; do
     swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
 done
 swamp worker token create router-tool-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
-cp -a "$base/product/"{workflows,extensions,ansible,scripts,proof,manifest.yaml} .
+cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
+python3 "$base/select-workflows.py" "$(cat "$base/case")" "$base/product/workflows" workflows
 mkdir -p .swamp
 mkdir -p "$SWAMP_HOME"
 cp -a --reflink=auto /home/orbit/.swamp/deno-cache "$SWAMP_HOME/"
@@ -45,18 +46,28 @@ base=$1
 owner=$2
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
-for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /usr/local/share/ca-certificates; do
-    mkdir -p "$base/mounts$path/"{upper,work}
-    mount -t overlay router-tool-overlay -o "lowerdir=$path,upperdir=$base/mounts$path/upper,workdir=$base/mounts$path/work" "$path"
+for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /usr/local/share/ca-certificates /opt; do
+    upper="$base/mounts$path/upper"
+    work="$base/mounts$path/work"
+    mkdir -p "$upper" "$work"
+    chown --reference="$path" "$upper"
+    chmod --reference="$path" "$upper"
+    mount -t overlay router-tool-overlay -o "lowerdir=$path,upperdir=$upper,workdir=$work" "$path"
 done
-mkdir -p "$base/mounts/opt/"{upper,work}
-mount -t overlay router-tool-opt -o "lowerdir=/opt,upperdir=$base/mounts/opt/upper,workdir=$base/mounts/opt/work" /opt
 mkdir -p /opt/orbit-clients
 mount -t tmpfs -o mode=0755 router-tool-clients /opt/orbit-clients
 install -d -m 0755 /opt/orbit-clients/{bin,proof-client}
 rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt.conf.d/*
 rm -rf /var/lib/apt/lists/*
-printf 'APT::Get::List-Cleanup "false";\nAcquire::Languages "none";\n' >/etc/apt/apt.conf.d/99-proof
+cat >/etc/apt/apt.conf.d/99-proof <<'APT'
+APT::Get::List-Cleanup "false";
+Acquire::Languages "none";
+Acquire::http::Proxy "DIRECT";
+Acquire::https::Proxy "DIRECT";
+Acquire::https::Timeout "8";
+Acquire::Retries "0";
+APT
+chmod 0644 /etc/apt/apt.conf.d/99-proof
 
 mount -t tmpfs -o mode=1777 router-tool-tmp /tmp
 mount -t tmpfs -o mode=0700 router-tool-root /root
@@ -64,6 +75,8 @@ mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" router-too
 mkdir -p "$base/overlay"
 mount -t tmpfs -o mode=0700 router-tool-overlay "$base/overlay"
 mkdir "$base/overlay/upper" "$base/overlay/work"
+chown --reference=/etc/orbit "$base/overlay/upper"
+chmod --reference=/etc/orbit "$base/overlay/upper"
 mount -t overlay router-tool-etc -o "lowerdir=/etc/orbit,upperdir=$base/overlay/upper,workdir=$base/overlay/work" /etc/orbit
 mkdir /etc/orbit/executor
 mount --bind "$base/executor" /etc/orbit/executor
@@ -79,6 +92,9 @@ ssh-keygen -q -t ed25519 -N '' -f "$base/host"
 chown orbit:orbit "$base/host.pub"
 runuser -u orbit -- bash -c 'umask 077; read -r type key _ <"$1/host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
 runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/id"
+install -d -m 0755 /etc/orbit/swamp-role-worker
+mount -t tmpfs -o mode=0755 router-tool-ssh /etc/orbit/swamp-role-worker
+install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
 cat >"$base/sshd.conf" <<SSHD
 ListenAddress 127.0.0.1
 Port 22
@@ -89,6 +105,7 @@ UsePAM yes
 PasswordAuthentication no
 PermitRootLogin no
 AllowUsers orbit
+SetEnv NO_PROXY=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2 no_proxy=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2
 SSHD
 ip link set lo up
 test -z "$(ip route show default)"
@@ -98,6 +115,9 @@ cp /etc/hosts "$base/hosts"
 printf '\n127.0.0.1 swamp.orbit fixture.test\n127.0.0.2 gateway.orbit\n' >>"$base/hosts"
 chmod 0644 "$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
+printf 'NO_PROXY=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2\nno_proxy=fixture.test,swamp.orbit,gateway.orbit,127.0.0.1,127.0.0.2\n' >"$base/environment"
+chmod 0644 "$base/environment"
+mount --bind "$base/environment" /etc/environment
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
 exec runuser -u orbit -- env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     HOME=/home/orbit DENO_DIR="$base/swamp/deno-cache" SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \

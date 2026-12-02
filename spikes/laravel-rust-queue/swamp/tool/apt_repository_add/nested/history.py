@@ -17,7 +17,7 @@ if row is None:
 identifier, status, error_code, state = row
 state = json.loads(state)
 verdict = {"admitted": True, "status": status, "error_code": error_code,
-           "engine_owner": state.get("engine", {}).get("owner")}
+           "owner": state.get("engine", {}).get("owner")}
 run = state.get("swamp_run_id")
 if run and not run.startswith("engine-"):
     verdict["product_run_id"] = str(uuid.UUID(run))

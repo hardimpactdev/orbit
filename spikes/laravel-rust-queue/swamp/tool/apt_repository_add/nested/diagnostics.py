@@ -12,7 +12,7 @@ pattern = re.compile(
     r"Connection refused|Permission denied|No such file or directory|Could not resolve host|SSL certificate problem|deno bundle failed|failed to lookup address|"
     r"not a mount point|invalid argument|private-serve-exited|no-engine-capability-report|"
     r"Document cleanup state is unavailable|RuntimeException|TypeError|LogicException|ArgumentCountError|BadMethodCallException|Undefined array key [A-Za-z0-9_]+|Call to undefined method [A-Za-z0-9_\\:]+|This behavior has no co-located extension files|"
-    r"SQLSTATE\[[A-Z0-9]+\]|AssertionError|timed out|"
+    r"SQLSTATE\[[A-Z0-9]+\]|AssertionError|timed out|cURL error [0-9]+|engine[.][a-z_]+|"
     r"HTTP/[0-9.]+ [45][0-9]{2}|The requested URL returned error: [45][0-9]{2}"
 )
 diagnostics = {}
@@ -24,7 +24,7 @@ for path in sorted([*fixture.glob("*.log"), *fixture.glob("source/apps/gateway/s
     indicators = sorted(set(pattern.findall(log)))
     if path.name == "apt-setup.log":
         indicators += sorted(set(re.findall(
-            r"Could not open lock file|Could not create temporary file|"
+            r"Could not open lock file|Could not create temporary file|Network is unreachable|"
             r"Unable to read|Failed to fetch|Certificate verification failed|"
             r"not signed|NO_PUBKEY|Conflicting values set|Could not execute|"
             r"unprivileged user|Missing Signed-By|Syntax error|"
@@ -36,6 +36,8 @@ for path in sorted([*fixture.glob("*.log"), *fixture.glob("source/apps/gateway/s
         )))[-12:]
     if indicators:
         diagnostics[path.name] = indicators
+if (fixture / "wire-counts.json").is_file():
+    diagnostics["wire"] = json.loads((fixture / "wire-counts.json").read_text())
 if (fixture / "history.json").is_file():
     try:
         diagnostics["operation"] = json.loads((fixture / "history.json").read_text())

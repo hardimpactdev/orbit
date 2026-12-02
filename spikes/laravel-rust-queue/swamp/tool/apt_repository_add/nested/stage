@@ -109,7 +109,7 @@ for owner in php rust; do
     private mkdir -p "$leg/source" "$leg/product"
     git archive "$revision" apps/gateway packages/php-sdk | private tar -xf - -C "$leg/source"
     git archive "$stock" swamp/workflows swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | private tar -xf - -C "$leg/product" --strip-components=1
-    tar -C "$here" -cf - launch.sh runtime.sh bus.php seed.php fixture configure.py apt-setup diagnostics.py history.py check-wire.py |
+    tar -C "$here" -cf - launch.sh runtime.sh bus.php seed.php fixture configure.py apt-setup diagnostics.py history.py check-wire.py select-workflows.py |
         private tar -xf - -C "$leg"
     private bash -ec '
         leg=$1 base=$2
@@ -140,6 +140,10 @@ private bash -ec '
     bash run-proof "$3" slice-a-php slice-a-rust
 ' _ "$base" "$name" "$operation" || status=$?
 for owner in php rust; do
+    if (( status != 0 )) && private test -f "$base/observed-$owner.json"; then
+        private cat "$base/observed-$owner.json" >&2
+        printf '\n' >&2
+    fi
     if private test -f "$base/diagnostics-$owner.json"; then
         private cat "$base/diagnostics-$owner.json" >&2
     fi

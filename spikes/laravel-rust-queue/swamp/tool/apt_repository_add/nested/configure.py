@@ -13,7 +13,7 @@ def sha(path):
 base = Path(sys.argv[1])
 case, owner = sys.argv[2:]
 public = base / "public"
-deb, = public.glob("caddy_*.deb")
+deb, = public.glob("caddy_*_linux_amd64.deb")
 release = public / "proof-client-1.0.0.tar.gz"
 upstream = "https://fixture.test"
 recipe_path = base / "source/apps/gateway/resources/machine-software/core.yaml"
