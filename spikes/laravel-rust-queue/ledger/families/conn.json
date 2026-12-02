@@ -346,9 +346,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
           "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
           "php_vs_rust_parity": true,
-          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "run_id": "0c82d978-3180-42e8-ab17-bfb077511632",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:41:45.235Z",
+          "verified_at": "2026-12-02T22:47:35.966Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         },
         {
@@ -356,9 +356,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-lost-reply.json",
           "notes": "The fixture forwarded exactly one real send per owner and dropped its successful reply. Both parents retired the settled first child and recovered the same persisted message through one read-only child. The Rust child used conn.guest_thread.read with authenticated JetStream and both streams drained. Fixture teardown left zero resources.",
           "php_vs_rust_parity": true,
-          "run_id": "1488fdbd-1fe5-4aa8-8f1e-07a3dc27de7a",
+          "run_id": "d8e45da9-5d9e-4756-95ba-72b8be835e1e",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:44:15.111Z",
+          "verified_at": "2026-12-02T22:49:09.053Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
@@ -404,9 +404,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
           "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
           "php_vs_rust_parity": true,
-          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "run_id": "0c82d978-3180-42e8-ab17-bfb077511632",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:41:45.235Z",
+          "verified_at": "2026-12-02T22:47:35.966Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         },
         {
@@ -414,9 +414,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-lost-reply.json",
           "notes": "The fixture forwarded exactly one real send per owner and dropped its successful reply. Both parents retired the settled first child and recovered the same persisted message through one read-only child. The Rust child used conn.guest_thread.read with authenticated JetStream and both streams drained. Fixture teardown left zero resources.",
           "php_vs_rust_parity": true,
-          "run_id": "1488fdbd-1fe5-4aa8-8f1e-07a3dc27de7a",
+          "run_id": "d8e45da9-5d9e-4756-95ba-72b8be835e1e",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:44:15.111Z",
+          "verified_at": "2026-12-02T22:49:09.053Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
@@ -462,9 +462,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
           "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
           "php_vs_rust_parity": true,
-          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "run_id": "0c82d978-3180-42e8-ab17-bfb077511632",
           "verdict": "passed",
-          "verified_at": "2026-12-02T22:41:45.235Z",
+          "verified_at": "2026-12-02T22:47:35.966Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
@@ -822,5 +822,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:44:15.111Z"
+  "updated_at": "2026-12-02T22:49:09.053Z"
 }

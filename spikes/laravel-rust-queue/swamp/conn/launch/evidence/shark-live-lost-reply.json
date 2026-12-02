@@ -1,10 +1,10 @@
 {
   "scenario_id": "conn-launch-live-pair",
-  "source_commit": "a89085731e80a4bfbca612f193a974ef9a211384",
-  "run_id": "1488fdbd-1fe5-4aa8-8f1e-07a3dc27de7a",
+  "source_commit": "d452c2d51589435f1eeb504581d2597d56b7e606",
+  "run_id": "d8e45da9-5d9e-4756-95ba-72b8be835e1e",
   "status": "succeeded",
-  "verified_at": "2026-12-02T22:44:15.111Z",
-  "duration_ms": 66866,
+  "verified_at": "2026-12-02T22:49:09.053Z",
+  "duration_ms": 68881,
   "conn_version": "0.7.0",
   "jobs": [
     {
@@ -14,12 +14,12 @@
         {
           "name": "run",
           "status": "succeeded",
-          "duration": 66782
+          "duration": 68762
         },
         {
           "name": "verify",
           "status": "succeeded",
-          "duration": 3
+          "duration": 4
         }
       ]
     },
@@ -30,7 +30,7 @@
         {
           "name": "clear-gateway-copies",
           "status": "succeeded",
-          "duration": 54
+          "duration": 65
         }
       ]
     }
@@ -49,13 +49,13 @@
       "children": {
         "conn.launch_inspect": {
           "id": 2,
-          "run_id": "6a93a114-067a-4166-93be-82510157196d"
+          "run_id": "a4d0fb7c-6fc4-41f5-a1fd-9449e0b519be"
         },
         "conn.launch_dispatch": {
           "id": 4,
-          "run_id": "746242b6-529c-459b-bf61-b17dbb1d4466",
+          "run_id": "dbbdf8bc-ceac-4251-965e-dc6a661e3f50",
           "first_send_id": 3,
-          "first_send_run_id": "e529bd67-fa00-4230-b61e-b8cd2114a3f0"
+          "first_send_run_id": "42c7770f-f35c-4d33-8e09-31ff8fe28ce0"
         }
       },
       "launch": {
