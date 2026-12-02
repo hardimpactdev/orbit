@@ -234,3 +234,52 @@ fn wireguard_reconciles_public_peers_and_refuses_a_mismatched_interface_key() {
         json!({"peers": {(neighbor): ["10.0.0.3/32"]}})
     );
 }
+
+#[test]
+fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
+    let system = Fake::new();
+    let key = STANDARD.encode([1; 32]);
+    let input = json!({"interface": "wg0"});
+    system.answers.replace(vec![
+        (
+            "/usr/sbin/ip",
+            r#"[{"ifname":"wg0","flags":["UP","NOARP"],"operstate":"UNKNOWN"}]"#.to_owned(),
+        ),
+        ("/usr/bin/wg", format!("{key}\n")),
+    ]);
+    let state = wireguard_link_read(&system, &input).expect("live link");
+    assert_eq!(
+        serde_json::to_value(state).expect("answer"),
+        json!({"up": true, "public_key": key})
+    );
+
+    system.answers.replace(vec![
+        (
+            "/usr/sbin/ip",
+            r#"[{"ifname":"wg0","flags":["NOARP"]}]"#.to_owned(),
+        ),
+        ("/usr/bin/wg", "(none)\n".to_owned()),
+    ]);
+    let state = wireguard_link_read(&system, &input).expect("down link");
+    assert_eq!(
+        serde_json::to_value(state).expect("answer"),
+        json!({"up": false, "public_key": null})
+    );
+
+    system
+        .answers
+        .replace(vec![("/usr/sbin/ip", "[]".to_owned())]);
+    assert_eq!(
+        wireguard_link_read(&system, &input)
+            .expect_err("missing link")
+            .code,
+        "wireguard.command_failed"
+    );
+    assert_eq!(system.ran("/usr/bin/wg"), 2);
+    assert_eq!(
+        wireguard_link_read(&system, &json!({"interface": "all"}))
+            .expect_err("reserved name")
+            .code,
+        "host.input_invalid"
+    );
+}

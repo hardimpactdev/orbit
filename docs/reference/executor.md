@@ -229,6 +229,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
+| `wireguard.link.read` | The administrative state and public key of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
 | `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
 | `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
@@ -477,7 +478,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
-| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key` or `existing`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
@@ -581,6 +582,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
 | `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
+| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
 
@@ -1189,7 +1191,7 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 #### One line of a file
 
-`file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
+`file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. The default selectors preserve other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
 
 `at` (feature `file.line.ensure_at`) names the same file inside one local container. The render and the change count are the ones above. The file keeps the owner and mode `fstat` reports in the executor's user namespace. On a shifted root those are host ids, so the guest still sees the same owner. The instance id map is not applied, and the Node's name service is not asked.
 
@@ -1204,6 +1206,7 @@ The rename of an existing name has the same window as on the Node: a name replac
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
 | `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. | Refused |
+| `line` and `first_key` | Requires `from_sha256` and UTF-8. Replaces the first line whose first whitespace-delimited field is `first_key`, or prepends `line` if there is no match. A changed file uses LF endings and a final newline. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
 
@@ -1598,6 +1601,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
+| `file.line.ensure_first_key` | `file.line.ensure` | `first_key` replaces the first match or prepends a missing line |
 | `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |

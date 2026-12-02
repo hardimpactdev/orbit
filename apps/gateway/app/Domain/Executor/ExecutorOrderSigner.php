@@ -132,6 +132,7 @@ final readonly class ExecutorOrderSigner
         'valkey.config.read',
         'wake',
         'wireguard.key.read',
+        'wireguard.link.read',
         'wireguard.peers.ensure',
         'wireguard.peers.read',
     ];

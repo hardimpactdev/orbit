@@ -96,7 +96,7 @@ A Docker-enabled executor that supports guarded removal lists `docker.container.
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. [Executor action contracts](/reference/executor#primitives)
+Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard. The `wireguard.link.read` action reports the administrative link state and installed public key. [Executor action contracts](/reference/executor#primitives)
 
 The executor can issue a local guest server session with a recipient-bound receipt and restart a local guest unit guarded by its active invocation. A signed restart can require the cgroup membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
