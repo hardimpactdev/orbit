@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Metrics;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Metrics\MetricsExporterProjection;
@@ -12,15 +13,19 @@ use App\Domain\Metrics\MetricsFleetCapture;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
 use App\Infrastructure\Metrics\ServiceMetricsProjection;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
+use LogicException;
 
 /** Record exporter intent and its complete public scrape configuration. */
 final readonly class AdmitMetricsExporterAction
@@ -31,7 +36,9 @@ final readonly class AdmitMetricsExporterAction
 
     public function execute(Node $node, bool $enabled): Operation
     {
-        if (($existing = app(OperationIdempotency::class)->replay($enabled ? 'metrics.exporter_enable' : 'metrics.exporter_disable')) !== null) {
+        $kind = $enabled ? 'metrics.exporter_enable' : 'metrics.exporter_disable';
+        $idempotency = app(OperationIdempotency::class);
+        if (($existing = $idempotency->replay($kind)) !== null) {
             return $existing;
         }
         if ($node->status !== LifecycleStatus::Active) {
@@ -40,14 +47,15 @@ final readonly class AdmitMetricsExporterAction
         if ($node->platform !== 'linux') {
             throw new ResourceOperationException('metrics.platform_unsupported', 'Metrics exporters require Linux.', 422);
         }
-        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {
-            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);
-        }
+        $this->rejectDisableOnMetricsNode($node, $enabled);
         if (! $this->eligibility->allows($node)) {
             throw new ResourceOperationException('metrics.exporter_node_ineligible', 'Metrics exporters require managed WireGuard SSH access.', 409);
         }
 
-        return DB::transaction(function () use ($node, $enabled): Operation {
+        $localReady = DB::transactionLevel() === 0 && $this->qualifiesForLocalPlan($node, $kind, $enabled, $idempotency)
+            && app(RustEngineWorker::class)->supportsLocalPlan(RustLocalOperation::MetricsExporter);
+
+        return DB::transaction(function () use ($node, $enabled, $kind, $idempotency, $localReady): Operation {
             Node::query()->orderBy('id')->lockForUpdate()->firstOrFail();
             $assignments = NodeRole::query()->where('role', RoleName::Metrics)->where('status', LifecycleStatus::Active)
                 ->whereHas('node', static fn ($query) => $query->where('status', LifecycleStatus::Active))->with('node')->limit(2)->get();
@@ -55,11 +63,14 @@ final readonly class AdmitMetricsExporterAction
                 throw new ResourceOperationException('metrics.assignment_drift', 'Exporter changes require one Metrics owner.', 409);
             }
             $metrics = $assignments->isEmpty() ? null : $assignments->sole()->node;
-            Node::query()->whereKey($metrics instanceof Node ? $metrics->id : $node->id)->lockForUpdate()->firstOrFail();
-            if (($existing = app(OperationIdempotency::class)->replay($enabled ? 'metrics.exporter_enable' : 'metrics.exporter_disable')) !== null) {
+            $locked = Node::query()->whereKey($metrics instanceof Node ? $metrics->id : $node->id)->lockForUpdate()->firstOrFail();
+            if (($existing = $idempotency->replay($kind)) !== null) {
                 return $existing;
             }
-            $this->preferences->put($node->id, $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled);
+            $this->rejectDisableOnMetricsNode($node, $enabled);
+            $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
+            $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
+            $this->preferences->put($node->id, $preference);
             $runtime = null;
             if ($metrics instanceof Node) {
                 $targets = [];
@@ -72,13 +83,43 @@ final readonly class AdmitMetricsExporterAction
                     'configuration' => $this->prometheus->render($targets, $this->services->forFleet($metrics))];
             }
 
-            return $this->operations->execute($enabled ? 'metrics.exporter_enable' : 'metrics.exporter_disable', 'metrics', $metrics instanceof Node ? $metrics->id : $node->id,
-                $node->id, ['exporter_node_id' => $node->id, 'enabled' => $enabled,
-                    'ssh_execution' => $this->ssh->forNode($node), 'exporter_address' => $node->wireguard_ip, 'metrics_address' => $metrics?->wireguard_ip, 'runtime' => $runtime,
-                    'scrape_wait' => $this->scrapeWait((string) $node->wireguard_ip, $enabled),
-                    'service' => $metrics instanceof Node ? app(MetricsFleetCapture::class)->forExporter($metrics, $node, $enabled) : null],
-                'operator', request()->attributes->getString('orbit.request_id'));
+            $node = $local ? $locked : $node;
+            $input = ['exporter_node_id' => $node->id, 'enabled' => $enabled,
+                'ssh_execution' => $this->ssh->forNode($node), 'exporter_address' => $node->wireguard_ip, 'metrics_address' => $metrics?->wireguard_ip, 'runtime' => $runtime,
+                'scrape_wait' => $this->scrapeWait((string) $node->wireguard_ip, $enabled),
+                'service' => $metrics instanceof Node ? app(MetricsFleetCapture::class)->forExporter($metrics, $node, $enabled) : null];
+            $requestId = request()->attributes->getString('orbit.request_id');
+            if ($local) {
+                $observed = $this->preferences->get($node->id);
+                if ($observed !== $preference) {
+                    throw new LogicException('The exporter preference readback differed from admission.');
+                }
+
+                return app(RustLocalOperation::class)->admit($kind, 'metrics', $node->id, $node->id, $input, $requestId,
+                    RustLocalOperation::MetricsExporter, ['observed_preference' => $observed->value]);
+            }
+
+            return $this->operations->execute($kind, 'metrics', $metrics instanceof Node ? $metrics->id : $node->id, $node->id, $input, 'operator', $requestId);
         });
+    }
+
+    private function rejectDisableOnMetricsNode(Node $node, bool $enabled): void
+    {
+        if (! $enabled && $node->roles()->where('role', RoleName::Metrics)->exists()) {
+            throw new ResourceOperationException('node.role_conflict', 'The metrics node exporter cannot be disabled.', 422);
+        }
+    }
+
+    private function qualifiesForLocalPlan(Node $node, string $kind, bool $enabled, OperationIdempotency $idempotency): bool
+    {
+        return config()->boolean('orbit.rust_metrics_exporter_preference')
+            && request()->routeIs($enabled ? 'metrics:exporter:enable' : 'metrics:exporter:disable')
+            && $idempotency->parent($kind) === null
+            && OperationVersions::admit($kind) === 1
+            && $this->eligibility->allows($node)
+            && $this->preferences->get($node->id) === ($enabled ? ExporterPreference::Disabled : ExporterPreference::Enabled)
+            && ! NodeRole::query()->where('role', RoleName::Metrics)->exists()
+            && ! ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists();
     }
 
     /**

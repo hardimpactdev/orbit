@@ -1,0 +1,47 @@
+{
+  "instance": 4225,
+  "date_utc": "2026-12-02",
+  "pull_request": 4478,
+  "source": "b9bc9630492fa80d2afa4ffb355c19a46b1c6083",
+  "executor_tree": "0f64a62a06a643c7b6213fb0a0ffa8e4d7957b3e",
+  "git_tree": "f0474bd69ed221bb363cd740b38b607637cf9518",
+  "dispatcher": {
+    "path": "apps/agent/crates/executor/src/bus.rs",
+    "entry": "answer_reads -> Job::read -> server::verify -> server::run_line -> Families -> bind_export",
+    "subject": "orbit.node.7.reads",
+    "test_executable_sha256": "238ab608c03649d4656f30591fe5c158a07ff2d4bb44e3f56add57abd06c7e2b",
+    "build": "cargo +stable test --locked -p orbit-executor --lib --no-run, one job, CARGO_PROFILE_TEST_DEBUG=0, CARGO_INCREMENTAL=0",
+    "production_source_changes": 0,
+    "test_module_sha256": "c5bd79e266ea1401cb7adeb510b1d697291705fad3ba211493f0a08f19e0fddd"
+  },
+  "fixture": {
+    "network": "private network namespace with loopback only",
+    "nats_version": "2.15.2",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "transport_auth": "separate subject-scoped authenticated request and Node NATS clients",
+    "signature_auth": "production Ed25519 order validator with a pinned synthetic key and an independent foreign signer",
+    "workspace_uid": 65534,
+    "workspace_gid": 65534,
+    "caller_uid": 2750,
+    "caller_gid": 2750,
+    "body_mode": "0600",
+    "caller_git_read": "refused",
+    "caller_proposed_body_read": "refused",
+    "git_start": "c207da3dd7fa25e8eae6ca1cdcfd64624b4dd2cd",
+    "git_head": "c49bb4b627beac0da4bf5ed019bf468363b59f09",
+    "git_outgoing_sha256": "270bdbdb1787fe36a83c8cddb9edfe167d7ddef51825bf940f21189b40c1828a",
+    "setup_sha256": "a3671842cd9c35a162a6d1c4309e2968e94519c1a6723fd611cb394637ff245d"
+  },
+  "direct_replies": [
+    {"operation": "read:1", "status": "output", "verdict": "clean", "count": 0},
+    {"operation": "read:2", "status": "output", "verdict": "refused", "count": 1},
+    {"operation": "read:3", "status": "failed", "code": "git.export_failed", "condition": "signed wrong workspace UID"},
+    {"operation": "read:4", "status": "refused", "reason": "bad_signature", "condition": "foreign signer"}
+  ],
+  "test": "1 passed, 0 failed, 33 filtered out",
+  "cleanup": {"scope_absent": true, "nats_stopped": true},
+  "result_log_sha256": "3b0d10c0f02bb441a747a394d483ba774c507d559b865dc95f12ae7691920c2d",
+  "result_log": "/home/agent/orbit-4478-signed-4225.ZkNDbdvl/dispatch-retry05.log",
+  "prior_attempts": "/home/agent/orbit-4478-signed-4225.ZkNDbdvl",
+  "boundary": "Production core NATS signed-read dispatcher and executor families exercised in a test-only harness against harmless synthetic Git/body contents. Direct replies, with no durable executor receipts. A live admitted Task-copy caller and production WireGuard NATS enrollment remain outside this primitive result."
+}

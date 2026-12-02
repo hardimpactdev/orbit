@@ -25,6 +25,7 @@ mod firewall_list;
 mod firewall_ingress;
 mod firewall_remove;
 mod firewall_notices;
+mod local_operation;
 mod firewall_swamp;
 mod mcp;
 mod operation_show;
@@ -466,6 +467,7 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                    route.get("/engine/local-plans", engine_worker::local_plans);
                 });
                 return;
             }
