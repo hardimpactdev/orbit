@@ -1,4 +1,6 @@
 //! PHP is the machine bus subscriber. These routes exist only on the private worker socket.
+use std::os::unix::fs::MetadataExt;
+
 use laravel::axum::{
     Json,
     http::StatusCode,
@@ -6,6 +8,16 @@ use laravel::axum::{
 };
 use orbit_executor_core::receipt::Line;
 use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub async fn local_plans() -> Result<Json<Value>, StatusCode> {
+    let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "plans": [crate::local_operation::METRICS_EXPORTER],
+        "store": {"device": store.dev(), "inode": store.ino()},
+    })))
+}
 
 #[derive(Deserialize)]
 pub struct Event {
@@ -32,9 +44,13 @@ pub async fn event(Json(event): Json<Event>) -> StatusCode {
     if event.operation <= 0 {
         return StatusCode::BAD_REQUEST;
     }
-    settled(
-        super::engine::advance(event.operation, matches!(event.subject, Subject::Deadline)).await,
-    )
+    let deadline = matches!(event.subject, Subject::Deadline);
+    let response = settled(super::engine::advance(event.operation, deadline).await);
+    if std::env::var_os("SPIKE_TRACE_ENGINE_DELIVERIES").is_some() {
+        let subject = if deadline { "orbit.engine.deadline" } else { "orbit.engine.start" };
+        eprintln!("engine-delivery {}", json!([subject, event.operation, response.as_u16()]));
+    }
+    response
 }
 
 pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {

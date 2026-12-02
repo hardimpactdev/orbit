@@ -6,6 +6,7 @@ namespace App\Jobs\Operations;
 
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\Operations\DirectOperation;
@@ -78,6 +79,11 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $forward = [];
             foreach (self::open($kinds)->lazyById() as $operation) {
                 $operations++;
+                if (RustLocalOperation::owns($operation)) {
+                    app(RustLocalOperation::class)->recover($operation);
+
+                    continue;
+                }
                 $operation = $this->settle($operation, $step, $expire, $health);
                 if ($cancellation->awaitsForwarding($operation)) {
                     $forward[] = $operation;
@@ -141,7 +147,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     {
         $kinds = array_keys(app(DirectOperation::class)->definitions());
         $operation = $kinds === [] ? null : self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
-        if (! $operation instanceof Operation) {
+        if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
         }
         OperationRunBudgets::duringTick(function () use ($operation, $step, $expire): void {
