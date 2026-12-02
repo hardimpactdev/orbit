@@ -42,16 +42,16 @@ final readonly class RustInstanceAdmission
         }
 
         $now = now()->getTimestampMs();
+        $engine = ['owner' => 'rust', 'admitted_ms' => $now, 'start_pending' => true, ...$plan];
         $state = [
             ...($operation->state ?? []),
             'swamp_run_id' => EngineRun::runIdOf($operation->id),
-            'engine' => ['owner' => 'rust', 'admitted_ms' => $now, 'start_pending' => true, ...$plan],
+            'engine' => $engine,
         ];
         unset($state['swamp_start']);
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);
-        $state['engine']['budget_seconds'] = $seconds;
-        $state['engine']['deadline_ms'] = $now + 1000 * $seconds;
+        $state['engine'] = [...$engine, 'budget_seconds' => $seconds, 'deadline_ms' => $now + 1000 * $seconds];
         app(OperationStore::class)->change($operation, ['state' => $state]);
         DB::afterCommit(static function () use ($operation): void {
             try {
