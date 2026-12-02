@@ -120,6 +120,7 @@ from pathlib import Path
 
 base = Path(sys.argv[1])
 pair = base / "pair.json"
+data = {}
 if pair.is_file() and pair.stat().st_size:
     data = json.loads(pair.read_text())
     fields = ("runId", "id", "workflowName", "status", "jobs", "steps", "name")

@@ -5,8 +5,8 @@ bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 [[ $bundle =~ ^/home/orbit/firstpin-[a-zA-Z0-9]+/bundle$ && "$(id -un)" == orbit ]]
 [[ $# == 4 && $2 == "$(<"$bundle/scenario")" && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
 action=$1 fixture=$3 owner=$4
-printf '%s\n' "$action" >>"$bundle/$owner-phases"
 [[ $owner == stock-php || $owner == rust ]]
+printf '%s\n' "$action" >>"$bundle/$owner-phases"
 base="$bundle/runs/$fixture-$owner"
 case "$action" in
     prepare)
