@@ -391,9 +391,7 @@
       ]
     },
     "tasks.provision": {
-      "blockers": [
-        "Approved scope retains PHP request admission and delegates successful creation to instance.create. There is no independent Tasks writer to register."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -406,15 +404,15 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "a61b1f00b0535876a718eb49b2d298ba9e0f420c",
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "implemented",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "tasks.provision",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-provision-stock-contract",
@@ -464,6 +462,16 @@
           "run_id": "a4355c83-75ef-4394-887e-3864f9373f7d",
           "verdict": "passed",
           "verified_at": "2026-12-02T15:08:19.872Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "tasks-provision-routing-control",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/sabre-routing-control.json",
+          "notes": "Approved routing control: PHP admission returned the same placement refusal with the Tasks socket unset and configured. No Tasks or Instance Operations, queued jobs, or residual fixtures. The approved scope keeps PHP admission and delegates successful creation to instance.create.",
+          "php_vs_rust_parity": false,
+          "run_id": "77c2d48a-428f-4e83-932f-fbb108a0050c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:38:28.903Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/routing-control.yaml"
         }
       ]
@@ -622,7 +630,7 @@
       ]
     }
   },
-  "owner_instance": "mig-conn-tasks",
+  "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T18:30:12Z"
+  "updated_at": "2026-12-02T21:40:07Z"
 }
