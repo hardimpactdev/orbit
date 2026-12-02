@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% Beast 4225. Existing PHP and docs at 0517c52bf0. R2 qualifies record-only detach of an existing binding.
+  %% status: draft
+  %% command: orbit instance:analytics:disable <instance>
+  %% kind: analytics.disable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=owner tone=purple
+  %% lane S icon=workflow pill=stock tone=green
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as Gateway<br/>public API
+  participant R as Rust Gateway<br/>SQLite transaction
+  participant S as Swamp<br/>stock withdrawal
+  C->>G: Disable analytics<br/>DELETE instances/ID/analytics
+  %%> Command:
+  %%> - `orbit instance:analytics:disable <instance> --yes` is the noninteractive call. Interactive refusal sends no request.
+  G->>G: Authorize and replay<br/>peer · Instance owner
+  %%> Requirements:
+  %%> - Require an active WireGuard peer and an access grant to the owning Node or the stock implicit Gateway authority. An existing keyed receipt wins after normal authorization and fingerprint validation.
+  G->>G: Select before admission<br/>empty tracking snapshot
+  %%> When:
+  %%> - Select the candidate only for an ordinary root request with no tracking Route rows and an existing site binding, on the same Gateway store. An active or absent Analytics role can supply the stock Node selection. Candidate selection and the empty check must be serialized with the guarded write.
+  alt Eligible record-only detach
+    G->>R: Admit the existing plan<br/>one guarded transaction
+    %%> How:
+    %%> - Guard Instance identity and placement, exact binding and empty tracking snapshot under the same SQLite writer as stock. Keep stock version and Node-work admission checks. Capture authoritative Route identity, assignment, previous binding, DNS Node IDs, beforeSites, materialized tracking plan, afterSites and native_disable. Keep effective participant IDs and empty-array/object shapes. Store the complete stock-shaped input, Rust owner and request identity.
+    R->>R: Delete the site binding<br/>verify absence in DB
+    %%> Result:
+    %%> - Insert queued sequence 1 and store its redacted creation snapshot in the existing notice table. Delete only the admitted Gateway setting. Verify the empty tracking set and absent binding. Record succeeded sequence 2 with exact stock status, result, domain/timezone and timestamps and store its redacted status snapshot. Commit together or roll everything back.
+    R-->>G: Succeeded Operation<br/>0 host orders · 0 receipts
+    %%> Retry:
+    %%> - A same-key retry returns this receipt without a second effect or notice. PHP projects the full 202 input and authorized summary from the same Operation. The PHP relay claims the committed snapshots in order and uses stock orbit and operation.ID delivery. Cancellation only sees the terminal receipt.
+  else Stock selected by scope
+    G->>S: Start stock withdrawal<br/>after PHP admission
+    %%> When:
+    %%> - Off-scope cases use their stock owner. A nonempty tracking snapshot runs stock withdrawal. It removes private DNS first, then Caddy sections and unused leaf scopes, and checks the target Nodes. Empty no-binding may settle locally on PHP.
+  end
+  G-->>C: 202 with Operation<br/>existing public envelope
+  %%> Returns:
+  %%> - The candidate is already succeeded at response time. The stock start can return queued or running before its terminal result is available.
+  opt Stock Operation still open
+    C->>G: Follow the Operation
+    %%> When:
+    %%> - The authorized client follows until terminal. Candidate admission adds zero polls to the already-terminal response.
+    S-->>G: Stock terminal result<br/>project observed outcome
+    %%> Result:
+    %%> - PHP success removes the tracking Routes and site binding. Failure preserves the Route rows and completed withdrawal effects. Native cancellation, timeout and execution recovery stay stock-owned.
+    G-->>C: Return stock status
+    %%> Returns:
+    %%> - Existing authorized polling continues until the response is terminal.
+  end
+  opt Human CLI success
+    C->>G: Read tracking status<br/>GET instances/ID/analytics
+    %%> How:
+    %%> - The CLI performs the existing display read. The JSON path makes one final Operation GET and prints that response.
+    G-->>C: Tracking is disabled
+    %%> Result:
+    %%> - The selected scope has no tracking host and makes no Plausible call. Instance application Routes and Plausible history stay intact.
+  end
