@@ -1,9 +1,9 @@
 {
   "case_id": "migration-managed-database-import-paired",
-  "run_id": "b6d238a5-8454-49a0-a30a-bc5600b9c87b",
-  "fixture": "mdbd-9b57025798e11135",
+  "run_id": "e7e193ff-592d-4d5b-967d-6fb6bc50ebe5",
+  "fixture": "mdbd-5502af4f26f45150",
   "status": "succeeded",
-  "duration_ms": 253059,
+  "duration_ms": 238734,
   "jobs": [
     {
       "name": "stock",
@@ -59,11 +59,13 @@
       "matched": true,
       "php": {
         "elapsed_ms": [
-          26708
+          17274
         ],
         "observed": {
+          "directive_refused_before_effect": true,
           "dump_unchanged": true,
           "http": 202,
+          "nonempty_refused": true,
           "replay": true,
           "result": {
             "bytes_read": 1024,
@@ -78,16 +80,20 @@
           "status": "succeeded"
         },
         "operations": [
-          759
+          797,
+          798,
+          799
         ]
       },
       "rust": {
         "elapsed_ms": [
-          5734
+          7471
         ],
         "observed": {
+          "directive_refused_before_effect": true,
           "dump_unchanged": true,
           "http": 202,
+          "nonempty_refused": true,
           "replay": true,
           "result": {
             "bytes_read": 1024,
@@ -102,7 +108,9 @@
           "status": "succeeded"
         },
         "operations": [
-          766
+          803,
+          804,
+          805
         ]
       },
       "signed_rust_actions": [
