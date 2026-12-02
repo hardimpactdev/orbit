@@ -86,6 +86,7 @@ use App\Domain\Tasks\TaskTurn;
 use App\Domain\Tasks\TaskTurnProjection;
 use App\Domain\Tasks\TaskTurnPrompt;
 use App\Domain\Tasks\TaskVmRemoved;
+use App\Domain\Tasks\ThreadUsage;
 use App\Infrastructure\Processes\CommandResult;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
@@ -3320,6 +3321,27 @@ describe('a turn of a group that owns a copy', function (): void {
         expect($thread()->tokens)->toBe(1600)->and($thread()->usage_revision)->toBe(10);
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 11, 'tokens' => 1700, 'by_model' => new stdClass]]);
         expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+
+        // Native object turns decoded through Gateway's Swamp result reader (StreamWebSocketClient / SwampCommandStep) preserve by_model shape.
+        $readerDecode = static fn (string $json): array => ThreadUsage::preserveByModel(
+            json_decode($json, true, flags: JSON_THROW_ON_ERROR),
+            json_decode($json, false, flags: JSON_THROW_ON_ERROR),
+        );
+        foreach (['[]', '{"sonnet":[]}'] as $badByModelJson) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$badByModelJson, json_encode([
+                'data' => ['jobs' => [['steps' => [['outputs' => ['turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 12, 'tokens' => 999, 'by_model' => null]]]]]]]],
+            ], JSON_THROW_ON_ERROR));
+            $turn = $readerDecode($wire)['data']['jobs'][0]['steps'][0]['outputs']['turn'];
+            copyTurnEnded(copyTurn($group), 'succeeded', $turn);
+            expect($thread()->tokens)->toBe(1700)->and($thread()->usage_revision)->toBe(11);
+        }
+        foreach ([[12, 1800, '{}'], [13, 1900, '{"sonnet":{}}'], [14, 2000, '{"0":{"tokens":10}}'], [15, 2100, '{"0":{"tokens":10},"1":{"tokens":20}}']] as [$rev, $tokens, $goodByModelJson]) {
+            $wire = str_replace('"by_model":null', '"by_model":'.$goodByModelJson, json_encode([
+                'turn' => [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => $rev, 'tokens' => $tokens, 'by_model' => null]],
+            ], JSON_THROW_ON_ERROR));
+            copyTurnEnded(copyTurn($group), 'succeeded', $readerDecode($wire)['turn']);
+            expect($thread()->tokens)->toBe($tokens)->and($thread()->usage_revision)->toBe($rev);
+        }
     });
 
     it('names the agent thread and the agent\'s last reply in the result, so a driver reads the turn in one call', function (): void {

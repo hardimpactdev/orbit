@@ -263,6 +263,38 @@ final readonly class ThreadUsage
         return $usage;
     }
 
+    /**
+     * Walks a JSON-decoded PHP array alongside its object-preserving decode (`json_decode(..., false)`) and restores `by_model` as its
+     * raw JSON value (`stdClass` for objects, `array` for lists), leaving all other arrays untouched.
+     */
+    public static function preserveByModel(mixed $decoded, mixed $raw): mixed
+    {
+        if (! is_array($decoded)) {
+            return $decoded;
+        }
+        if ($raw instanceof \stdClass) {
+            foreach ($decoded as $key => $value) {
+                $prop = (string) $key;
+                if (! property_exists($raw, $prop)) {
+                    continue;
+                }
+                if ($prop === 'by_model') {
+                    $decoded[$key] = $raw->{$prop};
+                } elseif (is_array($value)) {
+                    $decoded[$key] = self::preserveByModel($value, $raw->{$prop});
+                }
+            }
+        } elseif (is_array($raw)) {
+            foreach ($decoded as $key => $value) {
+                if (array_key_exists($key, $raw) && is_array($value)) {
+                    $decoded[$key] = self::preserveByModel($value, $raw[$key]);
+                }
+            }
+        }
+
+        return $decoded;
+    }
+
     /** @phpstan-assert-if-true int<0, max> $count */
     private static function isCount(mixed $count): bool
     {
