@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{invalid, sha256, Failure, System};
+use crate::{invalid, sha256, strings, Failure, System};
 
 const INCUS: &str = "/usr/bin/incus";
 /// What runs a command inside the instance with an empty environment, and the bound it gets there.
@@ -179,6 +179,26 @@ impl At {
     pub(crate) fn exec(&self, limit: std::time::Duration, argv: &[String]) -> Vec<String> {
         let head = [INCUS, "--project", &self.instance.project, "exec", "--disable-stdin", &self.instance.name, "--", ENV, "-i", TIMEOUT];
         head.iter().map(|part| (*part).to_owned()).chain([seconds(limit)]).chain(argv.iter().cloned()).collect()
+    }
+
+    /// Runs a fixed primitive as a numeric guest account with no inherited working directory or environment.
+    pub(crate) fn exec_account(&self, limit: std::time::Duration, uid: u32, gid: u32, argv: &[String]) -> Vec<String> {
+        let mut call = self.exec_local(limit, argv);
+        call.splice(4..4, strings(&["--user", &uid.to_string(), "--group", &gid.to_string(), "--cwd", "/"]));
+        call
+    }
+
+    pub(crate) fn exec_local(&self, limit: std::time::Duration, argv: &[String]) -> Vec<String> {
+        let mut call = self.exec(limit, argv);
+        call[5] = format!("local:{}", self.instance.name);
+        call
+    }
+
+    pub(crate) fn query_local(system: &impl System, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        let [program, query, path] = argv else {
+            return Err("invalid Incus query".to_owned());
+        };
+        system.run_clean(limit, &[program.clone(), query.clone(), format!("local:{path}")])
     }
 
     /// `incus query /1.0/instances/<instance>/state?project=<project>`: `incus query` refuses `--project`, so the project goes

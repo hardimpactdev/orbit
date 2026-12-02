@@ -86,6 +86,8 @@ The pinned executor has the host catalogue primitives `config.apply`, `file.ensu
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
+The executor can issue a local guest server session with a recipient-bound receipt and restart a local guest unit guarded by its active invocation. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
+
 ## Where it runs
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.

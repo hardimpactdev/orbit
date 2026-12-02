@@ -136,6 +136,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
+| `conn.guest_session.issue` | One Conn Server or T3 session in a verified local Incus guest | Built ([contract](#the-conn-server-primitives)) | The local session issue of `conn.environment_renew` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -1267,6 +1268,10 @@ The server's CLI takes no `--`, so every value is checked first and none may sta
 | `conn.project.ensure` | `workspace`, a folder at its real path; `title`, with no leading or trailing space | `project add <workspace> --title <title>`, only when the server's `userdata/projects.json` lacks that folder under that title, then a read-back | Changes: 0 or 1 |
 | `conn.pairing.issue` | `label`; `scopes`; `ttl`, how long the code works; `session_ttl`, how long a redeemed session lasts; `seal_to` | `auth pairing list --json` and `auth session list --json`, then `auth pairing create --label <label> --scopes <a,b> --ttl <ttl> --json` | Output `{"pairing_id", "expires_at", "sealed"}`; `sealed` opens to `{"credential"}` |
 
+`conn.guest_session.issue` takes `at: {instance: {project, name}}`, `binary`, `home`, `uid`, `gid`, `environment_id` and `session: {label, subject, scopes, ttl, seal_to}`. The guest must be a running local container. The binary path names a regular file called `conn-server` or `t3` through real directories owned by guest root. The file and directories reject group and other write permission.
+
+The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. Incus runs each call as the non-root numeric account from the order with an empty environment. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
+
 A `ttl` is a count with no leading zero and a unit `s`, `m`, `h`, `d` or `w`, from 1 s to 3660 days, such as `3660d`. The server stores a longer lifetime, and `until-revoked`, as 3660 days, so both are refused rather than shortened. `auth pairing create` takes no lifetime for the session a device redeems: Conn Server 0.5.6 grants 30 days. So `session_ttl` must be `30d`. `conn.pairing.issue` makes no session itself.
 
 The server stores a title trimmed and a folder by its real path. So `conn.project.ensure` refuses a padded or blank title, and a workspace that is not a folder, is a link, lies below one, or is missing. Every accepted input reads back as sent. A repeat answers 0, and a new title for a listed folder is one change.
@@ -1407,6 +1412,8 @@ A signal answers `{"state": "delivered", "signal", "main_pid"}` once systemd has
 Both fail `unit.not_loaded` when the `LoadState` is not `loaded`, before they act, and their read fails `unit.restart_failed` or `unit.signal_failed`.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run of one unit and holds no Orbit name. The Gateway sends every name, signal and budget. A restart or signal has no desired state, so it is bound to its order. The input is typed, and `systemctl` and its verbs are fixed in Rust. An executor reports both in its actions from agent 0.42.0. In its parity form below, `systemd.unit.restart` replaces `process.restart` for units, after `systemd.unit.read`; the reload of `instance.names` moves in its own rewrite.
+
+`systemd.unit.restart` with `expect_invocation` and local `at` takes a nonzero 32-digit lowercase hexadecimal invocation ID. It verifies the local guest and checks that the unit is active in that invocation before journaling the attempt. It reads the invocation again before `systemctl try-restart --no-block`. A stale invocation fails `unit.invocation_changed`. Recovery with a matching note reads for a new active invocation in the recorded host boot and guest init, identified by its PID, start time and UTS namespace. A missing or mismatched note fails `unit.restart_unresolved`. The Gateway supplies the expected invocation, the unit, and the budget. The feature is `systemd.unit.restart_guest_guard`.
 
 #### systemd.unit.read and restart parity
 
@@ -1551,6 +1558,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
+| `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 
@@ -2848,7 +2856,7 @@ The executor appends JSON records to `/var/lib/orbit/executor/journal`: `seen` o
 
 At startup, the executor creates the `journal.accepts` marker, marks any `seen`-without-`open` order as `executor.order_expired`, and replays any `open`-without-`done` order under its target lock before accepting new work on that target, with the `note` its earlier execution wrote.
 
-An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
+An `open`-without-`done` `conn.guest_session.issue`, `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 
 The fenced actions are every write of [`instance.destroy`](/reference/gateway-engine#instancedestroy)'s removal, `discard`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps. For each, an order that expires before taking the target lock never settles the step. Its result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `incus.volume_in_use`, just like a success. After a lost receipt, a fresh order for the same step returns that stored result without repeating the change, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
 
