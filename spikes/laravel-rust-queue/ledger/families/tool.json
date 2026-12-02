@@ -179,9 +179,7 @@
       ]
     },
     "tool.release": {
-      "blockers": [
-        "Prove interruption cleanup and publication-boundary recovery in a paired live release run. The current worker retains a version tree after possible link publication."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:05Z",
         "approved_by": "delegated-parent",
@@ -194,7 +192,7 @@
       },
       "family": "tool",
       "implementation": {
-        "commit": "0700f695e1",
+        "commit": "9197fc9feaafce9e0ee6998fe8002388eb3bb1b4",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/tool/release.rs",
@@ -205,7 +203,7 @@
         "uses_orbit_nats": true
       },
       "kind": "tool.release",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "release-tool-fresh-pinned-archive",
@@ -225,6 +223,26 @@
           "run_id": "f9f37e82-f43f-4fe1-9c86-2cb12dff540d",
           "verdict": "failed",
           "verified_at": "2026-12-02T19:43:34Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
+        },
+        {
+          "case_id": "release-tool-before-publication",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-before-publication.json",
+          "notes": "Both owners retired the unlinked version tree. The hold persisted through the paused write. Both owners matched the terminal receipt and keyed replay. Archives, holds, fixtures and staging retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "4fb74fef-cfd0-48e9-9fc0-ef31829ab6c7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:02:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
+        },
+        {
+          "case_id": "release-tool-after-publication",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/release/evidence/nested-gateway-after-publication.json",
+          "notes": "Both owners kept the live link, markers and pinned executable. The hold persisted through the paused write. Both owners matched the terminal receipt and keyed replay. Archives, holds, fixtures and staging retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "db8a3aa7-bf00-448b-ba03-5bf42a2261ff",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:06:35Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/release/proof.yaml"
         }
       ]
@@ -340,5 +358,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:28:57Z"
+  "updated_at": "2026-12-02T23:07:14Z"
 }
