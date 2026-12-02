@@ -218,3 +218,21 @@ it('keeps qualified terminal results out of native budget history', function ():
     $stock->forceFill(['state' => ['swamp_run_id' => 'native-run'], 'started_at' => now()->subMinutes(5)])->save();
     expect(OperationRunBudgets::historySeconds($operation->kind))->toBe(900);
 });
+
+it('refuses another Metrics role or credential mutation while one holds the role', function (string $kind, string $method, string $path): void {
+    Operation::query()->create([
+        'kind' => $kind, 'target_type' => 'metrics', 'target_id' => $this->target->id,
+        'node_id' => $this->target->id, 'input' => [], 'status' => 'queued',
+    ]);
+
+    $this->call($method, $path, server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'],
+        content: $method === 'DELETE' ? '{"force":true}' : '{}')
+        ->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
+
+    $this->assertDatabaseCount('operations', 1);
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+})->with([
+    ['metrics.enable', 'POST', '/api/v1/metrics/credentials/reset'],
+    ['metrics.credentials_reset', 'DELETE', '/api/v1/metrics'],
+    ['metrics.credentials_reset', 'POST', '/api/v1/metrics/credentials/reset'],
+]);

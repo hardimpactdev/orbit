@@ -2,8 +2,7 @@
 title: "Metrics role"
 description: "What the metrics role runs, how to enable, inspect, and disable it, and how Grafana access is authorized."
 covers:
-  - apps/gateway/app/Infrastructure/Metrics/**
-  - apps/gateway/app/Domain/Metrics/**
+  - apps/gateway/app/{Actions/Metrics/{AdmitMetricsRoleAction,AdmitMetricsCredentialResetAction}.php,Infrastructure/Metrics/**,Domain/Metrics/**}
   - apps/gateway/app/Actions/Nodes/ShowNodeMetricsAction.php
   - apps/gateway/app/Domain/Nodes/ManagedNodeEligibility.php
   - apps/gateway/app/Http/{Controllers/Api/MetricsController,Controllers/Api/GrafanaAccessAuthorizationController,Controllers/Api/TaskInsightsMetricsController,Middleware/RequireMetricsNode}.php
@@ -88,7 +87,7 @@ Before every request, Gateway Caddy calls `GET /api/v1/metrics/grafana/authorize
 
 All Metrics API routes require exactly one active Gateway Node and an access grant to that Gateway Node (`node_access.required`, 403, otherwise).
 
-The Grafana user is `admin` with a random password generated on first enable and stored encrypted on the Metrics Node. `orbit metrics:credentials` (`GET /api/v1/metrics/credentials`, `Cache-Control: no-store`) reads the stored password without contacting the Node. `orbit metrics:credentials --reset` (`POST /api/v1/metrics/credentials/reset`) starts an Operation (202) that updates the password via Grafana's API, verifies login, and promotes the new password only on HTTP 200.
+The Grafana user is `admin` with a random password generated on first enable and stored encrypted on the Metrics Node. `orbit metrics:credentials` (`GET /api/v1/metrics/credentials`, `Cache-Control: no-store`) reads the stored password without contacting the Node. `orbit metrics:credentials --reset` (`POST /api/v1/metrics/credentials/reset`) starts an Operation (202) that updates the password via Grafana's API, verifies login, and promotes the new password only on HTTP 200. Enable, removal, and credential reset share an admission lock. A competing mutation returns `operation.target_busy` while the first Operation owns the role.
 
 ## Disable and purge
 
