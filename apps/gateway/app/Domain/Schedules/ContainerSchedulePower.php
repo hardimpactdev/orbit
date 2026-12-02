@@ -28,10 +28,11 @@ final readonly class ContainerSchedulePower
             return null;
         }
         // A stopped guest starts its enabled timers at boot. Only an actual managed freeze needs a thaw graph.
-        if ($action === 'wake' && ExecutorPowerIntent::frozenSleep($instance, $runtime) === null) {
+        if ($action === 'wake' && ($runtime->power_state !== InstanceRuntimePowerState::Stopped
+            || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null)) {
             return null;
         }
-        if (! $this->receipts->available('schedule.container', $instance->node_id, ['systemd.unit.ensure'], ['systemd.unit.ensure_at'], owned: true)) {
+        if (! $this->receipts->available('schedule.container', $instance->node_id, ['systemd.unit.ensure', 'incus.instance.read'], ['systemd.unit.ensure_at'], owned: true)) {
             throw new ResourceOperationException('schedule.target_unavailable', 'The container Schedule timer worker is unavailable.', 503);
         }
         $steps = self::steps($action, $instance->id, $runtime->incus_project, $runtime->container_name, $schedules,
@@ -53,18 +54,40 @@ final readonly class ContainerSchedulePower
             'action' => $action, 'target' => (string) $id, 'input' => $action === 'wake' && $web ? ['web' => ['ready_seconds' => 30]] : ['power_transition' => true],
             'power_check' => $action === 'sleep' && $route ? 'route' : ($action === 'wake' && ! $web ? 'no_web' : 'default'),
         ]];
-        $timers = [];
+        $timers = $restore = [];
         foreach ($schedules as $index => $schedule) {
             $enabled = $schedule->desired_timer_state === DesiredTimerState::Enabled;
             $prefix = 'orbit-schedule-'.$schedule->id;
-            if ($action === 'sleep' || $enabled) {
-                $timers['timer-'.$index] = RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', $enabled, $action === 'wake');
+            $timer = 'timer-'.$index;
+            if ($action === 'wake') {
+                if ($enabled) {
+                    $timers[$timer] = [...RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', true, true),
+                        'cleanup_after' => 'power-transition'];
+                }
+
+                continue;
             }
-            if ($action === 'sleep') {
-                $timers['manual-'.$index] = RustContainerSchedule::timerStep($project, $guest, $prefix.'-manual.timer', false, false);
+            $timers[$timer] = RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', $enabled, false);
+            $timers['manual-'.$index] = RustContainerSchedule::timerStep($project, $guest, $prefix.'-manual.timer', false, false);
+            if ($enabled) {
+                $restore['restore-'.$index] = [...RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', true, true),
+                    'cleanup_after' => $timer, 'cleanup_published' => true, 'cleanup_only' => true,
+                    'require_done' => ['check-running'], 'optional' => true];
             }
         }
+        if ($action === 'wake') {
+            return $power + $timers;
+        }
+        if ($restore !== []) {
+            $restore = ['check-running' => [
+                'action' => 'incus.instance.read',
+                'input' => ['project' => $project, 'name' => $guest, 'timeout_seconds' => 5],
+                'expect' => ['state' => 'present', 'status' => 'Running'],
+                'cleanup_after' => array_key_first($timers), 'cleanup_published' => true,
+                'cleanup_only' => true, 'optional' => true,
+            ]] + $restore;
+        }
 
-        return $action === 'sleep' ? $timers + $power : $power + $timers;
+        return $timers + $power + $restore;
     }
 }

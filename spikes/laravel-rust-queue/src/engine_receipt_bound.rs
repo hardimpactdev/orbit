@@ -161,6 +161,12 @@ pub(crate) fn result(
     if reply["operation"] != identity || reply["action"] != step.action || reply["target"] != step.target {
         return None;
     }
+    if success == "schedule-power" && step.action == "sleep" && reply["status"] == "done" {
+        return match reply["receipt"]["sleep"].as_str() {
+            Some("frozen" | "stopped") => Some(Receipt::Done(reply["receipt"].to_string())),
+            _ => failure("executor.sleep_receipt_missing"),
+        };
+    }
     match serde_json::from_value::<Outcome>(reply.clone()).ok()? {
         Outcome::Slept { receipt } if success == "schedule-power" && step.action == "sleep" => {
             if matches!(receipt["sleep"].as_str(), Some("frozen" | "stopped")) {

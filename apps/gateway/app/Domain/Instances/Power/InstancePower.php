@@ -221,14 +221,19 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
             $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'power-transition')->firstOrFail();
             $status = ValidatedData::string($outcome['status']);
             $powerReached = $step->status === 'done';
+            // Once the Node confirms freeze, wake must be able to find this sleep even if cancellation raced the receipt.
+            $froze = $powerReached && $operation->kind === InstanceSleep::Kind;
+            if ($froze) {
+                $status = OperationStatus::Succeeded->value;
+            }
             $result = $powerReached && $step->output !== null ? ValidatedData::object(json_decode($step->output, true, flags: JSON_THROW_ON_ERROR)) : [];
             if ($powerReached || $step->error_code === InstanceSleep::IncompleteFreeze) {
                 InstanceRuntime::query()->where('instance_id', $operation->target_id)->update(['power_state' => $this->powerState()]);
             }
             $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
             $this->apply($operation, [...$run->times(), 'status' => $status, 'result' => $result, 'error_code' => match (true) {
-                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
                 $status !== 'failed' => null,
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
                 default => $step->error_code ?? 'schedule.activation_failed',
             }]);
         });

@@ -210,7 +210,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null() && spec(step)["rollback_from"].is_null()
+                            spec(step)["only_before"].is_null() && spec(step)["rollback_from"].is_null() && spec(step)["cleanup_only"] != true
                         }
                 }),
             };
@@ -303,6 +303,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 let completed = steps.iter().all(|step| {
                     matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
+                        || spec(step)["cleanup_only"] == true
                         || spec(step)["rollback_from"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
