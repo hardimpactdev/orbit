@@ -10,6 +10,7 @@ url="https://10.45.0.1:$port"
 cd "$base"
 sha256sum --quiet -c sources.sha256
 sha256sum --quiet -c executable.sha256
+for tool in php php-fpm8.5 caddy python3 openssl ssh curl ss; do command -v "$tool" >/dev/null; done
 case_dir=$(mktemp -d "$base/run.XXXXXXXX")
 evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
 pids=()
@@ -75,7 +76,7 @@ for owner in stock rust; do
     php artisan package:discover --quiet
     php artisan migrate --force >"$CANCEL_EVIDENCE/migrate.log"
     php "$base/tools/observe.php" >"$CANCEL_EVIDENCE/seed.json"
-    group=$(jq -er .group "$CANCEL_EVIDENCE/seed.json")
+    group=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["group"])' <"$CANCEL_EVIDENCE/seed.json")
     [[ $group =~ ^[0-9]+$ ]]
     observe() { python3 "$base/tools/snapshot.py" "$DB_DATABASE" "$CANCEL_EVIDENCE/seed.json"; }
     observe >"$CANCEL_EVIDENCE/before.json"
