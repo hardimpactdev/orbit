@@ -8,9 +8,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "b13be8012260452d07e5165b71ac9320b54fe05b",
         "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-exporter-disable-r3-loop-closed.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "metrics",
       "implementation": {
@@ -30,9 +33,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "35f0fe39bd7049fc306442ea77270d79d2f78f6a",
         "path": "spikes/laravel-rust-queue/analytics-metrics/metrics-exporter-enable-r3-loop-closed.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "metrics",
       "implementation": {
@@ -49,5 +55,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:51:38Z"
 }

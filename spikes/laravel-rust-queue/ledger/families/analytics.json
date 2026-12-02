@@ -8,9 +8,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "d1a4748530a1897ee4ceee22d819adad3414555b",
         "path": "spikes/laravel-rust-queue/analytics-disable-r2/disable.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "analytics",
       "implementation": {
@@ -29,5 +32,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:51:38Z"
 }

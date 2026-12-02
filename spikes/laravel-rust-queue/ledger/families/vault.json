@@ -8,9 +8,12 @@
         "Persistent paired Swamp proof on the upgraded runtime is pending."
       ],
       "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
         "blob_sha": "ea814c588b80f445321cdf1011de9b8e041deb1a",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-teardown.mmd",
-        "status": "draft"
+        "scope_notes": "Approval recorded for the reviewed chart at this blob. Runtime and proof status are recorded separately.",
+        "status": "approved"
       },
       "family": "vault",
       "implementation": {
@@ -29,5 +32,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:30:43Z"
+  "updated_at": "2026-12-02T13:51:38Z"
 }
