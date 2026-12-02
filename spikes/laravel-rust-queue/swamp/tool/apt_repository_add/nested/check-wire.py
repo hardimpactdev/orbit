@@ -23,11 +23,18 @@ else:
         "tool.remove-oversized": (3, 0),
         "tool.update": (7, 1),
         "tool.converge": (15, 2),
+        "before-publication": (6, 7),
+        "after-publication": (6, 6),
         "tool.release": (6, 6),  # Three admission reads precede the nine Operation exchanges.
     }[case]
     assert (len(reads), len(orders), len(receipts)) == (
         expected_reads, expected_orders, expected_orders
     ), "Signed exchange counts differed from the chart"
+    if case in ("before-publication", "after-publication"):
+        publication = next(entry for entry in receipts if entry["body"]["line"]["action"] == "symlink.publish_if_absent")
+        recovery = next(entry for entry in reads if entry["body"]["operation"] == f"{identifier}:check-link-before-retirement")
+        cleanup = [entry for entry in orders if entry["body"]["operation"].startswith(f"{identifier}:retire-")]
+        assert cleanup and all(entry["at_ms"] >= publication["at_ms"] for entry in [recovery, *cleanup])
     assert all(entry["signature_verified"] for entry in reads + orders)
     for order, receipt in zip(orders, receipts, strict=True):
         expected = order["body"]

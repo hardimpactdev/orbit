@@ -32,6 +32,8 @@ The worker settles the stored readback. A cancel recorded before the deadline wi
 
 The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
 
+The release plan holds the Node’s release lock until any published write settles. After an interrupted first install, a signed read must confirm the activation link is absent before the worker removes the prepared version folder. A live link keeps its target. The worker retires the staged archive by digest, then the Gateway projects the failed install for a later converge.
+
 The APT Tool plans cover first install at an explicit coordinate, update to an explicit higher coordinate, physical removal of an owned package, and convergence of explicitly selected, owned Tools at exact pins. These plans require an active APT manager and default sources. Convergence qualifies a regular `/etc/apt/sources.list`, an absent source-parts directory and an absent Linux Homebrew prefix. It refreshes the source for each member that needs repair.
 
 Before selecting the Rust owner for an APT mutation, the Gateway requires a signed resolver plan for the requested package alone. An oversized reply (`apt.plan_too_large`) leaves the request with the stock workflow, which applies its usual candidate and removal policy. The signed mutation rechecks the admitted coordinate, hold and resolver scope under the APT frontend lock. The Gateway projects the package state from a separate signed read after the mutation.

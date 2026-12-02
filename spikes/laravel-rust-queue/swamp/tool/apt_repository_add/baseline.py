@@ -51,7 +51,9 @@ def run(fixture, case, owner):
     require(config["owner"] == owner, "Fixture owner mismatch")
     require(config["case"] == case, "Fixture case mismatch")
     oversized = config.get("oversized_plan", False)
-    terminal = "failed" if oversized else "succeeded"
+    interruption = config.get("release_scenario")
+    terminal = "failed" if oversized or interruption else "succeeded"
+    retained = interruption == "after-publication"
     before = adapter(fixture, "observe")
     require(before["qualified"] is True, "Fixture qualification failed")
 
@@ -97,6 +99,24 @@ def run(fixture, case, owner):
     require(admitted["kind"] == case, "Unexpected Operation kind")
     if owner == "rust" and case in ("tool.install", "tool.remove", "tool.update", "tool.converge") and not oversized:
         require(adapter(fixture, "observe")["operation_owner"] == "rust", "Rust admission did not bind the Tool plan")
+    if interruption:
+        gate_deadline = time.monotonic() + 180
+        while not (fixture / "publication/reached").exists():
+            require(time.monotonic() < gate_deadline, "Publication gate was not reached")
+            time.sleep(.2)
+        try:
+            for _ in range(2):
+                at_gate = adapter(fixture, "observe")
+                require(at_gate["status"] == "running" and at_gate["held"],
+                        "Release did not hold the manager during publication")
+                require(at_gate["publication_sent"] == (owner == "rust"),
+                        "Expected an unsettled Rust publication order")
+                require(at_gate["prepared_trees"] == 1 and at_gate["archives"] == 1
+                        and at_gate["link_present"] == retained,
+                        "Fixture did not stop on the requested side of publication")
+                time.sleep(1)
+        finally:
+            (fixture / "publication/resume").touch()
     deadline = started + 300
     while time.monotonic() < deadline:
         if owner == "php" or oversized:
@@ -150,6 +170,21 @@ def run(fixture, case, owner):
                         {"id": 1, "status": "installed", "installed_version": "2.0.0"},
                         {"id": 2, "status": "installed", "installed_version": "1.0.0"},
                     ], "Converge report differed")
+    elif interruption:
+        require(operation["error_code"] == "tool.release_failed" and
+                result == {"outcome": "failed", "installed_version": None, "error_code": "tool.release_failed"},
+                "Unexpected interrupted release projection")
+        require(after["tool_status"] == "failed"
+                and after["tool_failure"] == ["install", "tool.release_failed", None],
+                "Interrupted release lost the failed install intent")
+        require(not after["held"] and after["archives"] == 0 and after["staging_leftovers"] == 0,
+                "Terminal interruption left a hold or unowned release files")
+        require(after["prepared_trees"] == int(retained) and after["link_present"] == retained,
+                "Interruption retired or retained the wrong version tree")
+        if retained:
+            require(after["link_matches"] and after["markers_match"]
+                    and after["binary_digest"] == config["binary_digest"],
+                    "Retained release link or binary did not match the admitted pin")
     elif case == "tool.release":
         require(result.get("outcome") == "installed" and result.get("installed_version") == config["version"]
                 and result.get("error_code") is None, "Unexpected release projection")
@@ -170,12 +205,16 @@ def run(fixture, case, owner):
         require(result["repository"] == config["name"] and result["error_code"] is None,
                 "Unexpected repository projection")
     wire = json.loads(subprocess.check_output(
-        [sys.executable, str(fixture / "check-wire.py"), "tool.remove-oversized" if oversized else case, owner, str(identifier), str(fixture / "wire.log")],
+        [sys.executable, str(fixture / "check-wire.py"), "tool.remove-oversized" if oversized else interruption or case, owner, str(identifier), str(fixture / "wire.log")],
         timeout=5,
     ))
     return {"case": case, "owner": owner, "http": 202, "terminal": terminal, "wire": wire,
             **({"scenario": "oversized-plan", "public_error": operation["error_code"],
                 **({"executor_error": "apt.plan_too_large"} if owner == "rust" else {})} if oversized else {}),
+            **({"scenario": interruption, "hold_verified": True, "tree_retained": retained,
+                "archive_leftovers": after["archives"], "terminal_hold": after["held"],
+                "public_error": operation["error_code"], "tool_status": after["tool_status"],
+                "manager_status": after["manager_status"]} if interruption else {}),
             "replay": True, "effects_verified": True, "result": result,
             "elapsed_seconds": round(time.monotonic() - started, 3)}
 
@@ -199,7 +238,8 @@ def main():
         _, case, fixture, owner = sys.argv[1:]
         print(json.dumps(run(Path(fixture), case, owner)))
         return
-    action, case, first, second = sys.argv[1:]
+    action, case, first, second, *scenario = sys.argv[1:]
+    selected = scenario[0] if scenario and scenario[0] != "standard" else None
     require(first != second, "PHP and Rust require independent fixtures")
     if action == "cleanup":
         clean = True
@@ -218,6 +258,8 @@ def main():
             try:
                 leg = adapter(fixture_path(name), "proof")
                 require(leg["owner"] == owner and leg["case"] == case, "Wrong proof leg")
+                require(case != "tool.release" or leg.get("scenario") == selected,
+                        "Wrong release interruption scenario")
                 legs[owner] = leg
                 observation = {field: leg[field] for field in (
                     "case", "owner", "http", "terminal", "replay", "effects_verified", "wire", "elapsed_seconds"
@@ -228,6 +270,8 @@ def main():
         require(len(legs) == 2, "Both Gateway legs must pass")
         php, rust = legs["php"], legs["rust"]
         require(php.pop("result") == rust.pop("result"), "The public results differed")
+        if selected:
+            require(php["manager_status"] == rust["manager_status"], "The Tool Manager states differed")
         print(json.dumps({"case": case, "paired": True, "php": php, "rust": rust}, separators=(",", ":")))
 
 

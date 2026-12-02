@@ -100,6 +100,12 @@ mount -t tmpfs -o mode=0755 router-tool-run /run
 mkdir -p /run/sshd
 install -d -o orbit -g orbit -m 0700 /run/router-tool
 install -d -o orbit -g orbit -m 0755 /run/orbit
+if [[ $owner == php && -f $base/release-scenario ]]; then
+    printf '%s\n' "$base" >/run/router-tool/release-fixture
+    install -m 0755 /usr/bin/mv /run/router-tool/stock-mv
+    install -m 0755 "$base/stock-mv" /run/router-tool/publication-mv
+    mount --bind /run/router-tool/publication-mv /usr/bin/mv
+fi
 mount --bind "$base/ssh" /home/orbit/.ssh
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
 ssh-keygen -q -t ed25519 -N '' -f "$base/host"

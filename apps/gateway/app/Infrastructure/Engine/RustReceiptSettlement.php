@@ -132,7 +132,7 @@ final readonly class RustReceiptSettlement
                 'tool.release' => match ($step) {
                     'check-link' => 'tool.release_destination_unmanaged',
                     'check-binary' => 'tool.release_layout_mismatch',
-                    'publish-link', 'verify-link' => 'tool.release_link_failed',
+                    'verify-link' => 'tool.release_link_failed',
                     default => 'tool.release_failed',
                 },
                 'fleet.peer_dns' => 'operation.native_failed',

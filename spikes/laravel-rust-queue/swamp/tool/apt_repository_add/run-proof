@@ -30,8 +30,12 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 name=$(printf '%s' "$case_id" | tr '._' '--')-paired
+scenario_input=()
+if [[ $case_id == tool.release ]]; then
+    scenario_input=(--input "scenario=${4:-standard}")
+fi
 if ! swamp workflow run "$name" --repo-dir repo --input "proof_root=$PWD" \
-    --input "php_fixture=$php_fixture" --input "rust_fixture=$rust_fixture" --timeout 22m --json >run.json 2>run.log; then
+    "${scenario_input[@]}" --input "php_fixture=$php_fixture" --input "rust_fixture=$rust_fixture" --timeout 22m --json >run.json 2>run.log; then
     printf 'Swamp did not complete the paired workflow for %s\n' "$case_id" >&2
     python3 - "$case_id" >&2 <<'PYTHON'
 import json
@@ -81,7 +85,10 @@ assert data["case"] == case and data["paired"] is True
 observed = {}
 oversized = data["php"].get("scenario") == "oversized-plan"
 assert not oversized or case == "tool.remove"
-terminal = "failed" if oversized else "succeeded"
+scenario = data["php"].get("scenario")
+interruption = scenario in ("before-publication", "after-publication")
+assert not interruption or case == "tool.release"
+terminal = "failed" if oversized or interruption else "succeeded"
 for owner in ("php", "rust"):
     row = data[owner]
     assert row["owner"] == owner and row["case"] == case and row["http"] == 202
@@ -91,6 +98,15 @@ for owner in ("php", "rust"):
     assert set(wire) == {"signed_reads", "signed_orders", "durable_receipts"}
     assert all(type(count) is int and 0 <= count <= 24 for count in wire.values())
     observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds", "wire")}
+    if interruption:
+        assert row["scenario"] == scenario and row["hold_verified"] is True
+        assert row["tree_retained"] == (scenario == "after-publication") and row["archive_leftovers"] == 0
+        assert row["terminal_hold"] is False and row["public_error"] == "tool.release_failed"
+        assert row["tool_status"] == "failed" and row["manager_status"] in ("provisioning", "active")
+        observed[owner].update({field: row[field] for field in (
+            "hold_verified", "tree_retained", "archive_leftovers", "terminal_hold", "public_error",
+            "tool_status", "manager_status",
+        )})
     if oversized:
         assert row["public_error"] == "tool.removal_plan_unsafe"
         observed[owner]["public_error"] = row["public_error"]
@@ -98,8 +114,11 @@ for owner in ("php", "rust"):
             assert row["executor_error"] == "apt.plan_too_large"
             observed[owner]["executor_error"] = row["executor_error"]
 print(json.dumps({
-    "case": case, **({"scenario": "oversized-plan"} if oversized else {}), "run_id": str(run_id), "job": "pair", "assert_step": "parity",
+    "case": case, **({"scenario": scenario} if scenario else {}), "run_id": str(run_id), "job": "pair", "assert_step": "parity",
     "cleanup_assert_step": "retired", "fixture_leftovers": 0, "observed": observed,
-    "expected": {"http": 202, "terminal": terminal, "replay": True, "effects_verified": True},
+    "expected": {"http": 202, "terminal": terminal, "replay": True, "effects_verified": True,
+                 **({"hold_verified": True, "tree_retained": scenario == "after-publication",
+                     "archive_leftovers": 0, "terminal_hold": False, "public_error": "tool.release_failed",
+                     "tool_status": "failed"} if interruption else {})},
 }, indent=2))
 PY

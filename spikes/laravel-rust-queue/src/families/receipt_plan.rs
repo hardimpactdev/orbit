@@ -102,6 +102,10 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
     Ok(Some(spec))
 }
 
+fn cleanup_only(spec: &Value) -> bool {
+    spec["cleanup_only"] == true || spec["only_before"].is_string()
+}
+
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     loop {
         let work = {
@@ -180,7 +184,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null()
+                            !cleanup_only(spec(step))
                         }
                 }),
             };
@@ -258,7 +262,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             } else {
                 let completed = steps.iter().all(|step| {
                     matches!(step.status.as_str(), "done" | "failed" | "skipped")
-                        || spec(step)["only_before"].is_string()
+                        || cleanup_only(spec(step))
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
                     let failed = steps.iter().find(|step| step.status == "failed");
