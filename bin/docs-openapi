@@ -21,11 +21,13 @@ constructor names when it does not.
 import copy
 import difflib
 import json
+import os
 import pathlib
 import re
 import runpy
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GW = ROOT / 'apps/gateway'
@@ -57,13 +59,15 @@ def block(s, start):
     return ''
 
 
-def run_json(args, cwd):
-    out = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=True).stdout
+def run_json(args, cwd, env=None):
+    out = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, check=True).stdout
     return json.loads(out)
 
 
 def load_routes():
-    rows = run_json(['php', 'artisan', 'route:list', '--json', '--path=api'], GW)
+    with tempfile.TemporaryDirectory(prefix='docs-openapi-routes-') as scratch:
+        env = {**os.environ, 'APP_ROUTES_CACHE': str(pathlib.Path(scratch) / 'routes-v7.php')}
+        rows = run_json(['php', 'artisan', 'route:list', '--json', '--path=api'], GW, env=env)
     routes = []
     for r in rows:
         if not r['uri'].startswith('api/'):

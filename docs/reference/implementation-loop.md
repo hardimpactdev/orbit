@@ -92,7 +92,7 @@ When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proo
 
 ### The scoped task check
 
-In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `270`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It covers changed PHP tests, Pint, PHPStan, `bin/docs-impact`, the flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), `bin/swamp-shape-gate`, CI policy, and API fixtures.
+In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `270`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It runs changed, pin, and Tasks-domain-mapped PHP tests before `bin/swamp-shape-gate` and CI policy, alongside Pint, PHPStan, `bin/docs-impact`, flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), and API fixtures. When web or API files change, `web-check` ensures `docs/openapi.json` is fresh, runs `bun run types` and `tsc --noEmit` in `apps/web`, and fails if `bun` or `apps/web/node_modules` is missing. Any core part cut or skipped by the budget fails with exit `1`; only deferred fixture units exit `0`.
 
 ### The candidate gate
 
