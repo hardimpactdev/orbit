@@ -1,12 +1,9 @@
 # force-destroy-development-clone
 
-Phase 1 scaffold for `instance.destroy`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+Use [the shared Instance proof launcher](../complete/README.md) with the `destroy` case. It stages the driver in the disposable Swamp runner, holds the outer fleet lock through cleanup and checks that disk usage stays below 75% before staging.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+The driver must provision a running development clone with a distinct surviving source, an exclusive private Route, a separately owned serving sibling and a known firewall tuple. Use an isolated Gateway database, caller identity and Incus resources. Follow the [Destroy review](../../../instance-copy-removal/destroy-review.md#phase-1-audit) for the selection and observation contracts.
 
-- **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
-- **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. Use instance:destroy with force and verify the distinct source survives, selected record and guest disappear, owned resources are removed, and holds release.
-- **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
+The shared runner calls the driver's `delete PATH` action. Issue one authenticated public DELETE with `force=true`, then return the HTTP envelope for polling the admitted Operation. After polling confirms `removed=true`, the driver's `observe ADMITTED_ID OBSERVED_ID INSTANCE_ID` action verifies the clone and owned resources are absent, withdrawal took effect, the source and sibling survive, the removal completed and holds released. Return the booleans named in [the workflow](proof.yaml). Cleanup settles in-flight work and checks for zero fixture resources even after a partial prepare.
 
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+The fixture driver still needs to be supplied.
