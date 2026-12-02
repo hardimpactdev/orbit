@@ -52,6 +52,10 @@ case "${1:?}" in
             getent passwd orbit >/dev/null && exit 1
             getent group work >/dev/null && exit 1
             install -d -o www-data -g www-data -m 0750 /srv/workspace /srv/workspace/bootstrap /srv/workspace/bootstrap/cache
+            cd /srv/workspace
+            install -d -o www-data -g www-data -m 0750 storage storage/framework \
+                storage/framework/cache storage/framework/cache/data storage/framework/views \
+                storage/framework/sessions storage/logs
         '
         inside tar --extract --no-same-owner --directory /srv/workspace <"$base/vendor.tar"
         inside test -x "$php"
@@ -88,10 +92,14 @@ except (OSError, ValueError):
 PY
             inside rm -f /srv/workspace/editor-precheck
         fi
+        inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/bootstrap/app.php" <<'PHP'
+<?php
+return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->create();
+PHP
         inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/artisan" <<'PHP'
 <?php
 require __DIR__.'/vendor/autoload.php';
-$app = Illuminate\Foundation\Application::configure(basePath: __DIR__)->create();
+$app = require __DIR__.'/bootstrap/app.php';
 exit($app->handleCommand(new Symfony\Component\Console\Input\ArgvInput()));
 PHP
         inc "$project" file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/$web" <<'UNIT'
@@ -109,20 +117,18 @@ UNIT
         inside systemctl show -p InvocationID --value "$web" >"$base/before-invocation"
         inside sh -ec '
             touch -t 202001020304 /srv/workspace/.env
-            printf "<?php return [];\n" >/srv/workspace/bootstrap/cache/config.php
-            chown www-data:www-data /srv/workspace/bootstrap/cache/config.php
-            chmod 0640 /srv/workspace/bootstrap/cache/config.php
             stat -c "%u:%g:%a:%Y" /srv/workspace/.env
         ' >"$base/file-metadata"
+        printf 'laravel-cache-preflight\n' >"$base/node-stage"
         inside runuser -u www-data -- test -w /srv/workspace/bootstrap/cache
-        inside test -f /srv/workspace/bootstrap/cache/config.php
         inside sh -ec '
             cd /srv/workspace
+            runuser -u www-data -- "$1" artisan config:cache >/dev/null 2>&1
+            test -f bootstrap/cache/config.php
             runuser -u www-data -- "$1" artisan config:clear >/dev/null 2>&1
             test ! -e bootstrap/cache/config.php
-            printf "<?php return [];\n" >bootstrap/cache/config.php
-            chown www-data:www-data bootstrap/cache/config.php
-            chmod 0640 bootstrap/cache/config.php
+            runuser -u www-data -- "$1" artisan config:cache >/dev/null 2>&1
+            test -f bootstrap/cache/config.php
         ' _ "$php"
         python3 -c 'import json,sys; print(json.dumps(dict(id=int(sys.argv[1]),guest=sys.argv[2],project=sys.argv[3])))' "$id" "$guest" "$project"
         ;;
