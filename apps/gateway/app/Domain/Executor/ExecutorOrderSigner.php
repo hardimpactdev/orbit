@@ -91,11 +91,13 @@ final readonly class ExecutorOrderSigner
         'nft.table.ensure',
         'package.ensure',
         'posix.acl.ensure',
+        'postgres.catalog.read',
         'postgres.database.ensure',
         'postgres.dump',
         'postgres.grant.ensure',
         'postgres.restore',
         'postgres.role.ensure',
+        'postgres.row.update',
         'proof.noop',
         'resolved.link.ensure',
         'sleep',
@@ -109,6 +111,8 @@ final readonly class ExecutorOrderSigner
         'ufw.ensure_rule',
         'ufw.rule.list',
         'user.tty.read',
+        'valkey.acl_user.ensure',
+        'valkey.config.read',
         'wake',
     ];
 

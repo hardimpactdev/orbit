@@ -57,13 +57,14 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
-    // The docker family and a parity `systemd.unit.restart` journal a restart's record; every other action runs as `run`. `run` alone has no journal, so a
-    // restart there refuses `docker.record_failed` before it calls Docker.
+    // Restarts and guarded database effects record evidence through the journal callback before they act.
     fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
         match order.action() {
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, note),
             Action::SystemdUnitRestart => unit_restart(order, note),
+            Action::PostgresRowUpdate => database(order, |key| orbit_executor_host::postgres_row_update(order, key, note)),
+            Action::ValkeyAclUserEnsure => database(order, |key| orbit_executor_host::valkey_acl_user_ensure(order, key, note)),
             _ => self.run(order),
         }
     }
@@ -145,11 +146,13 @@ impl Run for Families {
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
+            Action::PostgresCatalogRead => database(order, |key| orbit_executor_host::postgres_catalog_read(order, key)),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
             Action::PostgresDump => host(order, orbit_executor_host::postgres_dump, json),
             Action::PostgresGrantEnsure => host(order, orbit_executor_host::postgres_grant_ensure, applied),
             Action::PostgresRestore => host(order, orbit_executor_host::postgres_restore, applied),
             Action::PostgresRoleEnsure => host(order, orbit_executor_host::postgres_role_ensure, applied),
+            Action::PostgresRowUpdate => database(order, |key| orbit_executor_host::postgres_row_update(order, key, &|_| Err("no journal".to_owned()))),
             Action::ProofNoop => Outcome::Done,
             Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
             Action::Sleep => self.sleep(order),
@@ -163,6 +166,8 @@ impl Run for Families {
             Action::UfwEnsureRule => ufw(order),
             Action::UfwRuleList => ufw_list(order),
             Action::UserTtyRead => host(order, orbit_executor_host::user_tty_read, json),
+            Action::ValkeyAclUserEnsure => database(order, |key| orbit_executor_host::valkey_acl_user_ensure(order, key, &|_| Err("no journal".to_owned()))),
+            Action::ValkeyConfigRead => database(order, |key| orbit_executor_host::valkey_config_read(order, key)),
             Action::Wake => self.wake(order),
         }
     }
@@ -536,6 +541,20 @@ fn host<T>(
             Outcome::failed(failure.code)
         },
         answer,
+    )
+}
+
+/// Database credentials are opened only with the executor's local encryption identity.
+fn database(
+    order: &VerifiedOrder,
+    primitive: impl FnOnce(&std::path::Path) -> Result<serde_json::Value, orbit_executor_host::Failure>,
+) -> Outcome {
+    primitive(&std::path::Path::new(KEYS_PATH).with_file_name("database.key")).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+            Outcome::failed(failure.code)
+        },
+        json,
     )
 }
 
