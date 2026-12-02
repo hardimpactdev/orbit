@@ -10,7 +10,9 @@ use serde_json::json;
 use super::*;
 
 mod acl_hard_links;
+mod conditional;
 mod json;
+mod identity_network;
 
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);

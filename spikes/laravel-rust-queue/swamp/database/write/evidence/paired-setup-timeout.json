@@ -1,0 +1,54 @@
+{
+  "assert_step": "check_refusal",
+  "case_id": "database-write-paired-admission",
+  "cleanup": {
+    "assert_step": "check_no_leftovers",
+    "leftovers": null,
+    "status": "skipped",
+    "http_status": 409
+  },
+  "completed_at": "2026-12-02T14:07:20.307Z",
+  "duration_ms": 156949,
+  "expected": {
+    "candidate_code": "database.executor_unavailable",
+    "candidate_http": 409,
+    "idempotency_retry_refused": true,
+    "new_operations": 0,
+    "retained_fixture": true,
+    "stock_key_conflict": true,
+    "stock_replayed": true,
+    "unauthorized_http": 403
+  },
+  "fixture": "p1db-w-95487456a7e9",
+  "guest": "nested-app-dev",
+  "job": "candidate",
+  "job_durations_ms": {
+    "candidate": null,
+    "cleanup": 2486,
+    "setup": 154367,
+    "stock": null
+  },
+  "job_statuses": {
+    "candidate": "skipped",
+    "cleanup": "failed",
+    "setup": "failed",
+    "stock": "skipped"
+  },
+  "observed": null,
+  "php_vs_rust_parity": false,
+  "run_id": "5e2a6e37-542f-436f-bef2-8803d1c16b7c",
+  "started_at": "2026-12-02T14:04:43.358Z",
+  "stock_observed": null,
+  "verdict": "failed",
+  "workflow": "phase2-database-write-paired",
+  "failure": {
+    "kind": "database_server.create",
+    "operation_id": 540,
+    "reason": "setup wait expired while the Operation was running"
+  },
+  "recovery_cleanup": {
+    "status": "succeeded",
+    "leftovers": 0,
+    "verified_at": "2026-12-02T14:09:08Z"
+  }
+}

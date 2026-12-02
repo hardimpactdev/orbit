@@ -1,0 +1,108 @@
+id: 360dd633-a5bf-5b99-b198-4048080837ca
+name: phase1-node-remove-php
+description: Stock PHP baseline for node-remove-offline-roleless-peer on an owned disposable fleet.
+version: 1
+tags: {proof: node.remove, leg: php}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: baseline
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "phase1-remove-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          status=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" 2>/dev/null)
+          test "$status" = "ready $FIXTURE stock-php disposable"
+          printf '%s' "$status"
+        env:
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          CASE: node-remove-offline-roleless-peer
+  - name: isolated
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.prepare.outputs.stdout.trim() == "ready " + inputs.fixture + " stock-php disposable"'
+      message: The adapter did not qualify the disposable stock fixture.
+      severity: high
+  - name: observe
+    dependsOn: [{step: isolated, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "phase1-remove-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          observation=$(timeout 240 "$ADAPTER" observe "$CASE" "$FIXTURE" 2>/dev/null)
+          printf '%s' "$observation" | jq -e -s '
+              length == 1 and (.[0] |
+              .status == "succeeded" and
+              .native_job == "remove" and
+              .native_step == "Confirm Node removal" and
+              .native_step_status == "succeeded" and
+              (.native_run_id | strings | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
+              .signed_orders == 0 and
+              .signed_receipts == 0 and
+              .secret_spill == false and
+              .offline_result_matches == true and
+              .node_record_removed == true and
+              .peer_removed_from_disk == true and
+              .peer_removed_from_live_hub == true and
+              .private_dns_matches == true and
+              .neighbors_unchanged == true and
+              .no_departing_node_access == true and
+              .replay_same_operation == true
+              )
+          ' >/dev/null 2>&1
+          printf 'stock observations verified'
+        env:
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          CASE: node-remove-offline-roleless-peer
+  - name: stock result and independent effects
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.observe.outputs.stdout.trim() == "stock observations verified"'
+      message: The stock Operation, native run or independent observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: baseline, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "phase1-remove-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          status=$(timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" 2>/dev/null)
+          test "$status" = "down $FIXTURE left=0"
+          printf '%s' "$status"
+        env:
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          CASE: node-remove-offline-roleless-peer
+  - name: zero leftovers
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: The adapter did not verify teardown.
+      severity: high

@@ -1,0 +1,47 @@
+id: 17585d82-d446-4672-b5b4-55a409b99b36
+name: tool-apt-repository-remove-php-baseline
+version: 1
+description: Verify the stock PHP tool-apt-repository-remove Operation on a disposable fleet.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^slice-a-[a-z0-9][a-z0-9-]{0,40}$'}
+  required: [fixture]
+jobs:
+  - name: baseline
+    steps:
+      - name: exchange
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: tool-apt-repository-remove-exchange
+          inputs:
+            env: &env {FIXTURE: '${{ inputs.fixture }}'}
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py run tool.apt_repository_remove "$FIXTURE"'
+      - name: effects
+        dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: >-
+            steps.exchange.outputs.stdout.contains('"http":202') &&
+            steps.exchange.outputs.stdout.contains('"terminal":"succeeded"') &&
+            steps.exchange.outputs.stdout.contains('"replay":true') &&
+            steps.exchange.outputs.stdout.contains('"effects_verified":true')
+          message: The public Operation replayed and the independent resource observations matched.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: tool-apt-repository-remove-retire
+          inputs:
+            env: *env
+            run: 'python3 /home/orbit/slice-a-proofs/baseline.py cleanup tool.apt_repository_remove "$FIXTURE"'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fleet resources and fixture directory were removed.
+          severity: high

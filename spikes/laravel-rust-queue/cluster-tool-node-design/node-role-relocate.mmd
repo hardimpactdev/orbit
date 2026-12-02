@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% R2. PHP and executor baseline f9f06d2cb1917ed750371897a5805e0af5b797fe.
+  %% status: approved
   %% command: node:role:relocate
   %% kind: node.role_relocate
   autonumber
@@ -22,7 +22,7 @@ sequenceDiagram
   %%> - Require active pinned source and target, role and source ownership, same-Cluster dedicated Ingress, no prohibited live dependencies and no stale or held transition. Swamp relocation stays held. A retry binds the original source.
   GW->>EN: Bind both Nodes and role
   %%> How:
-  %%> - Bind one role generation, former source, target, DNS/render snapshots, Node and existing Route publisher holds before assignment move, credentials or runtime prep. Source continues serving until target proof and DNS cutover.
+  %%> - For the candidate, bind one role generation, former source, target, DNS/render snapshots, Node and existing Route publisher holds before assignment move, credentials or runtime prep. Stock moves the assignment during admission. Source continues serving until target proof, DNS publication and grace.
   GW-->>CLI: 202 Accepted<br/>Operation data
   %%> Result:
   %%> - Return the ordinary queued envelope. Preserve keyed replay and an explicit current owner for every later effect.
@@ -34,7 +34,7 @@ sequenceDiagram
   %%> - Inline only the selected Ingress convergence phase, with no child DNS or source retirement. Use pinned Caddy/package, managed trust, exact role firewall and target publication contracts.
   EN->>N: Verify serving target<br/>Router hop · public TLS
   %%> Why:
-  %%> - Probe each admitted Router hop separately with expected SNI and public roots. Verify each public hostname on the target itself, reject 5xx and bound wait. Some DNS/certificate predicates require separate eligibility.
+  %%> - Use HEAD with pinned address, SNI and public roots for each Router hop. For public names use HTTPS against target loopback, retry within the stock budget and reject final 5xx. Keep HTTP status, trust and address binding distinct.
   EN->>X: Publish changed role DNS<br/>fenced shared publisher
   %%> How:
   %%> - Keep DNS and its bounded TTL grace with the current publisher. Gate on every target check. Publish only bound record/catalog revisions and verify independently.
@@ -46,7 +46,12 @@ sequenceDiagram
   %%> - Assert complete source cleanup. Record every physical order and receipt separately, including children. Without a fully enumerated bind manifest the candidate remains ineligible.
   Note over EN: Project and release
   %%> Result:
-  %%> - On fresh Ingress preselection failure restore the source assignment. After DNS may have switched or on a retry, keep proved target ownership and unfinished source work. Never release an ambiguous published hold.
+  %%> - Restore the source assignment on pre-run cancellation or a named pre-DNS preparation failure of a fresh Ingress move. After DNS may have switched or on a retry, keep proved target ownership and unfinished source work. Never release an ambiguous published hold.
+  opt Cancel or deadline
+    Note over EN: Settle via bound owner
+    %%> Result:
+    %%> - Stock moves the assignment to the target in admission while the source still serves. A fresh Ingress move cancelled before its run restores the source, as do the named preparation failures before DNS. A --from retry retains the target. Failure of Remove from the source records source_cleanup_failed and leaves target active. Preserve the distinct backend, Router-hop and public HTTPS checks and stock retry budget. Expiry requests stop and unknown effects remain subject to reconciliation.
+  end
   CLI->>GW: operation:show ID
   %%> Input:
   %%> - Return relocated/source/target/role, follow-up, or the safe phase failure and source status.

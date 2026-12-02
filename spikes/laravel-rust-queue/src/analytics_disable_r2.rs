@@ -25,7 +25,6 @@ pub(crate) struct Scope {
     instance_node_id: i64,
     database: PathBuf,
     gateway: PathBuf,
-    relay: String,
 }
 
 #[derive(Deserialize)]
@@ -63,11 +62,8 @@ impl Scope {
         let gateway = PathBuf::from(std::env::var_os("SPIKE_ANALYTICS_DISABLE_GATEWAY")?)
             .canonicalize()
             .ok()?;
-        let relay = std::env::var("ORBIT_RUST_ENGINE_SOCKET").ok()?;
         if self.database != database
             || self.gateway.canonicalize().ok()? != gateway
-            || relay.is_empty()
-            || self.relay != relay
         {
             return None;
         }
@@ -181,7 +177,7 @@ async fn detach(
                 .await?
                 .ok_or_else(|| laravel::abort(503))?;
 
-            firewall_notices::operation(&mut tx, id, true, true).await?;
+            firewall_notices::committed_operation(&mut tx, id, true, true).await?;
             let deleted = tx
                 .query("delete from settings where id = ? and value = ?")
                 .bind(binding.id)
@@ -204,7 +200,7 @@ async fn detach(
             .bind(id)
             .statement()
             .await?;
-            firewall_notices::operation(&mut tx, id, false, true).await?;
+            firewall_notices::committed_operation(&mut tx, id, false, true).await?;
             tx.commit().await?;
             id
         }

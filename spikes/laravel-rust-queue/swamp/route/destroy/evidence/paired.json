@@ -1,0 +1,142 @@
+{
+  "base_commit": "89ae3aace343a8767a26ee77763e2093ad5a361d",
+  "case_id": "private-development-destroy",
+  "cleanup": {
+    "php": {
+      "directory_removed": true,
+      "processes": 0,
+      "scope_active": false
+    },
+    "rust": {
+      "directory_removed": true,
+      "processes": 0,
+      "scope_active": false
+    }
+  },
+  "completed_at": "2026-12-02T14:55:57.154Z",
+  "duration_ms": 31768,
+  "executor_sha256": "574b85e45459c33ac1a580f70f8d6a8c7a9608ebe2c05a43169aafa29026824c",
+  "expected_php": {
+    "admission": [
+      202,
+      "queued",
+      "route.destroy"
+    ],
+    "after": "unserved",
+    "before": "secondary fixture bytes",
+    "catalog": [
+      {
+        "domain": "sibling.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "sibling_after": "primary fixture bytes",
+    "sibling_before": "primary fixture bytes",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.destroy",
+      "result": {
+        "ready": true,
+        "retained_on_nodes": [],
+        "route_id": 2
+      },
+      "status": "succeeded"
+    }
+  },
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded"
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observed_rust": {
+    "admission": [
+      202,
+      "queued",
+      "route.destroy"
+    ],
+    "after": "unserved",
+    "before": "secondary fixture bytes",
+    "catalog": [
+      {
+        "domain": "sibling.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "sibling_after": "primary fixture bytes",
+    "sibling_before": "primary fixture bytes",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.destroy",
+      "result": {
+        "ready": true,
+        "retained_on_nodes": [],
+        "route_id": 2
+      },
+      "status": "succeeded"
+    }
+  },
+  "operation": "route.destroy",
+  "php_vs_rust_parity": true,
+  "run_id": "511e86f6-d3d6-4cf3-8ef1-ae1a193dd1bd",
+  "rust_binary_sha256": "aa3b2a0ca2318b5bcdc08b4f4afe4d152b64f54c2db8844680d132c87abed3c0",
+  "verdict": "passed",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/route/destroy/proof.yaml",
+  "workflow_sha256": "8c4ca8ef83bd5ac4fb697bb388d1bf4ae2e5afeb21b3bf1386cafcbc2da1d852"
+}

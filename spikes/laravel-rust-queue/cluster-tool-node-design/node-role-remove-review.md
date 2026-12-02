@@ -1,10 +1,10 @@
-# Node role remove R1 review
+# Node role remove R2 review
 
 Design only. The PHP comparison selects the local agent-role transition. The host-bearing role paths remain review dependencies. [Optimized chart](node-role-remove.mmd)
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+The checkout resolves `origin/main` to `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table pins the migration baseline `f9f06d2cb1917ed750371897a5805e0af5b797fe`, which includes #4490. The six admission, workflow and projection paths were checked against both revisions.
 
 | Source | Blob |
 | --- | --- |
@@ -29,7 +29,13 @@ Record-only and neverTouchedNode submit no workflow. NeverTouchedNode is durable
 
 Map CI guest check to typed Incus instance inventory, SSH recovery to the current access owner plus independent probe, publication withdrawals to the shared PHP/Caddy/DNS owners, then seed stop, unit boot disable and activation stop to per-unit actions. Remove managed files/config and Docker/Incus resources by scalar resource. Perform daemon reload before exact firewall/certificate withdrawals and optional data purge. Verify each authorized absent leaf, folder and container before the Gateway final assertion. Never give reusable checkout/pool or data authority to a generic delete. Preserve no rollback, durable failure and a safe retry.
 
-The selected comparison has zero distinct signed orders, read replies, durable receipts and Swamp runs on each owner. Host-work counts require a per-role frozen manifest. Count each account, package, file, unit, container, scoped certificate, exact rule and independent read, expanding every child and grouping only compatible resources. Existing file/systemd/Incus contracts are pinned at 589776b56b5e5853f1667364c08dfb16febde56b. Route publisher remains with the Route Caddy Converge owner at 87ab37ea09be705e00f0a7cdd9766e9787e81abc. Keep the package, role-specific and private-material gaps ineligible. Expiry, cancel, late results and private retirement follow the saved owner.
+The selected comparison has zero distinct signed orders, read replies, durable receipts and Swamp runs on each owner. Host-work counts require a per-role frozen manifest. Count each account, package, file, unit, container, scoped certificate, exact rule and independent read, expanding every child and grouping only compatible resources. Use the baseline account/group and systemd manager contracts (#4453, #4451), pinned Docker image and gated container create plus named label/network reads (#4435, #4458), and per-resource Incus capabilities (#4443–#4450). These capabilities are inputs to a concrete manifest. The selected record-only transition uses none of them. Route publisher remains with the Route Caddy Converge owner at 87ab37ea09be705e00f0a7cdd9766e9787e81abc. Keep the package, role-specific and private-material gaps ineligible. Expiry, cancel, late results and private retirement follow the saved owner.
+
+## Phase 1 contract
+
+Return node_id, assignment_id, role, role_removed=true and offline=false. Record cleanup ignores purge_data on the record-only branch. Offline standalone role removal is rejected ahead of that branch. Preserve the distinct neverTouchedNode shortcut and the Cluster Router lock for stale Router cleanup.
+
+Use `orbit_nats::machine` for signed orders, nonces and receipts, `orbit_nats::subjects` for canonical read, order, receipt and event names, and `orbit_nats::events` for committed record events. Preserve the PHP wire contract and the existing post-commit Reverb and NATS fanout for applicable record events. Admission and projection use the shared laravel-rust 0.1.2 runtime. Bind the execution owner before private material or effects. For queued work, use the saved owner for cancellation, budget expiry and late evidence even across route changes. Distinguish cancellation before dispatch from a request to stop work in flight. Expiry reports `operation.timed_out` and requests stop without treating an unobserved effect as complete. Retain the stock terminal projection, hold release and reconciliation rules.
 
 ## Planned comparison
 

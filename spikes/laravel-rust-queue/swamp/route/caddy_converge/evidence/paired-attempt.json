@@ -1,0 +1,90 @@
+{
+  "scenario": "route.caddy_converge",
+  "run_id": "5c838fca-57a4-4df8-a42f-d4e326b5758e",
+  "status": "failed",
+  "duration_ms": 76062,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 74535
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 43456
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "skipped",
+          "duration_ms": null
+        },
+        {
+          "name": "same live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 1436
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 7
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "php_paired_leg": "Stock Swamp run ended with operation.native_failed.",
+    "rust": {
+      "error_code": "route.executor_unavailable",
+      "staged_caddy_publication": false
+    },
+    "php_baseline": {
+      "run_id": "02b18c80-b3bc-4801-a01c-2fde6b2aec7d",
+      "terminal": "succeeded",
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B"
+    }
+  },
+  "expected": "Both backends publish the captured Caddyfile and serve backend B over trusted HTTPS.",
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

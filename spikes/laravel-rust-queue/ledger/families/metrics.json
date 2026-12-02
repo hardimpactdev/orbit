@@ -119,10 +119,7 @@
       ]
     },
     "metrics.exporter_disable": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -133,21 +130,32 @@
       },
       "family": "metrics",
       "implementation": {
+        "commit": "0d9d08601fc16cee03ad970a0adf4f87709fdf93",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_exporter.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.exporter_disable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "metrics-exporter-disable-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/exporter_disable/evidence/paired.json",
+          "notes": "Preference-only request with no Metrics assignment. The stock native workflow and Rust worker settled the same preference and terminal result. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "c961d153-8b1f-43c9-98d6-2375ec9928cb",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:40:23.753Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/exporter_disable/proof.yaml"
+        }
+      ]
     },
     "metrics.exporter_enable": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -158,18 +166,32 @@
       },
       "family": "metrics",
       "implementation": {
+        "commit": "0d9d08601fc16cee03ad970a0adf4f87709fdf93",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/metrics_exporter.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "metrics.exporter_enable",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "metrics-exporter-enable-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/exporter_enable/evidence/paired.json",
+          "notes": "Preference-only request with no Metrics assignment. The stock native workflow and Rust worker settled the same preference and terminal result. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "26224869-36c6-44c0-9531-afc59b04ad87",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:41:25.779Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/exporter_enable/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:59:33Z"
+  "updated_at": "2026-12-02T15:41:25.779Z"
 }

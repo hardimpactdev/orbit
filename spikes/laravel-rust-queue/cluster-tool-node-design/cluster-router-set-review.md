@@ -4,7 +4,7 @@ First Router on an otherwise empty managed Cluster. The draft keeps the full rep
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+PHP and docs use source `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table records the exact blobs.
 
 | Source | Blob |
 | --- | --- |
@@ -30,7 +30,7 @@ PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table re
 
 Preserve the exact active candidate and Cluster lock, stale-router, Route and replacement guards. Stock set creates or updates the candidate inside the transaction, captures render and participant inputs and records a direct Operation without explicit lock_key. The candidate needs a durable Cluster generation/owner and late Route publisher exclusion before admission effects. Cluster family CRUD/attach reads and synchronous record paths stay with their existing owners.
 
-The selected preparation has two initial reads, one scoped APT refresh, two exact guarded package actions, two independent package read-backs, one digest-verified Caddy cache file write and two firewall observations with an empty tuple set. Count ten signed exchanges, comprising six read replies and four durable receipts. The stock workflow has zero signed executor orders. The stock APT phase can install dependencies and delivers a pinned DEB even when the version floor permits skip; qualify only when equivalent already installed package revisions make the wider transaction unnecessary. The local package owner pin is a5dbda97eb0e2c3b606c238f2264e4b694de6aad, proof 756d327ac9d3b7181f615be811da06a1446e6015. Refresh, artifact transport and preselection of exact package revisions are prerequisites.
+The selected preparation has two initial reads, one scoped APT refresh, two exact guarded package actions, two independent package read-backs, one digest-verified Caddy cache file write and two firewall observations with an empty tuple set. Count ten signed exchanges, comprising six read replies and four durable receipts. The stock workflow has zero signed executor orders. The stock APT phase can install dependencies and delivers a pinned DEB even when the version floor permits skip; qualify only when equivalent already installed package revisions make the wider transaction unnecessary. The landed `package.ensure` (#4429, hardened by #4475) accepts only a Debian package and exact version or absence. It reads installed state and holds internally. Install checks the pin and simulates the exact apt arguments before refusing neighbor changes. Removal checks holds and uses `dpkg --remove`, which preserves conffiles. The action exposes no separate read reply, expected prior revision, or shared lock spanning planner reads and mutation. Independent metadata reads and stock decision mapping remain prerequisites. Scoped package index refresh and approved artifact acquisition also remain prerequisites.
 
 Resource mapping for dependent replacement is one tls.ensure_csr per planned leaf plus Gateway-local signing; one guarded firewall order per concrete authorized tuple plus independent lists; shared Caddy publisher count per staged plan including file guards; one SNI/TLS read per admitted candidate-to-workload edge; one config publication and independent check per DNS plan; then guarded retirement per file, scope and tuple. The captured arrays must be expanded to steps before effects, including restore Caddy/LAN/DNS steps. No full replacement count is claimed before its external publisher contract is pinned to a concrete render set. Scope remains closed to those branches.
 
@@ -39,3 +39,9 @@ Reuse landed Route Update engine efa0f765b64d9c897d6b345574721e1d0b1baf95 and ow
 ## Planned comparison
 
 cluster-router-set-first-empty-cluster. Use equivalent already-provisioned disposable active Linux members in empty no-TLD Clusters, with no eligible LAN sources, approved APT indexes and caddy/openssl already at eligible current coordinates, Caddy at the floor and no older Router. Submit the same authorized keyed PUT per owner and poll. Independently check assignment, package state, artifact digest and unchanged firewall/Caddy/DNS. Compare ten proposed signed exchanges with zero stock, and verify no later publication or retirement phase was emitted. Cleanup owns only the fixture. Native comparison pending.
+
+## Phase 1 source review
+
+Stock admission calls StartOperationAction::execute in the transaction, then captures and persists the native plan before commit. Invalid membership, stale removal, competing replacements and capture failures refuse or roll back admission. Stock returns the ordinary Operation even if the candidate is already active. Preserve the exact phase failure codes and restored/selected fields. Unknown dispatch, cancellation or expiry must retain the bound owner and settle through the durable Operation contract before any retry.
+
+The PHP reference is `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. #4474 updates the Gateway Composer lock (Laravel framework 13.45.0, Laravel AI 1.4.3 and Symfony YAML 8.2.0) without changing these application routes or projections. The migration base `f9f06d2cb1` adds #4490 over the shared bus contracts in ADR 0275. Candidate machine orders, receipts and subject builders use `orbit_nats::machine` and `orbit_nats::subjects`. Keep existing PHP Operation notices and Activity on their stock surfaces. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)

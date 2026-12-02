@@ -1,0 +1,29 @@
+{
+  "case_id": "node-update-explicit-apps-root",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "disposable_repo_removed": true,
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "skipped"
+  },
+  "fixture_qualification": {
+    "expected": "Two isolated and qualified owner fixtures",
+    "observed": "The shared nested fleet has an active app-dev agent. No equivalent isolated app-dev pair or PHP/Rust cross-owner settings, lifecycle and exact-root hold was qualified.",
+    "status": "failed",
+    "step": "qualify-and-observe"
+  },
+  "operation": "node.update",
+  "php_vs_rust_parity": false,
+  "product_requests": 0,
+  "run_id": "44344c42-0457-4446-8bd7-b68f50293f82",
+  "runner": "nested-gateway",
+  "source_commit": "80cf3908b7",
+  "status": "failed",
+  "workflow_validated": true
+}

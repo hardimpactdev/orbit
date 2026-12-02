@@ -761,6 +761,8 @@ mod tests {
             "docker.container.restart_parity",
             "docker.container.read_replay",
             "docker.container.create",
+            "docker.container.expected_id",
+            "docker.container.read_presence",
             "docker.container.read_membership",
         ]),
         ("git", &[

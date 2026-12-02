@@ -1,0 +1,43 @@
+id: 49b67e02-23f5-4b03-a1fc-f0cdb19a6108
+name: node-role-remove-php-baseline
+version: 1
+description: Verify stock PHP node.role_remove and its persisted agent role effects.
+inputs:
+  type: object
+  properties:
+    runner: {type: string}
+  required: [runner]
+jobs:
+  - name: baseline
+    steps:
+      - name: exercise
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: node-role-remove-php-baseline-exercise
+          inputs:
+            env: &env {RUNNER: '${{ inputs.runner }}'}
+            run: 'bash "$RUNNER" run role_remove'
+      - name: effects
+        dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains(''"effects_verified":true'')'
+          message: Stock PHP receipt, replay and persisted effects match.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: node-role-remove-php-baseline-retire
+          inputs:
+            env: *env
+            run: 'bash "$RUNNER" cleanup role_remove'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fixture directory is absent.
+          severity: high

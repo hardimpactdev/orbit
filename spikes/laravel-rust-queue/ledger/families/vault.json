@@ -61,10 +61,7 @@
       "swamp_proofs": []
     },
     "vault.teardown": {
-      "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -75,20 +72,32 @@
       },
       "family": "vault",
       "implementation": {
+        "commit": "65c8af6d2d8ea24ea56646cb69650f5dc89ad83e",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/vault_retention.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_retention.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "vault.teardown",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "vault-teardown-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/teardown/evidence/paired.json",
+          "notes": "Explicit keep-items branch only. Both Gateways returned the same settled Operation and notices, and removed the local configuration and ledger. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "4434d3ea-0012-45d8-ae02-63de82a183cf",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:28:50.258Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:58:56Z"
+  "updated_at": "2026-12-02T15:28:50.258Z"
 }

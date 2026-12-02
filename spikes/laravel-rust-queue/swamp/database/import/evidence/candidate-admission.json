@@ -1,0 +1,188 @@
+{
+  "case_id": "mig-database-import-stock",
+  "run_id": "cdf1daf9-0997-4f3f-ac7e-3773ade195b7",
+  "fixture": "mdb-0f2a0fc336c4",
+  "port": "47665",
+  "status": "succeeded",
+  "started_at": "2026-12-02T14:11:58.998Z",
+  "duration_ms": 192993,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "provision",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "probe",
+          "status": "succeeded"
+        },
+        {
+          "name": "refusal-without-effects",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "probe",
+          "status": "succeeded"
+        },
+        {
+          "name": "stock-result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "setup": [
+      {
+        "kind": "database_server.create",
+        "http": 202,
+        "id": 592
+      },
+      {
+        "kind": "database_server.create",
+        "id": 592,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 85090
+      },
+      {
+        "kind": "database.create",
+        "http": 202,
+        "id": 595
+      },
+      {
+        "kind": "database.create",
+        "id": 595,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 8807
+      },
+      {
+        "kind": "database.create",
+        "http": 202,
+        "id": 596
+      },
+      {
+        "kind": "database.create",
+        "id": 596,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 9026
+      },
+      {
+        "setup": "ready"
+      }
+    ],
+    "candidate": [
+      {
+        "executor_refused": true,
+        "validation": true,
+        "peer_denied": true,
+        "refused_key_repeat": true,
+        "sqlite_unchanged": true,
+        "postgres_unchanged": true,
+        "php_vs_rust_parity": false
+      }
+    ],
+    "exercise": [
+      {
+        "kind": "database.import",
+        "http": 202,
+        "id": 598
+      },
+      {
+        "kind": "database.import",
+        "id": 598,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 23547
+      },
+      {
+        "tables": 1,
+        "bytes_read": 1024,
+        "exit_code": 0,
+        "rows": 2,
+        "dump_unchanged": true
+      },
+      {
+        "sibling_unchanged": true
+      },
+      {
+        "stock_intent_replayed": true,
+        "idempotency_conflict": true
+      }
+    ],
+    "cleanup": [
+      {
+        "kind": "database.destroy",
+        "http": 202,
+        "id": 601
+      },
+      {
+        "kind": "database.destroy",
+        "id": 601,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 18874
+      },
+      {
+        "kind": "database.destroy",
+        "http": 202,
+        "id": 603
+      },
+      {
+        "kind": "database.destroy",
+        "id": 603,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 10664
+      },
+      {
+        "kind": "database_server.destroy",
+        "http": 202,
+        "id": 605
+      },
+      {
+        "kind": "database_server.destroy",
+        "id": 605,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 25739
+      },
+      {
+        "left": 0,
+        "claimed": true
+      }
+    ]
+  },
+  "candidate_source_commit": "40ae22ae93eb902136960a3b253b6cbd0bfe8dd2"
+}

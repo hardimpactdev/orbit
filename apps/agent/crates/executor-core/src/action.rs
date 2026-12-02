@@ -167,6 +167,12 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Refresh one system APT source list. Its target is the Node.
+    AptIndexRefresh = "apt.index_refresh", Host, Node, fenced;
+    /// Read the host APT version. Its target is the Node.
+    AptManagerVersion = "apt.manager_version", Host, Node, read_only;
+    /// Read the APT candidate and simulated transaction for one Debian package. Its target is the Node.
+    AptPlan = "apt.plan", Host, Node, read_only;
     /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
@@ -187,6 +193,8 @@ actions! {
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;
+    /// Check one A or AAAA answer from an explicit private resolver.
+    DnsPrivateQuery = "dns.private.query", Host, Node, read_only;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -201,15 +209,23 @@ actions! {
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Publish one file at a vacant name. Its target is the Node.
+    FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
+    /// Delete one plain file matching a digest. Its target is the Node.
+    FileDeleteIfDigest = "file.delete_if_digest", Host, Node, fenced;
     /// Install one absent file from a digest-pinned HTTPS artifact. Its target is the Node.
     FileDownloadEnsure = "file.download.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
+    /// Compare one private file to a digest and answer only a boolean.
+    FilePrivateMatch = "file.private.match", Host, Node, read_only;
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
     /// target is the Node.
     FileRead = "file.read", Host, Node, read_only;
+    /// Ensure one private file from a sealed order.
+    FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
     /// Read one regular text blob at a full commit ID in a local repository. Its target is the Node.
     GitBlobRead = "git.blob.read", Git, Node, read_only;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
@@ -334,8 +350,14 @@ actions! {
     NftTableEnsure = "nft.table.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
+    /// Read one Debian package coordinate and hold state. Its target is the Node.
+    PackageRead = "package.read", Host, Node, read_only;
+    /// Read host OS release and machine architecture.
+    PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
+    PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
@@ -346,12 +368,20 @@ actions! {
     PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
+    /// Assign one integer column of one PostgreSQL row with durable commit evidence.
+    PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
     ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Ensure one entry in an SSH authorized keys file.
+    SshAuthorizedKeyEnsure = "ssh.authorized_key.ensure", Host, Node, fenced;
+    /// Verify a link against the digest of its admitted target file.
+    SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
+    /// Publish one symlink at a vacant name. Its target is the Node.
+    SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
@@ -377,8 +407,18 @@ actions! {
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
     /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
     UserTtyRead = "user.tty.read", Host, Node, read_only;
+    /// Close and verify passwordless login for the default ACL user of one exact Valkey run.
+    ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
+    /// Read the database count of one exact Valkey run.
+    ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
+    /// Derive the public key of one `WireGuard` private key file.
+    WireguardKeyRead = "wireguard.key.read", Host, Node, read_only;
+    /// Converge one `WireGuard` interface public peer set.
+    WireguardPeersEnsure = "wireguard.peers.ensure", Host, Node, fenced;
+    /// Read one `WireGuard` interface public peer set.
+    WireguardPeersRead = "wireguard.peers.read", Host, Node, read_only;
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -507,6 +547,20 @@ impl Enabled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_database_actions_take_the_durable_order_stream() {
+        let input = serde_json::json!({});
+        for action in [
+            Action::PostgresCatalogRead,
+            Action::PostgresRowUpdate,
+            Action::ValkeyAclUserEnsure,
+            Action::ValkeyConfigRead,
+        ] {
+            assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
+            assert!(!action.outside_journal(&input), "{action}");
+        }
+    }
 
     #[test]
     fn only_allowlisted_names_parse() {

@@ -1,0 +1,110 @@
+{
+  "baseline": {
+    "assert_step": "effects",
+    "job": "baseline",
+    "status": "succeeded"
+  },
+  "case_id": "node-role-remove-pair",
+  "cleanup": {
+    "assert_step": "retired",
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T14:14:54.659Z",
+  "duration_ms": 116710,
+  "effects": [
+    {
+      "before": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": [
+          "claude"
+        ],
+        "id": 2,
+        "primary_agent": true
+      },
+      "engine_steps": 0,
+      "expected": {
+        "assignment": null,
+        "clients": null,
+        "id": 2,
+        "primary_agent": false
+      },
+      "fingerprint_matches": true,
+      "http": 202,
+      "key_conflict": true,
+      "neighbor_unchanged": true,
+      "observed": {
+        "assignment": null,
+        "clients": null,
+        "id": 2,
+        "primary_agent": false
+      },
+      "operation_id": 1,
+      "php_elapsed_ms": 1953,
+      "product_swamp_run": false,
+      "queued_jobs": 0,
+      "receipt": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "node_id": 2,
+          "offline": false,
+          "purge_data": false,
+          "role": "agent"
+        },
+        "kind": "node.role_remove",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "assignment_id": 2,
+          "node_id": 2,
+          "offline": false,
+          "role": "agent",
+          "role_removed": true
+        },
+        "sequence": 2,
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "node",
+        "triggered_by": "operator"
+      },
+      "replay": true,
+      "result": {
+        "assignment_id": 2,
+        "node_id": 2,
+        "offline": false,
+        "role": "agent",
+        "role_removed": true
+      },
+      "rust_elapsed_ms": 253,
+      "terminal": "succeeded"
+    }
+  ],
+  "instance": "mig-node-tool",
+  "operation": "node.role_remove",
+  "php_owner": "stock",
+  "php_vs_rust_parity": true,
+  "run_id": "ae999484-3ecb-4369-931b-1ef4c092b0e2",
+  "runner": "nested-gateway",
+  "rust_source_commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
+  "source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "started_at": "2026-12-02T14:12:57.949Z",
+  "status": "succeeded",
+  "workflow_id": "148a2b7b-70c8-4d83-942e-5ffefe6ef344"
+}

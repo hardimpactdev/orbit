@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Data\Nodes\NodeData;
 use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Operations\OperationBroadcaster;
+use App\Models\Node;
+use App\Models\NodeRole;
 use App\Support\ValidatedData;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -27,6 +31,18 @@ final readonly class RustFirewallNotices
             // Match stock best-effort delivery. Claim each snapshot before network I/O so a restart never replays it.
             if (DB::table('rust_firewall_notices')->where('id', $row->id)->delete() === 0) {
                 continue;
+            }
+            if ($type === RecordEventType::NodeUpdated) {
+                $node = Node::query()->find($id);
+                if ($node === null) {
+                    continue;
+                }
+                // Restore the committed role state even if another role writer has since changed the Node.
+                $node->primary_agent = (bool) $notice['primary_agent'];
+                $node->setRelation('roles', new Collection(array_map(static fn (array $assignment): NodeRole => (new NodeRole)->newFromBuilder([
+                    ...$assignment, 'node_id' => $id,
+                ]), $notice['assignments'])));
+                $notice = NodeData::fromModel($node)->toArray();
             }
             $context = ['type' => $type->value, 'id' => $id];
             if ($type === RecordEventType::OperationUpdated) {

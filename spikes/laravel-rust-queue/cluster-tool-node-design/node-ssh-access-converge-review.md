@@ -2,6 +2,12 @@
 
 Design only. Add precisely one managed public key to a steady-state managed Linux account and prove a new pinned SSH session from the existing identity holder. [Optimized chart](node-ssh-access-converge.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+Stock consults only the latest queued, running or succeeded Operation for the intent digest. Succeeded reuse requires ssh_access_ready=true. Generic whole-line ensure and #4455/#4465 guest line edits do not implement public-key type/body equivalence for one host authorized_keys entry. The fresh login is an authenticated control-holder capability. The footprint digest is internal.
+
 ## Existing and source pins
 
 PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The reviewed Existing chart and pinned PHP differ on successful digest reuse. Preserve PHP's current replay behavior for the comparison.

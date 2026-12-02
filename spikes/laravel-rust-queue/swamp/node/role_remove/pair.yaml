@@ -1,0 +1,43 @@
+id: 148a2b7b-70c8-4d83-942e-5ffefe6ef344
+name: node-role-remove-pair
+version: 1
+description: Compare stock PHP and Rust for node.role_remove and its persisted agent role effects.
+inputs:
+  type: object
+  properties:
+    runner: {type: string}
+  required: [runner]
+jobs:
+  - name: baseline
+    steps:
+      - name: exercise
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: node-role-remove-pair-exercise
+          inputs:
+            env: &env {RUNNER: '${{ inputs.runner }}'}
+            run: 'bash "$RUNNER" pair role_remove'
+      - name: effects
+        dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains(''"parity":true'')'
+          message: PHP and Rust receipts, replays and persisted effects match.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: node-role-remove-pair-retire
+          inputs:
+            env: *env
+            run: 'bash "$RUNNER" cleanup role_remove'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fixture directory is absent.
+          severity: high

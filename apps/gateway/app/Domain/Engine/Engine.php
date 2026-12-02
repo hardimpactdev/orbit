@@ -303,6 +303,10 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
+        if ($operation->kind === 'database_server.destroy' && RustEngineWorker::owns($operation)) {
+            return true;
+        }
+
         return self::owns($operation) && self::receiptBound($operation->kind);
     }
 

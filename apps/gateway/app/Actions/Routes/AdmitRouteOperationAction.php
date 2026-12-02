@@ -30,6 +30,7 @@ use App\Domain\Routes\RouteWebRoot;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Shared\StoredInteger;
 use App\Domain\WebSocket\WebSocketRouteSelection;
+use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -65,6 +66,7 @@ final readonly class AdmitRouteOperationAction
 
         return $this->owned(array_values($route->targets()->pluck('instance_id')->map(StoredInteger::from(...))->all()), function () use ($route, $data, $caller, $requestId, $allowGenerated): Operation {
             $route = Route::query()->with('targets.instance.node')->lockForUpdate()->findOrFail($route->id);
+            RustRouteUpdatePlan::assertPhpOwner($route);
             if (! $route->isApp()) {
                 throw new ResourceOperationException('route.kind_unsupported', 'Only a Project Route can change domain or publication.', 409);
             }

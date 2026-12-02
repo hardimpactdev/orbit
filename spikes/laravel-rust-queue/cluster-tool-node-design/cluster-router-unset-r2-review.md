@@ -64,3 +64,13 @@ Stock is `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Matched PHP is `12e31ef8ce3
 | Direct declaration and stock workflow | `ecf64c1b5ad37523e8b8c8678738f36abc0a55eb`, `86067846e4fc03b6aac5271c96ed22b00bebdcc6` |
 
 Tasks Cancel implementation `95cb4c59cf11650b564a2f5da32775e2d35ea2a9` pins the PHP descriptor helper `a61e404565dee449c7ce5fe9a164d2afe718f35d`, PHP close-only lock `555216c7892a426446c5b3ffe64a4ef9fc74bbd2`, PHP store qualification `111ed1db5d4a99bd8adb87b758ae2a4de537289b`, Rust descriptor check `3f00f5aeab9b4d570695433e8b02ba01a001e680`, Rust retained writer `fc526bd4956237358e558d78f550f96fde8facef`, and notice relay `d15f45df78bddf9efbce30959d53d37dcef28836` (Rust) and `7c9cac95bb001698889ebe9ce3f2582b12a00201` (PHP). Its native evidence is commit `6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b`, blob `b2ae12766cb266f21ff40e7abcf6188e2f7ac81a`. R2 proposes the Cluster close-only correction and the reserve-before-capture protocol. The existing one-frame Tasks Cancel exchange establishes neither.
+
+## Phase 1 source review
+
+The R2 eligibility gate requires the stock native plan to have an empty check_nodes set. A substantive withdrawal stays with PHP. A committed clear is terminal in the admission transaction, so cancellation or expiry cannot create a separate worker path. A reservation that has not accepted apply rolls back on timeout or disconnect. A lost reply after apply uses stock keyed replay.
+
+The PHP reference is `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. #4474 updates the Gateway Composer lock (Laravel framework 13.45.0, Laravel AI 1.4.3 and Symfony YAML 8.2.0) without changing these application routes or projections. The migration base `f9f06d2cb1` adds #4490 over the shared bus contracts in ADR 0275. Candidate machine orders, receipts and subject builders use `orbit_nats::machine` and `orbit_nats::subjects`. Keep existing PHP Operation notices and Activity on their stock surfaces. [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md)
+
+## Archive verification
+
+The checked-in native pair uses the corrected release at source `311bf3d21bdff76e2773465fed95a62a3075d29d`. Both recorded runs passed all three workflow assertions and returned HTTP 202 on delete and replay. Comparing the normalized observations confirmed `write_nodes = [1]`, exact assignment deletion, two Activity rows, three ordered notices, no host effects and zero executor receipts. The cleanup record has only the original guests and default project. The archive ref and release ELF are unavailable in this checkout, so this verification is against the preserved evidence. [Native pair](cluster-router-unset-r2-proof/native-pair.json)

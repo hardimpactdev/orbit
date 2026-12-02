@@ -1,0 +1,107 @@
+{
+  "earlier_runs": [
+    {
+      "cleanup": "succeeded",
+      "finding": "The probe expected root ownership after startup. The Valkey entrypoint changes the UID and retains the root group.",
+      "run_id": "2d5483ad-b7cd-49f5-b58d-f8b1f2c1eb7a",
+      "status": "failed"
+    },
+    {
+      "cleanup": "succeeded",
+      "finding": "The probe used procfs ownership as the runtime UID. The final run checks the Valkey account UID and root GID directly.",
+      "run_id": "26c13b63-78a0-49bb-bf85-aa8b9f538248",
+      "status": "failed"
+    }
+  ],
+  "expected": [
+    "HTTP 202 and succeeded with backend=active",
+    "Active Server and healthy Docker run",
+    "Private port bindings and dedicated named /data volume",
+    "Initial ACL stays mode 0600 under root or the Valkey runtime owner",
+    "Fresh NOAUTH and authenticated PONG",
+    "Cleanup verifies zero fixture records, containers and volumes"
+  ],
+  "fixture": "mddb-298b38a5760e96e7",
+  "jobs": [
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 223303,
+          "name": "apply-and-observe",
+          "observed": [
+            {
+              "kind": "database_server.create",
+              "operation_id": 453,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "acl_after_start": "999:0:600",
+              "docker_health": "healthy",
+              "named_data_volume": true,
+              "private_bindings": [
+                "10.45.0.2"
+              ]
+            },
+            {
+              "case": "server-create",
+              "effect_verified": true
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 11,
+          "name": "verify-effect",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 10556,
+          "name": "remove-fixture",
+          "observed": [
+            {
+              "kind": "database_server.destroy",
+              "operation_id": 483,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-create",
+              "leftovers": 0
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 2,
+          "name": "verify-zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "php_source": "592bb9ef8beb92b355ddb25476ec3d51e93505bc",
+  "php_vs_rust_parity": false,
+  "reviewed_php_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "run_id": "0f92aa48-eab1-47fd-b1c0-7cc43055f0fe",
+  "scenario_id": "migration-database-server-create-php",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "timing": {
+    "completedAt": "2026-12-02T13:33:20.145Z",
+    "duration": 234133,
+    "startedAt": "2026-12-02T13:29:26.012Z"
+  },
+  "verdict": "passed"
+}

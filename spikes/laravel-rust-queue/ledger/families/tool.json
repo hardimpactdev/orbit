@@ -1,0 +1,241 @@
+{
+  "branch": "migration/node-tool",
+  "family": "tool",
+  "operations": {
+    "tool.apt_repository_add": {
+      "blockers": [
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. The existing Tool socket forwards the whole family before controller admission.",
+        "Verify and normalize the pinned repository key before publication. apt.index_refresh reports command success; qualify a usable index for the admitted source.",
+        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:26:57Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "bb081ef00b885216299732ac2599e0625fd3e523",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-apt-repository-add-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-apt-repository-add.mmd",
+        "revision": "R1",
+        "scope_notes": "First publish of one signed Linux APT source with three absent managed files, verified primary fingerprint and no Tool reference or Homebrew ACL pass. Republish and key rotation remain with PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.apt_repository_add",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "apt-repository-add-one-signed-source",
+          "evidence_path": null,
+          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_add/proof.yaml"
+        }
+      ]
+    },
+    "tool.apt_repository_remove": {
+      "blockers": [
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Preserve the stock Tool admission and APT hold while qualifying the opted-in operation. Bind each expected owned file digest before sending a conditional delete, and settle the remaining items after an individual deletion failure.",
+        "Run a paired PHP/Rust Swamp proof on independently qualified disposable targets. The existing nested Swamp check validated the stock workflow schema only."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:26:57Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a6c0cef1d7f7646cbe1b8652ed5e6ccfe1367fa2",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-apt-repository-remove-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-apt-repository-remove.mmd",
+        "revision": "R1",
+        "scope_notes": "One unused managed Linux APT repository, exact owned files or known absence, no Homebrew ACL pass and no index refresh. PHP owns the other branches.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.apt_repository_remove",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "apt-repository-remove-one-signed-source",
+          "evidence_path": null,
+          "notes": "Existing evidence is an HTTP test-double smoke. Revalidated the stock workflow in a private Swamp repository on nested-gateway as orbit with the managed key file, then verified repository removal. No live fixture or paired run was executed.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/apt_repository_remove/proof.yaml"
+        }
+      ]
+    },
+    "tool.converge": {
+      "blockers": [
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Stock-equivalent bounded refresh of the configured default APT sources, or proof that the qualified fixture has exactly one applicable source file.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2578072c30a6828482a8278e5fa5a73d949f83f6",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-converge-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-converge.mmd",
+        "revision": "R2",
+        "scope_notes": "Explicit set of registered active ordinary Linux APT Tools with exact pins, default sources, stable absent Linux Homebrew prefix and no release retry. Preserve PHP for empty and release-only selection, named repositories, non-APT Tools and Homebrew repair.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.converge",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.install": {
+      "blockers": [
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:26:57Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "ae642211824d79161c581bd353ef3feb7e05a813",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-install-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-install.mmd",
+        "revision": "R1",
+        "scope_notes": "First install of one explicit Debian coordinate with an active registered APT manager and no named repository. Require one-package transaction parity. Manager setup, other managers, release and external ownership stay with PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.install",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.release": {
+      "blockers": [
+        "The pinned base does not wire the Rust receipt-bound worker into the active engine. Scope-specific admission requires that worker to preserve committed owner, partial failure, cancellation and timeout settlement.",
+        "Route the internal first-install dispatch with the stock Tool request alias, hold and projection. The Tool socket alone cannot select the internal release operation.",
+        "Qualify a small pinned recipe archive, and bind release failure cleanup to settled receipts and an independent live-link observation.",
+        "Prepare and run a persistent paired PHP/Rust Swamp proof on independently qualified disposable targets."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "1fbda1b9b7092380ffa3379999aeaf5cac68f30c",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-release-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-release.mmd",
+        "revision": "R2",
+        "scope_notes": "Fresh Linux x86_64 install with an absent activation link, established managed parents, supported tar.gz layout and a verified archive within the CONTENT message limit. Existing-link installs, update and remove, external Conn Server ownership and larger artifacts stay on PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.release",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.remove": {
+      "blockers": [
+        "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:26:57Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "372bac72485c383fbabd59cd4c3f0861ecd3200c",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-remove-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-remove.mmd",
+        "revision": "R1",
+        "scope_notes": "Physical removal of one owned unheld Debian package with no reverse dependency or named repository and retained conffiles. Membership-only relinquish and other manager branches stay with PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Receipt-fenced removal that checks the expected prior coordinate and hold state under the package database lock and retains conffiles."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.remove",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "tool.update": {
+      "blockers": [
+        "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization.",
+        "Define parity for apt.plan_too_large before selecting the Rust owner for an oversized plan."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:05Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "4a2a3037d601f3769db47919b8d182fea9b8d7e4",
+        "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-update-review.md",
+        "path": "spikes/laravel-rust-queue/cluster-tool-node-design/tool-update.mmd",
+        "revision": "R2",
+        "scope_notes": "Owned installed ordinary Linux APT Tool with an active registered manager and an explicit higher pin, no named source. Unpinned selection, other managers, external Conn Server ownership, release dispatch and wider APT transactions stay on PHP.",
+        "status": "approved"
+      },
+      "family": "tool",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Receipt-fenced APT install that checks the expected prior coordinate and hold state and limits the live transaction to the approved package and pin under APT serialization."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "tool.update",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-node-tool",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:27:55Z"
+}

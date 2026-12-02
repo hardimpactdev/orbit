@@ -1,0 +1,89 @@
+{
+  "scenario": "route-caddy-converge",
+  "owner": "php",
+  "id": "3bfe885f-f2fb-4492-afd6-d5ad535f6c92",
+  "status": "failed",
+  "duration": 11251,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "failed",
+          "duration": 8130
+        }
+      ]
+    },
+    {
+      "name": "publication",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "arrange",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "precondition",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "submit_and_poll",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "published",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "verify_disk_reload_and_https",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "backend_b",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "collect_dispatches",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "dispatch_boundary",
+          "status": "skipped",
+          "duration": null
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "teardown",
+          "status": "succeeded",
+          "duration": 2609
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "duration": 43
+        }
+      ]
+    }
+  ],
+  "observed": "Fixture setup failed before operation parity assertions.",
+  "expected": "The operation assertions and teardown succeed on both PHP and Rust.",
+  "cleanup_verified": {
+    "fixture_directory_removed": true,
+    "scope_inactive": true,
+    "staging_directory_removed": true
+  }
+}

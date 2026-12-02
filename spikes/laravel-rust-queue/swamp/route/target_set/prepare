@@ -1,0 +1,42 @@
+"""Specialize the disposable Caddy bundle for the target binding scenario."""
+from pathlib import Path
+import sys
+
+bundle = Path(sys.argv[1])
+
+
+def replace(file: str, original: str, updated: str) -> None:
+    path = bundle / file
+    text = path.read_text()
+    assert text.count(original) == 1, (file, original)
+    path.write_text(text.replace(original, updated))
+
+
+replace("holder", "mount -t tmpfs -o mode=0755 caddy-gateway /run", """mount --bind "$E/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+mount -t tmpfs -o mode=0755 caddy-gateway /run""")
+replace("holder", "--address=/swamp.orbit/10.233.0.1", "--address=/swamp.orbit/127.0.0.1 --address=/gateway.orbit/10.233.0.1")
+replace("serve", "bind 10.233.0.1", "bind 127.0.0.1")
+replace("gateway", "ORBIT_SWAMP_ADDRESS=10.233.0.1", "ORBIT_SWAMP_ADDRESS=127.0.0.1")
+replace("target", 'printf \'Caddy Converge backend A\\n\' >"$M/srv/caddy-a/index.html"\nprintf \'Caddy Converge backend B\\n\' >"$M/srv/caddy-b/index.html"', """install -d -o orbit -g orbit -m 755 "$M/srv/caddy-a/public" "$M/srv/caddy-b/public"
+printf 'Caddy Converge backend A\n' >"$M/srv/caddy-a/public/index.html"
+printf 'Caddy Converge backend B\n' >"$M/srv/caddy-b/public/index.html"
+mkdir -p "$M/data/caddy/orbit/hibernation" "$M/dev/shm/orbit/hibernation"
+touch "$M/dev/shm/orbit/hibernation/app-instance-"{1,2}.awake
+chown caddy:caddy "$M/data/caddy/orbit/hibernation"
+chmod 755 "$M/data" "$M/data/caddy" "$M/data/caddy/orbit"
+install -m644 "$D/ca/root.pem" "$M/usr/local/share/ca-certificates/orbit-managed-root-ca.crt"
+chroot "$M" /usr/sbin/update-ca-certificates >"$T/trust.log" 2>&1""")
+# The plan binds the Swamp control host even when this scenario has no probe calls.
+replace("gateway", "ssh_host_key=? where id=2", "ssh_host_key=? where id in (1,2)")
+replace("gateway", 'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=caddy-api -addext \'subjectAltName=IP:10.233.0.1\' -keyout "$D/front.key" -out "$D/front.pem" 2>/dev/null', """openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.orbit -keyout "$D/front.key" -out "$D/front.csr" 2>/dev/null
+        openssl x509 -req -in "$D/front.csr" -CA "$D/ca/root.pem" -CAkey "$D/ca/root.key" -days 1 \
+            -extfile <(echo subjectAltName=IP:10.233.0.1,DNS:gateway.orbit) -out "$D/front.pem" 2>/dev/null""")
+replace("gateway", "https://10.233.0.1:18443 {", """https://10.233.0.1:18443, https://gateway.orbit {
+    bind 10.233.0.1""")
+replace("gateway", '--cacert "$D/front.pem"', '--cacert "$D/ca/root.pem"')
+replace("serve", 'cp "$B/stock/swamp/extensions/behaviors/operations/routes/caddy-input.ts" extensions/models/orbit/\n', "")
+replace("serve", 'cp "$B/stock/swamp/workflows/workflow-operation-route-caddy.yaml" workflows/', """cp "$B/stock/swamp/workflows/"workflow-{operation-route-target-set,route-create-csr,route-create-sign,route-create-site,route-target-stage,route-target-retire,route-create-dns,route-certificate-remove}.yaml workflows/
+cp -a "$B/stock/swamp/ansible" .
+cp -a "$B/stock/swamp/extensions/behaviors" extensions/
+find extensions/behaviors -name "*_test.ts" -delete
+swamp vault create local_encryption orbit-control-inputs --json >/dev/null""")
