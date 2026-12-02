@@ -86,6 +86,9 @@ final readonly class RustEngineWorker
                 app(RustReceiptSettlement::class)->observeJournal($operation);
             }
         }
+        if ($endpoint === 'event') {
+            app(TaskRustForge::class)->prepare($operation);
+        }
         try {
             $reply = $this->client($socket)->timeout(RustNodeSshPlan::owns($operation) ? 105 : 10)
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
