@@ -174,6 +174,7 @@ pub enum Read {
 /// Reads the path without following a final link and answers what it holds, with `content` also the bytes of one range of a
 /// plain file. Changes nothing. With `at`, see [`read_in`]. With `seal_to`, which takes `content`, the range comes back sealed
 /// to that X25519 key in `content.sealed`, and its bytes appear in no clear answer or detail.
+/// A metadata read can address the host root with `path: "/"`.
 ///
 /// # Errors
 ///
@@ -233,7 +234,8 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         Some(_) => return Err(invalid("seal_to: an X25519 key, with content")),
     };
     let input: Input = parse(&input)?;
-    if !absolute(&input.path) || ((seal_to.is_some() || entries.is_some()) && !crate::bounded(&input.path)) {
+    let host_root = input.path == "/" && at.is_none() && range.is_none() && entries.is_none() && seal_to.is_none();
+    if !host_root && (!absolute(&input.path) || ((seal_to.is_some() || entries.is_some()) && !crate::bounded(&input.path))) {
         return Err(invalid("path"));
     }
     let entries = match entries {

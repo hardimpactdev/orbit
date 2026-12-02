@@ -53,7 +53,17 @@ pub fn file_create_if_absent(
         content,
         owner,
     } = object(input)?;
-    if !bounded(&path) || !owner.valid() {
+    create_file(system, &path, &content, &owner, false)
+}
+
+pub(crate) fn create_file(
+    system: &impl System,
+    path: &str,
+    content: &BlobRef,
+    owner: &Owner,
+    exclusive: bool,
+) -> Result<u32, Failure> {
+    if !bounded(path) || !owner.valid() {
         return Err(invalid("file"));
     }
     let failed = || Failure::new("file.create_failed", "conditional file publication failed");
@@ -63,8 +73,11 @@ pub fn file_create_if_absent(
     if !DIGEST.is_match(&content.blob.sha256) {
         return Err(invalid("blob reference"));
     }
-    let dest = Entry::open(system, &path).map_err(|_| failed())?;
-    if file_present(&dest.path, ids, &content.blob.sha256, failed)? {
+    let dest = Entry::open(system, path).map_err(|_| failed())?;
+    if exclusive {
+        dest.folder.try_lock().map_err(|_| failed())?;
+    }
+    if file_present(&dest.path, ids, &content.blob.sha256, exclusive, failed)? {
         return Ok(0);
     }
     let bytes = content
@@ -87,7 +100,7 @@ pub fn file_create_if_absent(
         dest.publish(&temporary)
     })();
     let changed = cleanup(result, &temporary).map_err(|_| failed())?;
-    if !file_present(&dest.path, ids, &content.blob.sha256, failed)? {
+    if !file_present(&dest.path, ids, &content.blob.sha256, exclusive, failed)? {
         return Err(conflict());
     }
     Ok(u32::from(changed))
@@ -97,12 +110,14 @@ fn file_present(
     path: &Path,
     ids: Ids,
     expected: &str,
+    exclusive: bool,
     failed: impl Fn() -> Failure,
 ) -> Result<bool, Failure> {
     let Some((file, metadata)) = regular(path).map_err(|_| conflict())? else {
         return Ok(false);
     };
     if (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777) != (ids.uid, ids.gid, ids.mode)
+        || (exclusive && metadata.nlink() != 1)
         || digest(file).map_err(|_| failed())? != expected
         || !fs::symlink_metadata(path).is_ok_and(|live| same_revision(&metadata, &live))
     {
@@ -121,21 +136,36 @@ pub fn file_delete_if_digest(
     input: &serde_json::Value,
 ) -> Result<u32, Failure> {
     let Delete { path, sha256 } = object(input)?;
-    if !bounded(&path) || !DIGEST.is_match(&sha256) {
+    delete_file(system, &path, &sha256, None)
+}
+
+pub(crate) fn delete_file(
+    system: &impl System,
+    path: &str,
+    sha256: &str,
+    owned: Option<Ids>,
+) -> Result<u32, Failure> {
+    if !bounded(path) || !DIGEST.is_match(sha256) {
         return Err(invalid("file or digest"));
     }
     let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
-    let dest = match Entry::open(system, &path) {
+    let dest = match Entry::open(system, path) {
         Ok(dest) => dest,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(failed()),
     };
     // Serialize conditional deletes in this directory. The descriptor also pins the parent across the check and unlink.
     dest.folder.try_lock().map_err(|_| failed())?;
-    let Some((file, before)) = regular(&dest.path).map_err(|_| failed())? else {
+    let Some((file, before)) =
+        regular(&dest.path).map_err(|_| if owned.is_some() { conflict() } else { failed() })?
+    else {
         return Ok(0);
     };
-    if digest(&file).map_err(|_| failed())? != sha256 {
+    if owned.is_some_and(|ids| {
+        (before.uid(), before.gid(), before.mode() & 0o7777, before.nlink())
+            != (ids.uid, ids.gid, ids.mode, 1)
+    }) || digest(&file).map_err(|_| failed())? != sha256
+    {
         return Err(conflict());
     }
     let live = fs::symlink_metadata(&dest.path).map_err(|_| conflict())?;

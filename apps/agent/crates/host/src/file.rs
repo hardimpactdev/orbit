@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::at::{objects, At, Held, Ids, Kind};
+use crate::conditional;
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, BlobRef, Failure, Owner, System, DIGEST};
 
@@ -35,6 +36,8 @@ enum Input {
         source_sha256: Option<String>,
         owner: Owner,
         from_sha256: Option<String>,
+        #[serde(default)]
+        expect_absent: bool,
     },
     /// Change the group and mode of an existing plain file owned by the named user.
     Metadata { path: String, owner: Owner },
@@ -47,7 +50,17 @@ enum Input {
         path: String,
         #[serde(default)]
         recursive: bool,
+        from_revision: Option<FileRevision>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRevision {
+    sha256: String,
+    uid: u32,
+    gid: u32,
+    mode: String,
 }
 
 /// What an order with `at` asks for inside the instance.
@@ -98,7 +111,13 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     let input: Input = parse(input)?;
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
-        Input::File { path, content, source_path, source_sha256, owner, from_sha256 } => {
+        Input::File { path, content, source_path, source_sha256, owner, from_sha256, expect_absent } => {
+            if expect_absent {
+                let (Some(content), None, None, None) = (content, source_path, source_sha256, from_sha256) else {
+                    return Err(invalid("expected-absent file creation requires blob content and no other guard"));
+                };
+                return conditional::create_file(system, &path, &content, &owner, true);
+            }
             let digest = |value: &Option<String>| value.as_ref().is_some_and(|digest| !DIGEST.is_match(digest));
             if !absolute(&path) || !owner.valid() || digest(&from_sha256) || digest(&source_sha256) {
                 return Err(invalid("file"));
@@ -183,7 +202,12 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             let gid = system.group(&group).map_err(failed)?;
             link(system, &system.path(&path), &target, uid, gid).map_err(failed)
         }
-        Input::Absent { path, recursive } => {
+        Input::Absent { path, recursive, from_revision } => {
+            if let Some(revision) = from_revision {
+                let mode = crate::mode(&revision.mode).filter(|_| !recursive).ok_or_else(|| invalid("guarded absence"))?;
+                let ids = crate::Ids { uid: revision.uid, gid: revision.gid, mode };
+                return conditional::delete_file(system, &path, &revision.sha256, Some(ids));
+            }
             if !absolute(&path) {
                 return Err(invalid("absent"));
             }

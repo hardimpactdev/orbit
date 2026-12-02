@@ -1,11 +1,11 @@
 {
-  "branch": "migration/core-ops",
+  "branch": "migration/process-schedule",
   "family": "schedule",
   "operations": {
     "schedule.create": {
       "blockers": [
         "The durable cron owner, effective trigger storage, and fire admission are absent.",
-        "The candidate needs protected Schedule material and immutable per-fire custody."
+        "The candidate needs protected Schedule material, immutable per-fire custody and certified launch/settlement capability. The Node-bound private input and transient execution primitives are tracked under schedule.run."
       ],
       "chart": {
         "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
@@ -125,8 +125,7 @@
     },
     "schedule.install_instance_definitions": {
       "blockers": [
-        "The landed manager reload and strict timer features cover convergence. The non-empty installer requires expected-absent file creation and revision-guarded unlink.",
-        "The empty set still needs a private wrapper admission and settlement seam plus a paired fixture that invokes ScheduleInstanceOperation::execute."
+        "The Node advertises file.ensure.path_guard for expected-absent creation and revision-guarded unlink. The installer still requires private wrapper admission, receipt-bound execution and settlement, and paired proof through ScheduleInstanceOperation::execute."
       ],
       "chart": {
         "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
@@ -138,10 +137,7 @@
       },
       "family": "schedule",
       "implementation": {
-        "missing_primitives": [
-          "file.ensure expected-absent creation",
-          "file.ensure revision-guarded absence"
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -181,7 +177,7 @@
       "swamp_proofs": []
     }
   },
-  "owner_instance": "mig-core-ops",
+  "owner_instance": "mig-process-schedule",
   "schema_version": 1,
   "updated_at": "2026-12-02T17:36:40.047Z"
 }

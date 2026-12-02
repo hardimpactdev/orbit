@@ -491,6 +491,9 @@ struct ManagerInput {
     /// Present when the caller wrote unit files the manager may not hold yet. Feature `systemd.manager.ensure_files`.
     #[serde(default)]
     files: Option<Files>,
+    /// Run one explicit reload without inferring whether it is needed from the loaded units.
+    #[serde(default)]
+    force: bool,
 }
 
 /// What one `systemctl show '*'` said about a reload.
@@ -510,7 +513,9 @@ struct Reload {
 /// `files` is the caller's request to reload for unit files that show can omit. When any named unit is absent and `marker`
 /// does not already hold `nonce`, `daemon-reload` runs once. After the read-back is all `no`, the nonce is written to the
 /// marker. A repeat with the same nonce answers 0 and does not reload. A different nonce is a new change. Without `files`,
-/// an all-`no` show does not reload. It never starts or restarts a service.
+/// an all-`no` show does not reload. With `force: true`, the action instead runs an explicit reload and requires its
+/// successful exit, without checking `NeedDaemonReload`. The two options are mutually exclusive. Neither starts or
+/// restarts a service.
 ///
 /// # Errors
 ///
@@ -519,6 +524,13 @@ struct Reload {
 /// not `NeedDaemonReload=yes` or `no` for each unit, or the marker cannot be recorded. `manager.state_mismatch` when a unit
 /// still needs a reload after the read-back.
 pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if let Some(force) = input.get("force") {
+        if force != &serde_json::Value::Bool(true) || input.get("files").is_some() {
+            return Err(invalid("force: true, without files"));
+        }
+    } else if input.as_array().is_some_and(|fields| fields.len() > 3) {
+        return Err(invalid("force: named input only"));
+    }
     if input.get("files").is_some_and(serde_json::Value::is_null) {
         return Err(invalid("files"));
     }
@@ -541,6 +553,10 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
             _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
         }
     };
+    if input.force {
+        run(&[SYSTEMCTL, "daemon-reload"])?;
+        return Ok(1);
+    }
     let show = || parse_show(&run(&[SYSTEMCTL, "show", "--property=Id", "--property=NeedDaemonReload", "--", "*"])?);
     let mut changes = 0;
     let before = show()?;
