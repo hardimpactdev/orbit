@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: conn:environment-restart
+  %% kind: conn.environment_restart
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane T3 icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  participant T3 as T3 server<br/>Scoped API
+  CLI->>GW: conn:environment-restart
+  %%> Command:
+  %%> - POST /api/v1/conn/instances/{instance}/t3-restart. The Node bulk route has separate fanout and budgets.
+  GW->>T3: Check label and activity
+  %%> Requirements:
+  %%> - Read the public label and authenticated shells before admitting. Keep current, busy, frozen, stopped and unreadable outcomes. A mismatched label on an idle eligible Instance may proceed.
+  Note over GW: Fence the Instance
+  %%> How:
+  %%> - Bind recorded container, fixed t3.service, machine-info name and thread read time. Select stock before bind if the guest scope and all signed capabilities are unavailable.
+  GW-->>CLI: 200 · restart snapshot
+  %%> Returns:
+  %%> - Return the per-Instance outcome and Operation ID when admitted.
+  EN->>N: Read name and unit
+  %%> How:
+  %%> - Read the machine-info file and observe one service invocation. These are separate resource reads in the admitted guest.
+  EN->>N: Guard and restart the unit
+  %%> How:
+  %%> - Generic guest unit action checks the invocation, active state and permitted member shape on the same unit, journals the attempt and calls try-restart once. No process arguments go in receipts.
+  EN->>T3: Read back public label
+  %%> Retry:
+  %%> - Read the bound endpoint at most to the stock readiness deadline. Recovered restart preserves original restart_at. It cannot cause a second restart.
+  Note over GW: Project the restart result
+  %%> Result:
+  %%> - Keep busy, skipped and failure codes. Compute window_ms from the admitted read time and the first attempt timestamp; release the Instance fence only after settlement.
