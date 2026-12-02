@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "analytics launch line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1 owner=$2 bundle=$3 group=$4
+readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
+mount --make-rprivate /
+mount -t tmpfs -o mode=0755 analytics-run /run
+mount -t tmpfs -o mode=1777 analytics-tmp /tmp
+mount --bind "$group" /sys/fs/cgroup
+mkdir "$base/overlay"
+for path in etc usr var; do
+    mkdir -p "$base/overlay/$path/work"
+    install -d -o root -g root -m "$(stat -c %a "/$path")" "$base/overlay/$path/upper"
+    mount -t overlay "analytics-$path" -o "lowerdir=/$path,upperdir=$base/overlay/$path/upper,workdir=$base/overlay/$path/work" "/$path"
+done
+install -d -m 0755 /run/sshd /run/php /etc/orbit/swamp-role-worker /etc/orbit/agent /etc/orbit/executor /var/lib/orbit/executor
+install -d -m 0755 -o orbit -g orbit /run/orbit
+install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
+mount --bind "$base/ssh" /home/orbit/.ssh
+ip link set lo up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+printf '127.0.0.1 localhost\n10.44.0.1 gateway.orbit analytics.orbit shop.fixture.test analytics.shop.fixture.test\n127.0.0.4 swamp.orbit\n' >"$base/hosts"
+mount --bind "$base/hosts" /etc/hosts
+
+install -o root -g root -m 0755 "$bundle/docker/docker" /usr/bin/docker
+install -o root -g root -m 0755 "$bundle/agent" /usr/local/bin/orbit-agent
+mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" analytics-home /home/orbit/.orbit
+
+cat >"$base/sshd.conf" <<SSHD
+ListenAddress 10.44.0.1
+Port 22
+HostKey $base/host
+PidFile /run/sshd/analytics.pid
+AuthorizedKeysFile $base/id.pub
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+Subsystem sftp internal-sftp
+LogLevel ERROR
+PermitRootLogin no
+AllowUsers orbit
+SSHD
+
+cat >/etc/systemd/system/analytics-fixture.target <<'TARGET'
+[Unit]
+Description=Disposable Metrics proof
+DefaultDependencies=no
+Wants=analytics-fixture.service
+TARGET
+cat >/etc/systemd/system/analytics-fixture.service <<UNIT
+[Unit]
+Description=Disposable Metrics runtime
+DefaultDependencies=no
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $bundle/runtime.sh $base $owner $bundle
+TimeoutStartSec=515
+StandardOutput=append:$base/runtime.log
+StandardError=inherit
+UNIT
+
+export container=lxc
+exec /usr/lib/systemd/systemd --system --unit=analytics-fixture.target --log-target=console --log-level=warning

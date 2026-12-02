@@ -1,0 +1,103 @@
+id: 63ba0bde-c7e6-4e50-8f9b-1b86810be279
+name: analytics-enable-gateway-paired
+description: Publish the default private Analytics tracking host through both ordinary Gateway owners.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^enable-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-publication
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-enable-gateway-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 1250000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
+            timeout 580 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          comparable = []
+          for owner in owners:
+              leg = json.loads((base / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              assert leg["http_status"] == 202 and leg["status"] == "succeeded"
+              assert leg["result"] == {"ready": True, "enabled": True, "readable": True,
+                                       "domain": "shop.fixture.test", "timezone": "Europe/Amsterdam"}
+              for check in ("dashboard_private", "same_receipt", "fences_released", "provider_stats_verified",
+                            "original_route_unchanged", "public_outputs_redacted"):
+                  assert leg[check] is True
+              assert leg["terminal_ms"] > 0
+              if owner == "stock-php":
+                  UUID(leg["run_id"])
+                  assert leg["engine_steps"] == 0
+              else:
+                  assert leg["run_id"].startswith("engine-")
+                  assert leg["engine_steps"] > 0
+              comparable.append((leg["result"], leg["tracking_script_sha256"]))
+          assert all(result == comparable[0] for result in comparable)
+          print("verified " + ("paired" if len(owners) == 2 else "stock") + " Analytics publication")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-publication, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-publication"].outputs.stdout.trim() == ("verified " + inputs.mode + " Analytics publication")'
+      message: Each owner must publish the same private tracking script, preserve the original site, and release both fences.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-enable-gateway-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: verify-empty, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["verify-empty"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Each owner must leave an empty, stopped fixture.
+      severity: high
