@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+exec sudo -n incus exec nested-gateway -- runuser -u orbit -- bash -ec '
+    cd /home/orbit/metrics-exporter-r3-enable-20dc5e3e/repo
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    exec swamp "$@"
+' _ "$@"
