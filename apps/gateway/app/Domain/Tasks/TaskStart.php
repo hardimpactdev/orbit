@@ -56,6 +56,9 @@ final readonly class TaskStart
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
         }
+        // Check lifecycle eligibility BEFORE Node capacity so permanent refusals (backlog, group_closed,
+        // copy_removing, already_claimed) are never masked by retryable tasks.node_full.
+        app(TaskProvisionIntent::class)->assertProvisionable($group, $this->idempotency->key);
         $nodeId = TaskNodeCapacity::targetNodeId($group);
         $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
 
@@ -164,11 +167,27 @@ final readonly class TaskStart
     }
 
     /**
-     * Releases a claimed `running` task back to `todo` when copy provisioning is definitively refused before creating a copy.
+     * Releases a claimed `running` task back to `todo` and marks its claim row `released` atomically
+     * when copy provisioning is definitively refused before creating a copy.
+     * Only the matching claimant (`$idempotencyKey`) may release the reservation.
      */
     public function releaseClaimedGroup(int $groupId, ?string $idempotencyKey = null): void
     {
+        if ($idempotencyKey === null) {
+            return;
+        }
+
         DB::transaction(static function () use ($groupId, $idempotencyKey): void {
+            $claim = TaskDriveClaim::query()
+                ->where('idempotency_key', $idempotencyKey)
+                ->where('task_id', $groupId)
+                ->where('status', 'claimed')
+                ->lockForUpdate()
+                ->first();
+            if (! $claim instanceof TaskDriveClaim) {
+                return;
+            }
+            $claim->update(['status' => 'released']);
             $locked = Task::topLevel()->lockForUpdate()->find($groupId);
             if ($locked instanceof Task && $locked->status === TaskGroupStatus::Running && $locked->taskable_id === null) {
                 $locked->update([
@@ -176,13 +195,6 @@ final readonly class TaskStart
                     'reserved_at' => null,
                     'capacity_wait_reason' => null,
                 ]);
-            }
-            if ($idempotencyKey !== null) {
-                TaskDriveClaim::query()
-                    ->where('idempotency_key', $idempotencyKey)
-                    ->where('task_id', $groupId)
-                    ->where('status', 'claimed')
-                    ->update(['status' => 'released']);
             }
         });
     }

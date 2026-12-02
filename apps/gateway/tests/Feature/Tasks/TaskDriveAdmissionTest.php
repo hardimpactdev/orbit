@@ -25,6 +25,7 @@ use App\Models\Node;
 use App\Models\Project;
 use App\Models\ProofWarmCopy;
 use App\Models\Task;
+use App\Models\TaskDriveClaim;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 
 uses(LazilyRefreshDatabase::class);
@@ -599,4 +600,129 @@ it('preserves owed copy retry in RetryTaskCopyCreate when the Node is full', fun
     expect($fresh->copy_create_failure)->not->toBeNull();
     expect($fresh->assistance_requested)->toBeFalse();
     expect($fresh->capacity_wait_reason)->toContain('at capacity');
+});
+
+it('releases claim and task atomically only for the matching claimant on keyed start refusal, and never masks backlog with node_full', function (): void {
+    // Backlog task on a full Node must return tasks.not_todo, not tasks.node_full.
+    $occupier = createTaskViaApi($this, $this->project->id, ['title' => 'Occupier']);
+    Task::topLevel()->findOrFail($occupier['id'])->update(['status' => TaskGroupStatus::Running]);
+    $backlog = createTaskViaApi($this, $this->project->id, ['title' => 'Backlog task', 'status' => 'backlog']);
+
+    $this->postJson("/api/v1/tasks/{$backlog['id']}/start")
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.not_todo');
+
+    // Free the slot and claim a task whose default instance is removed (so keyed start refuses with tasks.copy_source_unavailable).
+    Task::topLevel()->findOrFail($occupier['id'])->update(['status' => TaskGroupStatus::Completed]);
+    $claimed = createTaskViaApi($this, $this->project->id, ['title' => 'Will refuse start']);
+    $this->withHeaders(['Idempotency-Key' => 'drive:keyed-rollback'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
+        ->assertOk()
+        ->assertJsonPath('data.task.id', $claimed['id']);
+
+    // An unrelated start with a different key is refused with tasks.already_claimed and does NOT release the reservation.
+    $this->withHeaders(['Idempotency-Key' => 'manual:unrelated'])
+        ->postJson("/api/v1/tasks/{$claimed['id']}/start")
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.already_claimed');
+    expect(Task::topLevel()->findOrFail($claimed['id'])->groupStatus())->toBe(TaskGroupStatus::Running);
+
+    // Matching claimant's start hits a definitive refusal (source unreadable -> 502) and atomically releases both task and claim row.
+    $this->withHeaders(['Idempotency-Key' => 'drive:keyed-rollback'])
+        ->postJson("/api/v1/tasks/{$claimed['id']}/start")
+        ->assertStatus(502);
+
+    expect(Task::topLevel()->findOrFail($claimed['id'])->groupStatus())->toBe(TaskGroupStatus::Todo);
+    expect(TaskDriveClaim::query()->where('idempotency_key', 'drive:keyed-rollback')->value('status'))->toBe('released');
+});
+
+it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents project_id from jumping FIFO on one Node', function (): void {
+    $this->gateway->update(['tasks_max' => 2]);
+    $projectB = Project::query()->create([
+        'name' => 'app-b',
+        'slug' => 'app-b',
+        'repository_url' => 'https://github.com/example/app-b.git',
+        'default_branch' => 'main',
+        'root' => 'public',
+    ]);
+    $defaultB = Instance::query()->create([
+        'project_id' => $projectB->id,
+        'node_id' => $this->gateway->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'branch' => 'main',
+        'checkout_path' => '/srv/workspace-app-b',
+    ]);
+    InstanceRuntime::query()->create([
+        'instance_id' => $defaultB->id,
+        'node_id' => $this->gateway->id,
+        'incus_project' => 'default',
+        'container_name' => 'app-b-default',
+        'bridge_address' => '10.200.0.20',
+        'power_state' => InstanceRuntimePowerState::Running,
+        'runtime_version' => 'v1',
+        'agent_version' => 'v1',
+        'seed_commit' => str_repeat('c', 40),
+        'seed_taken_at' => now(),
+    ]);
+
+    $olderA = createTaskViaApi($this, $this->project->id, ['title' => 'Older project A']);
+    Task::topLevel()->whereKey($olderA['id'])->update(['auto_queued_at' => now()->subMinutes(5)->format('Y-m-d H:i:s.u')]);
+    createTaskViaApi($this, $projectB->id, ['title' => 'Newer project B']);
+
+    // Requesting project B cannot jump ahead of older project A on the same Node.
+    $this->withHeaders(['Idempotency-Key' => 'drive:jump-project'])
+        ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id, 'project_id' => $projectB->id])
+        ->assertStatus(409)
+        ->assertJsonPath('error.code', 'tasks.claim_not_head');
+
+    // Second Node with its own task: drive:<TASK_ON_NODE_2> resolves to Node 2 and claims it cleanly without comparing against Node 1.
+    $node2 = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'worker-3',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.12',
+        'wireguard_ip' => '10.44.0.12',
+        'user' => 'orbit',
+    ]));
+    $node2->forceFill(['instance_bridge' => '10.202.0.0/24'])->save();
+    $projectC = Project::query()->create([
+        'name' => 'app-c',
+        'slug' => 'app-c',
+        'repository_url' => 'https://github.com/example/app-c.git',
+        'default_branch' => 'main',
+        'root' => 'public',
+    ]);
+    $defaultC = Instance::query()->create([
+        'project_id' => $projectC->id,
+        'node_id' => $node2->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'branch' => 'main',
+        'checkout_path' => '/srv/workspace-app-c',
+    ]);
+    InstanceRuntime::query()->create([
+        'instance_id' => $defaultC->id,
+        'node_id' => $node2->id,
+        'incus_project' => 'default',
+        'container_name' => 'app-c-default',
+        'bridge_address' => '10.202.0.10',
+        'power_state' => InstanceRuntimePowerState::Running,
+        'runtime_version' => 'v1',
+        'agent_version' => 'v1',
+        'seed_commit' => str_repeat('d', 40),
+        'seed_taken_at' => now(),
+    ]);
+    $taskOnNode2 = createTaskViaApi($this, $projectC->id, ['title' => 'Head on Node 2']);
+
+    $this->call('POST', '/api/v1/tasks/drive/claim', [], [], [], [
+        'REMOTE_ADDR' => '10.44.0.2',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => "drive:{$taskOnNode2['id']}",
+    ], '{}')
+        ->assertOk()
+        ->assertJsonPath('data.claimed', true)
+        ->assertJsonPath('data.node_id', $node2->id)
+        ->assertJsonPath('data.task.id', $taskOnNode2['id']);
 });

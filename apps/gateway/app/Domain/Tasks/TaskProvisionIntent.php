@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Tasks;
 
 use App\Domain\Instances\InstancePlacement;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
@@ -26,7 +27,7 @@ final readonly class TaskProvisionIntent
             InstancePlacement::taskCopy($group->project()->firstOrFail());
         } catch (ResourceOperationException $exception) {
             if ($wasClaimed) {
-                app(TaskStart::class)->releaseClaimedGroup($group->id);
+                app(TaskStart::class)->releaseClaimedGroup($group->id, app(OperationIdempotency::class)->key);
             }
 
             throw $exception;

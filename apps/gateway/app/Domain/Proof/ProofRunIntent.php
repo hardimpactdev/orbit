@@ -245,11 +245,8 @@ final readonly class ProofRunIntent
                     throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for a free CI place on a CI Node.');
                 }
                 $shards = ProofBatchPlan::split($batches, array_sum($places));
-                $maxPossibleByNodeLimits = Node::query()->findMany(array_keys($rawPlaces))
-                    ->sum(static fn (Node $node): int => TaskNodeCapacity::limit($node));
-                $mostPlaces = min($copies->mostPlaces($project, $placeRead), $maxPossibleByNodeLimits);
                 // A shard that cannot finish within the longest shard budget waits for more places while more can come.
-                if (array_sum($places) < $mostPlaces && array_any($shards, ProofBatchPlan::overBudget(...))) {
+                if (array_sum($places) < $copies->mostPlaces($project, $placeRead) && array_any($shards, ProofBatchPlan::overBudget(...))) {
                     throw new TaskCapacityException(TaskWait::Capacity, 'Waiting for more free CI places: on '.count($shards).' place(s) a shard would run longer than '.ProofBatchPlan::MaxShardSeconds.' seconds.');
                 }
                 $nodes = Node::query()->findMany(array_keys($places))->keyBy('id');

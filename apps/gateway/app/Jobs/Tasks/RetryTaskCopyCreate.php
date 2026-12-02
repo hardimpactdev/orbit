@@ -48,9 +48,8 @@ final class RetryTaskCopyCreate implements ShouldQueue
                     }
                     $group->update(['capacity_wait_reason' => $refusal->getMessage()]);
                 });
-                if ($this->job !== null) {
-                    $this->release(30);
-                }
+                // Horizon runs with tries=1; dispatch a fresh delayed job instead of calling ->release().
+                self::dispatch($this->groupId, $this->operationId)->delay(now()->addSeconds(30));
 
                 return;
             }

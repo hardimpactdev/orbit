@@ -64,9 +64,19 @@ final readonly class ClaimTaskDriveAction
         }
         $requiredTaskId = $boundTaskId ?? $targetTaskId;
 
-        $candidateNodeIds = $nodeId !== null
-            ? [$nodeId]
-            : $this->candidateNodeIds($projectId);
+        if ($requiredTaskId !== null) {
+            $targetTask = Task::topLevel()->find($requiredTaskId);
+            $targetTaskNodeId = $targetTask instanceof Task ? TaskNodeCapacity::targetNodeId($targetTask) : null;
+            if ($targetTaskNodeId === null || ($nodeId !== null && $nodeId !== $targetTaskNodeId)) {
+                $candidateNodeIds = [];
+            } else {
+                $candidateNodeIds = [$targetTaskNodeId];
+            }
+        } else {
+            $candidateNodeIds = $nodeId !== null
+                ? [$nodeId]
+                : $this->candidateNodeIds($projectId);
+        }
 
         if ($candidateNodeIds === []) {
             return [
@@ -94,7 +104,9 @@ final readonly class ClaimTaskDriveAction
                     );
                 }
 
-                $waiting = $this->waitingQuery($node->id, $projectId)->lockForUpdate()->get();
+                // Always inspect the full Node FIFO queue (ignoring project_id) so a later task on the same Node
+                // can never jump ahead of an older eligible task on that Node.
+                $waiting = $this->waitingQuery($node->id, null)->lockForUpdate()->get();
                 if ($waiting->isEmpty()) {
                     return [
                         'claimed' => false,
@@ -127,6 +139,14 @@ final readonly class ClaimTaskDriveAction
                 }
 
                 $candidate = $waiting->first();
+                if ($projectId !== null && $candidate->project_id !== $projectId) {
+                    throw new ResourceOperationException(
+                        'tasks.claim_not_head',
+                        "An older waiting automatic task [{$candidate->id}] is ahead of Project [{$projectId}] on Node [{$node->name}].",
+                        409,
+                        details: ['head_task_id' => $candidate->id, 'project_id' => $projectId],
+                    );
+                }
                 if ($requiredTaskId !== null && $candidate->id !== $requiredTaskId) {
                     if ($boundTaskId !== null) {
                         throw new ResourceOperationException(
