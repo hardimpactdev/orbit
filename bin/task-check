@@ -255,16 +255,16 @@ def timed(name, commands, deadline, cwd=ROOT, env=None):
         left = deadline - time.monotonic()
         if left <= 0:
             return Part(name, 'FAILED', time.monotonic() - started,
-                        join_detail('budget: not started, no time left', db_prep_summary(output)), output)
+                        join_detail(db_prep_summary(output), 'budget: not started, no time left'), output)
         code, text = run(argv, cwd, env, timeout=left)
         output += text
         if code is None:
             seconds = time.monotonic() - started
             return Part(name, 'FAILED', seconds,
-                        join_detail(f'budget: stopped after {seconds:.0f}s', db_prep_summary(output)), output)
+                        join_detail(db_prep_summary(output), f'budget: stopped after {seconds:.0f}s'), output)
         if code:
             return Part(name, 'FAILED', time.monotonic() - started,
-                        join_detail(f'exit {code}: {" ".join(argv)}', db_prep_summary(output)), output)
+                        join_detail(db_prep_summary(output), f'exit {code}: {" ".join(argv)}'), output)
     return Part(name, 'passed', time.monotonic() - started, db_prep_summary(output))
 
 
@@ -538,12 +538,12 @@ def pest(name, project, files, detail, deadline, api_built=False, openapi_built=
     output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
     prep = db_prep_summary('\n'.join(text for _argv, _code, text in results if text.strip()))
     if any(code is None for _argv, code, _text in results):
-        part = Part(name, 'FAILED', seconds, join_detail(f'budget: stopped after {seconds:.0f}s', prep, detail), output)
+        part = Part(name, 'FAILED', seconds, join_detail(prep, f'budget: stopped after {seconds:.0f}s', detail), output)
         part.openapi_built, part.mcp_built = openapi_built, mcp_built
         return part
     for argv, code, _text in results:
         if code:
-            part = Part(name, 'FAILED', seconds, join_detail(f'exit {code}: {" ".join(argv)}', prep, detail), output)
+            part = Part(name, 'FAILED', seconds, join_detail(prep, f'exit {code}: {" ".join(argv)}', detail), output)
             part.openapi_built, part.mcp_built = openapi_built, mcp_built
             return part
     part = Part(name, 'passed', seconds, join_detail(prep, detail))
