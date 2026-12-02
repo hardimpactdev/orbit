@@ -10,11 +10,13 @@ use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Instances\StepLists\InstanceStepListIntent;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\NativeFailedStep;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessInstanceOperation;
 use App\Domain\Processes\ProcessLifecycleInput;
+use App\Domain\Processes\RustProcessInstallMember;
 use App\Domain\Routes\RouteStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\NativeRunResult;
@@ -25,7 +27,7 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Run only admitted registration effects; the source identity comes from the agent at admission. */
-final readonly class InstanceRegisterResult implements DirectOperationProjection, NativeOperationProjection
+final readonly class InstanceRegisterResult implements DirectOperationProjection, DirectOperationWorkflowChoice, NativeOperationProjection
 {
     private const array StepCodes = [
         'Protect the .env' => 'instance.environment_protection_failed',
@@ -41,9 +43,17 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
         return true;
     }
 
+    public function workflow(Operation $operation): string
+    {
+        return RustProcessInstallMember::selected($operation) ? RustProcessInstallMember::Workflow : 'operation-instance-register';
+    }
+
     public function input(Operation $operation): array
     {
         $input = $operation->input;
+        if (RustProcessInstallMember::selected($operation)) {
+            return ['intent' => ['processes' => [['id' => ValidatedData::integer($input['rust_process_member'])]]], 'execution_secrets' => []];
+        }
         $steps = [];
         if ($input['run_setup']) {
             $view = new Operation;
@@ -73,12 +83,22 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $terminal = $operation->status->terminal();
             $status = OperationStatus::from(ValidatedData::string($data['status']));
+            $rustMember = RustProcessInstallMember::selected($operation);
+            if ($rustMember && $operation->cancel_requested_at !== null
+                && data_get($operation->state, 'engine.receipt_outcome.status') === 'cancelled') {
+                $status = OperationStatus::Cancelled;
+                $data['status'] = $status->value;
+                $data['error_code'] = null;
+            }
             $native = ValidatedData::object($data['result'] ?? []);
             $step = NativeFailedStep::label($data, array_keys(self::StepCodes));
             $code = ValidatedData::nullableString($status === OperationStatus::Failed
                 ? (($step === null ? null : self::StepCodes[$step] ?? null) ?? $data['error_code'] ?? 'instance.registration_failed')
                 : ($data['error_code'] ?? null));
             if ($status === OperationStatus::Succeeded) {
+                if ($rustMember && data_get($operation->state, 'engine.receipt_outcome.status') !== 'succeeded') {
+                    throw new ResourceOperationException('operation.result_invalid', 'The registration has no successful signed Process member result.', 422);
+                }
                 $this->assertCompleted($operation, $native);
             }
             $facts = RegistrationFacts::recorded(ValidatedData::object($operation->input['facts']));
@@ -90,7 +110,7 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
             $instance = Instance::query()->findOrFail($operation->target_id);
             foreach (ProcessInstanceOperation::members($operation) as $index => $member) {
                 $memberStatus = NativeRunResult::stepStatus($native, 'Create, start Processes-'.$index);
-                if (! in_array($memberStatus, ['succeeded', 'failed'], true)) {
+                if (($rustMember && $status === OperationStatus::Cancelled) || ! in_array($memberStatus, ['succeeded', 'failed'], true)) {
                     continue;
                 }
                 $view = clone $operation;

@@ -241,6 +241,10 @@ const FEATURES: [Features; 8] = [
 /// Builds the capability report stored in KV `NODES`: enabled actions, which of them accept `<node>:<part>` targets,
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
+    capability_report_with(settings, super::transient_runtime_available())
+}
+
+fn capability_report_with(settings: &Settings, transient_ready: bool) -> serde_json::Value {
     let actions = orbit_executor_core::action::Action::ALL
         .iter()
         .copied()
@@ -264,7 +268,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         .collect();
     // A stable sort: each block keeps its family's order.
     enabled.sort_by_key(|(block, _, _)| *block);
-    let features = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
+    let mut features: Vec<String> = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
+    if transient_ready && settings.enabled.allows(orbit_executor_core::action::Action::SystemdTransientExecStart) {
+        features.push("systemd.transient.exec.protected_stdin".to_owned());
+    }
     serde_json::json!(NodeCapabilities {
         actions,
         node_targets,
@@ -671,17 +678,29 @@ mod tests {
 
     /// A report for a Node whose roles enable `families`, one per line.
     fn report(families: &str) -> serde_json::Value {
+        report_with_transient(families, false)
+    }
+
+    fn report_with_transient(families: &str, transient_ready: bool) -> serde_json::Value {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
 
-        capability_report(&Settings {
+        capability_report_with(&Settings {
             policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
             // RFC 8032 test vector 1 public key (32 bytes, base64).
             keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
-        })
+        }, transient_ready)
+    }
+
+    #[test]
+    fn protected_transient_stdin_is_advertised_only_with_host_ready() {
+        let feature = "systemd.transient.exec.protected_stdin";
+        assert!(!names(&report_with_transient("host", false), "features", feature));
+        assert!(!names(&report_with_transient("route", true), "features", feature));
+        assert!(names(&report_with_transient("host", true), "features", feature));
     }
 
     /// Whether the report's `list` (`actions`, `node_targets` or `features`) names `name`.

@@ -63,6 +63,7 @@ impl Run for Families {
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, note),
             Action::SystemdUnitRestart => unit_restart(order, note),
+            Action::SystemdTransientExecStart => transient_start(order, note),
             Action::PostgresDatabaseDrop => database(order, |key| orbit_executor_host::postgres_database_drop(order, key, note)),
             Action::PostgresPlainLoad => database(order, |key| orbit_executor_host::postgres_plain_load(order, key, note)),
             Action::PostgresRoleDrop => database(order, |key| orbit_executor_host::postgres_role_drop(order, key, note)),
@@ -187,6 +188,9 @@ impl Run for Families {
             Action::SymlinkDigestRead => host(order, orbit_executor_host::symlink_digest_read, json),
             Action::SymlinkPublishIfAbsent => host(order, orbit_executor_host::symlink_publish_if_absent, applied),
             Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
+            Action::SystemdTransientExecRead => host(order, orbit_executor_host::transient_exec_read, json),
+            Action::SystemdTransientExecStart => transient_start(order, &|_| Err("no journal".to_owned())),
+            Action::SystemdTransientExecStop => host(order, orbit_executor_host::transient_exec_stop, json),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitFailedList => host(order, orbit_executor_host::unit_failed_list, json),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
@@ -670,6 +674,29 @@ fn unit_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Resu
         },
         output,
     )
+}
+
+fn transient_start(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let (catalogue, recipient) = transient_paths();
+    orbit_executor_host::transient_exec_start(&system, order, &catalogue, &recipient, note).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+            Outcome::failed(failure.code)
+        },
+        json,
+    )
+}
+
+fn transient_runtime_available() -> bool {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let (catalogue, recipient) = transient_paths();
+    orbit_executor_host::transient_exec_available(&system, &catalogue, &recipient)
+}
+
+fn transient_paths() -> (String, String) {
+    let (settings, _) = KEYS_PATH.rsplit_once('/').expect("the executor settings path is absolute");
+    (format!("{settings}/transient-profiles.json"), format!("{settings}/transient.key"))
 }
 
 /// A docker primitive's failure: its code goes to the Gateway, its detail only to the log.

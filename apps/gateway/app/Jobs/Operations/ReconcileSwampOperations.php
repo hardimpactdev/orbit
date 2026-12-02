@@ -22,6 +22,7 @@ use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Proof\ProofWarmPool;
 use App\Domain\Tasks\TaskEnd;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampTerminalOutputUnavailable;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
@@ -254,6 +255,11 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         $selector = $alternates[$direct->workflowFor($operation) ?? ''] ?? $definition['terminal_result'] ?? null;
         if ($selector === null || ! $direct->usesNativeTerminal($operation)) {
             return $expire->execute($operation);
+        }
+        if (RustReceiptPlan::nativeMemberPending($operation)) {
+            app(Engine::class)->nudgeIfStalled($operation);
+
+            return $operation->refresh();
         }
         // An engine Operation has no Swamp run to read (ADR 0271): the engine ends it. Here its run budget is enforced, and an
         // Operation whose start or order was lost before its publish gets a nudge.

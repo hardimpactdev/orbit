@@ -406,6 +406,12 @@ actions! {
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
     /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
     SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
+    /// Read one exact transient service, including its main process result from the manager.
+    SystemdTransientExecRead = "systemd.transient.exec.read", Host, Node, read_only;
+    /// Submit one transient service using a local profile and protected stdin, once per signed step.
+    SystemdTransientExecStart = "systemd.transient.exec.start", Host, Node, fenced, once_per_order;
+    /// Stop one previously identified transient service invocation and verify it stopped.
+    SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// List failed units from the local system manager within a time and size budget.

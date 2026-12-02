@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+spike=$(cd -- "$here/../../.." && pwd)
+cd "$spike/../.."
+stock=$(git rev-parse "${1:?PHP revision}^{commit}")
+candidate=$(git rev-parse "${2:?Rust revision}^{commit}")
+worker=${3:?Rust worker binary}
+agent=${4:?orbit-agent binary}
+archive=${5:?NATS release archive}
+[[ $(sha256sum <"$archive" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
+for volume in / /srv/inner-pool; do
+    test "$(df --output=pcent "$volume" | tail -1 | tr -dc 0-9)" -lt 75
+done
+remote() {
+    sudo -n incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" \
+        http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" "$@"
+}
+base=$(remote mktemp -d /home/orbit/process-pair-XXXXXXXX)
+bundle=$(mktemp -d)
+cleanup() {
+    rm -rf -- "$bundle"
+    if remote test -f "$base/run-pair"; then
+        remote bash "$base/run-pair" "$base" cleanup >/dev/null
+    fi
+    remote rm -rf -- "$base"
+    remote test ! -e "$base"
+}
+trap cleanup EXIT
+remote mkdir "$base/releases" "$base/runs" "$base/artifacts" "$base/stock"
+for owner in php rust; do
+    revision=$stock
+    [[ $owner != rust ]] || revision=$candidate
+    remote mkdir "$base/releases/$owner"
+    git archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/releases/$owner"
+    remote bash -ec '
+        app="$1/releases/$2/apps/gateway"
+        vendor=/home/orbit/orbit/apps/gateway
+        cmp "$app/composer.lock" "$vendor/composer.lock"
+        cp -a --reflink=auto "$vendor/vendor" "$app/"
+        ln -s /home/orbit/orbit/packages/php-sdk/vendor "$1/releases/$2/packages/php-sdk/vendor"
+    ' _ "$base" "$owner"
+done
+git archive "$stock" swamp/workflows swamp/extensions/behaviors/operations/process-commands     swamp/extensions/behaviors/operations/processes-schedules | remote tar -xf - --strip-components=1 -C "$base/stock"
+tar -C "$spike/swamp" -cf - fixture worker-routing/manager process-restart/{prepare.py,delivery.php}     | remote tar -xf - -C "$base"
+tar -C "$here" -cf - proof.yaml run-pair control observe.py | remote tar -xf - -C "$base"
+remote mv "$base/worker-routing/manager" "$base/"
+remote mv "$base/process-restart/delivery.php" "$base/"
+remote python3 - "$base/delivery.php" <<'PYTHON'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text().replace(r"\r\nPING", r"\r\nSUB orbit.node.2.reads 4\r\nPING")
+source = source.replace("if ($entry['sid'] === 3)", "if (in_array($entry['sid'], [3, 4], true))")
+path.write_text(source)
+PYTHON
+remote python3 "$base/process-restart/prepare.py" "$base"
+remote sed -i 's/orbit-pr-/orbit-pl-/' "$base/manager"
+remote sed -i "s|--wd=/|--wdns=/|" "$base/fixture/fx" "$base/fixture/target.sh"
+remote sed -i '/^Port 2222$/s/2222/22/; /^UsePAM no$/s/no/yes/; /^PermitRootLogin /c\PermitRootLogin no\nAllowUsers orbit\nSubsystem sftp internal-sftp' "$base/fixture/target.sh"
+remote sed -i '/^install .*authorized_keys/c\chmod 0755 "$M" "$M/etc/orbit/restart-proof"\ninstall -o orbit -g orbit -m 0600 "$E/keys/fixture-ssh.pub" "$M/etc/orbit/restart-proof/authorized_keys"' "$base/fixture/target.sh"
+remote sed -i '/^units=/a for target in sysinit timers shutdown network-online; do mkdir -p "$units"; printf "[Unit]\\nDefaultDependencies=no\\n" >"$units/$target.target"; done' "$base/manager"
+remote sed -i '/^ip link set lo up/a mount --make-rprivate /\nmount -t tmpfs -o mode=1777 lifecycle-tmp /tmp\nsysctl -qw net.ipv4.ip_unprivileged_port_start=0\nmount -t tmpfs -o mode=0755 lifecycle-orbit /etc/orbit/swamp-role-worker\ninstall -o "$AGENT_UID" -g "$AGENT_GID" -m 0600 "$E/keys/fixture-ssh" /etc/orbit/swamp-role-worker/ssh-identity\nprintf "127.0.0.1 localhost swamp.orbit\\n" >"$E/hosts"\nmount --bind "$E/hosts" /etc/hosts' "$base/fixture/holder.sh"
+remote sed -i '/^touch "\$E\/ready"/i install -d -o "$AGENT_UID" -g "$AGENT_GID" -m 0700 "$E/ssh"\n{ printf "10.231.0.2 "; cat "$E/target/host.pub"; } >"$E/ssh/known_hosts"\nchown "$AGENT_UID:$AGENT_GID" "$E/ssh/known_hosts"\nmount --bind "$E/ssh" /home/orbit/.ssh' "$base/fixture/holder.sh"
+remote chmod 700 "$base/fixture/fx" "$base/control"
+objcopy --strip-debug "$worker" "$bundle/worker"
+objcopy --strip-debug "$agent" "$bundle/orbit-agent"
+tar -xOf "$archive" nats-server-v2.15.2-linux-amd64/nats-server >"$bundle/nats-server"
+chmod 700 "$bundle/"*
+tar -C "$bundle" -cf - . | remote tar -xf - -C "$base/artifacts"
+remote bash -ec '
+    cd "$1"
+    export SWAMP_HOME="$1/runner-home" SWAMP_CONFIG_DIR="$1/runner-config"
+    mkdir "$SWAMP_CONFIG_DIR"
+    printf "initialize outer Swamp proof\n" >&2
+    swamp repo init outer --tool none --no-vault --no-telemetry >runner-init.log 2>&1
+    cp proof.yaml outer/workflows/workflow-process-lifecycle-paired.yaml
+    cd outer
+    printf "validate outer Swamp proof\n" >&2
+    swamp workflow validate process-lifecycle-paired --json >../validation.json 2>../validation.log
+    printf "run outer Swamp proof\n" >&2
+    swamp workflow run process-lifecycle-paired --input "fixture=${1##*/}" --json >../pair.json 2>../pair.log
+' _ "$base" || status=$?
+remote python3 - "$base" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+base = Path(sys.argv[1])
+for failure in sorted(base.glob("failure-*")):
+    print("proof phase and line:", failure.read_text().strip())
+pair = base / "pair.json"
+if pair.exists() and pair.stat().st_size:
+    data = json.loads(pair.read_text())
+    print(json.dumps({key: data[key] for key in ("runId", "id", "status", "workflowName") if key in data}))
+for owner in ("php", "rust"):
+    path = base / f"{owner}.json"
+    if path.exists():
+        print(path.read_text())
+PYTHON
+exit "${status:-0}"

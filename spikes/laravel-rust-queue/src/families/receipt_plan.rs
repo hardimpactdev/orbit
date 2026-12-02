@@ -10,8 +10,15 @@ use crate::{
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
+    let run_matches = if let Some(run) = plan["native_run"].as_str() {
+        row.kind == "instance.register"
+            && uuid::Uuid::parse_str(run).is_ok()
+            && state["swamp_run_id"] == run
+    } else {
+        state["swamp_run_id"] == format!("engine-{}", row.id)
+    };
     if state["engine"]["owner"] != "rust"
-        || state["swamp_run_id"] != format!("engine-{}", row.id)
+        || !run_matches
         || plan["kind"] != row.kind
         || plan["fence"].as_str().is_none()
         || row.lock_key.as_deref() != plan["fence"].as_str()
@@ -25,7 +32,7 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
     };
-    spec["expect"].as_object().is_some_and(|fields| {
+    let exact = spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
             if key == "execute" {
                 return expected == true
@@ -36,7 +43,62 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
             }
             value.get(key) == Some(expected)
         })
-    })
+    });
+    exact
+        && spec["expect_one_of"].as_object().is_none_or(|fields| {
+            fields.iter().all(|(key, options)| {
+                options.as_array().is_some_and(|options| {
+                    value
+                        .get(key)
+                        .is_some_and(|current| options.contains(current))
+                })
+            })
+        })
+}
+
+fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::Result<&'a str> {
+    steps
+        .iter()
+        .find(|other| other.id < step.id && name == &other.name && other.status == "done")
+        .and_then(|other| other.output.as_deref())
+        .ok_or_else(|| engine::fail("engine.evidence_missing"))
+}
+
+fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
+    let mut spec = spec.clone();
+    let when = &spec["when"];
+    if !when.is_null() {
+        let output = previous(steps, step, &when["step"])?;
+        let matches = if when["changed"] == true {
+            output
+                .parse::<u32>()
+                .map_err(|_| engine::fail("engine.evidence_invalid"))?
+                != 0
+        } else {
+            evidence(when, output)
+        };
+        if !matches {
+            return Ok(None);
+        }
+    }
+    let source = &spec["input_from"];
+    if !source.is_null() {
+        let output = previous(steps, step, &source["step"])?;
+        let data = serde_json::from_str::<Value>(output)
+            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+        let target = source["target"]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?
+            .to_owned();
+        let value = data[key]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        spec["input"][target] = json!(value);
+    }
+    Ok(Some(spec))
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -67,6 +129,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     vec![json!(engine::now()), json!(engine::now()), state.clone()],
                 )
                 .await?;
+            } else if plan["native_run"].is_string() && state["engine"]["start_pending"] == true {
+                state["engine"]["start_pending"] = json!(false);
+                engine::change(&mut tx, id, false, "state=?", vec![state.clone()]).await?;
             }
             let mut steps = engine::steps(&mut tx, id).await?;
             apply_journal(&mut tx, id, &state, &plan, &mut steps).await?;
@@ -119,7 +184,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 }),
             };
             let work = if let Some(step) = next {
-                let mut spec = spec(step).clone();
+                let spec = spec(step);
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
                     || step.target != step.node_id.to_string()
@@ -127,6 +192,20 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
+                let Some(mut spec) = prepare(spec, step, &steps)? else {
+                    if step.status != "pending" {
+                        return Err(engine::fail("engine.order_invalid"));
+                    }
+                    engine::step_update(
+                        &mut tx,
+                        step.id,
+                        "status='skipped', done_ms=?",
+                        vec![json!(now)],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    continue;
+                };
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -166,7 +245,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 }
             } else {
                 let completed = steps.iter().all(|step| {
-                    matches!(step.status.as_str(), "done" | "failed")
+                    matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
@@ -254,7 +333,12 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
             {
-                Some(receipt_bound::Receipt::Done(String::new()))
+                let output = if spec["capture"] == true {
+                    line["stdout"].as_str().unwrap_or_default().to_owned()
+                } else {
+                    String::new()
+                };
+                Some(receipt_bound::Receipt::Done(output))
             }
             Ok(Some(_)) => Some(receipt_bound::Receipt::Failed {
                 code: "engine.evidence_mismatch".into(),
@@ -407,6 +491,111 @@ async fn apply_journal(
 mod tests {
     use super::*;
 
+    fn step(id: i64, name: &str, output: Option<&str>) -> StepRow {
+        StepRow {
+            id,
+            name: name.into(),
+            node_id: 1,
+            action: String::new(),
+            target: "1".into(),
+            after: "[]".into(),
+            status: if output.is_some() { "done" } else { "pending" }.into(),
+            sends: 0,
+            budget_ms: 20_000,
+            resend_ms: 10_000,
+            first_sent_ms: None,
+            resend_at_ms: None,
+            done_ms: None,
+            output: output.map(str::to_owned),
+            error_code: None,
+            first_order_expires_ms: None,
+            optional: 0,
+            on_failure: 0,
+            success: None,
+        }
+    }
+
+    #[test]
+    fn conditional_orders_depend_on_a_settled_earlier_step() {
+        let next = step(3, "reload", None);
+        let changed =
+            json!({"input": {"reloaded": true}, "when": {"step": "publish", "changed": true}});
+        assert_eq!(
+            prepare(&changed, &next, &[step(1, "publish", Some("1"))]).unwrap(),
+            Some(changed.clone())
+        );
+        assert_eq!(
+            prepare(&changed, &next, &[step(1, "publish", Some("0"))]).unwrap(),
+            None
+        );
+        assert!(prepare(&changed, &next, &[step(1, "publish", None)]).is_err());
+        assert!(prepare(&changed, &next, &[step(4, "publish", Some("1"))]).is_err());
+        assert!(prepare(&changed, &next, &[step(1, "publish", Some("false"))]).is_err());
+
+        let cached = json!({"input": {"reset_failed": true}, "when": {
+            "step": "snapshot", "expect": {"active_state": "failed", "sub_state": "failed"},
+        }});
+        assert!(
+            prepare(
+                &cached,
+                &next,
+                &[step(
+                    2,
+                    "snapshot",
+                    Some(r#"{"active_state":"failed","sub_state":"failed"}"#)
+                )]
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(
+            prepare(
+                &cached,
+                &next,
+                &[step(
+                    2,
+                    "snapshot",
+                    Some(r#"{"active_state":"inactive","sub_state":"dead"}"#)
+                )]
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_restart_order_inherits_the_invocation_from_the_pinned_read() {
+        let restart = step(3, "restart", None);
+        let spec = json!({"input": {"try_restart": true, "unit": "app.service"}, "input_from": {
+            "step": "pin", "field": "invocation_id", "target": "from_invocation",
+        }});
+        let pinned = [step(1, "pin", Some(r#"{"invocation_id":"before"}"#))];
+        let prepared = prepare(&spec, &restart, &pinned).unwrap().unwrap();
+        assert_eq!(
+            prepared["input"],
+            json!({"try_restart": true, "unit": "app.service", "from_invocation": "before"})
+        );
+        assert!(prepare(&spec, &restart, &[step(1, "pin", Some("{}"))]).is_err());
+    }
+
+    #[test]
+    fn state_alternatives_still_require_the_exact_fields() {
+        let spec = json!({"expect": {"main_pid": 0}, "expect_one_of": {"active_state": ["inactive", "unknown"]}});
+        assert!(evidence(
+            &spec,
+            r#"{"main_pid":0,"active_state":"unknown"}"#
+        ));
+        assert!(!evidence(
+            &spec,
+            r#"{"main_pid":1,"active_state":"unknown"}"#
+        ));
+        assert!(!evidence(
+            &spec,
+            r#"{"main_pid":0,"active_state":"failed"}"#
+        ));
+        assert!(!evidence(&spec, r#"{"main_pid":0}"#));
+    }
+
     #[test]
     fn read_evidence_requires_the_exact_managed_file_metadata() {
         let spec =
@@ -445,6 +634,31 @@ mod tests {
         assert!(plan(&row, &state).is_err());
         state["engine"]["receipt_plan"]["fence"] = json!("node_tools:1:apt");
         state["swamp_run_id"] = json!("engine-2");
+        assert!(plan(&row, &state).is_err());
+    }
+
+    #[test]
+    fn a_native_member_plan_requires_the_registered_parent_and_swamp_run() {
+        let mut row = OpRow {
+            id: 1,
+            kind: "instance.register".into(),
+            input: "{}".into(),
+            state: None,
+            status: "running".into(),
+            current_step: None,
+            cancel_requested_at: None,
+            lock_key: Some("process:7".into()),
+        };
+        let run = "39cbd56b-92ee-456d-a63a-98172afeee90";
+        let mut state = json!({"swamp_run_id": run, "engine": {"owner": "rust", "receipt_plan": {
+            "kind": row.kind, "fence": "process:7", "native_run": run,
+        }}});
+        assert!(plan(&row, &state).is_ok());
+        state["swamp_run_id"] = json!("engine-1");
+        assert!(plan(&row, &state).is_err());
+        state["swamp_run_id"] = json!(run);
+        row.kind = "instance.clone".into();
+        state["engine"]["receipt_plan"]["kind"] = json!(row.kind);
         assert!(plan(&row, &state).is_err());
     }
 }

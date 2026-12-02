@@ -274,6 +274,10 @@ The synthetic dev-worker runs `2ebfa2a6-bb7e-4ad2-8a5b-867095984e93` and `249120
 
 The reconciler nudges an engine Operation each minute while a start or an order may have been lost. For the Rust zero-step completion retry, the Operation row also recovers a checked outcome awaiting PHP projection. A [signed clone removal](/reference/gateway-engine#instancedestroy), a [task copy's sync](/reference/gateway-engine#taskssync), a [Process start or stop or a Node-timer enable](/reference/gateway-engine#processstart-and-processstop) an engine-run [Route update](/reference/gateway-engine#routeupdate) and an engine-run [Route removal](/reference/gateway-engine#routedestroy) keep nudging past their budget until their Node returns each step's result. `StartSwampRun` takes their target's Operation lock in the transaction that binds their steps.
 
+#### Receipt-bound admission
+
+The development spike's [Process lifecycle](/reference/gateway-engine#process-lifecycle-receipt-plans) and [retained Schedule installation](/reference/gateway-engine#schedule-definition-installation) receipt plans bind their executor steps during admission. The reconciler resumes the bound worker and projects its stored outcome through the Gateway.
+
 That transaction does only cheap checks: the Route update's Caddyfile recheck is its first engine step, outside it.
 
 A retry of an engine-run Route update never starts on Swamp: `StartSwampRun` fails it with `route.update_engine_chain`.

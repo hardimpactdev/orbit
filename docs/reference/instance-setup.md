@@ -73,6 +73,8 @@ orbit instance:setup <instance> [--idempotency-key=KEY] [--json]
 
 Setup also runs during host-checkout `instance:create` retries and `instance:register --setup` (never during `instance:clone`). Commands run in order via `bash -eu` from the repository root as the Node's managed user (exporting `VP_HOME` when a Vite+ store is configured), stopping at the first failure. Stdout is discarded; on failure, Orbit keeps up to 4 KiB of redacted stderr in `error.detail`.
 
+The development spike can run a qualified host checkout's captured Process installation through signed executor steps. The Instance registration still owns setup and final projection. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
 Adopting a host checkout can still require environment protection with setup skipped. For a regular shared `.env` owned by the Node account, registration sets group `orbit-env` and mode `0640` while preserving the original file and its hard links.
 
 Setup steps receive these environment variables:

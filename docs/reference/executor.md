@@ -225,6 +225,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
+| `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
+| `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
+| `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
@@ -530,6 +533,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
+The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
+
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
@@ -628,6 +633,15 @@ Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
 
 Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
+
+The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Both hold the parent directory lock and verify the resulting path state.
+
+| State | Guard | Result |
+| --- | --- | --- |
+| `file` | `expect_absent: true`, with blob `content` and `owner` | Publishes without replacing an existing entry and returns 1. An existing single-link regular file with the exact digest, owner and mode returns 0. |
+| `absent` | `from_revision: {sha256, uid, gid, mode}`, with numeric UID and GID and an octal mode string | Unlinks only a single-link regular file matching the revision and returns 1. A path already absent returns 0. |
+
+Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combine neither form with another file guard. Guarded absence requires a nonrecursive unlink.
 
 #### Conditional APT change
 
@@ -1195,6 +1209,8 @@ Real check after the round-4 review, 2026-11-30, on the same guest: a regular fi
 
 #### The systemd manager
 
+The `systemd.manager.ensure_force` feature accepts `force: true` with `reloaded: true` and `budget_ms`. It runs one explicit `daemon-reload` without inspecting the loaded units and reports one change on success. Use `force` without `files`.
+
 `systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`, and optionally `files` (feature `systemd.manager.ensure_files`). `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field, a null `files` or any other shape fails `host.input_invalid` before a call.
 
 The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
@@ -1509,7 +1525,25 @@ With local `at` and `processes: true`, `systemd.unit.read` returns the active un
 
 A guarded guest restart can also take `expect_members`, a sorted list of 1 to 256 distinct nonzero guest PIDs. The executor re-reads the active unit’s cgroup before the restart and requires the exact members with zero child cgroups. A changed membership or any child cgroup fails `unit.members_changed`. An unreadable cgroup fails `unit.members_unreadable`. The Gateway decides which members can be interrupted. The feature is `systemd.unit.restart_guest_members`.
 
+#### Transient service observation
+
+`systemd.transient.exec.read` takes one plain service `unit`, expected `boot_id`, `launch_id`, optional `invocation_id`, and `budget_ms` from 1,000 to 300,000. IDs are 32 lowercase hexadecimal digits. The service must be transient and have the manager description `transient execution <launch_id>`. A supplied invocation ID must match exactly.
+
+The read reports `pending`, `running`, `quiescent`, `exited`, `signalled`, or `timed_out` and includes the identity and manager active state. A quiescent service is still loaded but inactive with no job or invocation. Terminal evidence includes `exit_monotonic_us` and the exit code or signal where available. `boot_changed` means the previous boot ended. `absent` means the manager currently shows an unloaded, inactive service with no job. The caller needs its durable launch record to determine the outcome of an earlier request. A mismatch or incomplete observation fails the read.
+
+#### Transient service start and stop
+
+`systemd.transient.exec.start` takes the service and boot and launch IDs, a local `profile` and `profile_sha256`, the exact runtime `account` with `user`, `uid`, `gid`, and `shell`, a `working_directory`, `journal_identifier`, and `runtime_seconds` from 1 to 86,400. It takes a `budget_ms` from 1,000 to 300,000 for the manager submission. The Node must resolve the admitted non-root account.
+
+The executor uses the root-owned profile catalogue at `/etc/orbit/executor/transient-profiles.json` and the recipient key at `/etc/orbit/executor/transient.key`. Both files require mode `0600`. Each catalogue key names a fixed profile with an absolute `executable` and an `arguments` array. The executable must be owned by root and executable. The key file holds one base64 X25519 private key. The executor advertises `systemd.transient.exec.protected_stdin` for the host family after it can validate both files. The Gateway supplies the Node public key through its trusted provisioning.
+
+The `stdin` object names the `recipient` public-key digest, `command_sha256`, and a `ciphertext` blob reference. Seal a JSON object with `command` and `context`. The context contains the signed `action`, logical `step`, target `node`, and `input` with `stdin.ciphertext` set to null. The command can be up to 4,096 bytes. The executor passes its bytes to systemd through a sealed anonymous file descriptor. The journal stores the pre-submit identity and prevents another submission after recovery. The manager returns the submitted job path. The caller reads the invocation separately to determine its result.
+
+`systemd.transient.exec.stop` takes the same identity as the read, with a required invocation ID and a budget of 3,000 to 300,000 ms. It refuses to stop a pending or mismatched invocation. It verifies quiescence after the manager completes the stop. Each launch must have its own service name and keep that name under the same fence through retirement.
+
 #### systemd.unit.read and restart parity
+
+On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
 
@@ -1641,7 +1675,10 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
+| `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
+| `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
+| `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
 | `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
@@ -1671,6 +1708,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
+| `systemd.manager.ensure_force` | `systemd.manager.ensure` | `force: true`: one explicit reload without checking for changed units |
 
 ### The git family
 

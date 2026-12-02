@@ -124,32 +124,44 @@
       ]
     },
     "schedule.install_instance_definitions": {
-      "blockers": [
-        "The Node advertises file.ensure.path_guard for expected-absent creation and revision-guarded unlink. The installer still requires private wrapper admission, receipt-bound execution and settlement, and paired proof through ScheduleInstanceOperation::execute."
-      ],
+      "blockers": [],
       "chart": {
         "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
-        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Clone owns its own capture and projection. Non-empty admission requires expected-absent creation and revision-guarded unlink. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Live parity covers first installation of one retained disabled timer with absent obsolete paths. Replacement and obsolete cleanup require a persisted ownership witness. Clone owns its own capture and projection.",
         "status": "approved",
         "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_install.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "95768dfb6e17a452c96b6d101b943669d7185793"
       },
       "kind": "schedule.install_instance_definitions",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "install-one-retained-instance-definition",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/install_instance_definitions/evidence/nested-gateway-pair.json",
+          "notes": "Both legs invoked the registered wrapper and settled the same public result. Independent reads matched unit bytes and ownership, loaded inactive disabled timer state, missing obsolete paths and no automatic run. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "a466a7ba-70c5-439d-bc3c-25372155f971",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:54:31Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/install_instance_definitions/proof.yaml"
+        }
+      ]
     },
     "schedule.run": {
       "blockers": [
-        "The landed seal delivers private output to the Gateway. The candidate needs recipient-bound private input to the Node and signed transient execution that can identify, observe and stop the exact invocation."
+        "The host executor now supports protected stdin and signed transient start, read and stop. Schedule Run still needs trusted recipient and profile provisioning, admission and custody integration, a durable Rust worker and a live paired operation proof."
       ],
       "chart": {
         "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
@@ -161,12 +173,7 @@
       },
       "family": "schedule",
       "implementation": {
-        "missing_primitives": [
-          "Node-bound protected stdin",
-          "systemd.transient.exec.start",
-          "systemd.transient.exec.read",
-          "systemd.transient.exec.stop"
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,
@@ -179,5 +186,5 @@
   },
   "owner_instance": "mig-process-schedule",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:36:40.047Z"
+  "updated_at": "2026-12-02T20:54:31Z"
 }

@@ -6,12 +6,16 @@ namespace App\Domain\Schedules;
 
 use App\Actions\Instances\InstantiateProjectRuntimeDefinitionsAction;
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationOutcome;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Schedule;
@@ -19,22 +23,36 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Record-only Schedule definition capture; native steps own installation. */
-final readonly class ScheduleInstanceOperation implements DirectOperationProjection
+final readonly class ScheduleInstanceOperation implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private StartOperationAction $operations, private ScheduleOperationAdmission $admission,
-        private ScheduleControlProjection $schedules, private ScheduleOperationCompletion $completion, private DirectOperation $direct) {}
+        private ScheduleControlProjection $schedules, private ScheduleOperationCompletion $completion, private DirectOperation $direct,
+        private RustScheduleInstall $installer, private RustReceiptPlan $worker) {}
 
     public function execute(Instance $instance, ?string $requestId = null): Operation
     {
         return DB::transaction(function () use ($instance, $requestId): Operation {
             $instance = Instance::query()->with('node')->whereKey($instance->id)->lockForUpdate()->firstOrFail();
             $input = $this->capture($instance);
+            $plan = $this->installer->plan($instance, $input['members']);
+            if ($plan !== null) {
+                $lock = OperationStore::lockKey('instance', $instance->id);
+                if ($plan === []) {
+                    return $this->operations->record(RustScheduleInstall::Kind, 'instance', $instance->id, $instance->node_id,
+                        $input, ['ready' => true], 'operator', $requestId, lockKey: $lock);
+                }
+                $operation = $this->operations->execute(RustScheduleInstall::Kind, 'instance', $instance->id, $instance->node_id,
+                    $input, 'operator', $requestId, lockKey: $lock, start: false);
+                $this->worker->bind($operation, $plan);
 
-            return $this->operations->execute('schedule.install_instance_definitions', 'instance', $instance->id, $instance->node_id, $input, 'operator', $requestId);
+                return $operation;
+            }
+
+            return $this->operations->execute(RustScheduleInstall::Kind, 'instance', $instance->id, $instance->node_id, $input, 'operator', $requestId);
         });
     }
 
-    /** @return array<string,mixed> */
+    /** @return array{instance_id:int,node_id:int,members:list<array{id:string,input:array<string,mixed>}>} */
     public function capture(Instance $instance): array
     {
         if ($instance->placedOnAppProd()) {
@@ -123,6 +141,29 @@ final readonly class ScheduleInstanceOperation implements DirectOperationProject
             }
 
             return $projected;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $status = ValidatedData::string($outcome['status']);
+            $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $this->apply($operation, [
+                ...$run->times(),
+                'status' => $status,
+                'error_code' => match (true) {
+                    ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                    $status === 'failed' => 'operation.native_failed',
+                    default => null,
+                },
+            ]);
         });
     }
 }

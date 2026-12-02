@@ -62,6 +62,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let plans = [
         "process.systemd-control",
         "schedule.first-timer-enable",
+        crate::families::core_ops::schedule_install::PLAN,
         crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
         crate::families::instance_fleet::complete::PLAN,
         crate::families::instance_fleet::peer_dns::PLAN,
@@ -76,6 +77,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     ]
     .into_iter()
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
+    .chain(crate::families::core_ops::PROCESS_LIFECYCLE_PLANS.iter().copied())
     .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({
         "plans": plans,

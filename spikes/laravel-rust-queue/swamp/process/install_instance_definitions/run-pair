@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+[[ $base =~ ^/home/orbit/process-pair-[a-zA-Z0-9]{8}$ ]]
+export FX_ROOT="$base/runs" FX_ARTIFACTS="$base/artifacts"
+export FX_GATEWAY_BIN="$FX_ARTIFACTS/worker"
+cd "$base"
+tag=$(printf '%s' "${base##*-}" | tr '[:upper:]' '[:lower:]')
+fx() { "$base/fixture/fx" "$@"; }
+cleanup() {
+    for owner in php rust; do
+        name="pl-$tag-$owner"
+        if [[ -d "$FX_ROOT/$name" ]]; then
+            sudo -n systemctl stop "orbit-$name.scope" 2>/dev/null || true
+            [[ $(fx down "$name") == "down $name left=0" ]] || return 1
+        fi
+        ! sudo -n systemctl is-active --quiet "orbit-$name.scope" || return 1
+    done
+    sudo -n rm -rf -- "$FX_ROOT"
+    test ! -e "$FX_ROOT"
+}
+if [[ ${2:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+if [[ $# -eq 1 ]]; then
+    sqlite3 "$FX_ARTIFACTS/gateway.sqlite" 'PRAGMA user_version=0;'
+    : >"$base/fixture/fixtures.sql"
+    failed=0
+    for owner in rust php; do
+        bash "$0" "$base" "$owner" || failed=1
+    done
+    [[ $failed == 0 ]]
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert php["parity"] == rust["parity"]
+print("parity=passed")
+PY
+    exit
+fi
+owner=$2
+[[ $owner == php || $owner == rust ]]
+set -E
+failure() {
+    printf '%s:%s\n' "$phase" "$1" >"$base/failure-$owner"
+    if [[ $phase == *-namespaces ]]; then
+        grep -Ei '^(fx:|mount:|unshare:|systemd-run:|/.*: line )|not permitted|permission denied|not found|failed|invalid|unrecognized' \
+            "$dir/up.log" "$dir/holder.log" "$dir/target/out.log" "$dir/target/manager.log" \
+            >>"$base/failure-$owner" 2>/dev/null || true
+    fi
+    if [[ $phase == *-gateway && -f $dir/control-failure ]]; then
+        cat "$dir/control-failure" >>"$base/failure-$owner"
+        for issue in 'Could not reach swamp-club.com' 'PermissionDenied' 'Address already in use' 'unknown flag' 'Account verification' 'requires a swamp-club.com account' 'InvalidData' 'error: Uncaught' 'error connecting'; do
+            if grep -Fqi -- "$issue" "$dir/swamp.log" "$dir/swamp-worker.log" 2>/dev/null; then
+                printf 'Swamp reported %s\n' "$issue" >>"$base/failure-$owner"
+            fi
+        done
+        if grep -q '^executor-capabilities:' "$dir/control-failure"; then
+            for issue in 'connection refused' 'digest mismatch' 'authorization violation' 'authentication' 'not found' 'permission denied' 'nats bus waits' 'failed' 'no such file' 'invalid'; do
+                if sudo -n grep -Fqi -- "$issue" "$dir/target/executor.log" "$dir/target/out.log" 2>/dev/null; then
+                    printf 'executor reported %s\n' "$issue" >>"$base/failure-$owner"
+                fi
+            done
+            if [[ -f $dir/capability-status ]]; then cat "$dir/capability-status" >>"$base/failure-$owner"; fi
+        fi
+    fi
+    if [[ $phase == *-observe ]]; then
+        grep -E '^(AssertionError|KeyError|ValueError|TypeError|IndexError|subprocess.CalledProcessError)(: |$)' "$dir/observe.log"             | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+        sqlite3 "$dir/gateway.sqlite" \
+            "select kind,status,coalesce(error_code,''),coalesce(failed_step,''),coalesce(json_extract(state,'$.engine.receipt_plan.native_run'),'') from operations order by id;" \
+            >>"$base/failure-$owner" || true
+        for issue in 'Apply the unit' 'Check required mounts' 'No such file' 'Permission denied' 'Command failed' 'Operation not permitted' 'failed to connect' 'unknown workflow'; do
+            if grep -Fqi -- "$issue" "$dir/swamp-worker.log" "$dir/swamp.log" "$dir/queue.log" "$dir/target/sshd.log" 2>/dev/null; then
+                printf 'Native run reported %s\n' "$issue" >>"$base/failure-$owner"
+            fi
+        done
+    fi
+}
+trap 'failure "$LINENO"' ERR
+name="pl-$tag-$owner"
+dir="$FX_ROOT/$name"
+phase="$owner-namespaces"
+mkdir -p "$FX_ROOT"
+setup_log="$FX_ROOT/$name-up.log"
+if ! fx up "$name" >"$setup_log" 2>&1; then
+    if [[ -d "$dir" ]]; then mv "$setup_log" "$dir/up.log"; else cat "$setup_log" >"$base/failure-$owner"; fi
+    false
+fi
+rm -f "$setup_log"
+(
+    phase="$owner-swamp-setup"
+    D=$dir
+    export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
+    mkdir -p "$SWAMP_HOME"
+    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+    swamp repo init "$D/swamp" --tool none --no-vault --no-telemetry >"$D/init.log" 2>&1
+    (
+        cd "$D/swamp"
+        cp "$base/stock/workflows"/workflow-operation-process-*.yaml workflows/
+        cp "$base/stock/workflows"/workflow-operation-instance-register.yaml workflows/
+        cp "$base/stock/workflows"/workflow-operation-route-create.yaml workflows/
+        if [[ $owner == rust ]]; then
+            cp "$base/operation-instance-register-rust-member.yaml" workflows/workflow-operation-instance-register-rust-member.yaml
+        fi
+        mkdir -p extensions/behaviors/operations
+        cp -a "$base/stock/extensions/behaviors/operations/"* extensions/behaviors/operations/
+        printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+        swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$D/ssh-pull.log" 2>&1
+        swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$D/cfgmgmt-pull.log" 2>&1
+        swamp vault create local_encryption orbit-control-inputs --json >"$D/vault.log" 2>&1
+        swamp access token mint gateway --principal user:stock-proof --duration 45m --json >"$D/mint.log" 2>&1
+        swamp access token reveal gateway --yes --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-access"
+        swamp worker token create process-pair --duration 20m --json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-enroll"
+    )
+)
+phase="$owner-checkout"
+fx target "$name" -- bash -s <"$base/prepare-checkout" >"$dir/checkout-head"
+phase="$owner-gateway"
+fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+phase="$owner-observe"
+python3 "$base/observe.py" "$base" "$name" "$owner" >"$dir/observe.log" 2>&1

@@ -63,7 +63,11 @@ pub(crate) async fn publish_step_before(
             where id=? and status='sent' and sends=? and resend_at_ms is not null
             and exists (select 1 from operations where id=? and lock_key=? and status='running'
                 and json_extract(state,'$.engine.owner')='rust'
-                and json_extract(state,'$.swamp_run_id')='engine-' || operations.id
+                and (json_extract(state,'$.swamp_run_id')='engine-' || operations.id
+                    or (operations.kind='instance.register'
+                        and json_type(state,'$.engine.receipt_plan.native_run')='text'
+                        and json_extract(state,'$.swamp_run_id')=json_extract(state,'$.engine.receipt_plan.native_run')
+                        and lock_key='process:' || json_extract(input,'$.rust_process_member')))
                 and json_extract(state,'$.engine.finished_ms') is null
                 and (json_extract(state,'$.engine.receipt_plan') is null
                     or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'

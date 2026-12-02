@@ -7,6 +7,8 @@ namespace App\Domain\Engine;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\ProcessControlEngineFlow;
+use App\Domain\Processes\RustProcessLifecycle;
+use App\Domain\Schedules\RustScheduleInstall;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -29,14 +31,15 @@ final readonly class EngineTargetFence
      */
     public static function alone(Operation $operation): void
     {
+        $processKind = in_array($operation->kind, [...ProcessControlEngineFlow::Kinds, ...RustProcessLifecycle::Kinds], true);
         $query = Operation::query()->where('target_type', $operation->target_type)->where('target_id', $operation->target_id)
             ->whereKeyNot($operation->id)->whereIn('status', OperationStatus::openValues());
         if ($operation->kind === ScheduleEnableEngineFlow::Kind) {
             $query->where('kind', 'like', 'schedule.%')->where('input->id', ValidatedData::string($operation->input['id'] ?? null));
-        } elseif (! in_array($operation->kind, ProcessControlEngineFlow::Kinds, true)) {
+        } elseif (! $processKind) {
             return;
         }
-        if ($query->lockForUpdate()->exists() || (in_array($operation->kind, ProcessControlEngineFlow::Kinds, true) && self::parentRemoving($operation->target_id))) {
+        if ($query->lockForUpdate()->exists() || ($processKind && self::parentRemoving($operation->target_id))) {
             throw new ResourceOperationException('operation.target_busy', 'Another Operation acts on this target.', 409);
         }
     }
@@ -60,7 +63,15 @@ final readonly class EngineTargetFence
     /** At admission, before anything changes: refuses while an open run holds the resource's lock. */
     public static function free(string $lockKey): void
     {
-        if (Operation::query()->where('lock_key', $lockKey)->whereIn('status', OperationStatus::openValues())->exists()) {
+        $held = Operation::query()->whereIn('status', OperationStatus::openValues())->where(function (Builder $query) use ($lockKey): void {
+            $query->where('lock_key', $lockKey);
+            if (str_starts_with($lockKey, 'schedule:')) {
+                $query->orWhere(fn (Builder $parent) => $parent->where('kind', RustScheduleInstall::Kind)
+                    ->where('state->engine->owner', 'rust')
+                    ->whereRaw("exists (select 1 from json_each(operations.input, '$.members') where json_extract(value, '$.id') = ?)", [substr($lockKey, strlen('schedule:'))]));
+            }
+        })->exists();
+        if ($held) {
             throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
         }
     }

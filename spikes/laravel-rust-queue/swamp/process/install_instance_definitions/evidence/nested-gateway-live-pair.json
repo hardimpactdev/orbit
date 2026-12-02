@@ -1,0 +1,72 @@
+{
+  "case_id": "nested-gateway-process-registration-member",
+  "run_id": "600f2c50-503a-486c-8948-ef14dfd70ff0",
+  "verified_at": "2026-12-02T20:56:58.364Z",
+  "reference_revision": "6330e684c3",
+  "candidate_revision": "53aa6c9443",
+  "workflow": "process-install-member-paired",
+  "comparison": {
+    "job": "paired",
+    "assert_step": "parity",
+    "status": "succeeded"
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "assert_step": "no-leg-state",
+    "status": "succeeded",
+    "leftovers": 0,
+    "outer_repo_removed": true
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/instances/register",
+    "setup": true,
+    "status": 202,
+    "keyed_replay_same_operation": true
+  },
+  "parity": {
+    "operation_kind": "instance.register",
+    "operation_count_per_leg": 1,
+    "status": "succeeded",
+    "registered": true,
+    "indexed_step": "Create, start Processes-0",
+    "indexed_step_status": "succeeded",
+    "source_commit": "27c3a32d11ba0859028e4e5694e7f99756ae2016",
+    "instance_status": "active",
+    "first_setup_pending": false,
+    "process_status": "active",
+    "desired_state": "running",
+    "activation_pending": false,
+    "activation_hash": "10d190e25152d585b0701683cc7c40c4ed10099985be48e0d634b4192069b427",
+    "systemd": {
+      "load_state": "loaded",
+      "active_state": "active",
+      "sub_state": "running",
+      "unit_file_state": "disabled",
+      "positive_main_pid": true,
+      "unit_bytes_match": true,
+      "uid": 0,
+      "gid": 0,
+      "mode": "0644"
+    },
+    "fence_released": true
+  },
+  "observations": {
+    "stock_php": {
+      "operation_id": 1,
+      "native_run_id": "98da1e0e-2396-48d0-8641-a570209fafdf",
+      "admission_ms": 307,
+      "submit_to_terminal_ms": 5493,
+      "bound_signed_steps": 0
+    },
+    "rust": {
+      "operation_id": 1,
+      "native_run_id": "30eb4dda-a688-4cb7-b5ee-e54398eb870c",
+      "admission_ms": 343,
+      "submit_to_terminal_ms": 4416,
+      "bound_signed_steps": 7,
+      "signed_reads": 3,
+      "signed_orders_with_matched_receipts": 4
+    }
+  }
+}

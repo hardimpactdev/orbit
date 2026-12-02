@@ -155,6 +155,8 @@ A Gateway release container runs the Gateway's scheduler as a systemd timer that
 
 The process family's own actions (`process.ensure_state`, `process.read_instance`, `process.restart`) are deleted. A step an Operation bound to one before that release fails without an order, and the Operation records the failure a base run recorded for that phase.
 
+The development Gateway can select signed executor steps for a new stopped Node-owned systemd Process, an argv-only edit of an active and running Node-owned unit with no required mounts, or removal of an active and running Node-owned unit. The create and update scopes use ordinary units without managed private environment. Requests outside these scopes use the native workflows. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
 ### Update in place
 
 [`process:update`](/cli/process/update) (`PATCH /api/v1/processes/{process}`) updates only the fields you send, keeping the Process ID, name, owner, and desired state intact. Omitted fields keep their stored values; send `working_directory: null` to restore the default, or an empty map/list (`{}` / `[]`) to clear a collection. Switching runtimes returns `process.option_invalid` (422) if an omitted field from the old runtime would be discarded.

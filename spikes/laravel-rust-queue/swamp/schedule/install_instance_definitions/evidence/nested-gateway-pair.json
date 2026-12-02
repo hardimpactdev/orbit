@@ -1,0 +1,61 @@
+{
+  "case_id": "install-one-retained-instance-definition",
+  "run_id": "a466a7ba-70c5-439d-bc3c-25372155f971",
+  "workflow": "schedule-install-paired",
+  "verified_at": "2026-12-02T20:54:31Z",
+  "verdict": "passed",
+  "stock_gateway_revision": "6330e684c3f99c98f20386cece1121f42c72f563",
+  "candidate_gateway_revision": "95768dfb6e17a452c96b6d101b943669d7185793",
+  "assertions": [
+    {
+      "job": "paired",
+      "step": "parity",
+      "observed": "passed",
+      "expected": "passed"
+    },
+    {
+      "job": "cleanup",
+      "step": "no-leg-state",
+      "observed": 0,
+      "expected": 0
+    }
+  ],
+  "legs": [
+    {
+      "owner": "php",
+      "parent_run_id": "aaede1e9-8cdf-4f14-b7ae-b7ca5b883b3d",
+      "completed_receipt_steps": 0
+    },
+    {
+      "owner": "rust",
+      "parent_run_id": "engine-1",
+      "completed_receipt_steps": 9
+    }
+  ],
+  "matched": {
+    "result": {
+      "ready": true
+    },
+    "service": {
+      "uid": 0,
+      "gid": 0,
+      "mode": "0644",
+      "normalized_sha256": "f44dece065c328eecada8eac925464d12c31768c814bd1056cf4dbe210df14e0"
+    },
+    "timer_file": {
+      "uid": 0,
+      "gid": 0,
+      "mode": "0644",
+      "normalized_sha256": "e7f5fc7e4f483d860bb81645894d66862d047e945a07ecaf19a5805f4276c13a"
+    },
+    "timer_state": {
+      "load": "loaded",
+      "active": "inactive",
+      "boot": "disabled"
+    },
+    "source_definition_linked": true,
+    "obsolete_files_absent": true,
+    "schedule_run_observed": false
+  },
+  "leftovers": 0
+}

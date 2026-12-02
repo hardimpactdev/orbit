@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+D=$1 base=$2 owner=$3
+set -E
+phase=environment
+trap 'printf "%s:%s\n" "$phase" "$LINENO" >"$D/control-failure"' ERR
+source "$D/env.sh"
+cd "$base/releases/$owner/apps/gateway"
+mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,private}
+export APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
+export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
+export ORBIT_ENGINE_KINDS=process.start ORBIT_NATS_PORT=14222
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
+unset ORBIT_RUST_ENGINE_SOCKET ORBIT_RUST_HOST_CONTROL ORBIT_RUST_RECEIPT_PLANS
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" SPIKE_NATS_SEED_FILE="$D/keys/user"
+rm "$DB_DATABASE"
+touch "$DB_DATABASE"
+phase=migrate
+php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
+phase=seed
+read -r key_type host_key _ <"$D/target/host.pub"
+fingerprint=$(ssh-keygen -lf "$D/target/host.pub" -E sha256 | awk '{print $2}')
+sqlite3 "$DB_DATABASE" "
+    INSERT INTO nodes (id,name,status,platform,user,public_ssh_host,public_ssh_port,wireguard_ip,ssh_host_fingerprint,ssh_host_key_type,ssh_host_key)
+    VALUES (1,'process-gateway','active','linux','orbit','10.231.0.1',22,'10.231.0.1',NULL,NULL,NULL),
+        (2,'process-app-dev','active','linux','orbit','10.231.0.2',22,'10.231.0.2','$fingerprint','$key_type','$host_key');
+    INSERT INTO node_roles (node_id,role,status,created_at,updated_at)
+    VALUES (1,'gateway','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (2,'app-dev','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+"
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+phase=bus-ready
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+if [[ $owner == rust ]]; then
+    phase=rust-worker
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS=process.create,process.update,process.destroy
+    launch rust-worker "$base/artifacts/worker" engine:worker
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+if [[ $owner == php ]]; then
+    phase=swamp-tls
+    export XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
+    # The stock SSH exec steps use a per-behavior ControlMaster directory.
+    while IFS= read -r prefix; do
+        install -d -m 0700 "/tmp/swamp-ssh/${prefix}2-1"
+    done < <(sed -nE 's/.*behaviorName: .*"(process-[a-z-]+-)" \+.*/\1/p' \
+        "$base/stock/workflows"/workflow-operation-process-{create,destroy}.yaml | sort -u)
+    export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
+        -addext 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.1' -keyout "$D/keys/swamp.key" -out "$D/keys/swamp.pem" >"$D/tls.log" 2>&1
+    export XDG_DATA_HOME="$D/caddy-data" XDG_CONFIG_HOME="$D/caddy-config"
+    cat >"$D/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $D/keys/swamp.pem $D/keys/swamp.key
+    reverse_proxy 127.0.0.1:9418
+}
+CADDY
+    launch swamp swamp serve --repo-dir "$D/swamp" --host 127.0.0.1 --port 9418 --auth-mode token \
+        --admins user:stock-proof --trusted-hosts swamp.orbit --no-schedule --remote-only --enable-internal-api \
+        --club-api-key-file "$SWAMP_API_KEY_FILE"
+    launch caddy caddy run --config "$D/Caddyfile"
+    phase=swamp-ready
+    export SWAMP_CERT="$D/keys/swamp.pem"
+    timeout 20 bash -c 'until curl --noproxy "*" -fsS --cacert "$SWAMP_CERT" https://swamp.orbit/ready >/dev/null 2>&1; do sleep .2; done'
+    launch swamp-worker swamp worker connect ws://127.0.0.1:9418 --label role=swamp --concurrency 1 \
+        --server-token-file "$D/keys/swamp-access" --token-file "$D/keys/swamp-enroll" --cache-dir "$D/swamp-worker-cache"
+    for attempt in {1..30}; do
+        if swamp worker list --server ws://127.0.0.1:9418 --token-file "$D/keys/swamp-access" --json >"$D/workers.json" 2>"$D/workers.log" &&
+            python3 -c 'import json,sys; assert "swamp" in str(json.load(open(sys.argv[1])))' "$D/workers.json" 2>/dev/null; then
+            touch "$D/enrolled"
+            break
+        fi
+        sleep .5
+    done
+    phase=swamp-worker
+    test -e "$D/enrolled"
+    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$SWAMP_CERT"
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat "$D/keys/swamp-access")"
+    export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+fi
+phase=gateway-ready
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 --tries=1 --timeout=120
+launch delivery php "$base/delivery.php" "$D"
+launch serve php -S 10.231.0.1:18431 -t public public/index.php
+if [[ $owner == php ]]; then
+    launch reconcile php -r '
+        require "vendor/autoload.php";
+        $app = require "bootstrap/app.php";
+        $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+        $job = app(App\Jobs\Operations\ReconcileSwampOperations::class);
+        $step = app(App\Infrastructure\Swamp\SwampCommandStep::class);
+        $expire = app(App\Actions\Operations\ExpireOperationAction::class);
+        $until = hrtime(true) + 360_000_000_000;
+        do {
+            $operations = $job::open(["process.create", "process.update", "process.destroy"]);
+            foreach ($operations->pluck("id") as $id) {
+                $job->settleOne($id, $step, $expire);
+            }
+            usleep(1_000_000);
+        } while (hrtime(true) < $until);
+    '
+fi
+export CONSUMER_LOG="$D/consumer.log" DELIVERY_LOG="$D/delivery.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG" && grep -q "^ready" "$DELIVERY_LOG" && curl --noproxy "*" -fsS http://10.231.0.1:18431/up >/dev/null 2>&1; do sleep .1; done'
+phase=executor-capabilities
+php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $bus = app(App\Infrastructure\Engine\EngineBus::class);
+    $bus->ensureNode(2);
+    $deadline = hrtime(true) + 15_000_000_000;
+    do {
+        $actions = $bus->nodeActions(2);
+        $features = $bus->nodeFeatures(2);
+        if (!array_diff(["systemd.unit.ensure", "systemd.unit.read", "systemd.unit.restart"], $actions)
+            && !array_diff(["systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.read_replay", "systemd.unit.restart_parity"], $features)) {
+            exit(0);
+        }
+        usleep(200_000);
+    } while (hrtime(true) < $deadline);
+    file_put_contents($argv[1], sprintf("executor advertised %d actions and %d features\n", count($actions), count($features)));
+    exit(1);
+' "$D/capability-status"
+# The independently joined executor supplies capabilities. Replay the known account's
+# liveness into this isolated cache, as the normal observation subscriber would.
+php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $view = app(App\Infrastructure\AgentView\CacheAgentStateView::class);
+    $view->putNode(2, [], null, 1, App\Infrastructure\AgentView\CacheAgentStateView::now(), null);
+    $view->putSubscriber(true, true, 1);
+'

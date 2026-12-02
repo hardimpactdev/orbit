@@ -96,6 +96,9 @@ final readonly class RustEngineWorker
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
 
+        if (RustReceiptPlan::nativeMember($operation)) {
+            return true;
+        }
         if (RustWorkerKnownHosts::owns($operation)) {
             app(RustWorkerKnownHosts::class)->settle($operationId);
         } elseif ($operation->kind !== 'instance.complete') {

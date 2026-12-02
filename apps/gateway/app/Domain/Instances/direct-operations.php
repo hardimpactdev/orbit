@@ -21,6 +21,7 @@ use App\Domain\Instances\NativeInstanceTransferProjection;
 use App\Domain\Instances\NodeServiceTargetOperation;
 use App\Domain\Instances\PhpSymbolIndexRefresh;
 use App\Domain\Instances\StepLists\InstanceSetupProjection;
+use App\Domain\Processes\RustProcessInstallMember;
 use App\Domain\Proof\ProofSeedCopyProjection;
 
 return [
@@ -91,6 +92,7 @@ return [
         'projection' => ContainerConnectionEnvironment::class, 'terminal_result' => ['job' => 'environment', 'step' => 'result'],
         'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^instance-environment-(?:testing-)?[1-9][0-9]*$']]],
     'instance.register' => ['workflow' => 'operation-instance-register', 'workflow_inputs' => true, 'projection' => InstanceRegisterResult::class,
+        'alternate_workflows' => [RustProcessInstallMember::Workflow],
         'terminal_result' => ['job' => 'register', 'step' => 'Create the Route', 'alternatives' => ['Protect the .env', 'Run Project setup steps-0', 'Create, start Processes-0'], 'native' => true],
         'execution_copies' => [
             ['vault' => 'orbit-control-inputs', 'key_pattern' => '^process-instance-operation-[1-9][0-9]*-member-[1-9][0-9]*$'],
