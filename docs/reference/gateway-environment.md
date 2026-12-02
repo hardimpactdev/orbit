@@ -32,6 +32,8 @@ Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the R
 
 Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.
 
+For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `ORBIT_NODE_AGENT_REKEY_RECIPIENTS` to a JSON object mapping Node IDs to base64 X25519 public keys. Set `ORBIT_NODE_CONVERGE_BUNDLE` to the absolute path of the deployed Swamp bundle. The Gateway runs the stock materializer with cached Deno dependencies. Include the relevant Operation kind in `ORBIT_RUST_RECEIPT_PLANS`.
+
 ### Project worker
 
 Set `ORBIT_RUST_DATABASE_IMPORT_SOCKET` to select the guarded PostgreSQL import listener behind the PHP API. The setting is independent of `ORBIT_RUST_DATABASE_SOCKET` and defaults to empty. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)

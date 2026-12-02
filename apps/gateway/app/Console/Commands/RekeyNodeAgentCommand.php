@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Nodes\ManagedNodeEligibility;
+use App\Domain\Nodes\RustNodeAgentRekey;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Infrastructure\Swamp\SwampCommandStep;
@@ -43,6 +44,9 @@ final class RekeyNodeAgentCommand extends Command
                     $replayed = $identity->replay('node.agent_rekey');
                     if ($replayed !== null) {
                         return $replayed;
+                    }
+                    if (($candidate = app(RustNodeAgentRekey::class)->admit($node)) !== null) {
+                        return $candidate;
                     }
                     // The key reaches the Node only through this vault copy; the task keeps its verifier.
                     $secret = bin2hex(random_bytes(32));

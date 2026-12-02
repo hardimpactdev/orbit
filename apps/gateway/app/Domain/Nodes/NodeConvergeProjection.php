@@ -4,21 +4,25 @@ declare(strict_types=1);
 
 namespace App\Domain\Nodes;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Proof\ProofCopyHosts;
 use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AptRepositoryOutcomes;
 use App\Domain\Tools\ToolConvergeObservations;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Bounded results only. Converge never projects assignments or Instances. */
-final readonly class NodeConvergeProjection implements DirectOperationLateResult, DirectOperationProjection
+final readonly class NodeConvergeProjection implements DirectOperationLateResult, DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private ToolConvergeObservations $toolObservations) {}
 
@@ -61,6 +65,61 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
 
     /** A convergence that never ran changed nothing. */
     public function neverRan(Operation $operation): void {}
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($locked->status->terminal() || ! RustReceiptPlan::owns($locked)) {
+                return;
+            }
+            $engine = ValidatedData::object($locked->state['engine'] ?? null);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $run = new EngineRun($locked->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $status = ValidatedData::string($outcome['status']);
+            $cancelled = $status === 'cancelled' || ($status === 'succeeded' && $locked->cancel_requested_at !== null);
+            if ($cancelled || $outcome['timed_out'] === true) {
+                app(DirectOperation::class)->project($locked, [...$run->times(),
+                    'status' => $cancelled ? 'cancelled' : 'failed', 'error_code' => $cancelled ? null : 'operation.timed_out'], []);
+
+                return;
+            }
+            $result = self::receiptReport($locked, $outcome, $status);
+            $this->apply($locked, [...$run->times(), 'status' => $status, 'result' => $result]);
+        });
+    }
+
+    /** @param array<string,mixed> $outcome
+     * @return array<string,mixed>
+     */
+    private static function receiptReport(Operation $operation, array $outcome, string $status): array
+    {
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()->keyBy('name');
+        $platform = $steps->get('verify-platform');
+        $failed = $status === 'failed' ? ($outcome['failed_step'] === 'verify-platform' ? 'input' : 'check') : null;
+        $seconds = static fn (?int $start, ?int $end): float => max(0, ($end ?? 0) - ($start ?? 0)) / 1000;
+        $input = $seconds($platform?->first_sent_ms, $platform?->done_ms);
+        $check = $failed === 'input' ? 0 : $seconds($steps->get('verify-agent-file')?->first_sent_ms,
+            $steps->get($failed === 'check' ? ValidatedData::string($outcome['failed_step']) : 'verify-cli-file')?->done_ms);
+        $row = static fn (string $name, string $status, float $elapsed = 0): array => ['name' => $name, 'status' => $status, 'changed' => 0, 'elapsed_seconds' => $elapsed];
+        $digests = ValidatedData::object(data_get($operation->input, '_converge.intent.recorded_digests'));
+
+        return [
+            'outcome' => $status, 'changed' => 0, 'elapsed_seconds' => $input + $check,
+            'cleanup_complete' => true, 'tools' => [], 'repositories' => [], 'browser_trust' => [], 't3_restart_deferred' => [],
+            'digests' => array_intersect_key($digests, array_flip(NodeConvergeResult::Skippable)),
+            'phases' => [
+                $row('input', $failed === 'input' ? 'failed' : 'succeeded', $input),
+                ...array_map(static fn (string $name): array => $row($name, $failed === 'input' ? 'skipped' : 'unchanged'), NodeConvergeResult::Skippable),
+                $row('check', match ($failed) {
+                    'input' => 'skipped',
+                    'check' => 'failed',
+                    default => 'succeeded',
+                }, $check),
+            ],
+            ...($failed === null ? [] : ['failed_phase' => $failed, 'error_code' => 'operation.native_failed']),
+        ];
+    }
 
     public function apply(Operation $operation, array $data): Operation
     {

@@ -16,12 +16,14 @@ use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\NodeNetworkReservation;
 use App\Domain\Nodes\NodeRoleUnits;
 use App\Domain\Nodes\PeerConfigurationFence;
+use App\Domain\Nodes\RustNodeBaseConverge;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AptRepositoryOutcomes;
 use App\Domain\Tools\ToolConvergeIntent;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\Operation;
 
@@ -63,6 +65,17 @@ final readonly class StartNodeConvergeAction
             $recorded = app(NodeConvergePhaseDigest::class)->recorded($fresh, $full || $release);
             // A scoped converge keeps the full-scope converge record it holds now (NodeConvergePhaseDigest::held()).
             $held = $base || $roles !== null ? app(NodeConvergePhaseDigest::class)->holdable($fresh) : null;
+            if ($base && $roles === null && ! $full && ! $automatic
+                && ($candidate = app(RustNodeBaseConverge::class)->plan($fresh, $recorded, $cli)) !== null) {
+                $operation = $this->operations->execute('node.converge', 'node', $node->id, $node->id,
+                    ['_converge' => ['network' => ['hub_id' => $hub?->id, 'base' => true], 'tool_scope' => false,
+                        'intent' => $candidate['intent'], 'held_digests' => $held],
+                        'peer_configuration_nodes' => [], 'participant_node_ids' => array_values(array_unique([$node->id, $hub->id ?? $node->id]))],
+                    'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id), start: false);
+                app(RustReceiptPlan::class)->bind($operation, $candidate['steps']);
+
+                return $operation;
+            }
             $peerNodes = $base || $release ? [] : [$node->id];
             $operation = app(PeerConfigurationFence::class)->hold($peerNodes, fn (): Operation => $this->operations->execute('node.converge', 'node', $node->id, $node->id,
                 ['_converge' => ['network' => ['hub_id' => $hub?->id, 'base' => $base], 'tool_scope' => $toolScope, 'intent' => ['release_roles_only' => $release, 'automatic' => $automatic]],
