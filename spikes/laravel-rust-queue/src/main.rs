@@ -495,7 +495,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_websocket {
-                routing.api(|route| {
+                routing.api(move |route| {
                     route.post("/v1/websocket-sync", websocket_admission::sync);
                     route.delete("/v1/websocket-apps/{name}", websocket_admission::destroy);
                     if private_websocket_create {
