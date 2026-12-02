@@ -143,6 +143,15 @@ pub enum Read {
         /// The file system's type.
         filesystem: String,
     },
+    /// The direct entries of a verified guest directory or the text of one final symlink.
+    #[serde(rename = "present")]
+    ListedInside {
+        /// The guest entry type.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// Only direct names or a stored symlink target.
+        listing: Listing,
+    },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
     #[serde(rename = "present")]
@@ -240,7 +249,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     }
     let entries = match entries {
         None => None,
-        Some(_) if at.is_some() || range.is_some() || seal_to.is_some() => return Err(invalid("entries: alone, on the Node")),
+        Some(_) if range.is_some() || seal_to.is_some() => return Err(invalid("entries: without content or seal_to")),
         Some(value @ serde_json::Value::Object(_)) => {
             if value.get("after").is_some_and(serde_json::Value::is_null) {
                 return Err(invalid("entries after: one directory name"));
@@ -269,7 +278,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
             (None, None) => read_node(system, &input.path, range.as_ref(), None, false),
-            (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
+            (Some(at), Some(entries)) => read_guest_listed(system, &at, &input.path, &entries),
         };
     };
     // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
@@ -408,51 +417,14 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
         if entries.after.is_some() {
             return Err(invalid("entries after: a directory"));
         }
-        // The empty path reads this descriptor, so a name replaced underneath cannot supply a different target.
-        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
-        let listing = match target.to_str() {
-            Ok(text) if text.len() <= TARGET_BOUND => Listing::Target { target: text.to_owned() },
-            Ok(_) => Listing::Truncated,
-            Err(_) => return Err(failed(std::io::Error::other("a target that is not UTF-8"))),
-        };
-        ("symlink", listing)
+        ("symlink", link_listing(&held, failed)?)
     } else if kind.is_dir() {
         let dir = stdfs::File::options().read(true).custom_flags(NOFOLLOW | DIRECTORY | NOATIME).open(&path).map_err(failed)?;
         let again = dir.metadata().map_err(failed)?;
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
-        let mut names = Vec::new();
-        let mut scanned_out = false;
-        let errno = |error| failed(std::io::Error::from(error));
-        for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
-            let name = entry.map_err(errno)?.file_name().to_owned();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            let Ok(text) = name.to_str() else {
-                return Err(failed(std::io::Error::other("a name that is not UTF-8")));
-            };
-            if text.contains('/') || text.contains('\0') || text == "." || text == ".." {
-                return Err(failed(std::io::Error::other("a name that leaves the directory")));
-            }
-            if names.len() == SCAN {
-                scanned_out = true;
-                break;
-            }
-            names.push(text.to_owned());
-        }
-        names.sort();
-        let after = entries.after.as_deref();
-        let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
-        let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
-        let mut chosen = Vec::new();
-        while chosen.len() < limit {
-            let Some(name) = rest.next() else { break };
-            chosen.push(name);
-        }
-        let mut truncated = rest.peek().is_some() || scanned_out;
-        let present = |names: Vec<String>, truncated: bool| Read::Present {
+        return directory_listing(&dir, entries, failed, |listing| Read::Present {
             kind: "directory",
             sha256: None,
             link_sha256: None,
@@ -461,15 +433,8 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
             mode: format!("{:04o}", meta.mode() & 0o7777),
             content: None,
             size: None,
-            listing: Some(Listing::Names { names, truncated }),
-        };
-        while !listing_fits(&present(chosen.clone(), truncated)) {
-            if chosen.pop().is_none() {
-                return Err(failed(std::io::Error::other("the listing does not fit one reply")));
-            }
-            truncated = true;
-        }
-        return Ok(present(chosen, truncated));
+            listing: Some(listing),
+        });
     } else if kind.is_file() {
         if entries.after.is_some() {
             return Err(invalid("entries after: a directory"));
@@ -479,6 +444,97 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
         return Err(failed(std::io::Error::other("entries of a path that is not a file, directory or symlink")));
     };
     Ok(Read::Present { kind, sha256: None, link_sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
+}
+
+/// The opened directory bounds both the scan and the reply, regardless of where it is mounted.
+fn directory_listing(
+    dir: impl std::os::fd::AsFd,
+    entries: &Entries,
+    failed: impl Fn(std::io::Error) -> Failure,
+    present: impl Fn(Listing) -> Read,
+) -> Result<Read, Failure> {
+    let mut names = Vec::new();
+    let mut scanned_out = false;
+    let errno = |error| failed(std::io::Error::from(error));
+    for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
+        let name = entry.map_err(errno)?.file_name().to_owned();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let Ok(text) = name.to_str() else {
+            return Err(failed(std::io::Error::other("a name that is not UTF-8")));
+        };
+        if text.contains('/') || text.contains('\0') || text == "." || text == ".." {
+            return Err(failed(std::io::Error::other("a name that leaves the directory")));
+        }
+        if names.len() == SCAN {
+            scanned_out = true;
+            break;
+        }
+        names.push(text.to_owned());
+    }
+    names.sort();
+    let after = entries.after.as_deref();
+    let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
+    let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
+    let mut chosen = Vec::new();
+    while chosen.len() < limit {
+        let Some(name) = rest.next() else { break };
+        chosen.push(name);
+    }
+    let mut truncated = rest.peek().is_some() || scanned_out;
+    loop {
+        let reply = present(Listing::Names { names: chosen.clone(), truncated });
+        if listing_fits(&reply) {
+            return Ok(reply);
+        }
+        if chosen.pop().is_none() {
+            return Err(failed(std::io::Error::other("the listing does not fit one reply")));
+        }
+        truncated = true;
+    }
+}
+
+fn read_guest_listed(system: &impl System, at: &At, path: &str, entries: &Entries) -> Result<Read, Failure> {
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    let failed = |error| Failure::new("file.read_failed", format!("{path}: {error}"));
+    let query = |argv: &[String]| At::query_local(system, std::time::Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(failed)?;
+    let held = guest.entry_across_mounts(path).map_err(failed)?;
+    let reply = if let Some(held) = held {
+        let io_failed = |error: std::io::Error| failed(error.to_string());
+        let meta = rustix::fs::fstat(&held).map_err(|error| io_failed(error.into()))?;
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if kind == FileType::Directory {
+            let dir = rustix::fs::openat(&held, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOATIME | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|error| io_failed(error.into()))?;
+            directory_listing(&dir, entries, io_failed, |listing| Read::ListedInside { kind: "directory", listing })?
+        } else {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            match kind {
+                FileType::Symlink => Read::ListedInside { kind: "symlink", listing: link_listing(&held, io_failed)? },
+                FileType::RegularFile => Read::ListedInside { kind: "file", listing: Listing::Absent },
+                _ => return Err(failed("entries of an unsupported file type".to_owned())),
+            }
+        }
+    } else {
+        Read::Absent
+    };
+    at.still_with(&guest, query).map_err(failed)?;
+    Ok(reply)
+}
+
+fn link_listing(held: impl std::os::fd::AsFd, failed: impl Fn(std::io::Error) -> Failure) -> Result<Listing, Failure> {
+    // The empty path reads this descriptor, so a replaced name cannot supply a different target.
+    let target = rustix::fs::readlinkat(held, "", Vec::new()).map_err(|error| failed(error.into()))?;
+    match target.to_str() {
+        Ok(text) if text.len() <= TARGET_BOUND => Ok(Listing::Target { target: text.to_owned() }),
+        Ok(_) => Ok(Listing::Truncated),
+        Err(_) => Err(failed(std::io::Error::other("a target that is not UTF-8"))),
+    }
 }
 
 /// One directory name: no slash, no NUL, and neither `.` nor `..`.

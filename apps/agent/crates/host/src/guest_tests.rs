@@ -709,3 +709,35 @@ fn phpactor_index_runs_a_fixed_index_build_for_the_admitted_guest_account() {
     assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
     assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "index:build")).count(), 1);
 }
+
+#[test]
+fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
+    let guest = Box::new();
+    for name in ["a.php", "b.txt", "folder/nested.php"] {
+        guest.write(&format!("/proc/{PID}/root/srv/{name}"), b"proof");
+    }
+    std::os::unix::fs::symlink("/srv", guest.guest("/etc/linked")).unwrap();
+    let observe = |path, after: Option<&str>| {
+        let mut order = json!({"at": at(), "path": path, "entries": {"limit": 2}});
+        if let Some(after) = after {
+            order["entries"]["after"] = json!(after);
+        }
+        crate::file_read(&guest, &order).map(|answer| json!(answer))
+    };
+    assert_eq!(
+        observe("/srv", None).unwrap(),
+        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["a.php","b.txt"], "truncated":true}})
+    );
+    assert_eq!(
+        observe("/srv", Some("b.txt")).unwrap(),
+        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["folder"], "truncated":false}})
+    );
+    assert_eq!(
+        observe("/etc/linked", None).unwrap(),
+        json!({"state":"present", "type":"symlink", "listing":{"state":"target", "target":"/srv"}})
+    );
+    assert_eq!(observe("/etc/linked/a.php", None).unwrap_err().code, "file.read_failed");
+    let swap = guest.states.get() + 2;
+    guest.hook.set(Some((swap, |guest| guest.pids.replace(vec![5151]).clear())));
+    assert_eq!(observe("/srv", None).unwrap_err().code, "file.read_failed");
+}
