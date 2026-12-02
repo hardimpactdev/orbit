@@ -236,9 +236,9 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
-        $now = self::nowMs();
         if (RustEngineWorker::owns($operation) && ($operation->state['engine']['start_pending'] ?? null) === true
-            && is_string($operation->state['engine']['local_plan'] ?? null) && $operation->status === OperationStatus::Queued) {
+            && is_string($operation->state['engine']['local_plan'] ?? null)
+            && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
             try {
                 $this->bus->publishStart($operation->id);
             } catch (Throwable $exception) {
@@ -247,6 +247,7 @@ final readonly class Engine
 
             return;
         }
+        $now = self::nowMs();
         $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
             ->where(static fn ($query) => $query->where('status', 'pending')
                 ->when(self::requiresReceipt($operation) || RustEngineWorker::owns($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))

@@ -4,8 +4,7 @@
   "operations": {
     "project.detect": {
       "blockers": [
-        "PHP attempt-bound evidence producer and authenticated continuation for changed sources",
-        "Bound prefix failure adapter and ordinary Gateway comparison"
+        "Prove the head and tree reads and the public Project family socket surface through ordinary Gateway dispatch."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -101,13 +100,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.348Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/selector-pair.yaml"
+        },
+        {
+          "case_id": "project-native-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/native-provider-pair.json",
+          "notes": "Paired permanent SQLite records from authenticated PHP admission and projection and the private Rust worker, with fixture native terminal receipts and a fixture GitHub readback.",
+          "php_vs_rust_parity": true,
+          "run_id": "e03706c0-6f1d-4b8d-a32d-adfe0fbd65ed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:22.824Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
         }
       ]
     },
     "project.observe": {
       "blockers": [
-        "Typed authoritative findings read and refresh contract",
-        "Persist the qualified Rust owner and its bound result before wake, then verify ordinary Gateway parity"
+        "Existing findings index refresh projection, and real provider and scheduled dispatch parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -184,13 +192,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.348Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/selector-pair.yaml"
+        },
+        {
+          "case_id": "project-native-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/native-provider-pair.json",
+          "notes": "Paired permanent SQLite records from authenticated PHP admission and projection and the private Rust worker, with fixture native terminal receipts and a fixture GitHub readback.",
+          "php_vs_rust_parity": true,
+          "run_id": "e03706c0-6f1d-4b8d-a32d-adfe0fbd65ed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:22.824Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
         }
       ]
     },
     "project.pr_merge": {
       "blockers": [
-        "Bound GitHub squash effect, scoped token custody and authoritative ambiguous-effect readback",
-        "Persist the qualified Rust owner and its bound result before wake, then verify ordinary Gateway parity"
+        "Prove the live scoped token grant, expected-head PUT, revoke and lost-reply readback through ordinary Gateway dispatch."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
@@ -267,6 +284,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:29.348Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/selector-pair.yaml"
+        },
+        {
+          "case_id": "project-native-provider-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/native-provider-pair.json",
+          "notes": "Paired permanent SQLite records from authenticated PHP admission and projection and the private Rust worker, with fixture native terminal receipts and a fixture GitHub readback.",
+          "php_vs_rust_parity": true,
+          "run_id": "e03706c0-6f1d-4b8d-a32d-adfe0fbd65ed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:22.824Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/provider-pair.yaml"
         }
       ]
     },
@@ -378,11 +405,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:53:52.032Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml"
+        },
+        {
+          "case_id": "project-routine-fulfilled-worker-pair-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/routine/evidence/worker-pair-rerun.json",
+          "notes": "Keyed PHP API admission, stock Swamp selector and projection, and Rust worker with matching terminal SQLite result and idempotent replay.",
+          "php_vs_rust_parity": true,
+          "run_id": "d4c5f3df-2aa3-4d80-a69e-6966e6e46790",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:04:27.293Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T15:53:52.032Z"
+  "updated_at": "2026-12-02T16:04:27.293Z"
 }

@@ -1,0 +1,34 @@
+id: e74293cf-5e69-4c7a-8be8-8c5ed19a6c85
+name: project-native-provider-pair
+version: 1
+description: Compare Project Detect, Observe and PR merge native result projection with the durable Rust worker.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    source: {type: string, default: /home/orbit/orbit}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: admit-and-settle
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: project-native-provider-pair
+          methodName: execute
+          inputs:
+            timeout: 180000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+              SOURCE_REPO: '${{ inputs.source }}'
+            run: |
+              bash "$PROOF_BUNDLE/run-worker-pair" "$SOURCE_REPO" "$PROOF_BUNDLE" provider
+      - name: verify-parity-and-cleanup
+        dependsOn: [{step: admit-and-settle, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["admit-and-settle"].outputs.stdout.contains("provider_parity=passed") && steps["admit-and-settle"].outputs.stdout.contains("leftovers=0")'
+          message: PHP and Rust persisted the same result and the isolated worker and fixture were removed.
+          severity: high

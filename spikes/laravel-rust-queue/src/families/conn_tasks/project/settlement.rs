@@ -250,12 +250,30 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
     let now = laravel::time::Timestamp::now();
     let now_ms = now.as_millisecond();
     let now = now.strftime("%Y-%m-%d %H:%M:%S").to_string();
-    let (status, error, result, start, cancel) = if row
+    let provider = engine.get("provider_terminal");
+    let provider_start = provider.and_then(|terminal| terminal["started_ms"].as_i64());
+    let provider_finish = provider.and_then(|terminal| terminal["finished_ms"].as_i64());
+    if provider.is_some()
+        && (row.kind == "project.routine"
+            || !state["project_native_run_id"].as_str().is_some_and(|run| !run.is_empty())
+            || !matches!((provider_start, provider_finish), (Some(start), Some(finish))
+                if start > 0 && start <= finish && finish <= deadline_ms))
+    {
+        return Err(mismatch());
+    }
+    let finished_ms = provider_finish.unwrap_or(now_ms);
+    let provider_time = |ms| {
+        laravel::time::Timestamp::from_millisecond(ms)
+            .map(|instant| instant.strftime("%Y-%m-%d %H:%M:%S").to_string())
+            .map_err(|_| mismatch())
+    };
+    let finished_at = provider_time(finished_ms)?;
+    let (status, error, result, start, cancel) = if provider.is_none() && row
         .cancel_ms
         .is_some_and(|cancel| cancel < deadline_ms)
     {
         ("cancelled", None, None, row.started_at, None)
-    } else if now_ms >= deadline_ms {
+    } else if provider.is_none() && now_ms >= deadline_ms {
         let code = "operation.timed_out";
         state["native_failure"] =
             json!({"detail": format!("The Operation exceeded its {budget}-second run budget.")});
@@ -266,7 +284,7 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
             row.started_at,
             Some(&now),
         )
-    } else if deadline_event {
+    } else if provider.is_none() && deadline_event {
         return Ok(());
     } else {
         let outcome = if row.kind == "project.pr_merge" {
@@ -281,7 +299,10 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
         } else {
             Ok(project(tx, id, &row, &state, &now).await?)
         };
-        let start = row.started_at.or_else(|| Some(now.clone()));
+        let start = match provider_start {
+            Some(ms) => Some(provider_time(ms)?),
+            None => row.started_at.or_else(|| Some(now.clone())),
+        };
         match outcome {
             Ok(result) => ("succeeded", None, Some(result), start, None),
             Err(code) => (
@@ -294,13 +315,13 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
         }
     };
     state["engine"]["start_pending"] = json!(false);
-    state["engine"]["finished_ms"] = json!(now_ms);
+    state["engine"]["finished_ms"] = json!(finished_ms);
     let updated = tx.query("update operations set status = ?, error_code = ?, result = ?, state = ?,
         started_at = ?, finished_at = ?, cancel_requested_at = coalesce(cancel_requested_at, ?),
         current_step = null, failed_step = null, lock_key = null, sequence = sequence + 1, updated_at = ?
         where id = ? and sequence = ?")
         .bind(status).bind(error).bind(result.map(|result| result.to_string())).bind(state.to_string())
-        .bind(start).bind(&now).bind(cancel.map(String::as_str)).bind(&now)
+        .bind(start).bind(&finished_at).bind(cancel.map(String::as_str)).bind(&now)
         .bind(id).bind(row.sequence).statement().await?;
     if updated.rows_affected() != 1 {
         return Err(mismatch());
@@ -391,7 +412,7 @@ mod tests {
             (5, "project.pr_merge", merge_intent.clone(), None),
             (6, "project.pr_merge", merge_intent, None),
         ] {
-            let state = json!({
+            let mut state = json!({
                 "swamp_run_id": format!("engine-{id}"),
                 "engine": {"owner": "rust", "local_plan": kind, "start_pending": true,
                     "deadline_ms": crate::engine::now_ms() + 60_000, "budget_seconds": 60,
@@ -407,6 +428,12 @@ mod tests {
 
                 }
             });
+            if id == 5 {
+                state["project_native_run_id"] = json!("fixture-original-merge");
+                state["engine"]["provider_terminal"] =
+                    json!({"started_ms": 1_767_225_600_000_i64, "finished_ms": 1_767_225_600_500_i64});
+                state["engine"]["deadline_ms"] = json!(1_767_225_660_000_i64);
+            }
             tx.query("insert into operations (id, kind, operation_version, target_type, target_id, input,
                 state, status, sequence, lock_key, cancel_requested_at) values (?, ?, 1, 'project', 32, ?, ?, 'queued', 0, 'project:32', ?)")
                 .bind(id).bind(kind).bind(input.to_string()).bind(state.to_string()).bind(cancelled)

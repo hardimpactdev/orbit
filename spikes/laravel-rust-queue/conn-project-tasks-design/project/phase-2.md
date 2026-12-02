@@ -6,10 +6,10 @@ The worker expects a version 1 Operation with a Project target and a durable Rus
 
 | Operation | Rust implementation | Remaining integration |
 | --- | --- | --- |
-| `project.detect` | Projects fresh, unchanged manifest evidence and retains the registry fields already in SQLite. Applies the settings-drift verdict after the inspection write. | PHP needs to persist the attempt-bound collector output as `state.engine.project_detect`, including the admitted Project snapshot and actual prefix from the original attempt. It also needs authenticated continuation for changed evidence and prefix failure handling. |
+| `project.detect` | Projects fresh, unchanged manifest evidence and retains the registry fields already in SQLite. Applies the settings-drift verdict after the inspection write. | PHP passes the bound unchanged selector receipt to Rust. The native run handles changed evidence and prefix failures. |
 | `project.routine` | Uses the captured Project, groups and UTC admission instant to settle the already fulfilled weekly slot with zero group requests. | PHP binds the keyed fulfilled manual case during admission and wakes Rust after commit. See [Project worker integration](worker-integration.md#routine-rollout). |
-| `project.observe` | PHP remains the active owner. | Bind watched PR evidence and the authoritative findings revision to the captured groups. Establish child eligibility before handing execution to Rust. |
-| `project.pr_merge` | PHP remains the active owner. | Persist the expected-head squash claim under the Project lock. Provide a scoped installation-token grant and revoke, with authoritative PR readback after an ambiguous PUT. |
+| `project.observe` | Projects bounded watched PR readings against the captured group rows. | PHP passes the native no-index result for groups without maintenance. A refresh with an existing index stays in PHP projection. |
+| `project.pr_merge` | Settles the squash receipt or a confirmed timeout readback under the Project lock. | The original native run performs the single expected-head PUT and revokes its scoped token. The Gateway adapter can verify an ambiguous timeout by reading the admitted PR. |
 
 ## Persistent comparisons
 

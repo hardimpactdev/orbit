@@ -16,6 +16,7 @@ use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RetiredOperationSettlement;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunSettlement;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
@@ -37,7 +38,7 @@ final readonly class CancelOperationAction
         DB::transaction(function () use ($operation): void {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             abort_if(in_array($operation->kind, OperationKinds::PrivateConnKinds, true), 404);
-            if ($operation->status->terminal()) {
+            if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 return;
             }
             if (ExecutorFence::holds($operation)) {

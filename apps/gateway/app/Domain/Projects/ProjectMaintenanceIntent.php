@@ -76,7 +76,15 @@ final readonly class ProjectMaintenanceIntent
                 }
             }
 
-            return $this->start->execute($kind, 'project', $project->id, $node, $input, 'project-maintenance', $requestId);
+            $rustProvider = ($kind === 'project.detect' && ! $open
+                || $kind === 'project.observe' && $groups->every(static fn (Task $group): bool => $group->maintenance === null))
+                && ProjectRustSettlement::enabled($kind);
+            $operation = $this->start->execute($kind, 'project', $project->id, $node, $input, 'project-maintenance', $requestId, start: ! $rustProvider);
+            if ($rustProvider) {
+                app(ProjectRustSettlement::class)->startProvider($operation);
+            }
+
+            return $operation;
         });
     }
 }

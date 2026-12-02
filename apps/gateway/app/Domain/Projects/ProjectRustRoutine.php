@@ -5,31 +5,22 @@ declare(strict_types=1);
 namespace App\Domain\Projects;
 
 use App\Actions\Operations\StartOperationAction;
-use App\Domain\Engine\EngineRun;
-use App\Domain\Engine\MachineBus;
 use App\Domain\GitHub\GitHubRepository;
-use App\Domain\Operations\OperationRunBudgets;
-use App\Domain\Operations\OperationStore;
-use App\Domain\Operations\OperationVersions;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Models\Operation;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\DB;
-use Throwable;
 
 /** Binds the fulfilled weekly slot to the Rust worker in the admission transaction. */
 final readonly class ProjectRustRoutine
 {
     public const string Kind = 'project.routine';
 
-    public function __construct(private StartOperationAction $start, private OperationStore $store, private MachineBus $bus) {}
+    public function __construct(private StartOperationAction $start, private ProjectRustSettlement $settlement) {}
 
     /** @param array<string, mixed> $input */
     public function admit(int $project, int $node, array $input, string $requestId): ?Operation
     {
-        if (config()->string('orbit.rust_engine_socket') === ''
-            || ! in_array(self::Kind, config()->array('orbit.engine.kinds'), true)
-            || OperationVersions::admit(self::Kind) !== 1
+        if (! ProjectRustSettlement::enabled(self::Kind)
             || ! $this->fulfilled($input)) {
             return null;
         }
@@ -40,26 +31,7 @@ final readonly class ProjectRustRoutine
             return $operation;
         }
 
-        $state = $operation->state ?? [];
-        unset($state['swamp_start']);
-        $state['swamp_run_id'] = EngineRun::runIdOf($operation->id);
-        $operation->state = $state;
-        $budget = OperationRunBudgets::seconds($operation);
-        $state['engine'] = [
-            'owner' => 'rust',
-            'local_plan' => self::Kind,
-            'start_pending' => true,
-            'budget_seconds' => $budget,
-            'deadline_ms' => (int) $operation->created_at->getPreciseTimestamp(3) + $budget * 1000,
-        ];
-        $this->store->change($operation, ['state' => $state]);
-        DB::afterCommit(function () use ($operation): void {
-            try {
-                $this->bus->publishStart($operation->id);
-            } catch (Throwable $exception) {
-                report($exception);
-            }
-        });
+        $this->settlement->bind($operation);
 
         return $operation;
     }

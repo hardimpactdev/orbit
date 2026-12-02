@@ -14,6 +14,7 @@ use App\Domain\Operations\OperationOverdueAlerts;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 
@@ -30,7 +31,7 @@ final readonly class ExpireOperationAction
         return DB::transaction(function () use ($operation): Operation {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $deadline = OperationRunBudgets::deadline($current);
-            if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current)) {
+            if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current) || ProjectRustSettlement::hasCompletedProvider($current)) {
                 return $current;
             }
             $state = $current->state ?? [];

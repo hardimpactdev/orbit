@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 source_repo=$1
 bundle=$2
+mode=${3:-routine}
 fixture=$(mktemp -d)
 worker=
 root=
@@ -20,18 +21,22 @@ cleanup() {
 trap 'status=$?; cleanup || exit 1; exit "$status"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir -p "$fixture/stock" "$fixture/tmp" "$HOME/.cache/orbit-inspect"
-# The stock selector requires a UUID-shaped work root.
-root="$HOME/.cache/orbit-inspect/$(cat /proc/sys/kernel/random/uuid)"
-mkdir "$root"
-git -C "$source_repo" archive f9f06d2cb1:swamp extensions | tar -xf - -C "$fixture/stock"
+mkdir -p "$fixture/tmp"
 tar -xf "$bundle/source.tar" -C "$fixture"
-cp "$bundle/stock-captures.ts" "$fixture/"
-week=$(date -u -d "$(date -u +%F) -$(( $(date -u +%u) - 1 )) days" +%F)
-sed "s/2026-11-16/$week/g; s/2026-11-22T23:59:59Z/${week}T12:00:00Z/" "$bundle/fulfilled-slot.json" > "$fixture/intent.json"
-timeout -k 5s 60s deno run --no-config --allow-read="$fixture,$root" --allow-write="$fixture,$root" \
-  "$fixture/stock-captures.ts" "$fixture/intent.json" "$fixture" "$root" > "$fixture/capture.log" 2>&1 ||
-  { printf 'stock_capture=failed\n'; exit 1; }
+suite=ProjectRustProviderTest
+if [[ "$mode" == routine ]]; then
+  suite=ProjectRustRoutineTest
+  mkdir -p "$fixture/stock" "$HOME/.cache/orbit-inspect"
+  root="$HOME/.cache/orbit-inspect/$(cat /proc/sys/kernel/random/uuid)"
+  mkdir "$root"
+  git -C "$source_repo" archive f9f06d2cb1:swamp extensions | tar -xf - -C "$fixture/stock"
+  cp "$bundle/stock-captures.ts" "$fixture/"
+  week=$(date -u -d "$(date -u +%F) -$(( $(date -u +%u) - 1 )) days" +%F)
+  sed "s/2026-11-16/$week/g; s/2026-11-22T23:59:59Z/${week}T12:00:00Z/" "$bundle/fulfilled-slot.json" > "$fixture/intent.json"
+  timeout -k 5s 60s deno run --no-config --allow-read="$fixture,$root" --allow-write="$fixture,$root" \
+    "$fixture/stock-captures.ts" "$fixture/intent.json" "$fixture" "$root" > "$fixture/capture.log" 2>&1 ||
+    { printf 'stock_capture=failed\n'; exit 1; }
+fi
 cd "$fixture/apps/gateway"
 cp -a --reflink=auto "$source_repo/apps/gateway/vendor" vendor
 mkdir -p bootstrap/cache storage/framework/{cache,sessions,views} storage/logs
@@ -53,8 +58,8 @@ done
 if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp" ORBIT_TEST_TMPDIR="$fixture/tmp" ORBIT_TEST_DATABASE="$db" \
   PROJECT_PROOF_WORKER_SOCKET="$socket" PROJECT_PROOF_STOCK_CAPTURE="$fixture/routine.json" \
   php vendor/bin/pest --colors=never --no-progress --default-time-limit 60 \
-  tests/Feature/Domain/Projects/ProjectRustRoutineTest.php > "$fixture/pest.log" 2>&1; then
+  tests/Feature/Domain/Projects/"$suite".php > "$fixture/pest.log" 2>&1; then
   printf 'php_rust_pair=failed\n'
   exit 1
 fi
-printf 'routine_parity=passed\n'
+printf '%s_parity=passed\n' "$mode"
