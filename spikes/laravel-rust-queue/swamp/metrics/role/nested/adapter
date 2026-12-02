@@ -39,8 +39,11 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
         r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
         r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"
         r"Host key verification failed|Connection closed|bad ownership or modes|a password is required|"
-        r"accepted publickey|session opened|session closed|invalid user|user not allowed|preauth|"
+        r"accepted publickey|session opened|session closed|invalid user|user not allowed|"
         r"kex_exchange_identification|fork failed|resource temporarily unavailable|no such file or directory|"
+        r"preauth child [0-9]+ (?:exited with status|terminated by signal) [0-9]+|preauth|"
+        r"refusing connection|beginning maxstartups throttling|penalty: (?:caused crash|failed authentication)|"
+        r"error in libcrypto|could not load host key|sshd-session|sshd-auth|bad packet length|fatal:|"
         r"failed to mount|failed to start|failed to create|failed to set up|"
         r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
         r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
@@ -76,7 +79,15 @@ output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
         fi
-        jq -e --arg owner "$owner" '.owner == $owner and .enable.status == "succeeded" and .disable.status == "succeeded"' "$base/verdict.json" >/dev/null
+        python3 - "$base/verdict.json" "$owner" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+assert result["owner"] == sys.argv[2]
+assert result["enable"]["status"] == result["disable"]["status"] == "succeeded"
+PYTHON
         cp "$base/verdict.json" "$bundle/$owner.json"
         cat "$bundle/$owner.json"
         ;;

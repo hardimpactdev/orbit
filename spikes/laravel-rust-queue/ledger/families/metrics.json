@@ -71,7 +71,6 @@
     },
     "metrics.disable": {
       "blockers": [
-        "Advertise the implemented metrics.disable.r1 receipt plan in the private worker capability response.",
         "Run the guarded retain-data removal through matched disposable PHP and Rust Gateway legs, verify the retained volume contents and exact host cleanup, and record passing Swamp evidence."
       ],
       "chart": {
@@ -110,8 +109,7 @@
     },
     "metrics.enable": {
       "blockers": [
-        "Advertise the implemented metrics.enable.r1 receipt plan in the private worker capability response.",
-        "Resolve swamp.start_unavailable on the ordinary stock leg, then run paired Gateway enable legs with the pinned packages and enrolled executor recipient and record authenticated login, scrapes, HTTPS and cleanup."
+        "Resolve the isolated stock fixture's SSH preauthentication closure and complete its native workflow. Run the paired Rust Gateway leg with the pinned packages and enrolled executor recipient, then record authenticated login, scrapes, HTTPS and cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -163,6 +161,16 @@
           "run_id": "b1fbcbe5-898c-4e75-bf57-3c36c0683325",
           "verdict": "failed",
           "verified_at": "2026-12-02T22:05:52Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-ssh-readiness",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-ssh-readiness.json",
+          "notes": "The private Metrics host closed pinned SSH connections during preauthentication before stock Gateway admission. Both runs removed all fixtures and cgroups.",
+          "php_vs_rust_parity": false,
+          "run_id": "982fcdfa-9caa-477f-89d4-043893c20eb6",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T22:30:46Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]

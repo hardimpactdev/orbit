@@ -14,12 +14,13 @@ as_orbit() {
 }
 export -f as_orbit
 ip address add "$GATEWAY_ADDRESS/32" dev lo
-/usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
 ufw --force enable >"$base/ufw.log" 2>&1
 python3 "$bundle/registry.py" "$bundle/images" >"$base/registry.log" 2>&1 &
 systemctl start docker.service
 docker pull --quiet prom/prometheus:v3.5.0 >"$base/pull.log" 2>&1
 docker pull --quiet grafana/grafana:12.1.1 >>"$base/pull.log" 2>&1
+/usr/sbin/sshd -t -f "$base/sshd.conf" -E "$base/sshd.log"
+/usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log" &
 
 chmod 0711 "$outer" "$outer/legs" "$outer/$owner" "$outer/$owner/apps" "$source" "$source/public"
 install -d -o orbit -g orbit -m 0711 "$base"
@@ -137,7 +138,7 @@ PYTHON
     as_orbit "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .2; done'
     curl --noproxy '*' -fsS --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans \
-        | jq -e '.plans | index("metrics.enable.r1") != null and index("metrics.disable.r1") != null' >"$base/plans.log"
+        | python3 -c 'import json,sys; assert {"metrics.enable.r1", "metrics.disable.r1"}.issubset(json.load(sys.stdin)["plans"])' >"$base/plans.log"
     as_orbit php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .2; done' _ "$base/consumer.log"
     "$bundle/agent" execute serve >"$base/executor.log" 2>&1 &
