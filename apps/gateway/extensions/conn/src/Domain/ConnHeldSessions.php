@@ -25,7 +25,7 @@ use Orbit\Extensions\Conn\Models\ConnPairing;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
 
 /**
- * The sessions the Gateway holds for Nodes on container T3 servers ([Held sessions](/reference/conn#held-sessions)). A held session is a
+ * The sessions the Gateway holds for Nodes on registered host and container T3 servers ([Held sessions](/reference/conn#held-sessions)). A held session is a
  * held pairing: the Gateway minted its link and redeemed it itself. A Node reads its current one; the Gateway renews it, withdraws it
  * when it must end, and owes its revoke on the server until a revoke by its pairing id has covered it.
  */

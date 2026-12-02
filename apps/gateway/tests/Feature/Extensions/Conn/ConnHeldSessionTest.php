@@ -139,6 +139,45 @@ function heldServer(Project $project, Node $node, string $name, string $power = 
     return $environment;
 }
 
+/** A registered host T3 server of the Node: no Instance, so nothing sleeps or is removed. */
+function heldHostServer(Node $node, string $name = 'host'): ConnEnvironment
+{
+    return ConnEnvironment::query()->create(['environment_id' => 'env-'.$name, 'label' => $name, 'url' => 'http://'.$node->wireguard_ip.':3773',
+        'node_id' => $node->id, 'admin_session' => 'private-admin-'.$name, 'admin_session_expires_at' => now()->addDays(20), 'registered_at' => now()]);
+}
+
+/** The T3 server at env-host, as registration reads it: it serves env-host and accepts any admin session for 30 days. */
+function hostT3Client(): T3ServerClient
+{
+    return new class implements T3ServerClient
+    {
+        public function describe(string $baseUrl): T3EnvironmentDescriptor
+        {
+            return new T3EnvironmentDescriptor('env-host', 'host', '0.0.20');
+        }
+
+        public function describes(array $baseUrls, float $timeoutSeconds): array
+        {
+            return [];
+        }
+
+        public function session(string $baseUrl, string $adminSession): T3AdminSession
+        {
+            return new T3AdminSession($adminSession, CarbonImmutable::now()->addDays(30), ['access:read', 'access:write']);
+        }
+
+        public function shell(string $baseUrl, string $adminSession): array
+        {
+            return [];
+        }
+
+        public function shells(array $servers, float $timeoutSeconds): array
+        {
+            return [];
+        }
+    };
+}
+
 function readHeld(Node $caller, ConnEnvironment $environment): TestResponse
 {
     return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->getJson("/api/v1/conn/environments/{$environment->environment_id}/session");
@@ -289,11 +328,7 @@ describe('the session handle', function (): void {
         expect(Operation::query()->where('kind', 'conn.session_hold')->where('input->caller_node_id', $stranger->id)->exists())->toBeFalse();
     });
 
-    it('refuses a host server and an asleep server without a held session, and answers a held one while asleep', function (): void {
-        $hostServer = ConnEnvironment::query()->create(['environment_id' => 'env-host', 'label' => 'host', 'url' => 'http://10.44.1.1:3773',
-            'node_id' => $this->host->id, 'admin_session' => 'private-admin', 'admin_session_expires_at' => now()->addDays(20), 'registered_at' => now()]);
-        readHeld($this->phone, $hostServer)->assertStatus(409)->assertJsonPath('error.code', 'conn.environment_not_instance');
-
+    it('refuses an asleep server without a held session, and answers a held one while asleep', function (): void {
         $asleep = heldServer($this->project, $this->host, 'asleep', 'stopped');
         readHeld($this->phone, $asleep)->assertStatus(409)->assertJsonPath('error.code', 'conn.environment_asleep');
 
@@ -992,6 +1027,139 @@ describe('the owed work reconcile, with the hourly tick disabled', function (): 
     });
 });
 
+describe('held sessions on a registered host server', function (): void {
+    beforeEach(function (): void {
+        $this->hostServer = heldHostServer($this->host);
+    });
+
+    it('holds and serves a session for a Node with access, and refuses a Node without access or an ended admin session', function (): void {
+        readHeld($this->phone, $this->hostServer)->assertStatus(202)->assertJsonPath('data.kind', 'conn.session_hold');
+        $hold = holdOperation($this->phone, $this->hostServer);
+        expect($hold->input['intent']['url'])->toBe('http://10.44.1.1:3773');
+        endHold($hold);
+
+        readHeld($this->phone, $this->hostServer)->assertOk()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('data.environment_id', 'env-host')->assertJsonPath('data.url', 'http://10.44.1.1:3773')
+            ->assertJsonPath('data.pairing_id', $hold->target_id)->assertJsonPath('data.access_token', 'held-session-sentinel');
+
+        $stranger = heldNode('stranger', '10.44.0.79');
+        NodeAccess::query()->create(['consumer_node_id' => $stranger->id, 'serving_node_id' => $stranger->id]);
+        readHeld($stranger, $this->hostServer)->assertStatus(403)->assertJsonPath('error.code', 'node_access.required');
+
+        $expired = heldHostServer($this->host, 'expired');
+        $expired->forceFill(['admin_session_expires_at' => now()->subMinute()])->save();
+        readHeld($this->phone, $expired)->assertStatus(409)->assertJsonPath('error.code', 'conn.session_expired');
+        expect(Operation::query()->where('kind', 'conn.session_hold')->pluck('input')->pluck('conn_environment_id')->all())->toBe([$this->hostServer->id]);
+    });
+
+    it('withdraws and revokes a host held session at once when the Node\'s grant is removed', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+
+        app(RemoveNodeAccessAction::class)->execute($this->phone, $this->host, $this->phone);
+
+        expect($held->fresh())->session->toBeNull()->withdrawn_at->not->toBeNull()
+            ->and(collect(revokes())->map(fn (Operation $revoke): array => $revoke->input['pairing_ids'])->all())->toBe([[$held->id]]);
+        endRevoke(revokes()[0]);
+        expect($held->fresh())->withdrawn_at->toBeNull()->revoked_at->not->toBeNull();
+        readHeld($this->phone, $this->hostServer)->assertStatus(403)->assertJsonPath('error.code', 'node_access.required');
+    });
+
+    it('hands a deleted Node\'s host held session to the Gateway Node and revokes it by its pairing id', function (): void {
+        $laptop = heldNode('laptop', '10.44.0.78');
+        NodeAccess::query()->create(['consumer_node_id' => $laptop->id, 'serving_node_id' => $this->host->id]);
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($laptop, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+
+        app(NodeRemovalRecords::class)->remove(['node_id' => $laptop->id, 'name' => 'laptop', 'task_vm_id' => null, 'route_ids' => []], [], ['routes' => []]);
+
+        expect($held->fresh())->node_id->toBe(SwampNodeFixture::Id)->session->toBeNull()->withdrawn_at->not->toBeNull()
+            ->and(collect(revokes())->map(fn (Operation $revoke): array => $revoke->input['pairing_ids'])->all())->toBe([[$held->id]]);
+    });
+
+    it('admits a host revoke a crash lost, and a failed one again once the retry window passed, from the reconcile', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+        $held->forceFill(['session' => null, 'withdrawn_at' => now()])->save();
+
+        expect(app(ConnOwedWork::class)->reconcile())->toBe([$this->hostServer->id])
+            ->and(revokes())->toHaveCount(1)->and(revokes()[0]->input['pairing_ids'])->toBe([$held->id]);
+        endRevoke(revokes()[0], 'failed', 'conn.revocation_failed');
+
+        app(ConnOwedWork::class)->reconcile();
+        expect(revokes())->toHaveCount(1);
+        $this->travel(ConnOwedWork::RetryMinutes + 1)->minutes();
+        app(ConnOwedWork::class)->reconcile();
+        expect(revokes())->toHaveCount(2)->and(revokes()[1]->input['pairing_ids'])->toBe([$held->id]);
+    });
+
+    it('starts the registration cleanup that waited for a running hold at the hold\'s end', function (): void {
+        $hold = app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer);
+        $this->hostServer->forceFill(['cleanup_version' => 2, 'cleanup_completed_version' => 1])->save();
+        app(ConnOwedWork::class)->advance($this->hostServer->id);
+        expect(cleanups())->toBe([]);
+
+        endHold($hold);
+
+        expect(cleanups())->toHaveCount(1)->and(cleanups()[0]->input['conn_environment_id'])->toBe($this->hostServer->id)
+            ->and(cleanups()[0]->input['cleanup_version'])->toBe(2);
+    });
+
+    it('renews a host held session within seven days of its end from the hourly sweep, then revokes the one it replaced', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $old = ConnPairing::query()->where('held', true)->sole();
+        expect(app(ConnHeldSessionSweep::class)->run())->toBe([]);
+
+        $this->travel(24)->days();
+        $this->hostServer->forceFill(['admin_session_expires_at' => now()->addDays(20)])->save();
+        $admitted = app(ConnHeldSessionSweep::class)->run();
+        $renewal = holdOperation($this->phone, $this->hostServer);
+        expect($admitted)->toBe([$renewal->id])->and($renewal->input['renews_pairing_id'])->toBe($old->id);
+
+        $this->vault->session = 'renewed-held-sentinel';
+        endHold($renewal);
+        readHeld($this->phone, $this->hostServer)->assertOk()->assertJsonPath('data.access_token', 'renewed-held-sentinel');
+        expect($old->fresh())->session->toBeNull()->withdrawn_at->not->toBeNull()
+            ->and(revokes()[0]->input['pairing_ids'])->toBe([$old->id]);
+    });
+
+    it('admits an owed host revoke from the hourly sweep', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+        $held->forceFill(['session' => null, 'withdrawn_at' => now()])->save();
+
+        $admitted = app(ConnHeldSessionSweep::class)->run();
+
+        expect($admitted)->toBe([revokes()[0]->id])->and(revokes()[0]->input['pairing_ids'])->toBe([$held->id]);
+    });
+
+    it('refuses to unregister a host server while a hold runs, and removes its held sessions once it ended', function (): void {
+        $hold = app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer);
+
+        expect(fn () => app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host'))
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('operation.target_busy'));
+
+        endHold($hold);
+        expect(app(UnregisterConnEnvironmentAction::class)->execute($this->phone, 'env-host'))->toBeTrue()
+            ->and(ConnPairing::query()->where('held', true)->exists())->toBeFalse();
+    });
+
+    it('extends a host server\'s held sessions in place when it registers again on a 0.5.0 server', function (): void {
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->hostServer));
+        $held = ConnPairing::query()->where('held', true)->sole();
+        $seen = connServer('0.5.0');
+        app()->instance(T3ServerClient::class, hostT3Client());
+
+        app(RegisterConnEnvironmentAction::class)->execute($this->host,
+            new RegisterConnEnvironmentData('env-host', 'host', 'http://10.44.1.1:3773', 'private-admin-host-again'));
+
+        expect(collect($seen)->where('path', '/api/auth/clients/extend')->pluck('bearer')->all())->toContain('Bearer held-session-sentinel')
+            ->and($held->fresh())->withdrawn_at->toBeNull()->revoked_at->toBeNull()
+            ->and($held->fresh()->session_expires_at->gt(ConnSessionLifetime::longLived()))->toBeTrue();
+        readHeld($this->phone, $this->hostServer)->assertOk()->assertJsonPath('data.pairing_id', $held->id);
+    });
+});
+
 it('pre-mints held sessions for the creating profile\'s Nodes that reach a new clone\'s server while the switch is on, and none while it is off', function (bool $on): void {
     config(['orbit.conn.held_session_premint' => $on]);
     $desk = heldNode('desk', '10.44.0.80');
@@ -1136,33 +1304,7 @@ describe('until-revoked lifetimes, with the hourly tick disabled', function (): 
 
     it('extends a host server\'s Gateway session in place at its registration on a 0.5.0 server', function (): void {
         $seen = connServer('0.5.0');
-        app()->instance(T3ServerClient::class, new class implements T3ServerClient
-        {
-            public function describe(string $baseUrl): T3EnvironmentDescriptor
-            {
-                return new T3EnvironmentDescriptor('env-host', 'host', '0.0.20');
-            }
-
-            public function describes(array $baseUrls, float $timeoutSeconds): array
-            {
-                return [];
-            }
-
-            public function session(string $baseUrl, string $adminSession): T3AdminSession
-            {
-                return new T3AdminSession($adminSession, CarbonImmutable::now()->addDays(30), ['access:read', 'access:write']);
-            }
-
-            public function shell(string $baseUrl, string $adminSession): array
-            {
-                return [];
-            }
-
-            public function shells(array $servers, float $timeoutSeconds): array
-            {
-                return [];
-            }
-        });
+        app()->instance(T3ServerClient::class, hostT3Client());
 
         $environment = app(RegisterConnEnvironmentAction::class)->execute($this->host,
             new RegisterConnEnvironmentData('env-host', 'host', 'http://10.44.1.1:3773', 'private-admin-host'));

@@ -71,7 +71,7 @@ Remove a stale host T3 server entry from the Gateway registry with `DELETE /api/
 
 Access is owner-scoped and requires Conn enabled plus node access to the registering Node (or Gateway access after Node removal), returning `node_access.required` (403) otherwise. Servers bound to a container Instance (`instance_id` set) refuse with `conn.environment_is_instance` (409); destroy the Instance instead. A running `conn.*` Operation on the server refuses with `operation.target_busy` (409).
 
-Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
+Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. Like device pairings, the [held sessions](#held-sessions) go without a revoke on the server, also a withdrawn one whose revoke was still owed: a session a Node already read stays valid on the server until it ends. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
 
 T3 and the Conn Server refuse a session that revokes itself, so the Gateway's admin session stays valid on the server after the row goes. Unregister keeps it in a hidden `conn_owed_gateway_revokes` row that no server list reads. The owed-work reconcile revokes it only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It calls `POST /api/auth/logout` with that session's own bearer and no body. A 401 means an earlier logout already revoked it, so the row goes either way. Against an older server the row stays owed.
 
@@ -115,7 +115,9 @@ Devices pair with non-container T3 servers by requesting a pairing link through 
 
 ### Held sessions
 
-On container Instance T3 servers, devices never pair directly. On first `GET /api/v1/conn/environments/{environment}/session`, the Gateway admits `conn.session_hold` (deduplicating concurrent reads without `Idempotency-Key`), pairs itself for that Node, and stores and returns the held session. Set `ORBIT_CONN_HELD_SESSION_PREMINT=true` (default `false`) to pre-mint held sessions.
+A held session lets a Node reach a T3 server without pairing with it as a device. It works on a registered host server and on a container Instance's server, so a Node on one machine reaches a Conn Server on another through Orbit, with no peer link. On container servers, devices never pair directly. On first `GET /api/v1/conn/environments/{environment}/session`, the Gateway admits `conn.session_hold` (deduplicating concurrent reads without `Idempotency-Key`), pairs itself for that Node, and stores and returns the held session. Set `ORBIT_CONN_HELD_SESSION_PREMINT=true` (default `false`) to pre-mint held sessions on new clones.
+
+Any server refuses a new hold with `conn.session_expired` (409) once the Gateway admin session has ended. A container's server also refuses one while its Instance sleeps (`conn.environment_asleep`) or is being removed (`instance.removal_conflict`). A session the Node already holds still answers while the Instance sleeps. The hourly sweep renews each held session within seven days of its end, on host and container servers alike, and a container's wake renews its own. A withdrawn session owes its revoke as [owed work](#owed-work).
 
 ### Session cleanup
 
@@ -123,9 +125,9 @@ On container Instance T3 servers, devices never pair directly. On first `GET /ap
 
 ### Owed work
 
-A container T3 server's owed work lives in its rows, so it survives a Gateway restart: each withdrawn held session owes a revoke by its pairing id, and a `cleanup_version` above `cleanup_completed_version` owes the cleanup of earlier Gateway sessions.
+Registered host servers and container servers both carry owed work. A server's owed work lives in its rows, so it survives a Gateway restart: each withdrawn held session owes a revoke by its pairing id, and a `cleanup_version` above `cleanup_completed_version` owes the cleanup of earlier Gateway sessions.
 
-The end of a Conn Operation that holds the server (a hold, a revoke, a cleanup) and the Instance's wake admit the next owed revoke, then the cleanup, without the hourly tick. An interrupted revoke or cleanup is admitted again at once. A sleeping or removing Instance starts nothing until its wake. The Gateway stops serving a withdrawn session at once.
+The end of a Conn Operation that holds the server (a hold, a revoke, a cleanup) and a container Instance's wake admit the next owed revoke, then the cleanup, without the hourly tick. An interrupted revoke or cleanup is admitted again at once. A container whose Instance sleeps or is being removed starts nothing until its wake; a host server has no such pause. The Gateway stops serving a withdrawn session at once.
 
 The `conn:owed-work:advance` command runs every five minutes while Conn is on. It admits what no such event will. A revoke or cleanup that failed, as an unreachable host leaves it, is admitted again once 15 minutes have passed. A revoke that waited while the Gateway admin session had ended starts once a session is recorded. Work whose after-commit admission a crash lost starts at the next run. A withdrawn session past its recorded end owes nothing, because T3 refuses it already. One whose end is unknown owes its revoke until a revoke by its pairing id covers it, however old.
 
