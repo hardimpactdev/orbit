@@ -86,6 +86,8 @@ pub fn wireguard_key_read(
 pub struct LinkState {
     public_key: Option<String>,
     up: bool,
+    listen_port: u16,
+    fwmark: u32,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +96,7 @@ struct Link {
     flags: Vec<String>,
 }
 
-/// Observes the administrative link state and installed public key of one live interface.
+/// Observes public settings and administrative state of one live interface.
 /// # Errors
 /// Invalid interface, failed read or malformed link state.
 pub fn wireguard_link_read(
@@ -116,9 +118,29 @@ pub fn wireguard_link_read(
     if link.ifname != interface {
         return Err(failure());
     }
+    let setting = |field: &str| {
+        command(
+            system,
+            vec!["show".to_owned(), interface.clone(), field.to_owned()],
+        )
+    };
+    let listen_port = setting("listen-port")?
+        .trim()
+        .parse()
+        .map_err(|_| failure())?;
+    let mark = setting("fwmark")?;
+    let fwmark = match mark.trim() {
+        "off" => 0,
+        hex => hex
+            .strip_prefix("0x")
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+            .ok_or_else(failure)?,
+    };
     Ok(LinkState {
         public_key: key(system, &interface)?,
         up: link.flags.iter().any(|flag| flag == "UP"),
+        listen_port,
+        fwmark,
     })
 }
 

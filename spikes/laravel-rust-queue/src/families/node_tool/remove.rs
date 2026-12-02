@@ -17,6 +17,8 @@ type PeerSet = BTreeMap<String, BTreeSet<String>>;
 struct HubLink {
     public_key: Option<String>,
     up: bool,
+    listen_port: u16,
+    fwmark: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,11 +37,15 @@ fn peer_update(
     hub_key: &str,
     key_file_public_key: Option<&str>,
     link: &HubLink,
+    expected_port: u16,
     departing_key: &str,
     admitted: &PeerSet,
     live: &PeerSet,
 ) -> Result<OrderPayload, Refusal> {
     if !link.up
+        || expected_port == 0
+        || link.listen_port != expected_port
+        || link.fwmark != u32::from(expected_port)
         || link.public_key.as_deref() != Some(hub_key)
         || key_file_public_key != Some(hub_key)
         || !valid_key(hub_key)
@@ -104,7 +110,13 @@ mod tests {
         STANDARD.encode([byte; 32])
     }
 
-    fn qualify(count: u8, omit_neighbor: bool, link_up: bool) -> Result<OrderPayload, Refusal> {
+    fn qualify(
+        count: u8,
+        omit_neighbor: bool,
+        link_up: bool,
+        port: u16,
+        mark: u32,
+    ) -> Result<OrderPayload, Refusal> {
         let hub = key(200);
         let admitted: PeerSet = (1..=count)
             .map(|id| (key(id), BTreeSet::from([format!("10.10.0.{id}/32")])))
@@ -129,7 +141,10 @@ mod tests {
             &HubLink {
                 public_key: Some(hub.clone()),
                 up: link_up,
+                listen_port: port,
+                fwmark: mark,
             },
+            51820,
             &key(1),
             &admitted,
             &live,
@@ -138,26 +153,42 @@ mod tests {
 
     #[test]
     fn exact_live_peer_set_is_required_and_only_the_departing_peer_is_removed() {
-        let order = qualify(2, false, true).unwrap();
+        let order = qualify(2, false, true, 51820, 51820).unwrap();
         assert_eq!(
             order.input["peers"],
             json!([{
                 "public_key": key(2), "allowed_ips": ["10.10.0.2/32"],
             }])
         );
-        assert_eq!(qualify(2, true, true).unwrap_err(), Refusal::PeerSetChanged);
-        assert_eq!(qualify(2, false, false).unwrap_err(), Refusal::HubNotReady);
+        assert_eq!(
+            qualify(2, true, true, 51820, 51820).unwrap_err(),
+            Refusal::PeerSetChanged
+        );
+        assert_eq!(
+            qualify(2, false, false, 51820, 51820).unwrap_err(),
+            Refusal::HubNotReady
+        );
+    }
+
+    #[test]
+    fn hub_interface_settings_must_match_the_frozen_port() {
+        for (port, mark) in [(51821, 51820), (51820, 0), (51820, 51821)] {
+            assert_eq!(
+                qualify(2, false, true, port, mark).unwrap_err(),
+                Refusal::HubNotReady
+            );
+        }
     }
 
     #[test]
     fn a_set_below_the_primitive_peer_limit_can_exceed_the_signed_wire_limit() {
         let last_that_fits = (2..=128)
-            .take_while(|count| qualify(*count, false, true).is_ok())
+            .take_while(|count| qualify(*count, false, true, 51820, 51820).is_ok())
             .last()
             .unwrap();
         assert!(last_that_fits < 128);
         assert_eq!(
-            qualify(last_that_fits + 1, false, true).unwrap_err(),
+            qualify(last_that_fits + 1, false, true, 51820, 51820).unwrap_err(),
             Refusal::OversizeOrder
         );
     }

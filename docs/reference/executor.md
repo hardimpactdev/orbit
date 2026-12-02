@@ -265,7 +265,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
-| `wireguard.link.read` | The administrative state and public key of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
+| `wireguard.link.read` | The administrative state and public settings of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
 | `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
 | `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
@@ -620,13 +620,17 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
-| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
+| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Returns `rcode` as `NOERROR` or `NXDOMAIN` and `authoritative` from the DNS AA flag. The `matches` field is true for a single direct A or AAAA answer with the requested name and address. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
 | `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
-| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
+| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
+
+The WireGuard link read returns zero for a disabled mark and null for `public_key` on a live interface without an installed key. Unavailable or malformed state fails with `wireguard.command_failed`.
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
@@ -1289,7 +1293,9 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 #### Download an immutable file
 
-`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits.
+
+The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
 #### One line of a file
 

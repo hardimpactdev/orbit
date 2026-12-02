@@ -220,8 +220,8 @@
     },
     "node.remove": {
       "blockers": [
-        "Candidate preflight checks the exact admitted /32 peer set against the live set, compares expected, file-derived and installed Hub keys, requires the link up, and checks the signed wire bound. The live link read does not expose ListenPort or FwMark, and peer convergence does not reconcile them.",
-        "Qualify the guarded Hub configuration and peer-file changes and authoritative DNS observations on a disposable Hub. dns.private.query proves an exact positive address; its false result does not distinguish an absent name from a wrong answer.",
+        "Candidate preflight checks the exact admitted /32 peer set against the live set, compares expected, file-derived and installed Hub keys, requires the link up, and checks the signed wire bound. The link read exposes ListenPort and FwMark and preflight refuses drift from the frozen Hub port. Reconciliation of either setting remains pending.",
+        "Qualify the guarded Hub configuration and peer-file changes and authoritative DNS observations on a disposable Hub. dns.private.query reports NXDOMAIN separately from a NOERROR answer mismatch and exposes the authoritative flag. The disposable Hub has yet to confirm both positive neighbor and departing-name observations.",
         "Direct PHP admission, durable receipt-bound worker, stock terminal projection, and a live paired proof with verified teardown remain pending."
       ],
       "chart": {
