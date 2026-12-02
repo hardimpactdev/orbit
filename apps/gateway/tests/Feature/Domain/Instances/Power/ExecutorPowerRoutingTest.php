@@ -152,6 +152,26 @@ it('projects a signed sleep and keeps its engine for the wake after disabling ne
     expect(app(InstanceWake::class)->admitDeferred($instance, 'conn', null)->input[ExecutorPowerIntent::Managed])->toBeTrue();
 });
 
+it('matches only the issued Sleep step and uses the Node clock for authoritative absence', function (): void {
+    $instance = managedPowerFixture();
+    $sleep = app(InstanceSleep::class)->start($instance, 'cli', null);
+    $signed = now()->getTimestampMs();
+    $expires = $signed + 8_000;
+    $nonce = str_repeat('a', 32);
+    $key = ['operation' => $sleep->id.':sleep', 'nonce' => $nonce];
+    $done = [...journalRecord($sleep, 'sleep', 'done', ['status' => 'slept', 'receipt' => ['sleep' => 'frozen']]), ...$key];
+    $lookup = fn (): array|string => app(ExecutorJournalLookup::class)->findStep($sleep, 'sleep', 'sleep', $nonce, $expires, $signed);
+
+    journalAnswers([[]], aheadMs: 6_000);
+    expect($lookup())->toBe(ExecutorJournalLookup::Open);
+    $commands = journalAnswers([[], [$done], [[...$done, 'nonce' => str_repeat('b', 32)]], null]);
+    expect($lookup())->toBe(ExecutorJournalLookup::Absent)
+        ->and($lookup())->toMatchArray(['status' => 'done', 'operation' => $sleep->id.':sleep', 'receipt' => ['sleep' => 'frozen']]);
+    expect($lookup)->toThrow(RuntimeException::class, 'different order');
+    expect($lookup)->toThrow(RuntimeException::class, 'could not be read');
+    expect($commands[0])->toContain('"operation":"'.$sleep->id.':sleep","action":"sleep","target":"'.$instance->id.'"');
+});
+
 it('projects the residual-memory safety stop as stopped, with no frozen plan for the next wake', function (): void {
     $instance = managedPowerFixture();
     $instance->runtime()->update(['power_state' => InstanceRuntimePowerState::Running]);

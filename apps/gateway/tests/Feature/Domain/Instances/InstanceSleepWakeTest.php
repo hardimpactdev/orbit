@@ -5,7 +5,11 @@ declare(strict_types=1);
 use App\Actions\GatewayReleases\WaitForGatewayReleaseIdleAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Operations\OperationListItemData;
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceFleetOperation;
 use App\Domain\Instances\InstanceLifecycleContribution;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstancePlacement;
@@ -34,6 +38,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Route;
 use App\Models\Task;
 use Carbon\CarbonInterval;
@@ -41,6 +46,7 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Defer\DeferredCallbackCollection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
@@ -162,6 +168,67 @@ it('lets no extension read a refused Instance before its refusal', function (): 
 
     expect(fn () => app(InstanceSleep::class)->start($clone, null, null))->toThrow(
         fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('instance.lifecycle_busy'));
+});
+
+it('binds one manual Rust Sleep after the Conn read and joins and replays its original Operation', function (): void {
+    $clone = sleepingClone();
+    config(['orbit.rust_engine_socket' => '/sleep-proof.sock', 'orbit.engine.kinds' => ['instance.sleep'], 'orbit.executor.power_enabled' => true]);
+    $route = Route::query()->create(['kind' => 'app', 'project_id' => $clone->project_id, 'node_id' => $clone->node_id, 'provenance' => 'explicit',
+        'publication' => 'private', 'domain' => 'sleep.tool.test', 'status' => 'pending']);
+    $route->targets()->create(['instance_id' => $clone->id, 'position' => 0]);
+    $route->update(['status' => 'active', 'sites_published' => true]);
+    $clone->runtime()->update(['fleet_start_pending' => true]);
+    $fleet = Operation::query()->create(['kind' => InstanceFleetOperation::Kind, 'target_type' => 'instance', 'target_id' => $clone->id,
+        'node_id' => $clone->node_id, 'status' => 'running', 'input' => []]);
+    $fleet->update(['state' => ['swamp_run_id' => EngineRun::runIdOf($fleet->id)]]);
+    $bus = Mockery::mock(MachineBus::class);
+    $bus->shouldReceive('nudge')->once()->with($fleet->id, Mockery::pattern('/^cancel-/'));
+    $bus->shouldReceive('publishStart')->once()->withArgs(function (int $id): bool {
+        return Engine::requiresReceipt(Operation::query()->findOrFail($id));
+    });
+    app()->instance(MachineBus::class, $bus);
+    $level = DB::transactionLevel();
+    $contribution = Mockery::mock(InstanceThreadContribution::class);
+    $contribution->shouldReceive('beforeSleep')->once()->withArgs(fn (Instance $instance): bool => $instance->id === $clone->id && DB::transactionLevel() === $level);
+    app()->instance(InstanceThreadContributions::class, new InstanceThreadContributions([$contribution]));
+    Http::fake(['127.0.0.1/engine/sleep/admit' => function ($request) use ($clone, $level) {
+        expect(DB::transactionLevel())->toBeGreaterThan($level)
+            ->and($request->data())->toMatchArray(['schema' => 1, 'instance_id' => $clone->id, 'node_id' => $clone->node_id]);
+
+        return Http::response(status: 204);
+    }]);
+
+    $operator = containerDefaultNode('sleep-operator', '10.44.0.8', listed: false);
+    $operator->accessibleNodes()->attach($clone->node_id);
+    $path = '/api/v1/instances/'.$clone->id.'/sleep';
+    $this->withServerVariables(['REMOTE_ADDR' => $operator->wireguard_ip]);
+    $id = $this->postJson($path, headers: ['Idempotency-Key' => 'sleep-first'])->assertAccepted()->json('data.id');
+    $this->postJson($path, headers: ['Idempotency-Key' => 'sleep-joins'])->assertAccepted()->assertJsonPath('data.id', $id);
+    $operation = Operation::query()->findOrFail($id);
+    expect($operation->lock_key)->toBe('instance:'.$clone->id)
+        ->and($operation->input['signed_power'])->toBeTrue()
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($operation->state)->not->toHaveKey('swamp_start')
+        ->and($fleet->refresh()->cancel_requested_at)->not->toBeNull()
+        ->and($clone->runtime()->firstOrFail()->fleet_start_pending)->toBeTrue();
+    $step = OperationEngineStep::query()->where('operation_id', $id)->sole();
+    expect([$step->node_id, $step->action, $step->target, $step->sends])->toBe([$clone->node_id, 'sleep', (string) $clone->id, 0]);
+
+    $operation->update(['status' => 'succeeded', 'lock_key' => null]);
+    $this->postJson($path, headers: ['Idempotency-Key' => 'sleep-joins'])->assertAccepted()->assertJsonPath('data.id', $id);
+    Http::assertSentCount(1);
+});
+
+it('returns the PHP refusal before the Sleep hook and private handler', function (): void {
+    $clone = sleepingClone(taskOwned: true);
+    config(['orbit.rust_engine_socket' => '/sleep-proof.sock', 'orbit.engine.kinds' => ['instance.sleep'], 'orbit.executor.power_enabled' => true]);
+    $contribution = Mockery::mock(InstanceThreadContribution::class);
+    $contribution->shouldNotReceive('beforeSleep');
+    app()->instance(InstanceThreadContributions::class, new InstanceThreadContributions([$contribution]));
+
+    expect(fn () => app(InstanceSleep::class)->startManual($clone, $clone->node, null))->toThrow(
+        fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('instance.lifecycle_busy'));
+    expect(Operation::query()->where('kind', InstanceSleep::Kind)->count())->toBe(0);
 });
 
 it('refuses a sleep that the Instance does not allow, before any run', function (string $case, string $code): void {

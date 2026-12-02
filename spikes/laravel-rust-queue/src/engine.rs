@@ -42,7 +42,7 @@ const ACTION: &str = "ufw.ensure_rule";
 const BUDGET_MS: i64 = 120_000;
 const RESEND_MS: i64 = 10_000;
 /// ExecutorOrderSigner::StepExpiresAfterMs; the executor refuses more than MAX_EXPIRY_AHEAD_MS.
-const EXPIRES_AFTER_MS: u64 = 8_000;
+pub(crate) const EXPIRES_AFTER_MS: u64 = 8_000;
 const RECEIPTS_DELIVER: &str = "orbit.gw.receipts";
 const EVENTS_DELIVER: &str = "orbit.gw.events";
 static STEP_LINE: LazyLock<pcre2::bytes::Regex> =
@@ -56,7 +56,7 @@ pub fn now_ms() -> i64 {
     laravel::time::Timestamp::now().as_millisecond()
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
@@ -116,7 +116,7 @@ pub async fn setup() -> laravel::Result<()> {
 }
 
 /// EngineBus::ensureNode: the Node's durable order consumer.
-async fn ensure_node(node: i64) -> laravel::Result<()> {
+pub(crate) async fn ensure_node(node: i64) -> laravel::Result<()> {
     let (_, js) = bus().await?;
     let orders = js.get_stream("ORDERS").await.map_err(fail)?;
     orders
@@ -134,13 +134,13 @@ async fn ensure_node(node: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn publish(subject: String, headers: async_nats::HeaderMap, body: Vec<u8>) -> laravel::Result<()> {
+pub(crate) async fn publish(subject: String, headers: async_nats::HeaderMap, body: Vec<u8>) -> laravel::Result<()> {
     let (_, js) = bus().await?;
     js.publish_with_headers(subject, headers, body.into()).await.map_err(fail)?.await.map_err(fail)?;
     Ok(())
 }
 
-fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
+pub(crate) fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
     let mut map = async_nats::HeaderMap::new();
     for (name, value) in pairs {
         map.insert(*name, value.as_str());
@@ -149,7 +149,7 @@ fn headers(pairs: &[(&'static str, String)]) -> async_nats::HeaderMap {
 }
 
 /// EngineBus::scheduleDeadline: delivered to `orbit.engine.deadline` at the second after `at_ms`.
-async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -> laravel::Result<()> {
+pub(crate) async fn schedule_deadline(operation: i64, step: &str, sends: i64, at_ms: i64) -> laravel::Result<()> {
     let at = laravel::time::Timestamp::from_second((at_ms + 999).div_euclid(1000)).map_err(fail)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     publish(format!("orbit.engine.schedule.{operation}.{step}.{sends}"), headers(&[("Nats-Schedule", format!("@at {at}")),
         ("Nats-Schedule-Target", "orbit.engine.deadline".to_owned())]), json!({"operation": operation, "step": step}).to_string().into_bytes())
@@ -305,7 +305,7 @@ pub async fn publish_start(id: i64) -> laravel::Result<()> {
 
 /// The first write of a transaction: the Operation's row, as PHP's `lockForUpdate`. SQLite has one writer, so taking it before
 /// any read serializes this transaction against every other process's writes and gives its reads a current snapshot.
-async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
+pub(crate) async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
     tx.query("update operations set id = id where id = ?").bind(id).statement().await?;
     Ok(())
 }
@@ -641,17 +641,23 @@ fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
 fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
+    sign_order(&step.action, step.node_id, &step.target, &format!("{id}:{}", step.name), PowerCheck::Default, input)
+}
+
+pub(crate) fn sign_order(action: &str, node: i64, target: &str, operation: &str, power_check: PowerCheck, input: impl serde::Serialize)
+    -> laravel::Result<(String, String, u64)>
+{
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
     let payload = Payload {
-        action: step.action.clone(),
-        node: step.node_id.to_string().parse().map_err(fail)?,
-        target: step.target.parse().map_err(fail)?,
-        operation: format!("{id}:{}", step.name).parse().map_err(fail)?,
+        action: action.to_owned(),
+        node: node.to_string().parse().map_err(fail)?,
+        target: target.parse().map_err(fail)?,
+        operation: operation.parse().map_err(fail)?,
         nonce: Nonce::from_bytes(nonce),
         expires_ms,
-        power_check: PowerCheck::Default,
+        power_check,
         input,
     };
     let wire = payload.sign(&signing_key()?).map_err(fail)?;

@@ -13,6 +13,7 @@ use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
+use App\Infrastructure\Instances\RustInstanceSleep;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -108,7 +109,9 @@ final readonly class Engine
             return; // Not an engine order's receipt.
         }
         $operationId = (int) $match[1];
-        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+        $messageId = $receipt['message_id'] ?? null;
+        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line,
+            ...(is_string($messageId) ? ['message_id' => $messageId] : [])])) {
             return;
         }
         $repeat = null;
@@ -303,7 +306,7 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
-        return self::owns($operation) && self::receiptBound($operation->kind);
+        return RustInstanceSleep::owns($operation) || (self::owns($operation) && self::receiptBound($operation->kind));
     }
 
     private static function text(mixed $value): string

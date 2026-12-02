@@ -37,11 +37,14 @@ final class InstancePowerController extends Controller
     private function started(Request $request, Instance $instance, InstancePower $action): JsonResponse
     {
         $caller = RequireActiveWireGuardPeer::activePeer($request);
-        $operation = $action->start($instance, $caller instanceof Node ? 'node:'.$caller->id : null, $request->attributes->getString('orbit.request_id'));
+        $requestId = $request->attributes->getString('orbit.request_id');
+        $operation = $action instanceof InstanceSleep && $caller instanceof Node
+            ? $action->startManual($instance, $caller, $requestId)
+            : $action->start($instance, $caller instanceof Node ? 'node:'.$caller->id : null, $requestId);
 
         return response()->json([
             'data' => OperationData::fromModel($operation)->toArray(),
-            'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
+            'meta' => ['request_id' => $requestId],
         ], 202);
     }
 }

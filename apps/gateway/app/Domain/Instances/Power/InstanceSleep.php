@@ -8,8 +8,10 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceThreadContributions;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Instances\RustInstanceSleep;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
+use App\Models\Node;
 use App\Models\Operation;
 use Closure;
 use Illuminate\Support\Str;
@@ -29,6 +31,26 @@ final readonly class InstanceSleep extends InstancePower
     /** The closed reason codes of a `skipped` or `unsupported` plan (docs/reference/prepared-restore.md#wake). */
     public const array PreparedReasons = ['no_plan', 'plan_invalid', 'plan_stale', 'unsupported', 'placement_unproven', 'bound_processes',
         'bound_ranges', 'bound_metadata', 'bound_residency', 'prepare_timeout', 'capture_failed', 'stopped'];
+
+    public function startManual(Instance $instance, Node $caller, ?string $requestId): Operation
+    {
+        $identity = 'node:'.$caller->id;
+        if (! RustInstanceSleep::selected()) {
+            return $this->start($instance, $identity, $requestId);
+        }
+        $node = $instance->node_id;
+
+        return $this->startWhen($instance, $identity, $requestId,
+            guard: static function (Instance $fresh) use ($node): bool {
+                if ($fresh->node_id !== $node) {
+                    throw new ResourceOperationException('instance.lifecycle_busy', 'The owning Node changed during Sleep admission.', 409);
+                }
+
+                return true;
+            },
+            select: static fn (Instance $fresh, InstanceRuntime $runtime, array $input): ?Operation => app(RustInstanceSleep::class)
+                ->admit($fresh, $runtime, $input, $identity, $requestId)) ?? throw new \LogicException('Power admission requires a receipt.');
+    }
 
     /** @param  Closure(Instance): bool  $guard */
     public function startIf(Instance $instance, ?string $caller, ?string $requestId, Closure $guard): ?Operation

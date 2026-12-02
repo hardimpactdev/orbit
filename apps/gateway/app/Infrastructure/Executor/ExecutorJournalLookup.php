@@ -60,11 +60,27 @@ final readonly class ExecutorJournalLookup
      */
     public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null): array|string
     {
+        return $this->lookup($operation, $action, (string) $operation->id, $publishedAtMs + ExecutorOrderSigner::ExpiresAfterMs, $signedSinceMs ?? $publishedAtMs);
+    }
+
+    /**
+     * Reads one issued engine step by its exact order identity and expiry.
+     *
+     * @return array<string, mixed>|self::Open|self::Absent
+     */
+    public function findStep(Operation $operation, string $action, string $step, string $nonce, int $expiresMs, int $signedMs): array|string
+    {
+        return $this->lookup($operation, $action, "{$operation->id}:{$step}", $expiresMs, $signedMs, $nonce);
+    }
+
+    /** @return array<string, mixed>|self::Open|self::Absent */
+    private function lookup(Operation $operation, string $action, string $identity, int $expiresAt, int $signedMs, ?string $nonce = null): array|string
+    {
         $node = $operation->node_id === null ? null : Node::query()->find($operation->node_id);
         if ($node === null || ! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
             throw new RuntimeException('The Operation has no reachable Node.');
         }
-        $key = sprintf('"operation":"%d","action":"%s","target":"%s"', $operation->id, $action, $operation->target_id);
+        $key = sprintf('"operation":"%s","action":"%s","target":"%s"', $identity, $action, $operation->target_id);
         $result = $this->ssh->execute(new SshConnection($node->wireguard_ip, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path(),
             connectTimeout: self::ConnectTimeoutSeconds),
             new RemoteCommand(['sudo', '-n', 'sh', '-c', 'date +%s%3N && { test -e "$3" && echo accepts || echo legacy; }'
@@ -89,24 +105,32 @@ final readonly class ExecutorJournalLookup
             try {
                 $record = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
             } catch (JsonException) {
+                if ($nonce !== null && $line !== '') {
+                    throw new RuntimeException('The Node returned an unreadable executor journal record.');
+                }
+
                 continue;
             }
-            if (! is_array($record) || ($record['operation'] ?? null) !== (string) $operation->id || ($record['action'] ?? null) !== $action
+            if (! is_array($record) || ($record['operation'] ?? null) !== $identity || ($record['action'] ?? null) !== $action
                 || ($record['target'] ?? null) !== (string) $operation->target_id) {
                 continue;
+            }
+            if ($nonce !== null && ($record['nonce'] ?? null) !== $nonce) {
+                throw new RuntimeException('The Node returned an executor journal record for a different order.');
             }
             if (($record['record'] ?? null) === 'done' && is_array($outcome = $record['outcome'] ?? null)) {
                 return self::reply($record, $outcome);
             }
-            $open = $open || in_array($record['record'] ?? null, ['seen', 'open'], true);
+            if ($nonce !== null && ! in_array($record['record'] ?? null, ['seen', 'open', 'note'], true)) {
+                throw new RuntimeException('The Node returned an invalid executor journal record.');
+            }
+            $open = $open || $nonce !== null || in_array($record['record'] ?? null, ['seen', 'open'], true);
         }
-        // The order was signed before it was published, so it expired on the Node once the Node's clock passed this bound.
-        $expiresAt = $publishedAtMs + ExecutorOrderSigner::ExpiresAfterMs;
         if ($open || (int) $nodeNow <= $expiresAt) {
             return self::Open;
         }
         $outlived = (int) $startedAt > $expiresAt;
-        if (! ($marker === 'accepts' || $outlived) || (int) $nodeNow - ($signedSinceMs ?? $publishedAtMs) >= self::RetentionMs) {
+        if (! ($marker === 'accepts' || $outlived) || (int) $nodeNow - $signedMs >= self::RetentionMs) {
             throw new RuntimeException('The Node executor journal cannot prove that the order never acted.');
         }
 

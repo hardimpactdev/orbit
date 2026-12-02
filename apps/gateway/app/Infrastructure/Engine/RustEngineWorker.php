@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Engine;
 
+use App\Infrastructure\Instances\RustInstanceSleep;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
@@ -24,7 +25,8 @@ final readonly class RustEngineWorker
     /** @param array<string, mixed> $payload */
     public function deliverIfOwned(int $operationId, string $endpoint, array $payload): bool
     {
-        if (! Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->exists()) {
+        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->first();
+        if ($operation === null) {
             return false;
         }
 
@@ -32,6 +34,15 @@ final readonly class RustEngineWorker
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if (RustInstanceSleep::owns($operation)) {
+            if ($endpoint === 'event') {
+                $payload['sleep'] = ($payload['subject'] ?? null) === 'orbit.engine.deadline'
+                    ? (object) app(RustInstanceSleep::class)->deadline($operation)
+                    : (object) [];
+            } elseif ($endpoint === 'receipt') {
+                $payload['sleep_operation'] = $operation->id;
+            }
         }
         try {
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(10)

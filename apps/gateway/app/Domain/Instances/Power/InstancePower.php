@@ -89,8 +89,11 @@ abstract readonly class InstancePower implements DirectOperationProjection
         return $this->startWhen($instance, $caller, $requestId) ?? throw new LogicException('Power admission requires a receipt.');
     }
 
-    /** @param  (Closure(Instance): bool)|null  $guard  A condition checked under the Instance lock after the preflight. */
-    protected function startWhen(Instance $instance, ?string $caller, ?string $requestId, ?Closure $guard = null): ?Operation
+    /**
+     * @param  (Closure(Instance): bool)|null  $guard  A condition checked under the Instance lock after the preflight.
+     * @param  (Closure(Instance, InstanceRuntime, array<string, mixed>): ?Operation)|null  $select  A private admission under the same lock.
+     */
+    protected function startWhen(Instance $instance, ?string $caller, ?string $requestId, ?Closure $guard = null, ?Closure $select = null): ?Operation
     {
         if (($replay = app(OperationIdempotency::class)->replay($this->kind())) !== null) {
             return $replay;
@@ -100,19 +103,23 @@ abstract readonly class InstancePower implements DirectOperationProjection
             $this->beforeAdmission($instance);
         }
 
-        return DB::transaction(function () use ($instance, $caller, $requestId, $guard): ?Operation {
+        return DB::transaction(function () use ($instance, $caller, $requestId, $guard, $select): ?Operation {
             $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
             if ($guard !== null && ! $guard($instance)) {
                 return null;
             }
+            $identity = app(OperationIdempotency::class);
+            if ($select !== null && ($replay = $identity->replay($this->kind())) !== null) {
+                return $replay;
+            }
             ['runtime' => $runtime, 'open' => $open] = $this->admissible($instance, join: true);
             if ($open !== null) {
-                return $open;
+                return $select === null ? $open : $identity->bind($open);
             }
 
-            return $this->admit($instance, $runtime,
-                ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'marker' => self::markerPath($instance), ...$this->intent($instance)],
-                $caller, $requestId);
+            $input = ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'marker' => self::markerPath($instance), ...$this->intent($instance)];
+
+            return $select?->__invoke($instance, $runtime, $input) ?? $this->admit($instance, $runtime, $input, $caller, $requestId);
         });
     }
 

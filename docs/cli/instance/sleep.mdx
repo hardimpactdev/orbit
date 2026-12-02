@@ -4,6 +4,7 @@ description: "Freeze a development container Instance now, with its memory in sw
 covers:
   - apps/gateway/app/Domain/Instances/Power/**
   - apps/gateway/app/Http/Controllers/Api/InstancePowerController.php
+  - apps/gateway/app/Infrastructure/Instances/RustInstanceSleep.php
   - apps/gateway/routes/api/instance-power.php
   - apps/cli/app/Commands/Instances/SleepInstanceCommand.php
   - packages/php-sdk/src/Requests/Instances/SleepInstanceRequest.php
@@ -13,7 +14,7 @@ covers:
 
 Put one development container Instance to sleep now. Orbit freezes the whole container and moves its memory to swap, so it holds almost no RAM. Its processes, disk, databases, Route, T3 threads and sessions stay. [Sleep and wake](/reference/development-containers#sleep-and-wake) explains the lifecycle.
 
-With signed power enabled, the command and idle sweep use the same executor and record the same `instance.sleep` Operation. The Gateway chooses the engine at admission and sends the signed order to the Node once, over its WebSocket.
+With signed power enabled, the command and idle sweep use the same executor and record an `instance.sleep` Operation. The Gateway sends the signed order to the Node once. A Gateway configured to run manual Sleep on its Rust worker uses the durable Node bus for a running, routed development container whose app-dev Node advertises signed Sleep. Other signed sleeps use the Node's WebSocket.
 
 Every development container sleeps the same way: a clone, its Project's default, and an Instance of a nested-fleet Project. What keeps an Instance awake is data, never its name: a keep-alive Process, a Node service, an open Operation, a task, the never-sleep list, or recent traffic.
 

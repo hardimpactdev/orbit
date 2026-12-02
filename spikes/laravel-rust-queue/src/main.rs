@@ -26,6 +26,7 @@ mod firewall_ingress;
 mod firewall_remove;
 mod firewall_notices;
 mod firewall_swamp;
+mod instance_sleep;
 mod mcp;
 mod operation_show;
 mod php_json;
@@ -466,6 +467,7 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                    route.post("/engine/sleep/admit", instance_sleep::admit);
                 });
                 return;
             }
