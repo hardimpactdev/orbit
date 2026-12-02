@@ -3,10 +3,7 @@
   "family": "schedule",
   "operations": {
     "schedule.create": {
-      "blockers": [
-        "The durable cron owner, effective trigger storage, and fire admission are absent.",
-        "Candidate publication needs a protected definition material store and a shared fire admission fence. The transient Schedule Run is proven for the retained host timer, and native cron must bind its immutable fire input under the same claim transaction."
-      ],
+      "blockers": [],
       "chart": {
         "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
@@ -17,20 +14,34 @@
       },
       "family": "schedule",
       "implementation": {
+        "commit": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_cron.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_cron_calendar.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "schedule.create",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "create-enabled-native-node-schedule",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Fresh enabled and disabled Node-native Schedules matched terminal 202, keyed replay, exact repeat, conflict, private definition and effective trigger. The enabled definition fired once and produced a terminal Operation and attributed journal marker.",
+          "php_vs_rust_parity": true,
+          "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:11:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
+        }
+      ]
     },
     "schedule.destroy": {
-      "blockers": [
-        "The candidate cron owner and protected material store are absent. Destroy needs to share the fire-admission fence and verify exact definition, trigger and material removal."
-      ],
+      "blockers": [],
       "chart": {
         "blob_sha": "3028c7fac1adf5f3f9aca3274f012bd5c8594a59",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
@@ -41,15 +52,31 @@
       },
       "family": "schedule",
       "implementation": {
+        "commit": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_cron.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_cron_calendar.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "schedule.destroy",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "destroy-disabled-native-node-schedule",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Destroy of disabled and enabled Node-native Schedules matched terminal 202, keyed replay, exact material and trigger retirement, retained Operation history and zero fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:11:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/schedule/native/proof.yaml"
+        }
+      ]
     },
     "schedule.disable": {
       "blockers": [],

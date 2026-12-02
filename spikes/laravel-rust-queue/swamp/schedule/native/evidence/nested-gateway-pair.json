@@ -1,0 +1,58 @@
+{
+  "case_ids": [
+    "create-enabled-native-node-schedule",
+    "destroy-disabled-native-node-schedule"
+  ],
+  "run_id": "6deda5da-90ed-4ddf-9294-02eca05d5b61",
+  "workflow": "schedule-native-paired",
+  "verified_at": "2026-12-02T22:11:54Z",
+  "verdict": "passed",
+  "stock_gateway_revision": "d631afbc12ffdc350ac5b754526f5bf0bec4b73c",
+  "candidate_gateway_revision": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
+  "proof_harness_revision": "f65345425878f441df7c12e87844644152011ef3",
+  "assertions": [
+    {
+      "job": "paired",
+      "step": "parity",
+      "observed": "passed",
+      "expected": "passed"
+    },
+    {
+      "job": "cleanup",
+      "step": "no-leg-state",
+      "observed": 0,
+      "expected": 0
+    }
+  ],
+  "legs": [
+    {
+      "owner": "php",
+      "fire_id": "2e025037-8f10-4bb0-b779-05a2e2ed15b7",
+      "receipt_steps": 0,
+      "elapsed_ms": 21835
+    },
+    {
+      "owner": "rust",
+      "fire_id": "engine-6",
+      "receipt_steps": 3,
+      "elapsed_ms": 19321
+    }
+  ],
+  "matched": {
+    "create_status": 202,
+    "active_enabled": true,
+    "active_disabled": true,
+    "create_replay": true,
+    "stable_repeat": true,
+    "changed_spec_conflict": 409,
+    "automatic_fire_operations": 1,
+    "fire_history_private": true,
+    "effective_trigger_verified": true,
+    "material_retired": true,
+    "destroy_status": 202,
+    "destroy_replay": true,
+    "history_retained": true,
+    "account_verified": true,
+    "journal_markers": 1
+  }
+}
