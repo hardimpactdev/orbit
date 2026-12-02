@@ -1,0 +1,114 @@
+{
+  "scenario_id": "development-host-sync-publishes-exact-env",
+  "rust_registry_source": "branch",
+  "executor_entrypoint": "orbit-agent execute serve",
+  "reproducible_from_branch": true,
+  "php_vs_rust_parity": true,
+  "php": {
+    "scenario_id": "development-host-sync-publishes-exact-env",
+    "run_id": "2d9ec849-7263-4dc6-9adb-531c04294967",
+    "php_build": "f001610c24e86f9f1a4111c733103884abdf4f9f",
+    "owner": "php",
+    "php_vs_rust_parity": false,
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "e898d2d6-59f1-4b01-8e4f-4e3ac119d877",
+    "http_status": 202,
+    "result": {
+      "instance_id": 1,
+      "changed": true,
+      "keys": [
+        "PROOF_IMPORTED"
+      ],
+      "key_count": 1,
+      "test_database": null,
+      "environment_changed": true,
+      "testing_status": null,
+      "runtime_refresh": "skipped_development",
+      "restarted_process_ids": []
+    },
+    "accepted_to_terminal_ms": 5941,
+    "checks": {
+      "public_identity_and_status": true,
+      "stock_owner": true,
+      "exact_render": true,
+      "owned_regular_file": true,
+      "fixture_vault_copy_removed": true,
+      "no_testing_file": true,
+      "changed_file": true,
+      "development_without_refresh": true,
+      "key_only_projection": true
+    },
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "development-host-sync-publishes-exact-env",
+    "run_id": "61f8d114-6e1a-44c7-b6ab-b2eec12eeb76",
+    "php_build": "f001610c24e86f9f1a4111c733103884abdf4f9f",
+    "owner": "rust",
+    "php_vs_rust_parity": false,
+    "rust_source": "f001610c24e86f9f1a4111c733103884abdf4f9f",
+    "rust_binary_sha256": "05e9f3b8eb96afd01c1f1dc72289854b0dabfa5b69cd24ffbafe35e66ac9da9b",
+    "executor_sha256": "8f542fc77d367986fd45d4a3b42159240f308bfc418aab6dca3d14d6dc3a74ed",
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "result": {
+      "instance_id": 1,
+      "changed": true,
+      "keys": [
+        "PROOF_IMPORTED"
+      ],
+      "key_count": 1,
+      "test_database": null,
+      "environment_changed": true,
+      "testing_status": null,
+      "runtime_refresh": "skipped_development",
+      "restarted_process_ids": []
+    },
+    "accepted_to_terminal_ms": 4282,
+    "checks": {
+      "public_identity_and_status": true,
+      "rust_owner": true,
+      "exact_render": true,
+      "owned_regular_file": true,
+      "fixture_vault_copy_removed": true,
+      "no_testing_file": true,
+      "changed_file": true,
+      "development_without_refresh": true,
+      "key_only_projection": true,
+      "correlated_receipt_graph": true,
+      "private_content_uncached": true
+    },
+    "leftovers": 0
+  }
+}

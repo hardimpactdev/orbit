@@ -1,0 +1,88 @@
+{
+  "scenario_id": "detach-one-local-proxy-preserves-sibling",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "owner": "php",
+    "gateway_build": "21fa97bc9ad0583a4e2b67713986f41634871066",
+    "run_id": "5ad92663-1c59-477f-8a5f-8f5ccad5d4aa",
+    "product_run_id": "257be582-778a-44f1-ab68-26a994a6fabc",
+    "operation_id": 1,
+    "http_status": 202,
+    "result": {
+      "id": 1,
+      "instance_id": 1162515531,
+      "node_id": 2,
+      "process_id": 1,
+      "protocol": "tcp",
+      "port": 32641,
+      "host_env_key": "PROOF_HOST_32641",
+      "port_env_key": "PROOF_PORT_32641",
+      "changed": true,
+      "reason_code": null,
+      "node_services": {
+        "status": "applied",
+        "ports": [
+          32642
+        ]
+      },
+      "detached": true
+    },
+    "elapsed_ms": 23724,
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "retained_attachment": true,
+      "selected_units_links_and_port_absent": true,
+      "retained_proxy_unchanged": true,
+      "acl_ownership_scope": true,
+      "activation_cleared": true
+    },
+    "leftovers": 0
+  },
+  "rust": {
+    "owner": "rust",
+    "gateway_build": "21fa97bc9ad0583a4e2b67713986f41634871066",
+    "run_id": "70ea97d6-b43f-4c7f-89d5-92d2f49b66dd",
+    "product_run_id": "engine-1",
+    "operation_id": 1,
+    "http_status": 202,
+    "result": {
+      "id": 1,
+      "instance_id": 1006672086,
+      "node_id": 2,
+      "process_id": 1,
+      "protocol": "tcp",
+      "port": 32641,
+      "host_env_key": "PROOF_HOST_32641",
+      "port_env_key": "PROOF_PORT_32641",
+      "changed": true,
+      "reason_code": null,
+      "node_services": {
+        "status": "applied",
+        "ports": [
+          32642
+        ]
+      },
+      "detached": true
+    },
+    "elapsed_ms": 5787,
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "retained_attachment": true,
+      "selected_units_links_and_port_absent": true,
+      "retained_proxy_unchanged": true,
+      "acl_ownership_scope": true,
+      "activation_cleared": true
+    },
+    "leftovers": 0,
+    "orders": 24
+  }
+}
