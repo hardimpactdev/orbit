@@ -848,6 +848,11 @@ async fn record_fenced_failure(tx: &mut laravel::db::AnyTransaction<'_>, step: &
     Ok(true)
 }
 
+fn bounded_receipt_code(code: &str) -> &str {
+    let code = if code.is_empty() { "executor.failed" } else { code };
+    &code[..code.floor_char_boundary(128)]
+}
+
 /// Engine::record for a run that is not receipt-bound, on the executor's own result line.
 async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: &Line) -> laravel::Result<()> {
     if step.status == "done" || step.status == "failed" {
@@ -857,8 +862,7 @@ async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: 
     let expired = orbit_executor_core::executor::ORDER_EXPIRED;
     let failed = |code: &str| {
         let code = if code.is_empty() { "executor.failed" } else { code };
-        // mb_strcut($code, 0, 128)
-        let code: String = code.chars().scan(0, |bytes, c| { *bytes += c.len_utf8(); (*bytes <= 128).then_some(c) }).collect();
+        let code = bounded_receipt_code(code);
         ("status = 'failed', done_ms = ?, error_code = ?", vec![now.clone(), json!(code)])
     };
     let (sets, binds) = match line {
