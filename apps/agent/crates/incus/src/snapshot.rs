@@ -489,6 +489,35 @@ mod tests {
     }
 
     #[test]
+    fn rename_refuses_a_moved_source_or_a_dependent_disk_without_writing() {
+        let fake = Fake::new();
+        parent(
+            &fake,
+            &json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "data": {"type": "disk", "path": "/data", "pool": "default", "dependent": "true"}
+            }),
+        );
+        let created_at = "2026-11-28T13:00:00Z";
+        fake.insert(&path(), json!({"name": NAME, "created_at": created_at}));
+        let mut body = json!({
+            "socket": fake.socket(), "project": "default", "instance": "app",
+            "from": NAME, "to": "seed-next", "created_at": "2026-11-27T13:00:00Z", "timeout_ms": 5000
+        });
+
+        assert_eq!(
+            snapshot_rename(&body).expect_err("source changed").code,
+            "incus.snapshot_conflict"
+        );
+        body["created_at"] = json!(created_at);
+        assert_eq!(
+            snapshot_rename(&body).expect_err("dependent disk").code,
+            "incus.device_dependent"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+    }
+
+    #[test]
     fn a_missing_snapshot_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
         parent(&fake, &root_disk());
