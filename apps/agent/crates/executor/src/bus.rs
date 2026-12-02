@@ -734,6 +734,7 @@ mod tests {
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
             "file.line.ensure_at",
+            "file.line.ensure_existing",
             "json.ensure_at",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_reset_failed",

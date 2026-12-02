@@ -86,6 +86,8 @@ The pinned executor has the host catalogue primitives `config.apply`, `file.ensu
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
+Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. [Executor action contracts](/reference/executor#primitives)
+
 ## Where it runs
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.

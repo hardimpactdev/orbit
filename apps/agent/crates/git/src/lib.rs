@@ -18,6 +18,7 @@
 //! A repository whose own configuration could redirect a transport or run a program is refused before anything runs, unless
 //! a fixed setting of the same key overrides that configuration on every call.
 
+mod blob;
 mod bundle;
 mod checkout;
 mod config;
@@ -39,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use config::config_ensure;
