@@ -23,6 +23,31 @@ final readonly class MetricsContainerPlan
         '/etc/orbit/metrics/grafana/admin-password',
     ];
 
+    /** @return array<string,array<string,string>> */
+    public function ownedContainers(int $assignment): array
+    {
+        $containers = [];
+        foreach (['prometheus', 'grafana'] as $service) {
+            $containers[$this->name($service)] = [
+                ...$this->labels($service, false),
+                'com.orbit.metrics.assignment' => (string) $assignment,
+            ];
+        }
+
+        return $containers;
+    }
+
+    /** @return array<string,array<string,string>> */
+    public function retainedVolumes(): array
+    {
+        $volumes = [];
+        foreach (['prometheus', 'grafana'] as $service) {
+            $volumes[$this->volume($service)] = $this->labels($service, true);
+        }
+
+        return $volumes;
+    }
+
     /**
      * @param  array<string,string>  $configuration  Metrics configuration files by path; never the admin password
      * @return array{services:list<array{name:string,image:string,unit:string,volume_args:list<string>,argv:list<string>,check:array{volumes:list<string>,restart:string,ports:list<string>}}>,files:list<array{path:string,content:string}>}

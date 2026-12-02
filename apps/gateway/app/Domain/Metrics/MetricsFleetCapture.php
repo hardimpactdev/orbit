@@ -245,7 +245,7 @@ final readonly class MetricsFleetCapture
             ['service' => 'orbit-fpm-exporter.service', 'enabled' => $state['active']],
         ];
         $downloads = [
-            ...($enabled ? [['url' => 'https://github.com/google/cadvisor/releases/download/v0.60.5/cadvisor-v0.60.5-linux-amd64', 'path' => '/usr/local/bin/orbit-cadvisor', 'checksum' => '6f258bed28113218c88729634c47ead8d928b81b1504b75fd911b98d29003a87']] : []),
+            ...($enabled ? [['url' => 'https://github.com/google/cadvisor/releases/download/v0.60.5/cadvisor-v0.60.5-linux-amd64', 'path' => MetricsFootprint::CadvisorBinaryPath, 'checksum' => MetricsFootprint::CadvisorSha256]] : []),
             ...($state['binary'] ? [['url' => 'https://github.com/cboxdk/fpm-exporter/releases/download/v3.1.1/fpm-exporter-linux-amd64', 'path' => '/usr/local/bin/orbit-fpm-exporter', 'checksum' => '570d2b3d3284179c47acff8efd8f73ea650e42a2c6bd08c0a8e95cb4b0e3ca98']] : []),
         ];
         $rules = array_map(static fn (int $port, bool $selected): array => [...$host, 'port' => $port, 'source' => $metrics->wireguard_ip,

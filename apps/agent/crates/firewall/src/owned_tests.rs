@@ -120,6 +120,52 @@ fn a_foreign_record_with_the_same_traffic_refuses_before_any_write_whatever_its_
 }
 
 #[test]
+fn an_exact_untagged_input_rule_converges_and_keeps_a_narrower_rule() {
+    let rule = "### tuple ### allow tcp 3000 0.0.0.0/0 any 10.44.0.1 in";
+    let narrower = with("### tuple ### allow tcp 3000 10.44.0.2 any 10.44.0.1 in_eth0", "operator");
+    let ufw = Records::new(&[&narrower], &[]).then(&[&narrower, rule], &[]).then(&[&narrower], &[]);
+    let mut order = json!({
+        "action": "allow", "route": false, "source": "10.44.0.1", "destination": "any",
+        "port": "3000", "protocol": "tcp", "comment": "", "ensure": "present"
+    });
+    assert_eq!(ensure_rule(&ufw, &order), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &order), Ok(0));
+    order["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&ufw, &order), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &order), Ok(0));
+    assert_eq!(*ufw.applied.borrow(), [
+        "allow from 10.44.0.1 to any port 3000 proto tcp",
+        "--force delete allow from 10.44.0.1 to any port 3000 proto tcp",
+    ]);
+}
+
+#[test]
+fn an_untagged_input_rule_refuses_a_tagged_counterpart_and_broader_shapes() {
+    let tagged = with("### tuple ### allow tcp 3000 0.0.0.0/0 any 10.44.0.1 in", "operator");
+    let ufw = Records::new(&[&tagged], &[]);
+    let order = json!({
+        "action": "allow", "route": false, "source": "10.44.0.1", "destination": "any",
+        "port": "3000", "protocol": "tcp", "comment": "", "ensure": "absent"
+    });
+    assert_eq!(ensure_rule(&ufw, &order), Err(Failure::from("firewall.rule_foreign")));
+    for (field, value) in [
+        ("source", json!("any")),
+        ("source", json!("10.44.0.0/24")),
+        ("destination", json!("10.44.0.2")),
+        ("action", json!("deny")),
+        ("route", json!(true)),
+        ("interface_in", json!("eth0")),
+        ("protocol", json!("udp")),
+        ("position", json!(1)),
+    ] {
+        let mut malformed = order.clone();
+        malformed[field] = value;
+        assert_eq!(ensure_rule(&ufw, &malformed), Err(Failure::from("firewall.input_invalid")), "{field}");
+    }
+    assert!(ufw.applied.borrow().is_empty());
+}
+
+#[test]
 fn a_route_rule_and_an_input_rule_are_different_traffic() {
     let route = with("### tuple ### route:allow tcp 80 10.44.0.1 any 10.253.0.12 in_br0", "acme:x-12-web");
     let input = with("### tuple ### allow tcp 80 10.44.0.1 any 10.253.0.12 in_br0", "operator");

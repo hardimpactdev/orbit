@@ -9,6 +9,7 @@ use App\Actions\Operations\StartOperationAction;
 use App\Domain\Metrics\MetricsCredentialManager;
 use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Metrics\MetricsRoleInput;
+use App\Domain\Metrics\RustMetricsDisableAdmission;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleAssignmentException;
 use App\Domain\Nodes\RoleName;
@@ -18,6 +19,7 @@ use App\Domain\Routes\NativeRoutePublicationInput;
 use App\Domain\Routes\PrivateDnsPublicationNodes;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
@@ -58,16 +60,21 @@ final readonly class AdmitMetricsRoleAction
                 $before[$dnsNode->id] = app(NativeRoutePublicationInput::class)->dns($dnsNode);
             }
             $assignment = $enabled ? app(AssignRoleAction::class)->execute($node, RoleName::Metrics) : $assignments->sole();
+            $wasActive = $assignment->status === LifecycleStatus::Active;
             if ($enabled) {
                 app(MetricsCredentialManager::class)->passwordForConvergence($node);
             } else {
                 $assignment->update(['status' => LifecycleStatus::Removing, 'failed_step' => null, 'error_code' => null]);
             }
             $intent = app(MetricsRoleInput::class)->capture($assignment, $enabled, $purge, $before);
-
-            $operation = app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator', request()->attributes->getString('orbit.request_id'), lockKey: MetricsMutationFence::LockKey);
+            $plan = ! $enabled && $wasActive ? app(RustMetricsDisableAdmission::class)->plan($assignment, $intent) : null;
+            $operation = app(StartOperationAction::class)->execute($kind, 'metrics', $node->id, $node->id, $intent, 'operator',
+                request()->attributes->getString('orbit.request_id'), lockKey: MetricsMutationFence::LockKey, start: $plan === null);
             if ($operation->wasRecentlyCreated && ! app(RoutePublicationHolds::class)->holdRun($operation, RoutePublicationHolds::nodes($operation))) {
                 throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node that serves Metrics. Retry when it ends.', 409);
+            }
+            if ($plan !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $plan);
             }
 
             return $operation;

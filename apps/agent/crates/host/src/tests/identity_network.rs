@@ -113,9 +113,8 @@ fn sealed_file_delivers_for_one_numeric_reader_at_mode_0400() {
     let system = Fake::new();
     fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
         .expect("private directory");
-    let key = [8; 32];
-    let secret = SecretKey::from(key);
-    system.write("/recipient", &key);
+    let secret = SecretKey::generate(&mut OsRng);
+    system.write("/recipient", &secret.to_bytes());
     fs::set_permissions(system.path("/recipient"), fs::Permissions::from_mode(0o600))
         .expect("recipient mode");
     let bytes = b"fixture-reader-value";

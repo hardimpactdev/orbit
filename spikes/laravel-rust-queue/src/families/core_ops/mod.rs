@@ -7,6 +7,7 @@ mod vault_retention;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 mod websocket_admission;
+mod metrics_disable;
 
 #[cfg(test)]
 mod ai_router_result;
@@ -102,6 +103,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
         on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
     },
+    metrics_disable::HANDLER,
 ];
 
 
