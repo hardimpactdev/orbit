@@ -27,14 +27,15 @@ final readonly class RustAptToolSettlement
                 $tool = ValidatedData::object($member);
                 $id = ValidatedData::integer($tool['id']);
                 $prefix = $id.'-';
-                $after = self::observation($steps->get($prefix.'verify'));
-                if ($after === null) {
+                $verify = $steps->get($prefix.'verify');
+                $after = self::observation($verify);
+                $changed += (int) ($steps->get($prefix.'apply')?->output === '1');
+                if ($after === null && $verify?->status !== 'failed') {
                     continue;
                 }
-                $apply = $steps->get($prefix.'apply');
-                $installed = $apply?->status !== 'failed' && $after['coordinate'] === $tool['desired_version'];
-                $tools[] = ['id' => $id, 'status' => $installed ? 'installed' : 'failed', 'installed_version' => $after['coordinate']];
-                $changed += (int) ($apply?->output === '1');
+                $installed = $after !== null && $after['coordinate'] === $tool['desired_version'];
+                $tools[] = ['id' => $id, 'status' => $installed ? 'installed' : 'failed',
+                    'installed_version' => $installed ? $after['coordinate'] : null];
             }
             if ($timedOut) {
                 $this->converge->late($operation, 'failed', ['tools' => $tools], []);

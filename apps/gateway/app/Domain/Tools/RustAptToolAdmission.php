@@ -61,8 +61,11 @@ final readonly class RustAptToolAdmission
             if ($member === null) {
                 return null;
             }
+            $requires = null;
             foreach ($member as $name => $spec) {
-                $steps[ValidatedData::integer($tool['id']).'-'.$name] = $spec;
+                $step = ValidatedData::integer($tool['id']).'-'.$name;
+                $steps[$step] = [...$spec, 'optional' => true, 'requires' => $requires];
+                $requires = $step;
             }
         }
 
@@ -140,8 +143,7 @@ final readonly class RustAptToolAdmission
             $steps['apply'] = ['action' => 'apt.apply', 'input' => [...$query, 'expected' => ['coordinate' => $before, 'held' => $held], 'desired' => $desired],
                 'optional' => true];
         }
-        $steps['verify'] = ['action' => 'package.read', 'input' => $query, 'expect' => (object) [], 'capture' => true,
-            'optional' => $verb === 'converge'];
+        $steps['verify'] = ['action' => 'package.read', 'input' => $query, 'expect' => (object) [], 'capture' => true];
 
         return $steps;
     }
