@@ -6,6 +6,7 @@ namespace App\Domain\Instances\Power;
 
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceThreadContributions;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -50,6 +51,9 @@ final readonly class InstanceSleep extends InstancePower
     {
         if (! ExecutorPowerIntent::forInstance($instance, $runtime)) {
             return parent::admit($instance, $runtime, $input, $caller, $requestId);
+        }
+        if (($rust = app(RustInstanceAdmission::class)->power('sleep', $instance, $runtime, $input, $caller, $requestId)) !== null) {
+            return $rust;
         }
         $executor = app(ExecutorWake::class);
         $operation = $executor->admit($instance, [...$input, ExecutorPowerIntent::Managed => true], $caller, $requestId, self::Kind);

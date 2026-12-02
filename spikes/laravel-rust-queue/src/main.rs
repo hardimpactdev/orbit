@@ -433,6 +433,7 @@ fn main() -> ExitCode {
     let worker = command.as_deref() == Some("engine:worker");
     let serving = command.as_deref() == Some("serve");
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
+    let instance_socket = std::env::var_os("SPIKE_INSTANCE_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
     let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
@@ -443,10 +444,11 @@ fn main() -> ExitCode {
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
+    let private_instance = serving && instance_socket.is_some();
     let private_activity = serving && activity_socket.is_some();
     let private_analytics_disable = serving && analytics_disable_socket.is_some();
     let private_vault = serving && vault_socket.is_some();
@@ -577,6 +579,10 @@ fn main() -> ExitCode {
                 });
                 return;
             }
+            if private_instance {
+                families::instance_fleet::register(routing);
+                return;
+            }
             if private_analytics_disable {
                 families::core_ops::register_analytics_disable(routing);
                 return;
@@ -630,7 +636,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(route_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

@@ -1457,6 +1457,31 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
 }
 
 #[test]
+fn guarded_sealed_file_read_checks_owner_type_and_whole_file_size() {
+    let fake = Fake::new();
+    fake.write("/etc/private", b"private");
+    std::os::unix::fs::symlink("private", fake.path("/etc/linked")).expect("link");
+    let (uid, _) = me();
+    let key = super::row2_tests::recipient();
+    let input = |path, uid, max_size| json!({
+        "path": path, "seal_to": key, "content": {"offset": 1, "length": 2},
+        "guard": {"uid": uid, "max_size": max_size}
+    });
+    let accepted = file_read(&fake, &input("/etc/private", uid, 7)).expect("guarded read");
+    let wire = serde_json::to_value(&accepted).expect("JSON");
+    assert_eq!(wire["size"], 7);
+    assert_eq!(wire["sha256"], sha256(b"private"));
+    assert!(wire["content"].get("base64").is_none());
+    assert_eq!(super::row2_tests::open(&wire.to_string()), b"ri");
+    for refused in [input("/etc/private", uid ^ 1, 7), input("/etc/private", uid, 6), input("/etc/linked", uid, 7)] {
+        assert_eq!(file_read(&fake, &refused).expect_err("guard refusal").code, "file.read_guard_unmet");
+    }
+    let mut unsealed = input("/etc/private", uid, 7);
+    unsealed.as_object_mut().expect("object").remove("seal_to");
+    assert_eq!(file_read(&fake, &unsealed).expect_err("unsealed guard").code, "host.input_invalid");
+}
+
+#[test]
 fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let fake = Fake::new();
     fake.write("/etc/app.conf", b"listen = 9000\n");
@@ -2932,4 +2957,28 @@ fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat(
     assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
     assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
     assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
+}
+
+#[test]
+fn metadata_only_file_ensure_keeps_inode_bytes_and_hard_links() {
+    let fake = Fake::new();
+    fake.write("/etc/shared", b"private bytes");
+    let path = fake.path("/etc/shared");
+    let link = fake.path("/etc/linked");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+    fs::hard_link(&path, &link).expect("hard link");
+    let before = fs::metadata(&path).expect("before");
+    let input = json!({
+        "state": "metadata", "path": "/etc/shared",
+        "owner": {"user": "someone", "group": "someone", "mode": "0640"}
+    });
+    assert_eq!(file_ensure(&fake, &input).expect("apply"), 1);
+    assert_eq!(file_ensure(&fake, &input).expect("repeat"), 0);
+    let after = fs::metadata(&link).expect("after");
+    assert_eq!((after.ino(), after.uid(), after.nlink()), (before.ino(), before.uid(), 2));
+    assert_eq!(after.mode() & 0o7777, 0o640);
+    assert_eq!(fs::read(&link).expect("bytes"), b"private bytes");
+    fs::remove_file(&path).expect("unlink");
+    std::os::unix::fs::symlink(&link, &path).expect("symlink");
+    assert_eq!(file_ensure(&fake, &input).expect_err("refuse link").code, "file.ensure_failed");
 }

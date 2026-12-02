@@ -1,0 +1,62 @@
+id: 3d818dba-cb68-50cc-997a-0b87d79a7fc3
+name: instance-unregister-stock
+version: 1
+description: Route-, member- and Schedule-free host checkout with three seeded hibernation files.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "unregister-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        timeout: 440000
+        run: '/home/orbit/"$FIXTURE"/step unregister run'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"public_operation_correct":true') &&
+        steps.observe.outputs.stdout.contains('"public_instance_missing":true') &&
+        steps.observe.outputs.stdout.contains('"removed_instance":true') &&
+        steps.observe.outputs.stdout.contains('"three_hibernation_files_absent":true') &&
+        steps.observe.outputs.stdout.contains('"checkout_retained":true') &&
+        steps.observe.outputs.stdout.contains('"head_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"dirty_file_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"env_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"sqlite_unchanged":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "unregister-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/"$FIXTURE"/step unregister cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.trim() == "leftovers=0"
+      message: Assert absence of all run-owned resources.
+      severity: high

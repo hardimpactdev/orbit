@@ -18,6 +18,7 @@
 //! - [`project_ensure`] (`incus.project.ensure`): selected configuration of one project, or its absence.
 //! - [`project_read`] (`incus.project.read`): one project's description, configuration and users, or its absence, read only.
 //! - [`snapshot_ensure`] (`incus.snapshot.ensure`): one snapshot of one instance, or its absence.
+//! - [`snapshot_rename`] (`incus.snapshot.rename`): rename one instance snapshot.
 //! - [`volume_snapshot_ensure`] (`incus.volume.snapshot.ensure`): one snapshot of one custom storage volume, or its absence.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
@@ -78,7 +79,7 @@ pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
-pub use snapshot::snapshot_ensure;
+pub use snapshot::{snapshot_ensure, snapshot_rename};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
 pub use volume_snapshot::volume_snapshot_ensure;

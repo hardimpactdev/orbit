@@ -1,5 +1,6 @@
 sequenceDiagram
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: env:import
   %% kind: instance.env_import
   autonumber
@@ -35,6 +36,8 @@ sequenceDiagram
   %%> Proposed contract. The first signed range is at most 32768 bytes. Any further range repeats the same Node-side guards and must match the admitted snapshot digest and size. Verify offsets, receipt identities and the reassembled digest before import. The small fixture does not enable a weaker path.
   R->>R: Parse and store<br/>under environment lock
   %%> Unseal in the worker, verify the reassembled size and hash, recheck placement under the Instance environment lock, parse with PHP-equivalent rules and store encrypted values. Preserve replace/merge policy and Laravel APP_URL and APP_KEY handling. Publish only result metadata.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read Operation
   %%> Poll the ordinary authorized Operation endpoint.
   GW-->>CLI: Succeeded<br/>import summary

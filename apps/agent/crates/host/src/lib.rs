@@ -61,6 +61,7 @@ mod conditional;
 mod observe;
 mod private_file;
 mod wireguard;
+mod download;
 mod file;
 mod fs;
 mod package;
@@ -143,6 +144,7 @@ pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
+pub use download::download_ensure;
 pub use file::file_ensure;
 pub use apt::{apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
@@ -723,6 +725,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
+        (5, "file.ensure", &["file.ensure_metadata"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.
@@ -732,7 +735,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
-        (5, "file.line.ensure", &["file.line.ensure_at"]),
+        (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
         (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
@@ -748,6 +751,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_filesystem"]),
         // `file.read` takes `seal_to` with `content`: the range comes back sealed to that X25519 key, never in clear.
         (5, "file.read", &["file.read_sealed"]),
+        (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in

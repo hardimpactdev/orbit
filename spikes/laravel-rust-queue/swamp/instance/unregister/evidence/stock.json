@@ -1,0 +1,103 @@
+{
+  "case_id": "instance-unregister-stock",
+  "source_commit": "09fa067316d9cab98609f71769f9785ffd5e3a11",
+  "run_id": "dcc2c448-a753-4af7-8fb5-6183cabb6a6f",
+  "status": "succeeded",
+  "duration_ms": 48721,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 42346
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 63
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 6057
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 20
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "b49dbcbe-2878-49ae-a3ce-283025253945",
+    "native_workflow": {
+      "name": "operation-instance-unregister",
+      "status": "succeeded",
+      "duration_ms": 6365,
+      "jobs": [
+        {
+          "name": "unregister",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "Withdraw the Route",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Release the Route Nodes",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Stop, remove Processes",
+              "status": "skipped",
+              "duration_ms": null
+            },
+            {
+              "name": "Remove hibernation files-0",
+              "status": "succeeded",
+              "duration_ms": 3956
+            },
+            {
+              "name": "Remove hibernation files-1",
+              "status": "succeeded",
+              "duration_ms": 3524
+            },
+            {
+              "name": "Remove hibernation files-2",
+              "status": "succeeded",
+              "duration_ms": 4841
+            },
+            {
+              "name": "Check units gone",
+              "status": "succeeded",
+              "duration_ms": 1398
+            }
+          ]
+        }
+      ]
+    },
+    "removed_instance": true,
+    "three_hibernation_files_absent": true,
+    "checkout_retained": true,
+    "head_unchanged": true,
+    "dirty_file_unchanged": true,
+    "env_unchanged": true,
+    "sqlite_unchanged": true
+  },
+  "leftovers": 0
+}

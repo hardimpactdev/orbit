@@ -104,11 +104,23 @@ final readonly class Engine
     {
         $line = ValidatedData::object($receipt['line'] ?? []);
         $node = is_string($receipt['node'] ?? null) && ctype_digit($receipt['node']) ? (int) $receipt['node'] : ($receipt['node'] ?? 0);
-        if (! is_int($node) || preg_match('/\A(\d+):([A-Za-z0-9._-]{1,100})\z/D', self::text($line['operation'] ?? null), $match) !== 1) {
-            return; // Not an engine order's receipt.
+        $identity = self::text($line['operation'] ?? null);
+        if (! is_int($node)) {
+            return;
+        }
+        $messageId = $receipt['message_id'] ?? null;
+        $delivery = ['node' => $node, 'line' => $line, ...(is_string($messageId) ? ['message_id' => $messageId] : [])];
+        // Wake keeps the decimal journal identity used by the same-row native boot.
+        if (preg_match('/\A([1-9][0-9]*)\z/D', $identity, $match) === 1) {
+            $this->rustWorker->deliverIfOwned((int) $match[1], 'receipt', $delivery, kind: 'instance.wake');
+
+            return;
+        }
+        if (preg_match('/\A(\d+):([A-Za-z0-9._-]{1,100})\z/D', $identity, $match) !== 1) {
+            return;
         }
         $operationId = (int) $match[1];
-        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', $delivery)) {
             return;
         }
         $repeat = null;
@@ -229,6 +241,15 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
+        if (RustEngineWorker::owns($operation) && (ValidatedData::object($operation->state['engine'] ?? [])['start_pending'] ?? null) === true) {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                report($exception);
+            }
+
+            return;
+        }
         $now = self::nowMs();
         $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
             ->where(static fn ($query) => $query->where('status', 'pending')

@@ -1,5 +1,6 @@
 sequenceDiagram
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: instance:create
   %% kind: instance.create
   %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in create-review.md.
@@ -15,6 +16,7 @@ sequenceDiagram
   participant N as app-dev Node<br/>executor
   participant C as Container<br/>via executor
   CLI->>GW: Create a development copy<br/>instance:create PROJECT NODE NAME
+  %%> ADR 0275 owns the Rust machine wire types, subjects and signatures through orbit-nats. PHP retains its wire-compatible EngineBus.
   %%> 1. CLI, MCP instance-create and ordinary HTTP share authorized PHP ingress. Conn creation, launch, reservations and TaskStart also reach the same lifecycle admission with their own identity and fences.
   GW->>EN: Forward authorized intent<br/>private Instance handler
   %%> 2. Check the requested Node grant and the additional Gateway grant for an explicit database server. Derive placement, repository/branch and ready seed from the real source. Keep per-caller visibility and keyed replay.
@@ -51,7 +53,7 @@ sequenceDiagram
   EN->>C: Check out the branch<br/>guest Git · admitted SHA
   %%> 14. Inspect the checkout mark, import missing objects from the mirror, set the branch only for a fresh checkout, then write the mark. Task worktree cleanup needs its own guarded result.
   EN->>C: Merge guest environment<br/>gap · guarded dotenv and excludes
-  %%> 15. Guard the merge against the observed guest file. Preserve unrelated lines, apply the admitted key changes and Git exclusions, and verify owner and mode. The pin has sealed reads but no guarded guest merge. Never expose secret bytes or move an already checked out user's branch on replay.
+  %%> 15. Guard the merge against the observed guest file. Preserve unrelated lines, apply the admitted key changes and Git exclusions, and verify owner and mode. Landed dotenv.ensure_at can update an existing running guest file; require the full guarded merge, exclusions and removal contract before selection. Never expose secret bytes or move an already checked out user's branch on replay.
   and Nested clone after boot
   opt Club key or spare needed
   EN->>N: Deliver key or make spare<br/>independent signed resources
@@ -61,7 +63,7 @@ sequenceDiagram
   EN->>C: Start and observe Conn<br/>unit state · HTTP environment
   %%> 17. After checkout, converge T3/Conn only if needed. Read the actual environment ID and version at its guest loopback endpoint. Rust acts through the outer app-dev executor for every guest resource.
   EN->>C: Issue two guest sessions<br/>gap · guest-targeted issuance
-  %%> 18. Issue distinct Gateway and Swamp tokens inside the clone, register the workspace project and write its marker. Pinned Conn actions target the host account.
+  %%> 18. Issue distinct Gateway and Swamp tokens inside the clone, register the workspace project and write its marker. The #4490 Conn actions still target the host account.
   EN->>C: Verify both guest sessions<br/>gap · authenticated scoped checks
   %%> 19. Check each token privately against the live session endpoint for authenticated access:read and access:write. Bind the environment and expiry to the sealed registration result. A public HTTP probe cannot provide this check. Optional reservation pairing follows verification.
   N-->>EN: Deliver sealed results<br/>order-correlated receipts

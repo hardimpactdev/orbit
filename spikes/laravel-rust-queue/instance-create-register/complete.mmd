@@ -1,5 +1,6 @@
 sequenceDiagram
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: instance:complete
   %% kind: instance.complete
   %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in complete-review.md.
@@ -18,6 +19,7 @@ sequenceDiagram
   participant C as Container<br/>via executor
   alt Regular public completion
   CL->>GW: Complete a clone<br/>instance:complete INSTANCE
+  %%> Stock composed delegates to predating for no-work completion. This real Process branch runs on product Swamp in stock PHP. Rust transport for a future composed plan uses orbit-nats under ADR 0275.
   %%> 1. Check the owning-Node grant for the bound Instance at the regular PHP route. A direct retry captures current development definitions.
   else Conn retry
   CL->>GW: Retry with caller key<br/>Conn · instance_id

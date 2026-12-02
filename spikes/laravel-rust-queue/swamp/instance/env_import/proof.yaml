@@ -1,0 +1,117 @@
+id: 048550bc-4f84-54b3-8cf4-2c879338c1e4
+name: php-stock-env-import
+version: 1
+description: Drive host-env-import-adopts-owned-file with the selected worker on an isolated nested fleet.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^p1-[a-f0-9]{16}$'}
+  required: [fixture]
+jobs:
+  - name: stock
+    steps:
+    - name: setup
+      task:
+        type: behavior
+        behaviorType: command/shell
+        behaviorName: '${{ "php-stock-env-import-setup-" + inputs.fixture }}'
+        methodName: execute
+        inputs:
+          env:
+            FIXTURE: '${{ inputs.fixture }}'
+            CARGO_TARGET_DIR: /home/agent/cargo-target
+          run: >-
+            set -eu;
+            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
+            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 75;
+            driver="/home/orbit/mig-env-$FIXTURE/driver";
+            test -x "$driver";
+            timeout -k 10 180 "$driver" env_import setup "$FIXTURE" >/dev/null 2>&1;
+            printf '%s\n' 'fixture-ready'
+    - name: check-setup
+      dependsOn: [{step: setup, condition: {type: succeeded}}]
+      task:
+        type: assert
+        expr: 'steps["setup"].outputs.stdout.contains("fixture-ready")'
+        message: Require the setup phase to verify its fixture contract.
+        severity: high
+    - name: act
+      dependsOn: [{step: check-setup, condition: {type: succeeded}}]
+      task:
+        type: behavior
+        behaviorType: command/shell
+        behaviorName: '${{ "php-stock-env-import-act-" + inputs.fixture }}'
+        methodName: execute
+        inputs:
+          env:
+            FIXTURE: '${{ inputs.fixture }}'
+            CARGO_TARGET_DIR: /home/agent/cargo-target
+          run: >-
+            set -eu;
+            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
+            driver="/home/orbit/mig-env-$FIXTURE/driver";
+            test -x "$driver";
+            timeout -k 10 360 "$driver" env_import act "$FIXTURE" >/dev/null 2>&1;
+            printf '%s\n' 'operation-checked'
+    - name: check-act
+      dependsOn: [{step: act, condition: {type: succeeded}}]
+      task:
+        type: assert
+        expr: 'steps["act"].outputs.stdout.contains("operation-checked")'
+        message: Require the act phase to verify its fixture contract.
+        severity: high
+    - name: observe
+      dependsOn: [{step: check-act, condition: {type: succeeded}}]
+      task:
+        type: behavior
+        behaviorType: command/shell
+        behaviorName: '${{ "php-stock-env-import-observe-" + inputs.fixture }}'
+        methodName: execute
+        inputs:
+          env:
+            FIXTURE: '${{ inputs.fixture }}'
+            CARGO_TARGET_DIR: /home/agent/cargo-target
+          run: >-
+            set -eu;
+            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
+            driver="/home/orbit/mig-env-$FIXTURE/driver";
+            test -x "$driver";
+            timeout -k 10 180 "$driver" env_import observe "$FIXTURE" >/dev/null 2>&1;
+            printf '%s\n' 'effects-checked'
+    - name: check-observe
+      dependsOn: [{step: observe, condition: {type: succeeded}}]
+      task:
+        type: assert
+        expr: 'steps["observe"].outputs.stdout.contains("effects-checked")'
+        message: Require the observe phase to verify its fixture contract.
+        severity: high
+  - name: cleanup
+    dependsOn:
+      - job: stock
+        condition:
+          type: always
+    steps:
+    - name: cleanup
+      task:
+        type: behavior
+        behaviorType: command/shell
+        behaviorName: '${{ "php-stock-env-import-cleanup-" + inputs.fixture }}'
+        methodName: execute
+        inputs:
+          env:
+            FIXTURE: '${{ inputs.fixture }}'
+            CARGO_TARGET_DIR: /home/agent/cargo-target
+          run: >-
+            set -eu;
+            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
+            driver="/home/orbit/mig-env-$FIXTURE/driver";
+            test -x "$driver";
+            timeout -k 10 300 "$driver" env_import cleanup "$FIXTURE" >/dev/null 2>&1;
+            printf '%s\n' 'zero-leftovers'
+    - name: check-cleanup
+      dependsOn: [{step: cleanup, condition: {type: succeeded}}]
+      task:
+        type: assert
+        expr: 'steps["cleanup"].outputs.stdout.contains("zero-leftovers")'
+        message: Require the cleanup phase to verify its fixture contract.
+        severity: high

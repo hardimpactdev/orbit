@@ -1,5 +1,6 @@
 sequenceDiagram
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: instance:node-service:detach · local container path
   %% kind: instance.node_service_detach
   autonumber
@@ -27,13 +28,13 @@ sequenceDiagram
     N-->>R: Guest observations
     %%> Confirm the selected attachment can be withdrawn without removing a port retained by another attachment.
   and ACL ownership
-    R->>B: Observe ACL revision<br/>read gap at pin
-    %%> Read the current ACL's owned Node-service entries and retained entries independently of the unit reads. The required read plus revision-guarded scoped mutation is missing.
+    R->>B: Observe ACL revision<br/>incus.acl.read
+    %%> Read the current ACL's owned Node-service entries and retained entries independently of the unit reads. Read the ETag and retain unrelated rules when building the replacement.
     N-->>R: ACL observations
     %%> Build the retained local endpoint list. Do not remove foreign entries or shared endpoints.
   end
-  R->>B: Withdraw owned egress<br/>blocked at pin
-  %%> Apply only the changed Node-service portion of the guest ACL. A remote attachment additionally needs bridge and UFW ownership handling, outside this local path.
+  R->>B: Withdraw owned egress<br/>incus.acl.ensure_etag
+  %%> Submit the complete ACL with foreign and retained rules preserved and require the observed ETag. A remote attachment additionally needs bridge and UFW ownership handling, outside this local path.
   N-->>R: Network receipt
   %%> Match the scoped after-state before activating unit removal.
   R->>R: Record pending unit work
@@ -68,6 +69,8 @@ sequenceDiagram
   %%> Require retained readiness and the guarded deletion receipts. The future Swamp proof independently checks selected-port absence and still-working sibling traffic.
   R->>R: Remove attachment row
   %%> Project detached and delete only the selected attachment under the terminal transaction. A refused or incomplete host operation retains the record.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CALL->>GW: Read Operation
   %%> Fetch the terminal result with the original caller's access.
   GW-->>CALL: Succeeded<br/>detached target

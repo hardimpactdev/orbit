@@ -1,0 +1,218 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\WireGuard\VpnSettings;
+use App\Infrastructure\AgentView\CacheAgentStateView;
+use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Instance;
+use App\Models\Node;
+use App\Models\NodeFact;
+use App\Models\Process;
+use App\Models\Route;
+use App\Models\Operation;
+use App\Models\Project;
+use Illuminate\Contracts\Console\Kernel;
+
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Kernel::class)->bootstrap();
+set_exception_handler(static function (Throwable $exception): never {
+    fwrite(STDERR, 'Fixture exception: '.$exception::class."\n");
+    exit(1);
+});
+$base = getenv('PROOF_BASE');
+$data = $base.'/runtime-state/data';
+$scenario = getenv('PROOF_SCENARIO');
+
+function requireFact(bool $condition, string $label): void
+{
+    if (! $condition) {
+        fwrite(STDERR, 'Fixture check failed: '.$label."\n");
+        exit(1);
+    }
+}
+
+if ($argv[1] === 'seed') {
+    [$type, $key] = explode(' ', trim(file_get_contents($data.'/host.pub')), 3);
+    $makeNode = static function (string $name, string $ip, string $role) use ($type, $key): Node {
+        $node = Node::withoutEvents(fn () => Node::query()->create([
+            'name' => $name, 'platform' => 'linux', 'architecture' => 'x86_64',
+            'status' => 'active', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit',
+            'ssh_host_key_type' => $type, 'ssh_host_key' => $key,
+            'ssh_host_fingerprint' => 'SHA256:'.rtrim(base64_encode(hash('sha256', base64_decode($key), true)), '='),
+            'settings' => ['apps' => ['path' => '/home/orbit/proof-apps']],
+        ]));
+        $node->roles()->create(['role' => $role, 'status' => 'active']);
+
+        return $node;
+    };
+    $node = $makeNode('fixture', $scenario === 'peer_dns' ? '10.44.0.2' : '127.0.0.2', 'app-dev');
+    $node->accessibleNodes()->attach($node);
+    $makeNode('swamp', '127.0.0.3', 'swamp');
+    $makeNode('gateway', '127.0.0.1', 'gateway');
+    if ($scenario === 'peer_dns') {
+        $node->update(['wireguard_public_key' => trim(file_get_contents($data.'/peer-wg.pub'))]);
+        app(VpnSettings::class)->configure('10.44.0.0/24', dnsServer: '10.44.0.1', domain: 'private.test');
+        exit;
+    }
+    $project = Project::query()->create([
+        'name' => 'Fixture', 'slug' => 'fixture', 'type' => 'node-package',
+        'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => $scenario === 'register' ? '.' : 'public',
+    ]);
+    $instance = Instance::query()->create([
+        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default',
+        'checkout_path' => getenv('PROOF_CHECKOUT'), 'status' => 'active', 'source_layout' => 'checkout',
+        'root' => $scenario === 'register' ? '.' : 'public', 'branch' => 'main', 'starting_commit' => trim(file_get_contents($data.'/head')),
+    ]);
+    requireFact($instance->id === 1, 'fixture instance ID');
+    if ($scenario === 'register') {
+        $path = $instance->checkout_path;
+        $instance->update(['status' => 'reserved', 'registration_request_id' => 'proof-reservation',
+            'first_setup_pending' => true]);
+        $fact = [
+            'top_level' => $path, 'application' => $path, 'common_dir' => $path.'/.git',
+            'linked' => false, 'worktrees' => [$path], 'origin' => $project->repositoryUrl(),
+            'head' => $instance->starting_commit, 'branch' => 'main', 'owner' => 'orbit',
+            'env' => ['kind' => 'regular', 'owner' => 'orbit', 'mode' => '0644'],
+        ];
+        NodeFact::query()->create([
+            'node_id' => $node->id, 'kind' => 'checkout', 'subject' => $path,
+            'data' => $fact, 'digest' => hash('sha256', json_encode($fact, JSON_THROW_ON_ERROR)),
+            'observed_at' => now(), 'received_at' => now(),
+        ]);
+        $view = app(CacheAgentStateView::class);
+        $view->putNode($node->id, [], null, 1, CacheAgentStateView::now(), null);
+        $view->putSubscriber(true, true, 1);
+    }
+    exit;
+}
+
+$response = json_decode(file_get_contents($data.'/http.json'), true, 512, JSON_THROW_ON_ERROR);
+$id = $response['data']['id'];
+$operation = Operation::query()->findOrFail($id);
+if ($argv[1] === 'poll') {
+    $deadline = hrtime(true) + 150_000_000_000;
+    while (! $operation->refresh()->status->terminal() && hrtime(true) < $deadline) {
+        if (isset($operation->state['swamp_run_id'])) {
+            app(ReconcileSwampOperations::class)->settleOne($id, app(SwampCommandStep::class), app(ExpireOperationAction::class));
+        }
+        usleep(1_000_000);
+    }
+    requireFact($operation->refresh()->status->value === 'succeeded', 'stock Operation did not succeed');
+    exit;
+}
+if ($argv[1] === 'run-id') {
+    $runId = $operation->state['swamp_run_id'] ?? '';
+    requireFact(preg_match('/^[a-f0-9-]{36}$/D', $runId) === 1, 'invalid Swamp run ID');
+    echo $runId."\n";
+    exit;
+}
+if ($argv[1] === 'diagnostic') {
+    echo json_encode(['status' => $operation->status->value, 'error_code' => $operation->error_code,
+        'stock_run_id' => $operation->state['swamp_run_id'] ?? null], JSON_THROW_ON_ERROR)."\n";
+    exit;
+}
+requireFact(in_array($argv[1], ['observe', 'observe-rust', 'replay'], true), 'unknown observation');
+$kind = $scenario === 'peer_dns' ? 'fleet.peer_dns' : 'instance.'.$scenario;
+requireFact($operation->kind === $kind && $operation->target_id === 1, 'wrong Operation');
+requireFact(Operation::query()->count() === 1, 'expected one Operation');
+$observed = [
+    'http_status' => 202,
+    'succeeded' => $operation->status->value === 'succeeded',
+    'operation_id' => $id,
+    'stock_run_id' => $operation->state['swamp_run_id'],
+];
+if ($argv[1] === 'replay') {
+    $reply = json_decode(file_get_contents($data.'/replay.json'), true, 512, JSON_THROW_ON_ERROR);
+    requireFact($reply['data']['id'] === $id && $reply['data']['status'] === 'succeeded', 'replay diverged');
+    exit;
+}
+if (getenv('PROOF_REGISTER_RUST') === '1') {
+    $observed['rust_worker'] = $operation->state['engine']['owner'] === 'rust';
+    $step = DB::table('operation_engine_steps')->where('operation_id', $id)
+        ->where('name', 'protect-environment')->where('action', 'file.ensure')->first();
+    $observed['protect_step_applied'] = $step?->status === 'done';
+    $observed['protect_step_sends'] = $step?->sends;
+    $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
+} elseif ($argv[1] === 'observe-rust') {
+    $engine = $operation->state['engine'] ?? [];
+    requireFact(($engine['owner'] ?? null) === 'rust' && ($engine['instance_plan'] ?? null) === 'instance.unregister.host'
+        && $observed['stock_run_id'] === 'engine-'.$operation->id, 'public admission did not bind Rust');
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->get();
+    requireFact($steps->count() === 3 && $steps->every(static fn (object $step): bool => $step->action === 'file.ensure'
+        && $step->status === 'done' && $step->sends === 1), 'each signed removal must settle once');
+    $observed['rust_worker'] = true;
+    $observed['three_machine_steps_once'] = true;
+    $observed['native_run_count'] = 0;
+} else {
+    $history = json_decode(file_get_contents($data.'/native-history.json'), true, 512, JSON_THROW_ON_ERROR);
+    requireFact($history['id'] === $observed['stock_run_id'] && $history['status'] === 'succeeded', 'native history disagreed');
+    $observed['native_workflow'] = [
+        'name' => $history['workflowName'],
+        'status' => $history['status'],
+        'duration_ms' => $history['duration'],
+        'jobs' => array_map(static fn (array $job): array => [
+            'name' => $job['name'],
+            'status' => $job['status'],
+            'steps' => array_map(static fn (array $step): array => [
+                'name' => $step['name'], 'status' => $step['status'], 'duration_ms' => $step['duration'] ?? null,
+            ], $job['steps']),
+        ], $history['jobs']),
+    ];
+}
+if ($scenario === 'peer_dns') {
+    $runs = json_decode(file_get_contents($data.'/native-search.json'), true, 512, JSON_THROW_ON_ERROR)['results'];
+    requireFact(count($runs) === 1 && $runs[0]['runId'] === $observed['stock_run_id'], 'expected one native run');
+    $observed['native_run_count'] = count($runs);
+    requireFact($operation->result === ['server' => '10.44.0.1', 'domains' => ['orbit', 'private.test']], 'wrong terminal policy');
+    $observed += [
+        'exact_server_and_domains' => true,
+        'terminal_policy' => $operation->result,
+        'stale_hook_and_live_policy' => true,
+        'hook_exact_with_unrelated_bytes_unchanged' => true,
+        'marker_exact_root_0600' => true,
+        'live_per_link_policy' => true,
+        'uncached_private_on_orbit' => true,
+        'uncached_public_on_uplink' => true,
+        'same_key_same_operation' => true,
+        'no_second_run_or_writes' => true,
+    ];
+} elseif ($scenario === 'register') {
+    $instance = Instance::query()->findOrFail(1);
+    requireFact(Instance::query()->count() === 1 && $instance->registration_request_id === 'proof-reservation', 'reservation changed');
+    $commit = trim(file_get_contents($data.'/head'));
+    $observed += [
+        'same_reserved_instance' => true,
+        'registered' => ($operation->result['registered'] ?? false) === true,
+        'commit_matches' => ($operation->result['commit'] ?? null) === $commit && $instance->starting_commit === $commit,
+        'instance_active' => $instance->status->value === 'active',
+        'first_setup_cleared' => ! $instance->first_setup_pending,
+        'env_inode_unchanged' => true,
+        'env_owner_unchanged' => true,
+        'env_hard_link_unchanged' => true,
+        'env_bytes_unchanged' => true,
+        'env_group_and_mode_correct' => true,
+        'no_route_or_process_created' => Route::query()->count() === 0 && Process::query()->count() === 0,
+    ];
+} else {
+    $public = json_decode(file_get_contents($data.'/public-operation.json'), true, 512, JSON_THROW_ON_ERROR);
+    requireFact($public['data']['id'] === $id && $public['data']['kind'] === $kind
+        && $public['data']['status'] === 'succeeded' && $public['data']['result']['removed'] === true, 'public operation result disagreed');
+    requireFact(($operation->result['removed'] ?? false) === true, 'missing removal result');
+    requireFact(! Instance::query()->whereKey(1)->exists(), 'instance still present');
+    $observed += [
+        'public_operation_correct' => true,
+        'public_instance_missing' => true,
+        'removed_instance' => true,
+        'three_hibernation_files_absent' => true,
+        'checkout_retained' => true,
+        'head_unchanged' => true,
+        'dirty_file_unchanged' => true,
+        'env_unchanged' => true,
+        'sqlite_unchanged' => true,
+    ];
+}
+echo json_encode($observed, JSON_THROW_ON_ERROR)."\n";

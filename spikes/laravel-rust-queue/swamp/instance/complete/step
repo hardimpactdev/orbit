@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Run the stock API leg. The fleet driver only supplies placement, transport and private observations."""
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CASES = {
+    "create": ("instance.create", "instance.create"),
+    "complete-no-work": ("instance.complete", "instance.complete"),
+    "complete-composed": ("instance.create", "instance.complete"),
+    "finalize": ("instance.finalize", "instance.finalize"),
+    "fleet": ("instance.create", "instance.fleet"),
+    "register": ("instance.register", "instance.register"),
+    "unregister": ("instance.unregister", "instance.unregister"),
+}
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+def read(path):
+    return json.loads(path.read_text())
+
+def save(path, data):
+    path.write_text(json.dumps(data, separators=(",", ":")))
+
+def main():
+    case, phase = sys.argv[1:]
+    admitted_kind, observed_kind = CASES[case]
+    root = Path(__file__).resolve().parent
+    require(root.parent == Path("/home/orbit"))
+    require(re.fullmatch(r"mig-complete-mig-[a-f0-9]{24}", root.name))
+
+    def driver(action, *args, budget=20):
+        output = subprocess.run(
+            [str(root / "fleet-driver"), case, action, root.name.removeprefix("mig-complete-"), *map(str, args)],
+            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget, check=True,
+        ).stdout
+        return json.loads(output)
+
+    def operation(reply, status, kind):
+        require(reply["http_status"] == status)
+        op = reply["body"]["data"]
+        require(type(op["id"]) is int and op["id"] > 0 and op["kind"] == kind)
+        require(type(op["target_id"]) is int and op["target_id"] > 0)
+        return op
+
+    def poll(op_id, kind, target, deadline):
+        while time.monotonic() < deadline:
+            current = operation(driver("get", f"/api/v1/operations/{op_id}"), 200, kind)
+            require(current["id"] == op_id and current["target_id"] == target)
+            if current["status"] == "succeeded":
+                return current
+            require(current["status"] in {"queued", "running", "waiting"})
+            time.sleep(2)
+        raise TimeoutError
+
+    if phase == "prepare":
+        require(driver("prepare", budget=420) == {"isolated_fixture": True})
+    elif phase == "submit":
+        route = {
+            "create": r"/api/v1/instances",
+            "complete-no-work": r"/api/v1/instances/[1-9][0-9]*/complete",
+            "complete-composed": r"/api/v1/instances",
+            "finalize": r"/api/v1/conn/reservations/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/finalize",
+            "fleet": r"/api/v1/instances",
+            "register": r"/api/v1/instances/register",
+            "unregister": r"/api/v1/instances/[1-9][0-9]*/unregister",
+        }[case]
+        path = driver("route")
+        require(re.fullmatch(route, path))
+        op = operation(driver("post", path), 202, admitted_kind)
+        require(op["status"] in {"queued", "running"})
+        if case in {"complete-no-work", "unregister"}:
+            require(op["target_id"] == int(path.split("/")[-2]))
+        save(root / "accepted.json", {"id": op["id"], "target": op["target_id"], "started": time.monotonic()})
+    elif phase == "observe":
+        fixture = read(root / "accepted.json")
+        parent_id, target = fixture["id"], fixture["target"]
+        deadline = time.monotonic() + 480
+        accepted = poll(parent_id, admitted_kind, target, deadline)
+        observed_id = parent_id
+        if case == "complete-composed":
+            observed_id = accepted["result"]["completion_operation_id"]
+        if case == "fleet":
+            observed_id = driver("fleet-operation-id", parent_id, target)
+        require(type(observed_id) is int and observed_id > 0)
+        settled = accepted if observed_kind == admitted_kind else poll(observed_id, observed_kind, target, deadline)
+        if observed_kind == "instance.complete":
+            require(settled["result"]["ready"] is True and settled["result"]["instance_id"] == target)
+        if observed_kind == "instance.fleet":
+            require(settled["result"]["fleet"] == "ready")
+        checks = driver("observe", parent_id, observed_id, target, budget=90)
+        workflow = (root / "repo/workflows/workflow-stock.yaml").read_text()
+        expected = set(re.findall(r"""stdout\.contains\('"([a-z0-9_]+)":true'\)""", workflow)) - {"succeeded"}
+        require(expected and checks.keys() == expected)
+        require(all(type(value) is bool for value in checks.values()))
+        evidence = {
+            **checks,
+            "http_status": 202,
+            "succeeded": True,
+            "operation_id": observed_id,
+            "elapsed_ms": int(1000 * (time.monotonic() - fixture["started"])),
+        }
+        save(root / "observed.json", evidence)
+        print((root / "observed.json").read_text())
+    elif phase == "cleanup":
+        require(driver("cleanup", budget=180) == {"leftovers": 0})
+        print('{"leftovers":0}')
+    else:
+        raise ValueError
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.exit("Stock proof phase failed. Raw fixture output was suppressed.")

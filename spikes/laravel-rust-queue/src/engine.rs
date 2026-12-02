@@ -437,18 +437,18 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
     Ok(sends)
 }
 
-async fn rust_kind(id: i64) -> laravel::Result<Option<String>> {
+async fn rust_kind(id: i64, allow_php: bool) -> laravel::Result<Option<String>> {
     let row = gateway_db()?.query(LOAD_OPERATION)
         .bind(id).select_one_as::<OpRow>().await?;
     let Some(row) = row else { return Ok(None) };
     if state_of(&row)["engine"]["owner"] != "rust" {
-        return Err(fail("engine.owner_mismatch"));
+        return if allow_php { Ok(None) } else { Err(fail("engine.owner_mismatch")) };
     }
     Ok(Some(row.kind))
 }
 
 pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
-    if let Some(kind) = rust_kind(id).await? {
+    if let Some(kind) = rust_kind(id, false).await? {
         crate::families::advance(&kind, id, deadline).await?;
     }
     Ok(())
@@ -462,10 +462,24 @@ pub(crate) fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)
     Ok(Some((id, name)))
 }
 
-pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
-    let Some((id, _)) = receipt_step(&line)? else { return Ok(()) };
-    if let Some(kind) = rust_kind(id).await? {
-        crate::families::on_receipt(&kind, node, line).await?;
+pub async fn on_receipt(node: i64, line: Value, message_id: Option<String>) -> laravel::Result<()> {
+    let step = receipt_step(&line)?;
+    let id = step.as_ref().map(|(id, _)| *id).or_else(|| {
+        let identity = line["operation"].as_str()?;
+        let id = identity.parse::<i64>().ok().filter(|id| *id > 0)?;
+        (identity == id.to_string()).then_some(id)
+    });
+    let Some(id) = id else { return Ok(()) };
+    if let Some(kind) = rust_kind(id, step.is_none()).await? {
+        if step.is_none() && kind != "instance.wake" {
+            return Ok(());
+        }
+        let delivery = if matches!(kind.as_str(), "instance.sleep" | "instance.wake") {
+            json!({"line": line, "message_id": message_id})
+        } else {
+            line
+        };
+        crate::families::on_receipt(&kind, node, delivery).await?;
     }
     Ok(())
 }
@@ -714,8 +728,12 @@ pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &
 
 /// Signed point read on the Node's authenticated core NATS read subject, separate from ORDERS.
 pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> laravel::Result<Option<Value>> {
+    request_read(operation, node, "guard-read", "file.read", input).await
+}
+
+pub(crate) async fn request_read(operation: i64, node: i64, name: &str, action: &str, input: Value) -> laravel::Result<Option<Value>> {
     let step = StepRow {
-        id: 0, name: "guard-read".into(), node_id: node, action: "file.read".into(), target: node.to_string(),
+        id: 0, name: name.into(), node_id: node, action: action.into(), target: node.to_string(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
     };
@@ -726,7 +744,7 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
     if line["status"] == "refused" || !line.is_object() {
         return Ok(None);
     }
-    if line["operation"] != format!("{operation}:guard-read")
+    if line["operation"] != format!("{operation}:{name}")
         || line["action"] != step.action || line["target"] != step.target
     {
         return Err(fail("engine.receipt_mismatch"));
@@ -1143,7 +1161,10 @@ async fn handle_receipt(message: &jetstream::Message) -> Handled {
     if !receipt.line.is_object() {
         return Handled::Malformed("engine.receipt_invalid".into());
     };
-    match on_receipt(node.parse().unwrap_or_default(), receipt.line).await {
+    let message_id = message.headers.as_ref()
+        .and_then(|headers| headers.get("Nats-Msg-Id"))
+        .map(|value| value.as_str().to_owned());
+    match on_receipt(node.parse().unwrap_or_default(), receipt.line, message_id).await {
         Ok(()) => Handled::Done,
         Err(e) => Handled::Failed(e.to_string()),
     }

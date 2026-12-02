@@ -213,6 +213,8 @@ actions! {
     FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
     /// Delete one plain file matching a digest. Its target is the Node.
     FileDeleteIfDigest = "file.delete_if_digest", Host, Node, fenced;
+    /// Install one absent file from a digest-pinned HTTPS artifact. Its target is the Node.
+    FileDownloadEnsure = "file.download.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
@@ -224,6 +226,8 @@ actions! {
     FileRead = "file.read", Host, Node, read_only;
     /// Ensure one private file from a sealed order.
     FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
+    /// Read one regular text blob at a full commit ID in a local repository. Its target is the Node.
+    GitBlobRead = "git.blob.read", Git, Node, read_only;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
     /// Its target is the Node.
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
@@ -279,6 +283,8 @@ actions! {
     IncusProjectRead = "incus.project.read", Incus, Node, read_only;
     /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
+    /// Rename one Incus instance snapshot after checking its creation time; the target is the Node.
+    IncusSnapshotRename = "incus.snapshot.rename", Incus, Node, fenced;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;

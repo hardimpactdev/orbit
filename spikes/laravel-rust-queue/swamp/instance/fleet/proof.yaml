@@ -1,0 +1,84 @@
+id: 8d69954e-1edd-57be-bf1b-99a162986da7
+name: instance-fleet-stock
+version: 1
+description: Composed background readiness child of a real nested clone; PHP Start recovery remains in scope as a dependency.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fleet-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet prepare'
+  - name: submit
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fleet-submit-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet submit'
+  - name: observe
+    dependsOn: [{step: submit, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fleet-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet observe'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"create_background_fleet":true') &&
+        steps.observe.outputs.stdout.contains('"one_bound_fleet_child":true') &&
+        steps.observe.outputs.stdout.contains('"no_instance_hold":true') &&
+        steps.observe.outputs.stdout.contains('"three_inner_guests_running":true') &&
+        steps.observe.outputs.stdout.contains('"managed_tunnel_active":true') &&
+        steps.observe.outputs.stdout.contains('"doctor_prefix":true') &&
+        steps.observe.outputs.stdout.contains('"nodes_ready":true') &&
+        steps.observe.outputs.stdout.contains('"fleet_ready":true') &&
+        steps.observe.outputs.stdout.contains('"fleet_debt_cleared":true') &&
+        steps.observe.outputs.stdout.contains('"sibling_completion_observed":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fleet-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step fleet cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: Assert absence of all run-owned resources.
+      severity: high

@@ -1,0 +1,5 @@
+Run `./run-stock unregister` and `./run-stock unregister-rust` from the outer development Instance. Set `MIG_UNREGISTER_GATEWAY_REVISION` to the same committed PHP source for both legs. Provide locked candidate binaries in `MIG_UNREGISTER_RUST` and `MIG_UNREGISTER_EXECUTOR`, and the Gateway's pinned NATS server in `MIG_UNREGISTER_NATS`.
+
+The two legs use private Gateway databases, authenticated Swamp repositories and isolated Node filesystems. Both submit a keyed request to the normal public unregister endpoint. The Rust leg starts the actual executor, JetStream subscriber and Rust worker. Public admission selects the worker. After the signed file removals and absence reads, the subscriber projects the result before acknowledgement.
+
+Each proof verifies that the Instance disappeared from the public API, the three hibernation files disappeared, and the checkout, Git HEAD, dirty file, environment file and SQLite database were retained. Both cleanup jobs passed with zero leftovers. [PHP proof](evidence/php-public-pair.json) · [Rust proof](evidence/rust-public-pair.json)

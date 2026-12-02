@@ -1,6 +1,22 @@
 # instance.restore
 
-R2 draft for parent review. Nick’s approval is pending. [Optimized sequence](restore.mmd).
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** One interrupted host-checkout removal with PostgreSQL owned connections and one saved retiring Route; excludes containers, unregister, Schedules and SQLite.
+
+**Landed contracts.** Database convergence (#4431) and MySQL/PostgreSQL snapshots (#4432) are landed. Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/restore/proof.yaml) and [fixture contract](../swamp/instance/restore/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
+R2 draft for parent review. Historical approval status at the draft pin. [Optimized sequence](restore.mmd).
 
 **Recovery boundary.** PHP compares the original destroy snapshots and native progress with the live removal, owned connections, Route and checkout observer fact. It rejects unsettleable or destructive attempts before any restore effect. The SQL journal is keyed by the actual database OID and matching name. There is no removal UUID predicate in its DELETE. Closing/opening databases and settlement of a timed-out destroy fall outside restore. A publication that physically succeeded can serve even if later journal cleanup fails.
 

@@ -84,6 +84,8 @@ Setup steps receive these environment variables:
 
 For routed Laravel checkouts, `.env` (with `APP_URL`, `APP_KEY`, and `APP_NAME`) is already written before setup runs. If a setup step fails during `instance:create`, Orbit retains the unfinished Instance and source so you can fix the step and retry `instance:create` or discard it with [`instance:destroy`](/reference/instance-removal). Container Instances configure `Orbit Agent <agent@orbit.local>` as the default Git identity when unset, and check required Processes at clone registration (`instance.container_process_inactive`).
 
+Running an empty Project setup list records a successful Operation and clears the pending setup state. No setup command runs on the Node.
+
 ## Deadlines
 
 Each setup or teardown step uses its stored timeout (summed up to 540 seconds per list):

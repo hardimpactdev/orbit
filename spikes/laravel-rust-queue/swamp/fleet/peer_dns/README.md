@@ -1,0 +1,13 @@
+# Stock PHP proof for fleet.peer_dns
+
+Run the split-policy baseline from the outer development Instance.
+
+```bash
+spikes/laravel-rust-queue/swamp/instance/unregister/run-stock peer_dns
+```
+
+The runner uses `nested-gateway` as `orbit` and stages the Gateway source and stock workflows from `09fa067316`. It installs the pinned `@swamp/ssh` and `@swamp/cfgmgmt` extensions in a private Swamp repo. Each run owns a SQLite database, Swamp identity, and a Linux checkout or peer in private namespaces and an overlay root. The runner holds `/run/lock/mig-instance-fleet-proof.lock` through teardown and checks that disk use is below 80% before staging.
+
+The peer starts with a stale WireGuard hook and live resolver policy. The stock workflow updates the hook, writes the marker, and converges the live policy. Independent checks compare the complete hook and marker, check the marker’s ownership and mode, and resolve uncached private and public names over the WireGuard and uplink interfaces respectively. A same-key replay must return the original Operation while the native run count and observed files hold steady.
+
+The final Swamp job verifies that the scope, namespaces, private database, and guest are gone. The outer runner removes the disposable repo and emits sanitized JSON with the proof and native run IDs, step timings, and cleanup result. The same runner accepts `register` and `unregister` for the two checkout cases.

@@ -18,6 +18,8 @@ The agent binary also serves signed executor orders in a separate service mode. 
 
 The executor's PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key still verifies order authority. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 
+The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).
+
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
 - **Observer (`orbit-agent`):** A long-running systemd service that reports presence, Process states, facts, task workspaces, and live logs, and forwards `executor-order` events.
@@ -89,6 +91,8 @@ The pinned executor has the host catalogue primitives `config.apply`, `file.ensu
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
+
+Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. [Executor action contracts](/reference/executor#primitives)
 
 ## Where it runs
 

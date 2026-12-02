@@ -1,5 +1,6 @@
 sequenceDiagram
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: instance:unregister
   %% kind: instance.unregister
   %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in unregister-review.md.
@@ -13,6 +14,7 @@ sequenceDiagram
   participant EN as Rust Gateway<br/>handler and worker
   participant N as app-dev Node<br/>executor
   CLI->>GW: Unregister the checkout<br/>POST · empty request body
+  %%> The selected Route-, Process- and Schedule-free case uses three file removals and three separate absence reads. Rust wire contracts come from orbit-nats under ADR 0275.
   %%> 1. The CLI confirms the removal. The MCP tool instance-unregister or a direct caller uses the same endpoint. Authenticate the active peer and authorize access to the owning Node.
   GW->>EN: Forward removal intent<br/>authorized Instance ID
   %%> 2. Replay the saved key. Refuse a runtime container, unsupported placement, protected release removal or a server database the Instance owns. Keep the host checkout.

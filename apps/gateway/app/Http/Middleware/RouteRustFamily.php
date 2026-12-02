@@ -7,6 +7,7 @@ namespace App\Http\Middleware;
 use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
@@ -50,6 +51,12 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
+        if ($family === 'instance') {
+            RustInstanceAdmission::select($request, $route);
+
+            return $next($request);
+        }
+
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
             return $next($request);
         }
@@ -61,7 +68,7 @@ final readonly class RouteRustFamily
         }
 
         if ($family === 'route' && $route->named('route:target:set')) {
-            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $route, $family, $socket));
+            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket));
         }
 
         if ($family === 'schedule') {

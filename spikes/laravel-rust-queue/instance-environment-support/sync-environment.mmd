@@ -1,5 +1,6 @@
 sequenceDiagram
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: env:sync · development host checkout
   %% kind: instance.sync_environment
   autonumber
@@ -24,8 +25,8 @@ sequenceDiagram
   R->>R: Recheck and render<br/>exact file bytes
   %%> Revalidate the pinned environment plan against the current context. Resolve template references and reproduce the sorted quoted file and digest. Keep material out of public Operation state and logs.
   par Group prerequisite
-    R->>B: Ensure system group<br/>blocked at spike pin
-    %%> The stock workflow ensures orbit-env on every attempt. Require a typed Node action that resolves the exact group through NSS, creates the admitted system group if missing and reads it back. The pinned account.ensure owns a user and its primary group. It supplies neither an independent group ensure nor a group observation. A preinstalled group still needs a trusted observed identity before proceeding.
+    R->>B: Ensure system group<br/>account.ensure · group
+    %%> The stock workflow ensures orbit-env on every attempt. Require a typed Node action that resolves the exact group through NSS, creates the admitted system group if missing and reads it back. The landed account.ensure group state resolves and rechecks NSS internally. The receipt returns a change count, so establish numeric identity independently for matching readback.
     N-->>R: Group identity receipt
     %%> Proposed contract. Use the confirmed group identity for the writer and final read. A missing or unverified group prevents dispatch.
   and Writer prerequisite
@@ -46,6 +47,8 @@ sequenceDiagram
   %%> Confirm the exact admitted digest, mode and group. The chosen development case performs no runtime refresh.
   R->>R: Project sync result
   %%> Commit the stock changed and testing outcomes and mark the admitted key names as owned. Clear pending runtime metadata where the stock projection does.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read Operation
   %%> Use the ordinary Operation endpoint with the original caller's access.
   GW-->>CLI: Succeeded<br/>key names and status

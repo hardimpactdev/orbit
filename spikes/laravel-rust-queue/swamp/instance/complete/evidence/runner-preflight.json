@@ -1,0 +1,24 @@
+{
+  "checked_at": "2026-12-02T13:32:55Z",
+  "php_base": "09fa067316",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "validated_workflows": [
+    "instance-complete-no-work-stock",
+    "instance-finalize-stock",
+    "instance-fleet-stock"
+  ],
+  "private_stock_php_schema_migrated": true,
+  "cleanup_diagnostic": {
+    "run_id": "20986280-a1d5-4689-8fb8-ee952b6ca80a",
+    "prepare": "intentionally failed before provisioning",
+    "status": "failed",
+    "stock_assertion": "skipped",
+    "cleanup_assertion": "succeeded",
+    "disposable_directory_leftovers": 0
+  },
+  "stock_baselines": {
+    "complete-no-work": null,
+    "finalize": null,
+    "fleet": null
+  }
+}

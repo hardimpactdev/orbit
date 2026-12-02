@@ -95,6 +95,8 @@ orbit instance:unregister [<instance>] [--yes] [--idempotency-key=KEY] [--json]
 
 Orbit refuses with HTTP 409 for container Instances (`instance.unregister_container`) and Instances owning a Database server database (`instance.unregister_owned_database`), and with `operation.kind_unavailable` for production Instances. A failed removal locks its kind (`destroy` vs `unregister`); switching kinds returns `instance.removal_conflict`.
 
+On a development Gateway with the Instance Rust worker enabled, unregister can remove the hibernation files using signed Node orders. This path applies to one host checkout with no Route, Process, Schedule or database work.
+
 ## Removal states and retained history
 
 A removal record is `removing`, `failed`, `completed`, or `abandoned`. Completed removals delete their members; abandoned removals (created only by `instance:restore`) stamp `abandoned_at` on retained members and stay immutable.

@@ -44,6 +44,12 @@ final readonly class InstanceUnregisterProjection implements DirectOperationProj
         return $this->destroy->apply($operation, $data);
     }
 
+    /** @param array<string, mixed> $data */
+    public function applyRust(Operation $operation, array $data): Operation
+    {
+        return $this->destroy->applyRustUnregister($operation, $data);
+    }
+
     public function refused(Operation $operation): void
     {
         $this->destroy->refused($operation);

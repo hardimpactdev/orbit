@@ -28,11 +28,6 @@ sequenceDiagram
     Note over EN: Gate the Node child<br/>prior results · publication lease
     %%> When:
     %%> - A recorded busy deferral allows progress. A failure or missing prior result blocks later host dispatch.
-    opt the Node has CLI intent
-      EN->>N: Apply the CLI child<br/>versioned binary · link · profile
-      %%> Result:
-      %%> - a failed CLI prevents observer delivery on this Node
-    end
     EN->>N: Stage the pinned observer<br/>signed digest-pinned download
     %%> Checks:
     %%> - Verify root ownership, executable mode and admitted artifact digest.
@@ -49,10 +44,10 @@ sequenceDiagram
     %%> - An uncertain write keeps its Node lease until journal and live readback settle it.
   end
   alt delivery succeeded or deferred
-    EN-->>GW: Project Node outcomes<br/>continue to Node converge
+    EN-->>GW: Project Node outcomes<br/>manual observer-only pass
     %%> Result:
     %%> - Keep the ordered stock result. The separate release visitor is responsible for Node converge.
-  else a Node failed
+  else failure, cancel or timeout
     EN-->>GW: Halt and alert once<br/>later Nodes remain pending
     %%> Result:
     %%> - Keep completed child results and deduplicate by Node, commit and fault.

@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+phase=$2
+[[ $base =~ ^/home/orbit/mig-env-p1-[a-f0-9]{16}$ ]]
+cd "$base"
+mapfile -t fixture_case <case
+case_name=${fixture_case[0]} owner=${fixture_case[1]}
+
+if [[ $phase == hold ]]; then
+    exec >"$base/holder.out" 2>"$base/holder.err"
+    [[ $(id -u) == 0 ]]
+    mount --make-rprivate /
+    ip link set lo up
+    sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
+    install -d -o orbit -g orbit -m 0700 private-tmp
+    mount --bind "$base/private-tmp" /tmp
+    printf '127.0.0.1 localhost swamp.orbit\n' >hosts
+    chmod 644 "$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        unshare --mount -- "$base/rust-runtime" "$base" executor >"$base/executor.log" 2>&1 &
+    fi
+    exec runuser -u orbit -- sh -ec 'exec "$1/runtime" "$1" services >"$1/services.out" 2>"$1/services.err"' _ "$base"
+fi
+
+[[ $(id -un) == orbit ]]
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_HOME="$base/swamp-home" DENO_DIR="$base/deno"
+if [[ $phase == provision ]]; then
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        touch "$base/executor.log"
+    fi
+    cd "$base/source/swamp"
+    sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
+    umask 077
+    mkdir "$base/keys"
+    echo vault >"$base/stage"
+    swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+    echo tokens >"$base/stage"
+    principal="user:${base##*/}"
+    swamp access token mint gateway --principal "$principal" --duration 15m --json >/dev/null 2>"$base/token.err"
+    swamp access token reveal gateway --yes --json 2>>"$base/token.err" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/keys/api"
+    swamp worker token create "${base##*/}" --duration 15m --json 2>>"$base/token.err" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/worker-token"
+    exit 0
+fi
+if [[ $phase == services ]]; then
+    echo keys >stage
+    mkdir -m700 checkout orbit-home storage
+    printf 'PROOF_IMPORTED=%s\n' "$(openssl rand -hex 16)" >checkout/.env
+    openssl rand -hex 16 >keys/preexisting
+    php -r 'echo "base64:",base64_encode(random_bytes(32));' >keys/laravel
+    sha256sum checkout/.env | cut -d ' ' -f1 >source.digest
+    ssh-keygen -q -t ed25519 -N '' -f keys/host
+    ssh-keygen -q -t ed25519 -N '' -f keys/identity
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj '/CN=Orbit fixture CA' \
+        -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -keyout keys/ca.key -out keys/ca.pem >/dev/null 2>&1
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+        -keyout keys/tls.key -out keys/tls.csr >/dev/null 2>&1
+    printf '%s\n' 'subjectAltName=DNS:swamp.orbit' 'basicConstraints=critical,CA:FALSE' 'extendedKeyUsage=serverAuth' >keys/tls.ext
+    openssl x509 -req -in keys/tls.csr -CA keys/ca.pem -CAkey keys/ca.key \
+        -set_serial 1 -days 1 -extfile keys/tls.ext -out keys/tls.pem >/dev/null 2>&1
+    echo ssh-mount >stage
+    sudo -n mount --bind "$base/keys/identity" /etc/orbit/swamp-role-worker/ssh-identity
+    echo ssh-config >stage
+    sudo -n /usr/sbin/sshd -t -f /dev/null -h "$base/keys/host"
+    sudo -n /usr/sbin/sshd -D -e -f /dev/null -h "$base/keys/host" -o ListenAddress=127.0.0.2 \
+        -o "AuthorizedKeysFile=$base/keys/identity.pub" -o PasswordAuthentication=no -o PermitRootLogin=no \
+        -o AllowUsers=orbit -o UsePAM=yes -o "Subsystem=sftp internal-sftp" >sshd.log 2>&1 &
+fi
+
+export APP_ENV=local APP_DEBUG=false APP_KEY="$(cat keys/laravel)" APP_URL=http://127.0.0.1:18431
+export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
+export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway"
+export ORBIT_HOME="$base/orbit-home" CACHE_STORE=file LOG_CHANNEL=stderr LOG_LEVEL=warning
+export BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_NATS_SEED=
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat keys/identity.pub)"
+if [[ $phase != services ]]; then
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat keys/api)"
+    export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+fi
+product="$base/source/swamp"
+api() { curl --noproxy '*' -sS --max-time 10 -H 'Accept: application/json' "$@"; }
+
+case $phase in
+services)
+    echo database >stage
+    touch gateway.sqlite
+    cd source/apps/gateway
+    php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+    php "$base/fixture.php" "$base" seed
+    if [[ $case_name == run_steps ]]; then
+        php "$base/setup-fixture.php" "$base" seed
+    fi
+    test -f "$base/seeded"
+    cd "$product"
+    principal="user:${base##*/}"
+    echo serve >"$base/stage"
+    swamp serve --host 127.0.0.1 --port 443 --auth-mode token --admins "$principal" --cert-file "$base/keys/tls.pem" \
+        --key-file "$base/keys/tls.key" --no-schedule --enable-internal-api --trusted-hosts swamp.orbit >"$base/serve.log" 2>&1 &
+    serve=$!
+    for ((i=0;i<100;i++)); do
+        kill -0 "$serve"
+        if api --cacert "$base/keys/ca.pem" --resolve swamp.orbit:443:127.0.0.1 \
+                -o /dev/null -w '%{http_code}\n' https://swamp.orbit/ready >"$base/ready.status" 2>"$base/ready.err"; then
+            break
+        fi
+        sleep .2
+    done
+    test "$(cat "$base/ready.status")" != 000
+    echo worker >"$base/stage"
+    swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/keys/ca.pem" \
+        --token-file "$base/worker-token" --server-token-file "$base/keys/api" --cache-dir "$base/worker-cache" >"$base/worker.log" 2>&1 &
+    worker=$!
+    cd "$base/source/apps/gateway"
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/api")"
+    export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+    if [[ $owner == rust ]]; then
+        key_fixture="$base/setup-fixture.php"
+        if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        echo bus-keys >"$base/stage"
+        php "$key_fixture" "$base" bus-keys
+        if [[ $case_name == env_import ]]; then
+            export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
+        fi
+        export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+        export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
+        export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+        echo broker >"$base/stage"
+        "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+        for ((i=0;i<50;i++)); do
+            if grep -Fq 'Server is ready' "$base/nats.log"; then break; fi
+            sleep .1
+        done
+        grep -Fq 'Server is ready' "$base/nats.log"
+        echo rust-listener >"$base/stage"
+        "$base/rust-gateway" engine:worker >"$base/engine.log" 2>&1 &
+        for ((i=0;i<50;i++)); do
+            [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break
+            sleep .1
+        done
+        test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        echo engine-consumer >"$base/stage"
+        php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+        for ((i=0;i<100;i++)); do
+            if grep -Fq 'consuming receipts and engine events' "$base/consumer.log"; then break; fi
+            sleep .1
+        done
+        grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+        if [[ $case_name == env_import ]]; then
+            echo executor-capabilities >"$base/stage"
+            touch "$base/bus-ready"
+            php "$base/fixture.php" "$base" capabilities
+        fi
+    else
+        php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
+    fi
+    php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
+    cd "$product"
+    echo readiness >"$base/stage"
+    for ((i=0;i<45;i++)); do
+        kill -0 "$worker"
+        if grep -q 'Enrolled' "$base/worker.log"; then
+            api --fail http://127.0.0.1:18431/up >/dev/null 2>/dev/null || { sleep 1; continue; }
+            echo ready >"$base/stage"
+            touch "$base/ready"
+            wait -n
+            exit 1
+        fi
+        sleep 1
+    done
+    exit 1
+    ;;
+act)
+    echo admission >stage
+    suffix=environment/import data='{"replace":false}'
+    if [[ $case_name == run_steps ]]; then
+        suffix=setup data='{}'
+    fi
+    status=$(api -o accepted.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+        -H "Idempotency-Key: ${base##*/}" --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix")
+    printf '%s\n' "$status" >accepted.status
+    [[ $status == 202 ]]
+    date +%s%3N >accepted.ms
+    id=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance."+sys.argv[1] and d["target_id"]==1 and type(d["id"]) is int and d["id"]>0; print(d["id"])' "$case_name" <accepted.json)
+    echo settlement >stage
+    for ((i=0;i<75;i++)); do
+        if [[ $owner == php ]]; then php "$base/fixture.php" "$base" settle; fi
+        api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >terminal.json
+        status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
+        if [[ $status == succeeded ]]; then
+            date +%s%3N >terminal.ms
+            if [[ $case_name == env_import && $owner == rust ]]; then
+                api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
+            fi
+            exit 0
+        fi
+        [[ $status == queued || $status == running || $status == waiting ]]
+        sleep 2
+    done
+    exit 1
+    ;;
+observe)
+    echo observations >stage
+    if [[ $case_name == run_steps ]]; then
+        php "$base/setup-fixture.php" "$base" observe
+    else
+        php "$base/fixture.php" "$base" observe
+    fi
+    ;;
+*) exit 2 ;;
+esac

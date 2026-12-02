@@ -1,6 +1,14 @@
 # Instance Complete R5 for a prepared clone with no remaining work
 
-Draft for individual review on Beast 4225. R4 remains `83e449c8a0875f35da9ab9980f14cb1e9a018143`, chart `1833ad478d6275d791b5ba907ca0fca337adb1f5` and brief `84062d046c32c9aeac44ea9f5efe48a0232eb692`. R3 remains `3bd1e4d4478c36b2403445ead552bd788c9dc04a`, chart `c3bc10240cca81e8b55b7e3a4e11e904bb9f9fbb` and brief `7109ee3969964ac8c706bed17636a6d438ae87e2`. Preserve the same prepared-clone case. The bridge review is pinned at `424efbd57c8a74aadc6c084f9fec5a6b1e1b62e6`, blob `6f28b25f8dd916e1a48bd7e6359ae1d47fc3a561`. [R5 chart](complete-r5.mmd) · [R4 chart](complete-r4.mmd) · [R4 brief](complete-r4-review.md) · [R3 chart](complete.mmd) · [Preserved case](complete-review.md#planned-proof) · [Bridge review](metrics-bridge-review.md)
+## Phase 1 review at #4490
+
+Delegated design approval for ordinary owning-Node public no-work POST on a retained non-nested clone, with zero signed orders and zero product Swamp calls. Stock PHP and the landed executor contracts were reviewed at `f9f06d2cb1`. Earlier pins below describe the previous review. Require capability reports from the target Node for machine work. Use `orbit_nats::machine` and `orbit_nats::subjects` for the Rust transport contract under [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md). Keep the existing PHP notice path where stock uses it.
+
+None for this slice. The prepared retained clone and matching R5 Gateway binding are required for eventual paired evidence.
+
+The scoped fixture has no background Fleet child or Fleet debt. The stock nothingLeft predicate alone can also pass when a background Fleet child is open or already ready. Both stock engine plan names use the same zero-step implementation.
+
+Originally drafted on Beast 4225. R4 remains `83e449c8a0875f35da9ab9980f14cb1e9a018143`, chart `1833ad478d6275d791b5ba907ca0fca337adb1f5` and brief `84062d046c32c9aeac44ea9f5efe48a0232eb692`. R3 remains `3bd1e4d4478c36b2403445ead552bd788c9dc04a`, chart `c3bc10240cca81e8b55b7e3a4e11e904bb9f9fbb` and brief `7109ee3969964ac8c706bed17636a6d438ae87e2`. Preserve the same prepared-clone case. The bridge review is pinned at `424efbd57c8a74aadc6c084f9fec5a6b1e1b62e6`, blob `6f28b25f8dd916e1a48bd7e6359ae1d47fc3a561`. [R5 chart](complete-r5.mmd) · [R4 chart](complete-r4.mmd) · [R4 brief](complete-r4-review.md) · [R3 chart](complete.mmd) · [Preserved case](complete-review.md#planned-proof) · [Bridge review](metrics-bridge-review.md)
 
 ## Public admission and scope
 
@@ -55,3 +63,9 @@ Keep the existing prepared-clone case and matched stock and Rust fixtures. Send 
 | Metrics PHP | `apps/gateway/app/Infrastructure/Engine/RustEngineWorker.php` | `527b0760f2b015638e1dfd66e73e5c3e95ca4214` |
 | Metrics PHP | `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php` | `df139ed68daca1ba5b03a02c71d7128853c6db4b` |
 | Metrics Rust | `spikes/laravel-rust-queue/src/local_operation.rs` | `b17549ae8d7c4b58bbd4a459267557f355514388` |
+
+## Phase 2 Rust worker handoff
+
+The family registers `instance.complete` in `instance_fleet/mod.rs` with the zero-step handler in `complete.rs`. It expects a version-1 public owning-Node Operation with the retained Instance lock, `state.swamp_run_id = engine-<operation ID>` and `state.engine = {owner: rust, instance_plan: instance.complete.r5}`. It checks the captured no-work input and ended seed create, then saves the checked outcome in `state.engine.instance_outcome` alongside `started_ms` and `finished_ms`.
+
+PHP still needs the R5 compatibility and admission binding, zero-step recovery and timeout hooks, and projection with the under-lock cancellation recheck. The persistent stock workflow validated inside `nested-gateway`. The prepared retained clone driver and PHP binding are required to run the pair.

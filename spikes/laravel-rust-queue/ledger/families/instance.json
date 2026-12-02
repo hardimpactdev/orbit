@@ -1,0 +1,1132 @@
+{
+  "branch": "migration/instance-fleet",
+  "family": "instance",
+  "operations": {
+    "instance.clone": {
+      "blockers": [
+        "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
+        "Isolated stock fixture driver pending.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "32cda839364f1d3a4600a6e40509614f49c98ef5",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/clone-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/clone.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Fresh app-prod clone from an active candidate with a private same-Node preview. SQLite and Vite+ branches require separate qualification.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Production publisher with as-caddy validation of the staged candidate and promotion of that exact inode, with stock reload failure handling. Complete the bound member root-mount observation, recursive submodule checkout and origin verification, and qualify private production environment and credential delivery on app-prod. SQLite backup/install and Vite+ install/inventory are separate branches."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.clone",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "production-clone-private-preview",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
+        }
+      ]
+    },
+    "instance.complete": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding.",
+        "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement.",
+        "R5 requires zero-step recovery and timeout hooks.",
+        "R5 public admission and worker compatibility are wired. Live parity requires a retained clone from a real ended seeded create with live T3 and no Fleet debt."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7b019fde4d2538372d035e3382a8e61f88d22ead",
+        "brief_path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5-review.md",
+        "path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5.mmd",
+        "revision": "R5 and composed R1",
+        "scope_notes": "R5 public owning-Node POST on a retained, seeded and running clone with original T3 environment and no work or Fleet debt. Composed R1 covers create handover with one running Process and no Route, storage or Fleet work.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "c01c7d3a33",
+        "missing_primitives": [
+          "Composed only: Guest inventory, workspace ownership traversal, runtime setup and PHP check, guest manager reload, and complete unit diagnostics"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.complete",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-complete-no-work-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/phase-1-preflight.json",
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof.yaml"
+        },
+        {
+          "case_id": "instance-complete-composed-stock",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver. Composed R1 uses product Swamp in the stock PHP path. Approved chart is instance-create-register/complete.mmd.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed.yaml"
+        }
+      ]
+    },
+    "instance.connection_environment": {
+      "blockers": [
+        "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account.",
+        "Isolated stock fixture driver pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3846281a433bcf1d451a2c2d06d35d8bb3f0ac31",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.connection_environment",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "container-sync-sets-one-stored-key",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/proof.yaml"
+        }
+      ]
+    },
+    "instance.create": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "20cbed604c06837c91867fe6120dc3d56eecfb7e",
+        "brief_path": "spikes/laravel-rust-queue/instance-create-register/create-review.md",
+        "path": "spikes/laravel-rust-queue/instance-create-register/create.mmd",
+        "revision": "R1",
+        "scope_notes": "Same-Node, non-default, non-web, non-nested seeded clone.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Stopped-guest links and inventory",
+          "Trust import",
+          "Guarded checkout and object transfer",
+          "Guarded environment merge",
+          "Guest Conn identity"
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.create",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-create-stock",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/create/proof.yaml"
+        }
+      ]
+    },
+    "instance.deploy": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "fa12d0a534149153778d89c84a59a1d19ee29a21",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/deploy-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/deploy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual fast-forward of one development host checkout with one script. Container and AppProd paths are inventory.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Host checkout-user identity",
+          "Lossless commit-directory enumeration",
+          "Per-mutation home flock with bounded admitted script execution"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.deploy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-deploy-php-host-fast-forward",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/deploy/proof.yaml"
+        }
+      ]
+    },
+    "instance.destroy": {
+      "blockers": [
+        "Isolated stock fixture driver pending.",
+        "Rust worker and disposable clone fixture driver are outstanding."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "ee5ad530527a2d0a7bc7302f8839834be04440c9",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/destroy-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/destroy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Forced removal of one non-default development clone with distinct source, private exclusive withdrawal where present, and no Schedule, DB, Process or teardown work.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.destroy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "force-destroy-development-clone",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/destroy/proof.yaml"
+        }
+      ]
+    },
+    "instance.env_import": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "34e0a105d73ab87d655f54736b5539a46b4e1e69",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/env-import-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/env-import.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Ordinary host-checkout env:import in merge mode for one Instance-owned file. Production release control and guest ownership are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "05cc35cc40",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/env_import.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.env_import",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "host-env-import-adopts-owned-file",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/php-stock-phase2.json",
+          "notes": "Stock PHP rerun passed with zero leftovers. Rust remains blocked on guarded whole-file reads.",
+          "php_vs_rust_parity": false,
+          "run_id": "2b85684a-7c36-42a9-a27f-461de54ce2c7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
+        },
+        {
+          "case_id": "host-env-import-adopts-owned-file-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/wave3-paired-rust.json",
+          "notes": "Approved host checkout scope. Public PHP admission bound Rust ownership, two signed reads completed, and same-key replay passed. PHP run 39f298dd-47dc-4410-a666-aaff608386f0. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "d07eff04-0ba2-4b52-a96f-1f0aef867574",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
+        }
+      ]
+    },
+    "instance.finalize": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d555df60b90cef2ffc45f82606f560742a1bb216",
+        "brief_path": "spikes/laravel-rust-queue/instance-create-register/finalize-review.md",
+        "path": "spikes/laravel-rust-queue/instance-create-register/finalize.mmd",
+        "revision": "R1",
+        "scope_notes": "Conn reservation default rename at the same commit, live label reload, and ordinary completion handover.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Guest branch mutation that renames the reserved source branch at the same commit, accepts HEAD already on the destination and refuses other HEAD states. Guest hosts edit that replaces the first matching `127.0.1.1` line, keeps later matches and prepends when absent."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.finalize",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-finalize-stock",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/finalize/proof.yaml"
+        }
+      ]
+    },
+    "instance.fleet": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "Gateway receipt-header forwarding and checked PHP settlement are pending. A Swamp-free lifecycle requires a Start binding."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "1c309336b9fc1a52a021ae4669c81d93b241b281",
+        "brief_path": "spikes/laravel-rust-queue/instance-create-register/fleet-r2-review.md",
+        "path": "spikes/laravel-rust-queue/instance-create-register/fleet-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Composed background readiness child of a real nested clone, with PHP Start recovery.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.fleet",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-fleet-stock",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/fleet/proof.yaml"
+        }
+      ]
+    },
+    "instance.mail_update": {
+      "blockers": [
+        "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear.",
+        "Isolated stock fixture driver pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6f9b9fc7b001ae38b78f4dc759b718510c0ab71d",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/mail-update-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/mail-update.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Active running development container with an eligible unit, plain mailer line, and a scoped Mailpit endpoint; preserve conflict skips.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.mail_update",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "development-mail-delivers-through-socket",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/mail_update/proof.yaml"
+        }
+      ]
+    },
+    "instance.migrate": {
+      "blockers": [
+        "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.",
+        "Isolated stock fixture driver pending.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "9eb02094c8d212a277f2703c63e366b4b918561f",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/migrate-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/migrate.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Default development host checkout to a fresh container with first seed; retain the old checkout only after readiness and cutover. Non-default T3 registration is outside the proof scope.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Fresh Incus image launch and the guest runtime preparation it selects. Exact host-to-guest checkout transfer and verification of Git common/worktree state, stash reflog, index, untracked and ignored entries. Identity-bound atomic retirement of the old checkout and safe recovery, plus validated forward and reverse publication."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.migrate",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "host-default-migrates-with-first-seed",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/migrate/proof.yaml"
+        }
+      ]
+    },
+    "instance.node_service_detach": {
+      "blockers": [
+        "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work.",
+        "Isolated stock fixture driver pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b17bf2c9174edcbac753d0ad1017d0e709c05f1b",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/node-service-detach-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/node-service-detach.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Local container attachment with a distinct retained sibling listener. Host checkout record-only branch and remote attachments are outside this proof.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.node_service_detach",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "detach-one-local-proxy-preserves-sibling",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/node_service_detach/proof.yaml"
+        }
+      ]
+    },
+    "instance.php_index": {
+      "blockers": [
+        "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery.",
+        "Isolated stock fixture driver pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "bae324e56a757a7c3a766d951ec63048f0ef5476",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/php-index-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/php-index.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Artisan refresh for an eligible running Laravel default with changed fingerprint at the same HEAD and one container seed; excludes nested volume seeds.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, and guarded seed promotion/recovery. Guarded Incus snapshot rename is available."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.php_index",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "php-index-retakes-same-commit-seed",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/php_index/proof.yaml"
+        }
+      ]
+    },
+    "instance.register": {
+      "blockers": [
+        "Production admission must bind the Rust owner and invoke the existing PHP projection after the checked worker outcome."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "16ae48db8e228418bdf3e4d23c92e387366170de",
+        "brief_path": "spikes/laravel-rust-queue/instance-create-register/register-review.md",
+        "path": "spikes/laravel-rust-queue/instance-create-register/register.mmd",
+        "revision": "R1",
+        "scope_notes": "Existing reserved host checkout repair protecting only a regular shared .env.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "33b813526c",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/register.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/node_steps.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.register",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-register-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/wave3-stock.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "7160f928-9148-44ca-98df-bf8b47677775",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:33:09Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof.yaml"
+        },
+        {
+          "case_id": "instance-register-rust",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/register/evidence/wave3-rust.json",
+          "notes": "Scoped registration case matched PHP run 7160f928-9148-44ca-98df-bf8b47677775 with zero leftovers. The fixture supplied Rust ownership and invoked the existing PHP projection.",
+          "php_vs_rust_parity": true,
+          "run_id": "9d92a5af-7b37-41e4-a4f5-c22cb60a9b5e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:33:09Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/register/proof-rust.yaml"
+        }
+      ]
+    },
+    "instance.restore": {
+      "blockers": [
+        "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
+        "Isolated stock fixture driver pending.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3b4e82157570bb514802adbeabfbce949094bd76",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/restore-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/restore.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "One interrupted host-checkout removal with PostgreSQL owned connections and one saved retiring Route; excludes containers, unregister, Schedules and SQLite.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed catalog read of all admitted names and `datallowconn` before publication. After publication, a transaction that repeats availability checks and clears only journal rows matching the admitted live database names and OIDs. General Route publication also requires staged Caddy validation and exact promotion."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.restore",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "restore-interrupted-postgresql-removal",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/restore/proof.yaml"
+        }
+      ]
+    },
+    "instance.rollback": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "120a991bceed80b731d5cc945df5edd34e7a9135",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/rollback-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/rollback.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Retained container release on an already converted AppProd Node. Hosted rollback is inventory. Guest dotenv and exact HTTP status are landed.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Guarded release selection, publication and reversal",
+          "Guest manager and PHP verification",
+          "TCP Send-Q drain",
+          "Ownership readback"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.rollback",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-rollback-php-retained-app-prod",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/rollback/proof.yaml"
+        }
+      ]
+    },
+    "instance.run_steps": {
+      "blockers": [
+        "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "278aff40181cd6d9235bd862154a55dbe400d853",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/run-steps-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/run-steps.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Ordered Project setup list on a development checkout; includes the empty no-op and stopping at the first timed-out or failed member.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [
+          "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/run_steps.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.run_steps",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "project-setup-stops-at-first-failure",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof.yaml"
+        },
+        {
+          "case_id": "empty-project-setup",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/evidence/rust-empty.json",
+          "notes": "Empty setup paired result matched PHP run e45a0023-e1ff-43c3-af39-ec00fd48f1e8. Both cleaned up; Rust used fixture-bound owner selection and the private PHP worker relay.",
+          "php_vs_rust_parity": true,
+          "run_id": "7fd829cf-7b99-4135-8d38-0425244396a9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof-empty.yaml"
+        },
+        {
+          "case_id": "empty-project-setup-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/evidence/rust-empty-public.json",
+          "notes": "Empty Project setup only. Public admission bound Rust ownership and the real JetStream worker relay settled the no-op. PHP run d725ea83-a975-40c9-9f28-a60cadf064ac. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "34b72886-a36a-475a-b0fc-ed4e8a065793",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof-empty.yaml"
+        }
+      ]
+    },
+    "instance.seed_copy": {
+      "blockers": [
+        "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.",
+        "Isolated stock fixture driver pending.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "223a719399f2405efa6724b4c4eebca45da2f1a9",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/seed-copy-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/seed-copy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Independent after-commit seed copy triggered by ci-runner role convergence, one eligible CI target, container and inner volume; preserve partial-copy and claim precedence.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "WireGuard-addressed Incus remote with pinned TLS identity, remote volume push/refresh followed by remote stopped-instance push/refresh into the destination project with remapped NIC and volume devices, and per-resource snapshot rename preserving creation time."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.seed_copy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "ci-runner-converge-copies-one-seed",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/seed_copy/proof.yaml"
+        }
+      ]
+    },
+    "instance.server_switch": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "01edba4662bde867803ec55c43d9e3ab2873caf9",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/server-switch-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/server-switch.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "T3-to-Conn deferred selection and running switch, including the physically stopped branch after running admission. The scaffold covers recorded-stopped deferral.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Guest process-tree and terminal classification",
+          "Pinned version read as agent",
+          "Guest manager reload"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.server_switch",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-server-switch-php-recorded-stopped",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/server_switch/proof.yaml"
+        }
+      ]
+    },
+    "instance.sleep": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "53ecb11d0b1fa2d68eaf569a4ba8c7466a665cbe",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/sleep-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/sleep.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual managed signed Sleep on one running routed AppDev guest.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power_bus.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.sleep",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-sleep-php-signed-routed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/sleep/evidence/php-phase2-rerun.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers. Current Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "90984df3-4e8c-485d-beb6-88968c8d26b6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:43:41Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sleep/proof.yaml"
+        },
+        {
+          "case_id": "instance-sleep-r1",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance-sleep/evidence.json",
+          "notes": "Historical paired PHP/Reverb and Rust/NATS proof on the archive pins. Both cleanup jobs passed. Current-pin execution remains pending.",
+          "php_vs_rust_parity": true,
+          "run_id": "0c975046-8afa-40a3-ae9f-df4855ba4395",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T01:31:56.176Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance-sleep/proof.yaml"
+        },
+        {
+          "case_id": "instance-sleep-php-signed-routed-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/sleep/evidence/rust-public-pair.json",
+          "notes": "Manual routed signed Sleep. NATS message ID matched the nonce and executor journal. PHP run b3b8fe81-c72c-474c-9b15-1cfc1fca1b53. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "27bb376b-a634-47dd-b99b-0db809fca38e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sleep/proof.yaml"
+        }
+      ]
+    },
+    "instance.start": {
+      "blockers": [
+        "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
+        "Stock proof needs a disposable tunnel-ready kept-fleet seed and nested-fleet Incus project on nested-app-dev.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "749fecf1bae5f5795de7ada24801fa84efb7fc2d",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/start-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/start.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Stopped, tunnel-ready kept-fleet clone in the owned Conn launch wake slot. Standalone Incus config landed in #4444.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Guarded stopped-guest server drop-in install before boot, conditional root growth and effective egress-device checks. Bounded guest enumeration of installed Process boot links. Same-read systemd `ActiveState=active` and empty `Job` on each applicable unit."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.start",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-start-php-conn-owned-stopped-clone",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/proof.yaml"
+        }
+      ]
+    },
+    "instance.sync_environment": {
+      "blockers": [
+        "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision.",
+        "Isolated stock fixture driver pending."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "59fd51acf083cece7ca661d6debc65d029a436eb",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/sync-environment-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/sync-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Development host checkout with a single planned .env write, no testing database and no requested runtime refresh. Production and container dispatch are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.sync_environment",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "development-host-sync-publishes-exact-env",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sync_environment/proof.yaml"
+        }
+      ]
+    },
+    "instance.transfer": {
+      "blockers": [
+        "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
+        "Isolated stock fixture driver pending.",
+        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2b7194840aa2792168a11710b1c3d7007fcddf0b",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/transfer-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/transfer.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "One schedule-free development host checkout, distinct clustered app-dev Nodes, explicit private hostname, one Process and no SQLite.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Git-aware archive of working tree, common Git dir and worktree-specific metadata with the stock exclusions. Private authenticated cross-Node archive delivery. Path/device/inode-bound destination discard and source retirement. Selected setup commands bound to the destination account, directory and deadline. Validated destination publication."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.transfer",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "host-checkout-transfers-private-route",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/transfer/proof.yaml"
+        }
+      ]
+    },
+    "instance.unregister": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0c042f82e0b8211986da5f251e88f21f9aa5fbdf",
+        "brief_path": "spikes/laravel-rust-queue/instance-create-register/unregister-review.md",
+        "path": "spikes/laravel-rust-queue/instance-create-register/unregister.mmd",
+        "revision": "R1",
+        "scope_notes": "Route-, Process- and Schedule-free host checkout with three seeded hibernation files.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/unregister.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/node_steps.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.unregister",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-unregister-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/phase-2-stock.json",
+          "notes": "Stock PHP rerun passed, confirming hibernation cleanup, checkout preservation and zero fixture leftovers. Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "65a191b4-69ca-4756-9fb4-4d6628f7bad4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:44:29Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof.yaml"
+        },
+        {
+          "case_id": "instance-unregister-rust-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/rust-public-pair.json",
+          "notes": "Route-, Process- and Schedule-free host checkout. Three signed file removals and verified absence. PHP run 84f869ee-322d-4822-b837-3397afe12bcc. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "26a0e99d-e70c-4b52-b63f-eeaf68db60f4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof-rust.yaml"
+        }
+      ]
+    },
+    "instance.wake": {
+      "blockers": [
+        "Stopped native boot lacks live PHP/Rust parity evidence."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "49aa53c8156a1353cf136f752bfe3da7ff546d8b",
+        "brief_path": "spikes/laravel-rust-queue/instance-release-power/wake-review.md",
+        "path": "spikes/laravel-rust-queue/instance-release-power/wake.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual managed Wake of one routed, non-nested AppDev guest, including journal fencing, same-row stopped recovery, and post-commit callbacks. Excludes visitor timing, deferred server switches, and nested Start.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power_bus.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.wake",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-wake-php-frozen-web",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/wake/evidence/php-phase2-rerun.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers. Current Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "cb9bf5d7-d1bc-477d-900f-f89f58d6e049",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:43:41Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/wake/proof.yaml"
+        },
+        {
+          "case_id": "instance-wake-php-frozen-web-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/wake/evidence/rust-public-pair.json",
+          "notes": "Direct frozen-web Wake only. Same guest init, HTTPS route, and follow-up delivery. Stopped native boot remains unproven. PHP run c81f17f7-e40c-4b8a-82ea-3eda21829b7c. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "00bfdb8b-7833-4c99-9b94-232c8b48963c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/wake/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-instance-fleet",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T17:01:35Z"
+}

@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: instance:transfer
   %% kind: instance.transfer
   autonumber
@@ -33,15 +33,15 @@ sequenceDiagram
   %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
   GW-->>CLI: 202 Accepted<br/>data · meta.request_id
   %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
-  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
-  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
   EN->>S: Stop source Processes<br/>only for an eligible whole plan
   %%> Wait for every admitted source stop receipt. Stop, create and destroy members all run under the transfer identity with a side, member and Node. A source with no Processes has no stop sends.
   EN->>S: Archive the checkout<br/>blocked · Git-aware archive
   %%> Check the current Git/common paths and refuse shared owner data. Exclude application .env and .git, append common Git excluding worktrees/locks, overlay the linked worktree's own HEAD/index/log where needed. Produce a private artifact and its identity.
-  EN->>D: Receive and unpack<br/>blocked · transport/unpack
+  EN->>D: Receive and unpack<br/>blocked · private transport gap
   %%> Transport the artifact to the bound destination. Under its admitted apps root require the final checkout absent, unpack into a fresh sibling, publish it and retain the path/device/inode receipt for compensation. Require digest-checked private cross-Node transport and a discard contract bound to this observed identity before unpack.
   EN->>D: Repair Git and environment<br/>requires Git, group, scoped .env
   %%> After unpack, set core.bare=false and remove core.worktree in the destination config. Qualify standalone orbit-env and a destination-only blob for the whole rendered application .env at the admitted path, user, group and mode 0640.
@@ -68,5 +68,7 @@ sequenceDiagram
   %%> Order cleanup on the source and destination independently once each artifact is no longer needed. Remove any Rust-owned relay staging locally.
   Note over EN: Commit actual placement<br/>cutover · restored · completed
   %%> Lock transfer and Instance. A ready forward moves Process placements, Route, name/path, ports and Schedule host even if later retirement failed. Restored-before-cutover rolls back the prospective Route. Completed retirement frees old ports. After stock terminal commit, PHP republishes any published native Schedule through Swamp for the recorded placement, rewrites its command copy and workflow, and restores the desired trigger state. The selected Rust branch sends none of those calls.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read the Operation<br/>operation:show ID
   %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.

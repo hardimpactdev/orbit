@@ -5,6 +5,7 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
+  - spikes/laravel-rust-queue/src/families/instance_fleet/wake.rs
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
 ---
@@ -149,11 +150,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
+| `file.download.ensure` | One absent file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
+| `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
@@ -177,6 +180,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
+| `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -467,10 +471,10 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
-| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key` or `existing`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
@@ -1080,6 +1084,8 @@ With `at`, inside a verified local container as above, the path resolves from th
 
 **`file.read` `seal_to`** (feature `file.read_sealed`): an X25519 public key in standard base64, checked as the Conn primitives check theirs (32 bytes, contributory), and only with `content`. It answers `content: {"offset", "length", "sealed"}`, the range's bytes sealed to that key (a sealed box) in place of `base64`. The digest of the whole file stays in the answer as the guard of the write that follows.
 
+**Guarded sealed reads** (feature `file.read_sealed_guard`) take `guard: {"uid", "max_size"}` with a sealed range on the Node. The byte limit must be between 1 and 1048576 inclusive. The opened regular file must belong to that numeric UID and fit the whole-file limit before reading. An unsuitable file or a change during the bounded read returns `file.read_guard_unmet`. Match the size and SHA-256 across range receipts before joining their contents.
+
 On the Node the range is read as without the option. With `at`, inside a verified local container as above, the parent opens with no link or mount on the way, and the entry is read once as a regular file of at most 1 MiB. A link, folder, device, FIFO or larger file at the path fails `file.read_failed`, and nothing else is read. That answer holds no `uid`, `gid` or `mode`.
 
 The clear bytes appear in no answer, receipt, journal or log. `file.read` is a read outside the journal. A failed sealed read answers its code with the fixed detail `the sealed read failed at <step>`, where the step is the guest read, the Node read or the seal, so no guest diagnostic reaches the log. `seal_to` without `content`, `null`, or a key that is not a contributory X25519 key fails `host.input_invalid`. `instance.create`'s checkout reads the default's `.env` this way.
@@ -1174,6 +1180,10 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 
 A failed unit is cleared only while it is `failed`, and the final read must be off `failed`. `try-restart` runs only when the read immediately before it is still `from_invocation`. It is not conditional on that invocation. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
 
+#### Download an immutable file
+
+`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected: absent`. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with different content or metadata returns `owned_revision_conflict`.
+
 #### One line of a file
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
@@ -1190,6 +1200,7 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
+| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
 
@@ -1313,6 +1324,8 @@ They meet the [five conditions](#what-a-primitive-may-be):
 - Typed input: the commands are fixed in the Rust code, and the order supplies only checked values.
 
 They join the host family and the Gateway's signable actions. No flow sends them yet, and none answers `conn.pairing_create`. The Gateway admits a kind only on Nodes that report it, from agent 0.42.0.
+
+With feature `file.ensure_metadata`, state `metadata` takes an absolute Node path and `owner` with `user`, `group` and `mode`. The path must resolve without symlinks to an existing regular file owned by the named user. The executor changes group and mode through the open file descriptor and checks that the live entry still has the same device, inode and UID and the requested group and mode. File content and hard links stay in place. The action answers 1 for a repair and 0 when the metadata already matches. An absent path, symlink, other file type, wrong owner or failed read-back answers `file.ensure_failed`.
 
 A `file.ensure` file with `from_sha256` that holds neither that digest nor the desired content refuses `owned_revision_conflict` and changes nothing.
 
@@ -1564,6 +1577,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
+| `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
@@ -1571,6 +1585,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
+| `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
@@ -1795,6 +1810,10 @@ A URL fetch's credential is a blob reference to a `store` credential line, `http
 Git's askpass is the fixed `/usr/bin/printenv`, and the answers sit in two environment entries named exactly as Git's prompts, `Username for 'https://<host>': ` and `Password for 'https://<user>@<host>': `. So Git sends the credential only when the server asks for it, never as a header up front. Nothing reaches the argument list or a file. A credentialed call keeps none of Git's own messages, and every failure detail masks the password, its encoded form and all URL user information.
 
 On the Node, Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on on the Node belongs to root. Inside an instance, each call trusts only the order's own path; see [Git inside an instance](#git-inside-an-instance).
+
+#### Read a blob at a pinned commit
+
+`git.blob.read` takes the local `repository`, a full `commit` ID, a repository-relative `path`, optional byte `offset` (default 0), `max_bytes` (1–4096) and `budget_ms` (1–10000). The regular blob may be at most 1 MiB. The result gives `text`, the full blob's `sha256` and its byte `size`. Select a range that begins and ends on UTF-8 character boundaries. Git ignores replacement refs and reads only local objects.
 
 #### Writing a bundle
 
@@ -2452,6 +2471,12 @@ Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Anot
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
 
+#### incus.snapshot.rename
+
+`incus.snapshot.rename` takes `project`, `instance`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.instance.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks both names and the source identity before sending an Incus snapshot rename request. An occupied destination, missing source or mismatched creation time fails with `incus.snapshot_conflict`. A parent with an expanded dependent disk fails with `incus.device_dependent` before the rename.
+
+After Incus settles the request, the executor verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes. The Gateway orders staged promotion and recovery.
+
 #### incus.volume.snapshot.ensure
 
 `incus.volume.snapshot.ensure` takes `project`, `pool`, `type`, `volume`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. `type` is `custom`. Any other type fails `incus.input_invalid` before any request. The project, pool, volume and snapshot name are [Incus resource names](#incus-resource-names). There is no `stateful` flag: a custom volume snapshot has none.
@@ -2959,6 +2984,8 @@ The helper must answer `{"outcome": "discarded"}`. Any other answer or failure r
 ## Rust wake
 
 Signed `wake` validates the container state (returning `instance.container_stopped` if stopped) and verifies plan bounds and live process identity via `pidfd_open` and start times. It faults non-resident pages back in parallel through the 32-thread restore pool (`process_madvise(MADV_WILLNEED)` when permitted plus `process_vm_readv`, capped at 2 seconds with a 250 ms grace). Finally, it unfreezes via Incus, restores exact cgroup swap limits, probes web port 8080 until an answer below 500 within `input.web.ready_seconds` (default 30 seconds), and removes the asleep marker.
+
+A Wake admitted to the development Gateway's Rust worker keeps the decimal Operation identity on the signed order and journal entry. The Gateway can recover that receipt after a missed bus delivery and uses the same Operation to boot a guest that the executor found stopped.
 
 | Result | Meaning |
 | --- | --- |

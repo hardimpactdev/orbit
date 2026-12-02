@@ -1,5 +1,13 @@
 # instance.register — repair an agent-verified host checkout
 
+## Phase 1 review at #4490
+
+Delegated design approval for existing reserved host checkout repair protecting only a regular shared .env. Stock PHP and the landed executor contracts were reviewed at `f9f06d2cb1`. Earlier pins below describe the previous review. Require capability reports from the target Node for machine work. Use `orbit_nats::machine` and `orbit_nats::subjects` for the Rust transport contract under [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md). Keep the existing PHP notice path where stock uses it.
+
+In-place regular-file metadata convergence. Wider setup/member scope also needs root filesystem stat and typed ordered Project setup.
+
+Host `file.ensure` can repair group/mode on the same inode if the supplied bytes equal the live bytes. Its content input and replacement branch prevent using it as metadata-only convergence for a shared .env. See the [Phase 2 contract audit](phase-2-audit.md). Host systemd manager reload shipped in #4451 and #4463.
+
 `POST /api/v1/instances/register` and MCP `instance-register` use the authenticated caller’s Node (ServingNode::Caller). A new host checkout refuses `instance.container_required`. The public chart’s “record the Instance” is a repair of an existing row carrying a registration request ID. Validate the managed apps/Project path, configured non-root account, online agent, exact application, owner, repository identity, layout and .env entry. Under the transaction recheck placement and overlap, and match the registered name/root and active or reserved state. A presented domain must be in the caller TLD and agree with the reserved exclusive target. Stock admission can return an active Instance (201) or the durable Operation (202). [Controller](../../../apps/gateway/app/Http/Controllers/Api/InstancesController.php) · [RegisterInstanceAction](../../../apps/gateway/app/Actions/Instances/RegisterInstanceAction.php) · [RegistrationFacts](../../../apps/gateway/app/Domain/Instances/RegistrationFacts.php)
 
 **Existing execution.** No EngineKinds definition, predating plan or composed plan exists. OperationStore binds version/child versions, fingerprint, root Node work admission and private input descriptors. No explicit Instance lock key is passed. Stock uses `operation-instance-register`. Its native selector admits the Route or alternative env/setup/member result. The indexed projection requires every admitted effect, includes successful or failed Process members individually and treats a successful Route independently of other outcomes. Failure retains the reserved record. [Workflow and dependencies](../../../swamp/workflows/workflow-operation-instance-register.yaml) · [Direct selector](../../../apps/gateway/app/Domain/Instances/direct-operations.php) · [Terminal projection](../../../apps/gateway/app/Domain/Instances/InstanceRegisterResult.php)
@@ -33,4 +41,4 @@ Stock PHP and docs revision `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Each lin
 
 Earlier required-parameter and Route-hold decisions appear in `e85336daae` and `2a24f2683f`. `33dc6b684b` narrows registration to repairs. The Process review independently pins the same raw registration blob. There is no separate stock engine chart.
 
-Draft against spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. The [common trace](../instance-review.md) records the effective registry at `b18b3ea16b43c90e869173f6111710377258dc62`. The [Optimized raw chart](register.mmd) proposes execution. Parent review precedes Nick’s review. No native case, runtime count, timing or approval is recorded here.
+Draft against spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. The [common trace](../instance-review.md) records the effective registry at `b18b3ea16b43c90e869173f6111710377258dc62`. The [Optimized raw chart](register.mmd) proposes execution. The original draft recorded no native case, runtime count or timing.

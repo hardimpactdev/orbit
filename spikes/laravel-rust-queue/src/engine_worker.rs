@@ -20,6 +20,7 @@ pub struct NodeReceipt {
     /// PHP takes the node from the authenticated receipt subject.
     node: i64,
     line: serde_json::Value,
+    message_id: Option<String>,
 }
 
 pub async fn event(Json(event): Json<Event>) -> StatusCode {
@@ -42,7 +43,7 @@ pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
         )
             .into_response();
     };
-    settled(super::engine::on_receipt(receipt.node, receipt.line).await).into_response()
+    settled(super::engine::on_receipt(receipt.node, receipt.line, receipt.message_id).await).into_response()
 }
 
 fn settled(result: laravel::Result<()>) -> StatusCode {
@@ -59,7 +60,10 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(serde_json::json!({
-        "plans": [crate::families::core_ops::metrics_exporter::METRICS_EXPORTER],
+        "plans": [
+            crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
+            crate::families::instance_fleet::complete::PLAN,
+        ],
         "store": {"device": store.dev(), "inode": store.ino()},
     })))
 }

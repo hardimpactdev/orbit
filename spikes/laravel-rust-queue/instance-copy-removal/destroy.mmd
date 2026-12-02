@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: instance:destroy
   %% kind: instance.destroy
   autonumber
@@ -28,10 +28,10 @@ sequenceDiagram
   %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
   GW-->>CLI: 202 Accepted<br/>data · meta.request_id
   %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
-  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
-  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
   EN->>N: Read the expanded clone<br/>incus.instance.read · check
   %%> Require typed absent/present, actual container type and admitted root pool. Reject inherited custom-volume disks or more than four local custom disks. No write or withdrawal precedes the inventory checks.
   EN->>N: Plan spares and rules<br/>incus.volume.list · ufw.rule.list
@@ -60,5 +60,7 @@ sequenceDiagram
   %%> Only terminal results for every required step permit success. Redelivery of a journaled mutation uses its step identity. A failed step preserves the removal and its completed withdrawal for retry.
   Note over EN: Complete the removal<br/>records · Operation · release
   %%> Check ownership of captured resources, remove only admitted DB attachments/connections, Schedules, Processes, Routes and Instance, mark row_deleted_at and removal completed. Project removed=true, saved retention and hold release evidence, free the Instance fence. Preserve phase-specific failure and any withdrawal code on the retained removal.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read the Operation<br/>operation:show ID
   %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.

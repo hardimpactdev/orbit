@@ -26,7 +26,7 @@ sequenceDiagram
     EN->>N: Check enrolled deployment<br/>current link · signed unit read
     %%> Checks:
     %%> - Read the current link and narrow ExecStart contract from the admitted Node, without service environment.
-    EN->>N: Verify staged tarball<br/>digest and exact Linux member
+    EN->>N: Check staged tarball<br/>digest and exact Linux member
     %%> Checks:
     %%> - Compare the pinned digest and exact Linux member before any candidate is accepted.
     EN->>N: Read direct service health<br/>before version · no redirect
@@ -42,8 +42,8 @@ sequenceDiagram
   alt dry run proved the target
     EN-->>GW: Project checked row<br/>observed version from health
     %%> Result:
-    %%> - Update the admitted Tool observation only when result version and dry-run mode match.
-  else a target fails or loses its receipt
+    %%> - Update only the admitted Tool and Node pair when version, mode and checked observation qualify.
+  else failure, cancel or timeout
     EN-->>GW: Block later targets<br/>failed · not_reached
     %%> Result:
     %%> - Report not_reached after a recorded halt. Retain the fence while settling unknown effects.

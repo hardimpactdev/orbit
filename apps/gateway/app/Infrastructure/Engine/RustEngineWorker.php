@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
@@ -50,9 +51,10 @@ final readonly class RustEngineWorker
     }
 
     /** @param array<string, mixed> $payload */
-    public function deliverIfOwned(int $operationId, string $endpoint, array $payload): bool
+    public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?string $kind = null): bool
     {
-        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)->first();
+        $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)
+            ->when($kind !== null, static fn ($query) => $query->where('kind', $kind))->first();
         if ($operation === null) {
             return false;
         }
@@ -64,6 +66,9 @@ final readonly class RustEngineWorker
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
+            app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
         }
         try {
             $reply = $this->client($socket)->timeout(10)
@@ -77,6 +82,8 @@ final readonly class RustEngineWorker
         if ($reply->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
+
+        app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
 
         return true;
     }
