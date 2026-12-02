@@ -663,6 +663,76 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn signed_attempts_survive_an_unavailable_bus_and_keep_their_nonce_on_retry() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use orbit_nats::crypto::{PinnedKeys, verify_signature};
+
+        const CHILD: &str = "ORBIT_FLEET_PERSISTENCE_TEST_PUBLIC_KEY";
+        let Ok(public) = std::env::var(CHILD) else {
+            // Give the worker its own process environment so concurrent tests cannot share its signer or broker.
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).unwrap();
+            let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::signed_attempts_survive_an_unavailable_bus_and_keep_their_nonce_on_retry"
+            );
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--test-threads=2"])
+                .env(CHILD, STANDARD.encode(signer.verifying_key().as_bytes()))
+                .env(
+                    "ORBIT_EXECUTOR_SIGNING_KEY",
+                    STANDARD.encode(signer.to_keypair_bytes()),
+                )
+                .env_remove("SPIKE_NATS_URL")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed;"));
+            return;
+        };
+        let pinned = PinnedKeys::parse(&public).unwrap();
+        let (_file, application) = fixture();
+        application
+            .scope(async || {
+                seed().await;
+                let db = gateway_db().unwrap();
+                let mut nonces = BTreeMap::new();
+                for retry in [false, true] {
+                    // The initial dispatch and its replay both fail after the database commit.
+                    assert!(advance(2, false).await.is_err());
+                    let mut tx = db.begin().await.unwrap();
+                    let row = engine::operation(&mut tx, 2).await.unwrap().unwrap();
+                    let reserved = attempts(&engine::state_of(&row)).unwrap();
+                    let graph = engine::steps(&mut tx, 2).await.unwrap();
+                    assert_eq!(reserved.len(), 3);
+                    assert_eq!(row.status, "running");
+                    assert_eq!(row.lock_key, None);
+                    for (step, attempt) in reserved {
+                        let persisted = graph.iter().find(|row| row.name == step).unwrap();
+                        assert_eq!(persisted.status, "sent");
+                        assert_eq!(persisted.sends, 1);
+                        assert!(persisted.resend_at_ms.is_some());
+                        assert!(!attempt.published);
+                        let signed = verify_signature(attempt.wire.as_bytes(), &pinned).unwrap();
+                        assert_eq!(signed.nonce, attempt.order.nonce);
+                        assert_eq!(signed.node, engine::node_id(5).unwrap());
+                        assert_eq!(signed.operation.to_string(), format!("2:{step}"));
+                        assert_eq!(signed.target.to_string(), persisted.target);
+                        assert_eq!(signed.action, persisted.action);
+                        assert_eq!(signed.input, attempt.order.input);
+                        if retry {
+                            assert_eq!(nonces[&step], signed.nonce);
+                        } else {
+                            nonces.insert(step, signed.nonce);
+                        }
+                    }
+                }
+            })
+            .await;
+    }
+
     #[test]
     fn replies_to_an_uncertain_resend_match_only_the_current_generation() {
         let input = json!({"instance_id":41,"create_operation_id":1,"plan":"composed",
