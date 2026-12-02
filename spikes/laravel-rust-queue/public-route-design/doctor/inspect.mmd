@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% Target design: reuse the reviewed Doctor contract. First candidate reads role facts for one admitted Node.
+  %% status: draft
+  %% command: doctor
+  %% kind: doctor.inspect
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=observer tone=amber
+  participant CLI as CLI / API<br/>orbit · clients
+  participant GW as Gateway<br/>Doctor report
+  participant A as Node agent<br/>orbit-agent
+  CLI->>GW: doctor<br/>POST /doctor
+  %%> Command:
+  %%> - orbit doctor
+  %%> - syntax: doctor [--node=ID] [--family=FAMILY] [--json]
+  alt Caller and input admitted
+    Note over GW: Select Nodes and families
+    %%> Result:
+    %%> - The plain call covers all accessible Nodes and families. A supplied Node needs its own access check.
+    Note over GW,A: Read stored evidence
+    %%> How:
+    %%> - Agent facts and observer presence arrive independently of the request. The Node family can also read a stored executor clock report.
+    Note over GW: Compare facts with intent
+    %%> Result:
+    %%> - Apply the family rules and freshness to distinguish verified state, drift, unverifiable state and informational findings.
+    GW-->>CLI: Return Doctor report
+    %%> Result:
+    %%> - Return stable Node and family order and the full summary. The CLI exits 1 for drift or unverifiable findings.
+  else Caller or input refused
+    GW--xCLI: Return request error
+    %%> Result:
+    %%> - Preserve the ordinary access, absent Node and validation outcomes.
+  end
