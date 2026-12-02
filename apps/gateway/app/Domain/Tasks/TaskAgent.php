@@ -224,11 +224,14 @@ final readonly class TaskAgent
     /**
      * The agent a new copy thread of the role starts with, in the copy of `$runtime`. A provider and effort the copy's T3 has no
      * instance for, such as Antigravity in a copy made before it, is refused here, before Swamp runs anything, with what the copy offers;
-     * so is a role its provider cannot honour, such as one whose Project default changed since the group was set (self::refusal).
+     * so is a role its provider cannot honour, such as one whose Project default changed since the group was set (self::refusal), and a
+     * provider or model the AI router's authoritative snapshot does not offer (`$routedModels`).
      *
+     * @param  array<string, list<string>>|null  $routedModels
+     * @param  array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}|null  $copyCatalog
      * @return array{provider: string, instance: string, model: string, effort: string, options: array{thought_level: string}|list<array{id: string, value: string}>}
      */
-    public static function forNewThread(Task $group, TaskThreadRole $role, InstanceRuntime $runtime): array
+    public static function forNewThread(Task $group, TaskThreadRole $role, InstanceRuntime $runtime, ?array $routedModels = null, ?array $copyCatalog = null): array
     {
         $resolved = self::resolve($group, $role);
         ['provider' => ['value' => $provider], 'model' => ['value' => $model], 'effort' => ['value' => $effort]] = $resolved;
@@ -237,31 +240,210 @@ final readonly class TaskAgent
             throw new ResourceOperationException('tasks.agent_unsupported', $refusal['message'], 422,
                 details: ['role' => $role->value, 'field' => $role->value.'_'.$refusal['value'], 'source' => $refusal['source']]);
         }
-        $offered = InstanceContainer::offered($runtime);
-        if (! in_array($effort, $offered[$provider] ?? [], true)) {
-            throw new ResourceOperationException('tasks.copy_turn_unoffered', "The task copy's T3 offers no provider instance for {$provider} at {$effort} effort.", 422,
-                details: ['role' => $role->value, 'provider' => $resolved['provider'], 'effort' => $resolved['effort'], 'offered' => $offered]);
-        }
+        $catalog = $copyCatalog ?? InstanceContainer::copyCatalog($runtime);
+        self::assertCopyOffers($role, $resolved, $runtime, $catalog['models']);
+        self::assertRouterOffers($role, $resolved, $routedModels, $catalog['aliases']);
 
         return ['provider' => $provider, 'instance' => InstanceContainer::providerInstance($provider, $effort), 'model' => $model,
             'effort' => $effort, 'options' => InstanceContainer::providerOptions($provider, $effort)];
     }
 
     /**
-     * Refuses a change to a role's values once the role has a thread: the thread keeps the values it started with. The caller holds
-     * the group's execution lock, which a turn's admission takes too.
+     * Checks that the copy (when the group already owns one) and the AI router's authoritative snapshot (when available) can run each
+     * role whose values `$provided` touches, so an unoffered provider, effort or model fails fast at update time.
      *
-     * @param  array<string, string|null>  $changes  keyed by field
+     * @param  array<string, string|null>  $provided  keyed by field
+     * @param  array<string, list<string>>|null  $routedModels
+     * @param  array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}|null  $copyCatalog
      */
-    public static function assertChangeable(Task $group, array $changes): void
+    public static function assertGroupOffered(Task $group, array $provided, ?InstanceRuntime $runtime, ?array $routedModels, ?array $copyCatalog = null): void
     {
+        $catalog = $runtime instanceof InstanceRuntime ? ($copyCatalog ?? InstanceContainer::copyCatalog($runtime)) : null;
         foreach (TaskThreadRole::cases() as $role) {
-            $changed = array_filter(self::Values, static fn (string $value): bool => array_key_exists($role->value.'_'.$value, $changes));
-            if ($changed !== [] && AgentThread::query()->where('task_group_id', $group->id)->where('role', $role->value)->exists()) {
-                throw new ResourceOperationException('tasks.agent_settings_locked', "The {$role->value} has had a turn; its provider, model and effort stay as its thread started.", 409,
-                    details: ['role' => $role->value]);
+            $changed = array_filter(self::Values, static fn (string $value): bool => array_key_exists($role->value.'_'.$value, $provided));
+            if ($changed === []) {
+                continue;
             }
+            $resolved = self::resolve($group, $role);
+            if ($runtime instanceof InstanceRuntime) {
+                self::assertCopyOffers($role, $resolved, $runtime, $catalog['models'] ?? null);
+            }
+            self::assertRouterOffers($role, $resolved, $routedModels, $catalog['aliases'] ?? []);
         }
+    }
+
+    /**
+     * Whether `$thread` runs the same provider and base model as `$resolved`. When true, an effort-only switch continues `$thread`
+     * at the new effort (reconfiguring `modelSelection` before sending the turn) instead of starting a new thread.
+     *
+     * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     */
+    public static function matchesProviderAndModel(AgentThread $thread, array $resolved): bool
+    {
+        ['provider' => ['value' => $provider], 'model' => ['value' => $model]] = $resolved;
+        if (InstanceContainer::instanceProvider($thread->provider_instance) !== $provider) {
+            return false;
+        }
+        if ($thread->model === $model) {
+            return true;
+        }
+        if ($provider === 'antigravity' && is_string($thread->model) && is_string($thread->effort)) {
+            return $thread->model === $model.'-'.$thread->effort;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether `$thread` already runs the role's exact resolved provider, model and effort (no reconfiguration or new thread needed).
+     *
+     * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     */
+    public static function matchesThread(AgentThread $thread, array $resolved): bool
+    {
+        ['provider' => ['value' => $provider], 'model' => ['value' => $model], 'effort' => ['value' => $effort]] = $resolved;
+        if ($thread->provider_instance !== InstanceContainer::providerInstance($provider, $effort) || $thread->effort !== $effort) {
+            return false;
+        }
+
+        return $thread->model === $model
+            || ($provider === 'antigravity' && $thread->model === $model.'-'.$effort);
+    }
+
+    /**
+     * Parses a copy readback's `provider_instance` and `model` into the `AgentThread` columns (`provider_instance`, `model`, `effort`),
+     * so a thread switched in place in the copy is tracked accurately. Returns null when the readback names no known provider instance.
+     *
+     * @return array{provider_instance: string, model: string, effort: string|null}|null
+     */
+    public static function observedSettings(?string $providerInstance, ?string $model, mixed $options = null): ?array
+    {
+        if (! is_string($providerInstance) || $providerInstance === '' || ! is_string($model) || $model === '') {
+            return null;
+        }
+        $provider = InstanceContainer::instanceProvider($providerInstance);
+        if ($provider === null) {
+            return null;
+        }
+        if ($provider === 'antigravity') {
+            foreach (InstanceContainer::AntigravityModels as $base => $efforts) {
+                foreach ($efforts as $effort) {
+                    if ($model === $base.'-'.$effort) {
+                        return ['provider_instance' => $providerInstance, 'model' => $base, 'effort' => $effort];
+                    }
+                }
+            }
+            $thoughtLevel = is_array($options) && is_string($options['thought_level'] ?? null) && $options['thought_level'] !== ''
+                ? $options['thought_level']
+                : null;
+
+            return ['provider_instance' => $providerInstance, 'model' => $model, 'effort' => $thoughtLevel];
+        }
+        $effort = strtolower(substr($providerInstance, strlen($provider)));
+
+        return ['provider_instance' => $providerInstance, 'model' => $model, 'effort' => $effort !== '' ? $effort : null];
+    }
+
+    /**
+     * Compact `from` / `to` snapshot of a resolved role for switch activity records.
+     *
+     * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     * @return array{provider: string, model: string, effort: string, sources: array{provider: string, model: string, effort: string}}
+     */
+    public static function switchSnapshot(array $resolved): array
+    {
+        return [
+            'provider' => $resolved['provider']['value'],
+            'model' => $resolved['model']['value'],
+            'effort' => $resolved['effort']['value'],
+            'sources' => [
+                'provider' => $resolved['provider']['source'],
+                'model' => $resolved['model']['source'],
+                'effort' => $resolved['effort']['source'],
+            ],
+        ];
+    }
+
+    /**
+     * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     * @param  array<string, list<string>>|null  $manifestModels
+     */
+    private static function assertCopyOffers(TaskThreadRole $role, array $resolved, InstanceRuntime $runtime, ?array $manifestModels): void
+    {
+        ['provider' => ['value' => $provider], 'model' => ['value' => $model], 'effort' => ['value' => $effort]] = $resolved;
+        $offered = InstanceContainer::offered($runtime);
+        if (! in_array($effort, $offered[$provider] ?? [], true)) {
+            throw new ResourceOperationException('tasks.copy_turn_unoffered', "The task copy's T3 offers no provider instance for {$provider} at {$effort} effort.", 422,
+                details: ['role' => $role->value, 'provider' => $resolved['provider'], 'effort' => $resolved['effort'], 'offered' => $offered]);
+        }
+        if ($provider === 'claude' && $manifestModels !== null && array_key_exists('claude', $manifestModels)
+            && ! in_array($model, $manifestModels['claude'], true)) {
+            throw new ResourceOperationException('tasks.copy_turn_model_unoffered', "The task copy's model catalog does not offer {$model} on {$provider} for the {$role->value}.", 422,
+                details: ['role' => $role->value, 'provider' => $resolved['provider'], 'model' => $resolved['model'], 'offered' => $manifestModels['claude']]);
+        }
+    }
+
+    /**
+     * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     * @param  array<string, list<string>>|null  $routedModels
+     * @param  array<string, array<string, string>>  $manifestAliases
+     */
+    private static function assertRouterOffers(TaskThreadRole $role, array $resolved, ?array $routedModels, array $manifestAliases = []): void
+    {
+        if ($routedModels === null) {
+            return;
+        }
+        ['provider' => ['value' => $provider], 'model' => ['value' => $model]] = $resolved;
+        if (! array_key_exists($provider, $routedModels)) {
+            throw new ResourceOperationException(
+                'tasks.copy_turn_model_unoffered',
+                "The AI router does not offer provider {$provider} for the {$role->value}.",
+                422,
+                details: ['role' => $role->value, 'provider' => $resolved['provider'], 'model' => $resolved['model'], 'offered' => $routedModels],
+            );
+        }
+        $models = $routedModels[$provider];
+        if (! self::routerOffersModel($provider, $model, $models, $manifestAliases[$provider] ?? [])) {
+            throw new ResourceOperationException(
+                'tasks.copy_turn_model_unoffered',
+                "The AI router does not offer model {$model} on {$provider} for the {$role->value}.",
+                422,
+                details: ['role' => $role->value, 'provider' => $resolved['provider'], 'model' => $resolved['model'], 'offered' => $models],
+            );
+        }
+    }
+
+    /**
+     * Validates the model name the client actually sends to the router. An empty authoritative list offers nothing; Claude aliases
+     * map to their exact target model IDs; Antigravity checks the base model `agy` sends.
+     *
+     * @param  list<string>  $models
+     * @param  array<string, string>  $manifestAliases
+     */
+    private static function routerOffersModel(string $provider, string $model, array $models, array $manifestAliases = []): bool
+    {
+        if (isset($manifestAliases[$model])) {
+            return in_array($manifestAliases[$model], $models, true);
+        }
+        $aliases = [
+            'opus' => 'claude-opus-5-5',
+            'opus-5.5' => 'claude-opus-5-5',
+            'claude-opus-5.5' => 'claude-opus-5-5',
+            'sonnet' => 'claude-sonnet-5-5',
+            'sonnet-5.5' => 'claude-sonnet-5-5',
+            'claude-sonnet-5.5' => 'claude-sonnet-5-5',
+            'haiku' => 'claude-haiku-5-5',
+            'haiku-5.5' => 'claude-haiku-5-5',
+            'claude-haiku-5.5' => 'claude-haiku-5-5',
+            'fable' => 'claude-fable-5-2',
+            'fable-5.2' => 'claude-fable-5-2',
+            'claude-fable-5.2' => 'claude-fable-5-2',
+        ];
+        if ($provider === 'claude' && isset($aliases[$model])) {
+            return in_array($aliases[$model], $models, true);
+        }
+
+        return in_array($model, $models, true);
     }
 
     /**
