@@ -102,7 +102,7 @@ evidence=$(nested "set -eu
     swamp repo init --tool none --no-vault --json > init.json 2>&1 || { echo 'Swamp init failed' >&2; exit 1; }
     name=node-${op//_/-}-$suffix
     swamp workflow create \"\$name\" --json > create.json 2>&1 || { echo 'Swamp workflow creation failed' >&2; exit 1; }
-    workflow=\$(find . -path ./source -prune -o -type f -path './*workflows/*.yaml' -print -quit)
+    workflow=\$(find . \\( -path ./source -o -path ./candidate-source \\) -prune -o -type f -path './*workflows/*.yaml' -print -quit)
     test -n \"\$workflow\" || { echo 'Generated workflow file not found' >&2; exit 1; }
     mv proof.yaml \"\$workflow\"
     swamp workflow validate \"\$name\" --json > validation.json 2>&1 || { echo 'Swamp validation failed' >&2; exit 1; }
