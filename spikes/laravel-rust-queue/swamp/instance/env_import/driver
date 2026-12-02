@@ -34,7 +34,11 @@ case $phase in
         done
         exit 1
         ;;
-    act|observe) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    act) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    observe)
+        inside "$phase" >"$phase.out" 2>"$phase.err"
+        python3 -c 'import json,sys; checks=json.load(sys.stdin)["checks"]; assert checks and all(v is True for v in checks.values())' <observe.out
+        ;;
     cleanup) stop; touch cleaned ;;
     diagnostic|evidence)
         python3 - "$phase" <<'PY'
@@ -88,6 +92,9 @@ if sys.argv[1] == "diagnostic":
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
+        "fixture_checks_failed": sorted(set(re.findall(
+            r"(?m)^fixture-check: ([a-z0-9_]+)$", read("observe.err") + read("act.err")
+        ))),
         "cleanup_verified": Path("cleaned").is_file(),
     }
     print(json.dumps(diagnostic), file=sys.stderr)

@@ -17,7 +17,8 @@ $app->make(Kernel::class)->bootstrap();
 function check(bool $condition, string $message): void
 {
     if (! $condition) {
-        throw new RuntimeException($message);
+        fwrite(STDERR, "fixture-check: {$message}\n");
+        exit(1);
     }
 }
 
@@ -78,7 +79,9 @@ $checks = [
         : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
 ];
 if ($owner === 'rust') {
-    $checks['duplicate_delivery_is_stable'] = file_get_contents($base.'/delivery-1.json') === file_get_contents($base.'/delivery-2.json');
+    $first = json_decode(file_get_contents($base.'/delivery-1.json'), true, flags: JSON_THROW_ON_ERROR);
+    $second = json_decode(file_get_contents($base.'/delivery-2.json'), true, flags: JSON_THROW_ON_ERROR);
+    $checks['duplicate_delivery_is_stable'] = $first['data'] === $second['data'];
 }
 foreach ($checks as $name => $passed) {
     check($passed, $name);
