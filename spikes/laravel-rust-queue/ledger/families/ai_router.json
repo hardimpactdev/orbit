@@ -1,0 +1,75 @@
+{
+  "branch": "migration/core-ops",
+  "family": "ai_router",
+  "operations": {
+    "ai_router.model_forwarder": {
+      "blockers": [
+        "Durable multi-node stages and matching receipt settlement are required.",
+        "The landed nftables actions cover the owned table and counters. They leave the source-qualified bridge probe and cleanup outstanding."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:53:33Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "dc756131074f92c8212868d5597acf5d8a481d90",
+        "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-model-forwarder-review.md",
+        "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-model-forwarder.mmd",
+        "revision": "R2",
+        "scope_notes": "Console apply and withdrawal for one eligible Linux agent Node, with the shared router fence and bridge and outside-source readback. Host execution remains pending.",
+        "status": "approved"
+      },
+      "family": "ai_router",
+      "implementation": {
+        "missing_primitives": [
+          "Isolated bridge-path observation with namespace cleanup",
+          "Guard credential-slot delivery",
+          "Source-qualified guard connectivity observation"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "ai_router.model_forwarder",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "ai_router.task_guard": {
+      "blockers": [
+        "Durable multi-node stages and matching receipt settlement are required.",
+        "Guard key custody and local credential-backed HTTP readback require executor contracts."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:53:33Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a0ff81dc93dedf9aada59d3277aca75117ca8bad",
+        "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard-review.md",
+        "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard.mmd",
+        "revision": "R1",
+        "scope_notes": "Public and console apply and removal for one configured router with an outside observer. Host execution remains pending.",
+        "status": "approved"
+      },
+      "family": "ai_router",
+      "implementation": {
+        "missing_primitives": [
+          "Guard credential-slot delivery",
+          "Bound local credential-backed guard HTTP observation",
+          "Source-qualified guard connectivity observation"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "ai_router.task_guard",
+      "stage": "blocked",
+      "swamp_proofs": []
+    }
+  },
+  "owner_instance": "mig-core-ops",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:53:33Z"
+}

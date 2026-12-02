@@ -1,3 +1,8 @@
+#[cfg(test)]
+mod ai_router_result;
+#[cfg(test)]
+mod vault_result;
+
 use laravel::routing::Routing;
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};

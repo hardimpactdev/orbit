@@ -2,6 +2,64 @@
   "branch": "migration/core-ops",
   "family": "vault",
   "operations": {
+    "vault.setup": {
+      "blockers": [
+        "Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.",
+        "A disposable Vaultwarden account and the pinned Bitwarden CLI are required for the paired proof."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:53:33Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "beb7404dd999be42d3461de23fe7f43269447261",
+        "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-setup-review.md",
+        "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-setup.mmd",
+        "revision": "R1",
+        "scope_notes": "First-time setup in a private collection, including KDF and scope refusals, probe settlement and old configuration retention. Remote execution remains pending.",
+        "status": "approved"
+      },
+      "family": "vault",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "vault.setup",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
+    "vault.sync": {
+      "blockers": [
+        "Gateway-local Bitwarden session, encrypted snapshot custody, and durable per-cipher effect claims are required.",
+        "A disposable Vaultwarden account, a published Database item and the pinned Bitwarden CLI are required for the paired proof."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:53:33Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "67e5419c07f70689b367a88774fcca5475e3b9ce",
+        "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-sync-review.md",
+        "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-sync.mmd",
+        "revision": "R1",
+        "scope_notes": "One published Database item in a configured private collection, including deletion and write reconciliation, scheduler admission and ledger completion. Remote execution remains pending.",
+        "status": "approved"
+      },
+      "family": "vault",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "vault.sync",
+      "stage": "blocked",
+      "swamp_proofs": []
+    },
     "vault.teardown": {
       "blockers": [
         "Archive handler is not wired into the upgraded binary.",
@@ -32,5 +90,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T13:58:56Z"
 }
