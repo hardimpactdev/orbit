@@ -3,6 +3,7 @@
   "run_id": "ae0f6d10-c9a0-4eec-871c-b8441d28b901",
   "php_build": "2dec3384fea6e139b3d3b7465483f1c37fcaf6ce",
   "owner": "php",
+  "php_vs_rust_parity": false,
   "status": "succeeded",
   "steps": {
     "stock": {
