@@ -1,0 +1,80 @@
+{
+  "workflowId": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+  "workflowName": "vault-retention-native",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'retention'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'retention'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'retention'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'verify-fixture' in job 'setup' (${{ \"vrt-pins-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'observe-and-delete' in job 'retention' (${{ \"vrt-delete-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'compare-observations' in job 'retention' (${{ \"vrt-compare-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'dispose-fixture' in job 'cleanup' (${{ \"vrt-cleanup-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

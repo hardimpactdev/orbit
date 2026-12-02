@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+fixture=$1 owner=$2 out=$(realpath -m "$3")
+[[ $fixture =~ ^v[a-z0-9]{3,18}$ && ( $owner == php || $owner == rust ) && $out == /home/agent/* ]]
+mkdir -m700 "$out"
+status=0
+"$here/swamp" workflow run vault-retention-native --input fixture="$fixture" --input owner="$owner" --json \
+    >"$out/run.json" 2>"$out/run.stderr" || status=$?
+printf '%s\n' "$status" >"$out/exit-code"
+if ! id=$(jq -er .id "$out/run.json"); then
+    printf 'Native run did not return an ID for %s\n' "$fixture" >&2
+    exit 2
+fi
+"$here/swamp" workflow history get "$id" --json >"$out/history.json"
+while IFS=$'\t' read -r job step behavior artifact version; do
+    output="$out/$job-$step-result.json"
+    "$here/swamp" data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null |
+        jq --arg id "$artifact" --argjson version "$version" -e \
+            '.results[] | select(.id == $id and .version == $version)' >"$output"
+done < <(jq -r '.jobs[] | .name as $job | .steps[] | .name as $step |
+    .dataArtifacts[]? | select(.name == "result") |
+    [$job,$step,.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+sudo -n incus exec nested-gateway -- runuser -u orbit -- sh -ec '
+    cd "$1"
+    for file in cleanup namespace observation.json running.json; do
+        if [ -f "$file" ]; then printf "%s\n" "$file"; fi
+    done | tar -cf - -T -
+' _ "/home/orbit/vrt-ac54-6b0f2cdd/attempts/$fixture" | tar -xf - -C "$out"
+exit "$status"

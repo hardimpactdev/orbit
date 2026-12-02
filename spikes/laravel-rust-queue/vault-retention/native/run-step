@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+B=$(cd "$(dirname "$0")/.." && pwd)
+[[ $B == /home/orbit/vrt-ac54-6b0f2cdd && $(id -un) == orbit ]]
+fixture=$1 owner=$2 step=$3
+[[ $fixture =~ ^v[a-z0-9]{3,18}$ && ( $owner == php || $owner == rust ) ]]
+attempt=$B/attempts/$fixture
+release=$B/releases/$owner
+scope=orbit-vrt-6b0f2cdd-$fixture.scope
+workflow=$B/repo/workflows/workflow-vault-retention-native.yaml
+
+case $step in
+    verify)
+        mkdir -m700 "$attempt"
+        (
+            cd "$release"
+            sha256sum --quiet -c source.sha256
+            cat source
+            sha256sum source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
+        )
+        (cd "$B/artifact"; sha256sum -c "$B/tools/artifacts.sha256")
+        (cd "$B/tools"; sha256sum -c tools.sha256)
+        sha256sum "$workflow" /usr/local/bin/swamp
+        printf 'fixture_pins_verified=yes owner=%s\n' "$owner"
+        ;;
+    run)
+        [[ -d $attempt && ! -e $attempt/runtime ]]
+        mkdir -m700 "$attempt/runtime"
+        args=()
+        if [[ $owner == rust ]]; then
+            args=("$B/artifact/rust-gateway-af927a7b68")
+        fi
+        status=0
+        timeout --signal=TERM --kill-after=8s 100s sudo -n systemd-run --quiet --scope --collect --unit="$scope" \
+            unshare --net --pid --fork --mount-proc --kill-child -- sh -ec \
+            'ip link set lo up; exec runuser -u orbit -- env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin PYTHONDONTWRITEBYTECODE=1 python3 "$@"' _ \
+            "$B/tools/native-probe.py" run "$owner" "$attempt" "$release" "$B/artifact" "${args[@]}" || status=$?
+        if ((status != 0)); then
+            for log in consumer php rust vaultwarden; do
+                if [[ -f $attempt/runtime/$log.log ]]; then
+                    tail -n 8 "$attempt/runtime/$log.log" >&2
+                fi
+            done
+        fi
+        exit "$status"
+        ;;
+    correlate)
+        python3 -B "$B/tools/native-probe.py" summarize "$owner" "$attempt/observation.json"
+        ;;
+    cleanup)
+        mkdir -p "$attempt"
+        if systemctl is-active --quiet "$scope"; then
+            sudo -n systemctl stop "$scope"
+        fi
+        test ! -d "/sys/fs/cgroup/system.slice/$scope"
+        sudo -n python3 -B "$B/tools/native-probe.py" namespace-gone "$attempt/namespace"
+        rm -rf -- "$attempt/runtime"
+        test ! -e "$attempt/runtime"
+        printf 'cleanup=%s runtime_absent=yes scope_absent=yes namespace_absent=yes\n' "$fixture" | tee "$attempt/cleanup"
+        ;;
+    *) exit 2 ;;
+esac
