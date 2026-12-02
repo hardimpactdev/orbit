@@ -437,10 +437,10 @@ def pest(name, project, files, detail, deadline, api_built=False):
         if detail:
             part.detail = (part.detail + '; ' if part.detail else '') + detail
         return part
-    started = time.monotonic() - build_seconds
+    started = time.monotonic()
     left = deadline - started
     if left <= 0:
-        return Part(name, 'FAILED', 0, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
+        return Part(name, 'FAILED', build_seconds, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
     bucket_count = min(workers, len(files))
     buckets = [files[index::bucket_count] for index in range(bucket_count)]
     commands = [pest_argv(project, bucket, limit, workers=1) for bucket in buckets]
@@ -468,7 +468,7 @@ def pest(name, project, files, detail, deadline, api_built=False):
         raise
     else:
         pool.shutdown(wait=True)
-    seconds = time.monotonic() - started
+    seconds = build_seconds + (time.monotonic() - started)
     failed_outputs = [text for _argv, code, text in results if code != 0 and text.strip()]
     passing_outputs = [text for _argv, code, text in results if code == 0 and text.strip()]
     output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
@@ -621,61 +621,29 @@ def fixtures(plan, deadline, table, paths):
     return Part('fixtures', 'passed' if passed else 'skipped', seconds, detail)
 
 
-CI_POLICY_DYNAMIC_READERS = (
-    (('.agents/swamp-upstream/skills/swamp/**', '.agents/swamp-upstream/skills/swamp-getting-started/**',
-      '.agents/swamp-upstream/swamp-source.json'), ('tools/test_ci_swamp_skills.py',)),
-    (('swamp/proof/*/*.cases.yaml',), ('tools/test_ci_instance_proof_coverage.py',)),
-    (('apps/cli/tests/**',), ('tools/test_ci_cli_tests.py',)),
-    (('apps/gateway/tests/.pest/**',), ('tools/test_ci_gateway_tests.py',)),
-)
-
-
-def ci_table_literal_inputs():
-    """Literal (non-glob) file paths declared in .github/ci/checks.toml, checked by tools/test_ci_table.py."""
-    data = tomllib.loads(CI_TABLE.read_text())
-    literals = set()
-    for section in data.values():
-        if not isinstance(section, dict):
-            continue
-        for value in section.values():
-            if isinstance(value, dict):
-                for key in ('inputs', 'triggers'):
-                    for item in value.get(key, ()):
-                        if isinstance(item, str) and not any(ch in item for ch in '*?{['):
-                            literals.add(item)
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str) and not any(ch in item for ch in '*?{['):
-                        literals.add(item)
-    return literals
+# Explicit allowlist for scoped ci-policy: only these Tasks production files run their audited reader modules
+# so Gateway Pest + ci-policy fits within the 270s 1-worker budget. Any other policy-read path runs full CI_POLICY.
+CI_POLICY_SCOPED_READERS = {
+    'apps/gateway/app/Domain/Tasks/TaskTurn.php': ('tools/test_ci_task_check.py',),
+    'apps/gateway/app/Domain/Tasks/direct-operations.php': (
+        'tools/test_ci_build_plan.py',
+        'tools/test_ci_table.py',
+        'tools/test_ci_task_check.py',
+    ),
+}
 
 
 def ci_policy_commands(paths):
-    """Full CI_POLICY when tooling trees change or any policy-read path has unknown coverage; otherwise run each
-    referenced or dynamic/table reader via unittest discover so sibling imports resolve as in CI."""
+    """Full CI_POLICY unless every changed policy-read path is in CI_POLICY_SCOPED_READERS."""
     if not paths or any(path.startswith(CI_POLICY_TREES) for path in paths):
         return CI_POLICY
     reads = units.selection.input_rules(CI_POLICY_READS)
     matched_paths = [path for path in paths if units.selection.matches(path, reads)]
-    if not matched_paths:
+    if not matched_paths or any(path not in CI_POLICY_SCOPED_READERS for path in matched_paths):
         return CI_POLICY
-    candidates = [(str(candidate.relative_to(ROOT)), candidate.read_text(errors='ignore'))
-                  for candidate in sorted([*ROOT.glob('tools/test_ci_*.py'), *ROOT.glob('tools/ci-runners/test_*.py')])]
-    dynamic = [(units.selection.input_rules(globs), files) for globs, files in CI_POLICY_DYNAMIC_READERS]
-    table_literals = ci_table_literal_inputs()
-    selected = set()
-    for path in matched_paths:
-        readers = {rel for rel, text in candidates if path in text}
-        for rules, files in dynamic:
-            if units.selection.matches(path, rules):
-                readers.update(files)
-        if path in table_literals:
-            readers.add('tools/test_ci_table.py')
-        if not readers:
-            return CI_POLICY
-        selected.update(readers)
+    selected = sorted({reader for path in matched_paths for reader in CI_POLICY_SCOPED_READERS[path]})
     return [['python3', '-m', 'unittest', 'discover', '-s', str(Path(file).parent), '-p', Path(file).name]
-            for file in sorted(selected)]
+            for file in selected]
 
 
 def ci_policy(deadline, selected_by, paths=()):

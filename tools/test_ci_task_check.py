@@ -162,6 +162,19 @@ class PestSelectionTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn('vendor/bin/pest', calls[0])
 
+    def test_parallel_pest_does_not_admit_workers_when_deadline_elapsed_after_build_api(self):
+        mcp_test = 'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'
+        files = [mcp_test, GATEWAY_PINS[0]]
+        with patch.dict(check['pest'].__globals__, {
+            'pest_workers': lambda: 2,
+            'timed': lambda name, *_args, **_kwargs: Part(name, 'passed', 5.0),
+            'run': self.fail,
+        }):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() - 1, api_built=False)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertEqual(part.seconds, 5.0)
+        self.assertIn('budget: not started, no time left', part.detail)
+
     def test_renaming_a_tasks_file_out_of_tasks_still_selects_tasks_tests(self):
         with tempfile.TemporaryDirectory() as scratch:
             repo = Path(scratch)
@@ -822,30 +835,27 @@ class CiPolicyTest(unittest.TestCase):
         self.assertIn('  passed       ci-policy (', output.getvalue())
         self.assertIn('selected by .agents/swamp-upstream/skills/swamp/SKILL.md, which a policy test reads', output.getvalue())
 
-    def test_ci_policy_scopes_to_referencing_test_files_for_non_tooling_changes(self):
+    def test_ci_policy_scopes_only_explicit_tasks_allowlist_and_runs_full_suite_otherwise(self):
         discover = lambda name: ['python3', '-m', 'unittest', 'discover', '-s', 'tools', '-p', name]
         self.assertEqual(check['ci_policy_commands'](['bin/task-check']), check['CI_POLICY'])
+        # Allowlisted Tasks files run their complete audited set of policy test files via unittest discover.
         self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php']),
                          [discover('test_ci_task_check.py')])
-        # Table-backed literal CI inputs select test_ci_table.py alongside any literal readers.
-        direct_cmds = check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php'])
-        self.assertIn(discover('test_ci_table.py'), direct_cmds)
-        self.assertIn(discover('test_ci_build_plan.py'), direct_cmds)
-        self.assertIn(discover('test_ci_task_check.py'), direct_cmds)
-        self.assertIn(discover('test_ci_table.py'), check['ci_policy_commands'](['apps/agent/scripts/source-commit']))
-        # Bundled Swamp skills select test_ci_swamp_skills.py alone and alongside other matched paths.
-        skill = '.agents/swamp-upstream/skills/swamp/SKILL.md'
-        tracks = '.agents/swamp-upstream/skills/swamp-getting-started/references/tracks.md'
-        self.assertIn(discover('test_ci_swamp_skills.py'), check['ci_policy_commands']([skill]))
-        self.assertIn(discover('test_ci_swamp_skills.py'), check['ci_policy_commands']([tracks]))
-        combined = check['ci_policy_commands']([tracks, 'apps/gateway/app/Domain/Tasks/TaskTurn.php'])
-        self.assertIn(discover('test_ci_swamp_skills.py'), combined)
-        self.assertIn(discover('test_ci_task_check.py'), combined)
-        # Mixed change set where one policy-read path has unknown coverage falls back to full CI_POLICY.
-        unknown = 'docs/' + 'unreferenced-' + 'policy-input.md'
-        with patch.dict(check['ci_policy_commands'].__globals__, {'CI_POLICY_READS': (*check['CI_POLICY_READS'], unknown)}):
-            self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php', unknown]),
-                             check['CI_POLICY'])
+        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php']),
+                         [discover('test_ci_build_plan.py'), discover('test_ci_table.py'), discover('test_ci_task_check.py')])
+        # Any non-allowlisted policy-read path runs full CI_POLICY.
+        for path in ('swamp/proof/selection.txt',
+                     'swamp/proof/batches.yaml',
+                     'apps/docs/phpunit.xml',
+                     'packages/php-sdk/phpunit.xml.dist',
+                     '.agents/swamp-upstream/skills/swamp/SKILL.md',
+                     '.agents/swamp-upstream/skills/swamp-getting-started/references/tracks.md',
+                     'apps/agent/scripts/source-commit'):
+            with self.subTest(path=path):
+                self.assertEqual(check['ci_policy_commands']([path]), check['CI_POLICY'])
+                # Mixed diffs (allowlisted Tasks file + non-allowlisted policy-read file) also run full CI_POLICY.
+                self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php', path]),
+                                 check['CI_POLICY'])
 
     def test_a_docs_page_that_no_policy_test_reads_leaves_the_part_to_ci(self):
         ran = []
