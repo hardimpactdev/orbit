@@ -970,6 +970,13 @@ it('keeps a group with an open tasks.copy_turn Operation counted in-motion when 
         'taskable_type' => $copy->getMorphClass(),
         'taskable_id' => $copy->id,
     ])->save());
+    Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Waiting automatic task',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Todo,
+        'mode' => TaskMode::Automatic,
+    ]);
     $waiting = Task::query()->create([
         'project_id' => $project->id,
         'title' => 'Waiting automatic task',
@@ -1072,4 +1079,86 @@ it('refuses starting a copy turn for a non-in-motion healthy copy when the Node 
         'test',
         null,
     ))->toThrow(ResourceOperationException::class, 'is at capacity (1/1 tasks in motion)');
+});
+
+it('keeps a group with an unsettled ended=false copy turn counted in-motion and lets it reuse its slot', function (): void {
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'unsettled-turn-node',
+        'status' => 'active',
+        'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.90',
+        'wireguard_ip' => '10.44.0.90',
+        'user' => 'orbit',
+        'tasks_max' => 1,
+    ]));
+    $project = Project::query()->create(['name' => 'unsettled-turn-proj', 'slug' => 'unsettled-turn-proj']);
+    Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => DefaultInstanceName::Name,
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/unsettled-default',
+    ]));
+
+    $group = Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Settling with unsettled turn',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Settling,
+        'mode' => TaskMode::Manual,
+    ]);
+    $copy = Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id,
+        'node_id' => $node->id,
+        'name' => 'task-copy-unsettled',
+        'status' => InstanceState::Active,
+        'checkout_path' => '/srv/task-copy-unsettled',
+        'task_workspace_owner_id' => $group->id,
+    ]));
+    Task::withoutEvents(fn () => $group->forceFill([
+        'taskable_type' => $copy->getMorphClass(),
+        'taskable_id' => $copy->id,
+    ])->save());
+    Task::query()->create([
+        'project_id' => $project->id,
+        'title' => 'Waiting automatic task',
+        'brief' => 'Brief',
+        'status' => TaskGroupStatus::Todo,
+        'mode' => TaskMode::Automatic,
+    ]);
+
+    $unsettled = Operation::query()->create([
+        'kind' => OperationKinds::TasksCopyTurn,
+        'status' => OperationStatus::Failed->value,
+        'target_type' => OperationKinds::TaskGroupTarget,
+        'target_id' => $group->id,
+        'triggered_by' => 'test',
+        'input' => [],
+        'state' => ['swamp_run_id' => 'run-123'],
+        'result' => ['ended' => false],
+    ]);
+
+    // The unsettled ended=false turn keeps the 1-slot Node occupied for other tasks...
+    expect(TaskNodeCapacity::inMotion($node->id))->toBe(1);
+    $this->postJson('/api/v1/tasks/drive/claim', ['node_id' => $node->id], ['Idempotency-Key' => 'drive:unsettled-1'])
+        ->assertOk()
+        ->assertJsonPath('data.claimed', false)
+        ->assertJsonPath('data.status', 'node_full');
+
+    // ...while the same group can still reuse its already-counted slot for its settlement turn.
+    expect(TaskNodeCapacity::inMotion($node->id, excludingGroupId: $group->id))->toBe(0);
+    TaskNodeCapacity::assertRoom($node, excludingGroupId: $group->id);
+
+    // Once a subsequent turn settles it, the slot is freed.
+    Operation::query()->create([
+        'kind' => OperationKinds::TasksCopyTurn,
+        'status' => OperationStatus::Succeeded->value,
+        'target_type' => OperationKinds::TaskGroupTarget,
+        'target_id' => $group->id,
+        'triggered_by' => 'test',
+        'input' => [],
+        'state' => ['swamp_run_id' => 'run-124'],
+        'result' => ['ended' => true, 'settled' => [$unsettled->id]],
+    ]);
+    expect(TaskNodeCapacity::inMotion($node->id))->toBe(0);
 });

@@ -17,7 +17,7 @@ Updating task...
 │
 ├  Status              backlog
 │
-├  Task mode           manual
+├  Task mode           automatic
 │
 ├  Preview             no
 │

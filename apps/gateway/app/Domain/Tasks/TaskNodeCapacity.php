@@ -12,6 +12,7 @@ use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Task;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
@@ -70,17 +71,32 @@ final class TaskNodeCapacity
     /**
      * Number of top-level task groups currently in motion on the Node across both automatic and manual modes.
      *
-     * Includes groups in an in-motion status as well as any group with an open `tasks.copy_turn` Operation
-     * on that Node (so moving a group to `settling` or `waiting_for_review` while its turn still runs does
-     * not free its slot prematurely).
+     * Includes groups in an in-motion status, any group with an open `tasks.copy_turn` Operation, and any
+     * group with an unsettled native `tasks.copy_turn` Operation (matching `TaskTurn::unsettled()` semantics,
+     * until confirmed ended or settled) so moving a group out of an in-motion status does not free its slot
+     * prematurely.
      */
     public static function inMotion(int $nodeId, ?int $excludingGroupId = null): int
     {
         $instanceMorph = (new Instance)->getMorphClass();
         $inMotionValues = array_map(static fn (TaskGroupStatus $status): string => $status->value, self::InMotionStatuses);
         $openOperationStatuses = OperationStatus::openValues();
+        $onNode = static function (Builder $query) use ($nodeId, $instanceMorph): void {
+            $query
+                ->where(static function (Builder $bound) use ($nodeId, $instanceMorph): void {
+                    $bound->where('taskable_type', $instanceMorph)
+                        ->whereIn('taskable_id', Instance::query()->select('id')->where('node_id', $nodeId));
+                })
+                ->orWhere(static function (Builder $unbound) use ($nodeId): void {
+                    $unbound->whereNull('taskable_id')
+                        ->whereIn('project_id', Instance::query()
+                            ->select('project_id')
+                            ->where('node_id', $nodeId)
+                            ->where('name', DefaultInstanceName::Name));
+                });
+        };
 
-        return Task::topLevel()
+        $countedIds = Task::topLevel()
             ->where(static function (Builder $query) use ($inMotionValues, $openOperationStatuses): void {
                 $query
                     ->whereIn('status', $inMotionValues)
@@ -92,21 +108,46 @@ final class TaskNodeCapacity
                         ->whereNotNull('target_id'));
             })
             ->when($excludingGroupId !== null, static fn (Builder $query) => $query->whereKeyNot($excludingGroupId))
-            ->where(static function (Builder $query) use ($nodeId, $instanceMorph): void {
-                $query
-                    ->where(static function (Builder $bound) use ($nodeId, $instanceMorph): void {
-                        $bound->where('taskable_type', $instanceMorph)
-                            ->whereIn('taskable_id', Instance::query()->select('id')->where('node_id', $nodeId));
-                    })
-                    ->orWhere(static function (Builder $unbound) use ($nodeId): void {
-                        $unbound->whereNull('taskable_id')
-                            ->whereIn('project_id', Instance::query()
-                                ->select('project_id')
-                                ->where('node_id', $nodeId)
-                                ->where('name', DefaultInstanceName::Name));
-                    });
-            })
-            ->count();
+            ->where($onNode)
+            ->pluck('id')
+            ->all();
+
+        $candidateIds = Task::topLevel()
+            ->when($excludingGroupId !== null, static fn (Builder $query) => $query->whereKeyNot($excludingGroupId))
+            ->when($countedIds !== [], static fn (Builder $query) => $query->whereNotIn('id', $countedIds))
+            ->where($onNode)
+            ->whereIn('id', Operation::query()
+                ->select('target_id')
+                ->where('target_type', OperationKinds::TaskGroupTarget)
+                ->where('kind', OperationKinds::TasksCopyTurn)
+                ->whereIn('status', OperationStatus::terminalValues())
+                ->whereNotNull('target_id'))
+            ->pluck('id')
+            ->all();
+
+        $unsettledCount = 0;
+        if ($candidateIds !== []) {
+            $turnsByGroup = Operation::query()
+                ->where('target_type', OperationKinds::TaskGroupTarget)
+                ->whereIn('target_id', $candidateIds)
+                ->where('kind', OperationKinds::TasksCopyTurn)
+                ->whereIn('status', OperationStatus::terminalValues())
+                ->orderBy('id')
+                ->get(['id', 'target_id', 'state', 'result'])
+                ->groupBy('target_id');
+
+            foreach ($turnsByGroup as $turns) {
+                $settled = $turns->flatMap(static fn (Operation $turn): array => ValidatedData::integerList($turn->result['settled'] ?? []))->all();
+                $hasUnsettled = $turns->contains(static fn (Operation $turn): bool => ($turn->state['swamp_run_id'] ?? null) !== null
+                    && ($turn->result['ended'] ?? null) !== true
+                    && ! in_array($turn->id, $settled, true));
+                if ($hasUnsettled) {
+                    $unsettledCount++;
+                }
+            }
+        }
+
+        return count($countedIds) + $unsettledCount;
     }
 
     public static function assertRoom(Node $node, ?int $excludingGroupId = null): void
