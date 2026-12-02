@@ -115,6 +115,7 @@ case "$phase" in
             stage rust
             "$base/rust-gateway" engine:worker >"$base/rust.log" 2>&1 &
             wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+            stage consumer
             cd "$base/source/apps/gateway"
             php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
             wait_for grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
@@ -130,7 +131,7 @@ case "$phase" in
         exit 1
         ;;
     setup)
-        wait_for test -f "$base/ready"
+        timeout 65 bash -ec 'until test -f "$1/ready"; do sleep .25; done' _ "$base"
         test -s "$base/guest.json"
         ;;
     act)

@@ -51,6 +51,11 @@ run() (
                 for file in queue.log php.log; do
                     if test -f "$file"; then grep -oE "Permission denied|Address already in use|address in use|SQLSTATE\[[A-Z0-9]+\]|RuntimeException|TypeError" "$file" | head -8 || true; fi
                 done
+                for file in rust.log consumer.log nats.log; do
+                    if test -f "$file"; then
+                        grep -oE "Permission denied|Address already in use|No such file or directory|GLIBC_[0-9.]+|engine:worker requires [A-Za-z_ ]+|missing [A-Z_]{5,}|failed to [a-z ]{5,40}|os error [0-9]+|Connection refused|Authorization Violation" "$file" | head -8 || true
+                    fi
+                done
             ' _ "$base" >&2 || :
         fi
         if [[ $node_made == true ]]; then
@@ -175,7 +180,7 @@ with path.open("a+") as stream:
         node sh -ec '
             printf "host\nincus\n" >"$1/etc/executor/enabled"
             printf "2\n" >"$1/etc/executor/node"
-            printf "2\n" >"$1/etc/executor/restore-threads"
+            printf "16\n" >"$1/etc/executor/restore-threads"
             printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" >"$1/etc/executor/nats.json"
         ' _ "$node_base" "$nats_port"
         node systemd-run --quiet --unit="$executor" --property=RuntimeMaxSec=15min \

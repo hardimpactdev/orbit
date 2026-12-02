@@ -100,8 +100,8 @@
     },
     "instance.connection_environment": {
       "blockers": [
-        "Isolated stock fixture driver pending.",
-        "Stock key-level result parity remains to be verified."
+        "Persistent paired stored-key fixture and key-level result verification are pending.",
+        "Composed guest proxy-environment convergence and pre-application-account migration remain outside the selected Rust scope."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -115,18 +115,22 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "21fa97bc9a",
         "missing_primitives": [
-          "Shared bridge endpoint ownership reconciliation",
-          "Laravel cache clear as the app account"
+          "Composed guest proxy-environment convergence for paths requiring a non-default NO_PROXY value."
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/connection_environment.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed."
+        ]
       },
       "kind": "instance.connection_environment",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "container-sync-sets-one-stored-key",
@@ -402,8 +406,8 @@
     },
     "instance.mail_update": {
       "blockers": [
-        "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear.",
-        "Isolated stock fixture driver pending."
+        "Persistent paired SMTP delivery fixture and cache-clear observation are pending.",
+        "Older guests that still need app-account migration keep their PHP owner."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -417,17 +421,20 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear."
+        "commit": "21fa97bc9a",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/mail_update.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused Gateway Pest tests passed (62 tests, 406 assertions). Guest dotenv literal and bridge endpoint tests passed."
+        ]
       },
       "kind": "instance.mail_update",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "development-mail-delivers-through-socket",
@@ -484,10 +491,7 @@
       ]
     },
     "instance.node_service_detach": {
-      "blockers": [
-        "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work.",
-        "Isolated stock fixture driver pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -500,26 +504,30 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work."
+        "commit": "d95de92a67",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/node_service_detach.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Paired local container proof returned HTTP 202 for both owners, matched the public result modulo fixture ID, and independently confirmed the withdrawn proxy, owned ACL rule, and retained sibling traffic. Teardown reported zero leftovers.",
+          "Host checkout record-only and remote attachment withdrawal stay on PHP outside the delegated local scope."
+        ]
       },
       "kind": "instance.node_service_detach",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "detach-one-local-proxy-preserves-sibling",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/node_service_detach/evidence/local-proxy-pair.json",
+          "notes": "Stock PHP run 5ad92663-1c59-477f-8a5f-8f5ccad5d4aa and Rust run 70ea97d6-b43f-4c7f-89d5-92d2f49b66dd passed the same local proxy withdrawal case. Each tore down its disposable fixture.",
+          "php_vs_rust_parity": true,
+          "run_id": "70ea97d6-b43f-4c7f-89d5-92d2f49b66dd",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:16:38Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/node_service_detach/proof.yaml"
         }
       ]

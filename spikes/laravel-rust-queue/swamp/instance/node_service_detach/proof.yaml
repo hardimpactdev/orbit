@@ -1,7 +1,7 @@
 id: 7ba2498e-cced-5616-ae65-7e299d90563a
 name: php-stock-node-service-detach
 version: 1
-description: Drive the stock PHP case detach-one-local-proxy-preserves-sibling on an isolated nested fleet.
+description: Drive the local detach case for either owner on an isolated nested fleet.
 inputs:
   type: object
   properties:
