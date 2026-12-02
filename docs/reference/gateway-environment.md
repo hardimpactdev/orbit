@@ -34,6 +34,8 @@ Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [re
 
 ### Project worker
 
+Set `ORBIT_RUST_DATABASE_CREATE_SOCKET` to the private database listener and `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. Both settings default to empty. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
+
 Set `ORBIT_RUST_DATABASE_IMPORT_SOCKET` to select the guarded PostgreSQL import listener behind the PHP API. The setting is independent of `ORBIT_RUST_DATABASE_SOCKET` and defaults to empty. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
 
 Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` in PHP to the private listener and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` to the approved numeric Node ID. Both settings default to empty. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved Valkey 8.1 repository digest. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
