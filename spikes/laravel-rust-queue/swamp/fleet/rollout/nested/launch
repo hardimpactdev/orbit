@@ -20,9 +20,14 @@ cp -a "$base/source/swamp/"{ansible,extensions,manifest.yaml,proof,scripts} .
 case "$(<"$base/scenario")" in
     rollout) operation=operation-fleet-rollout ;;
     cli_converge) operation=operation-fleet-cli-converge ;;
+    conn_server_rollout) operation=operation-fleet-conn-server-rollout ;;
     *) exit 2 ;;
 esac
-for workflow in "$operation" fleet-release-node node-cli-install; do
+workflows=("$operation")
+if [[ $operation != operation-fleet-conn-server-rollout ]]; then
+    workflows+=(fleet-release-node node-cli-install)
+fi
+for workflow in "${workflows[@]}"; do
     cp "$base/source/swamp/workflows/workflow-$workflow.yaml" workflows/
 done
 cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
@@ -58,7 +63,13 @@ mount -t tmpfs -o mode=0755 reboot-etc-orbit /etc/orbit
 install -d -m 0755 /etc/orbit/swamp-role-worker
 install -m 0600 -o orbit -g orbit "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
 install -d -m 0755 -o orbit -g orbit /run/orbit
-printf '127.0.0.1 localhost swamp.orbit\n192.0.2.1 artifact.orbit\n' >"$base/hosts"
+artifact_host=artifact.orbit
+if [[ -f $base/artifact-url ]]; then
+    artifact_url=$(<"$base/artifact-url")
+    artifact_host=${artifact_url#https://}
+    artifact_host=${artifact_host%%/*}
+fi
+printf '127.0.0.1 localhost swamp.orbit\n192.0.2.1 %s\n' "$artifact_host" >"$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
 # The stock fetch model uses the OpenSSH account's known_hosts.
 mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" rollout-ssh /home/orbit/.ssh

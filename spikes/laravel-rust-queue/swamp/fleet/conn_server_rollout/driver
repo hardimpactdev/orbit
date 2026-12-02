@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 fixture=${1:?}
 phase=${2:?}
@@ -11,6 +11,7 @@ root="/opt/conn-$fixture"
 port=3773
 exec 3>&1
 exec >>"$base/$phase.log" 2>&1
+trap 'printf "Conn Server fixture %s failed at line %s\n" "$phase" "$LINENO" >&2' ERR
 source "$base/driver.env"
 [[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
 node=$(<"$base/node-id")
@@ -104,6 +105,9 @@ terminal)
         status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
         [[ $status != succeeded ]] || break
         [[ $status == queued || $status == running || $status == waiting ]]
+        if [[ $owner == php ]]; then
+            (cd "$base/source/apps/gateway" && timeout 15 php "$base/seed.php" reconcile "$base")
+        fi
         sleep 2
     done
     [[ ${status:-} == succeeded ]]

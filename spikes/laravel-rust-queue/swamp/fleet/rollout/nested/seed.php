@@ -15,11 +15,16 @@ require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 [$script, $action, $base] = $argv;
-$cli = trim(file_get_contents("$base/scenario")) === 'cli_converge';
+$scenario = trim(file_get_contents("$base/scenario"));
+$cli = $scenario === 'cli_converge';
+$conn = $scenario === 'conn_server_rollout';
 $kind = $cli ? 'fleet.cli_converge' : 'fleet.rollout';
 switch ($action) {
 case 'seed':
     $names = $cli ? ['gateway', 'current-host', 'stale-host'] : ['gateway', 'stale-host', 'current-host'];
+    if ($conn) {
+        $names = ['gateway', 'stale-host'];
+    }
     foreach ($names as $index => $name) {
         $pin = explode(' ', trim(file_get_contents("$base/$name.pub")));
         $ip = '192.0.2.'.($index + 1);
@@ -60,11 +65,19 @@ case 'bus':
 case 'ready':
     $bus = app(EngineBus::class);
     $reads = $cli ? ['executable.inspect', 'file.read', 'file.download.ensure', 'file.ensure'] : ['file.read', 'file.download.ensure', 'systemd.unit.read', 'systemd.unit.executable.read', 'systemd.unit.restart'];
-    foreach ([2,3] as $node) {
+    $features = [];
+    if ($conn) {
+        $reads = ['archive.member.read', 'file.delete_if_digest', 'file.download.ensure',
+            'file.ensure', 'file.read', 'http.probe', 'systemd.unit.exec_start.read'];
+        $features = ['file.download.ensure_expected_digest', 'http.probe.body', 'http.probe.expect'];
+    }
+    $targets = $conn ? [(int) trim(file_get_contents("$base/node-id"))] : [2, 3];
+    foreach ($targets as $node) {
         $bus->ensureNode($node);
         $deadline = hrtime(true) + 10_000_000_000;
         do {
-            if (array_diff($reads, $bus->nodeActions($node)) === [] && array_diff($reads, $bus->nodeTargetActions($node)) === []) {
+            if (array_diff($reads, $bus->nodeActions($node)) === [] && array_diff($reads, $bus->nodeTargetActions($node)) === []
+                && ($features === [] || array_diff($features, $bus->nodeFeatures($node)) === [])) {
                 continue 2;
             }
             usleep(200_000);

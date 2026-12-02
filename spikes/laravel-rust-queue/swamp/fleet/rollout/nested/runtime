@@ -24,6 +24,17 @@ done
 test -e "$base/enrolled"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
     -addext 'subjectAltName=DNS:swamp.orbit' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
+artifact_url=https://artifact.orbit/orbit-agent
+artifact_file="$base/assets/orbit-agent"
+if [[ $scenario == conn_server_rollout ]]; then
+    artifact_url=$(<"$base/artifact-url")
+    artifact_file="$base/conn-server.tar.gz"
+    asset_path=${artifact_url#https://github.com}
+    mkdir -p "$base/assets$(dirname "$asset_path")"
+    ln -s "$artifact_file" "$base/assets$asset_path"
+fi
+artifact_host=${artifact_url#https://}
+artifact_host=${artifact_host%%/*}
 cat >"$base/Caddyfile" <<CADDY
 {
     admin off
@@ -35,7 +46,7 @@ https://swamp.orbit {
     tls $base/cert.pem $base/tls.key
     reverse_proxy 127.0.0.1:9418
 }
-https://artifact.orbit {
+https://$artifact_host {
     bind 192.0.2.1
     tls $base/artifact.pem $base/artifact.key
     root * $base/assets
@@ -46,9 +57,9 @@ XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run 
 caddy_pid=$!
 curl_status=0
 for attempt in {1..20}; do
-    if curl --noproxy '*' -fsS --cacert "$base/artifact.pem" --max-time 2 \
-        --resolve artifact.orbit:443:192.0.2.1 \
-        https://artifact.orbit/orbit-agent -o "$base/artifact-check" 2>"$base/artifact-check.log"; then
+    if curl --noproxy '*' -fsS --cacert "$base/artifact.pem" --max-time 10 \
+        --resolve "$artifact_host:443:192.0.2.1" \
+        "$artifact_url" -o "$base/artifact-check" 2>"$base/artifact-check.log"; then
         curl_status=0
         break
     else
@@ -62,7 +73,7 @@ for attempt in {1..20}; do
     fi
     sleep .25
 done
-if ! cmp -s "$base/artifact-check" "$base/assets/orbit-agent"; then
+if ! cmp -s "$base/artifact-check" "$artifact_file"; then
     printf 'artifact readiness: curl exit %s\n' "$curl_status" >&2
     exit 1
 fi
@@ -98,6 +109,10 @@ if [[ $owner == rust ]]; then
     case "$scenario" in
         rollout) export ORBIT_RUST_RECEIPT_PLANS=fleet.rollout ORBIT_RUST_OBSERVER_ROLLOUT_NODES=2,3 ;;
         cli_converge) export ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge ORBIT_RUST_FLEET_CLI_NODES=2,3 ;;
+        conn_server_rollout)
+            export ORBIT_RUST_RECEIPT_PLANS=fleet.conn_server_rollout
+            export ORBIT_RUST_CONN_SERVER_ROLLOUT_NODES="$(cat "$base/node-id")"
+            ;;
         *) exit 2 ;;
     esac
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
@@ -122,7 +137,9 @@ touch "$base/ready"
 cd "$base/driver-repo"
 args=(--input "fixture=${base##*/}")
 if [[ $scenario == rollout ]]; then args+=(--input "driver=$base/driver"); fi
-if ! swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout 7m --json >"$base/proof.json" 2>"$base/proof.log"; then
+proof_timeout=7m
+if [[ $scenario == conn_server_rollout ]]; then proof_timeout=9m; fi
+if ! swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout "$proof_timeout" --json >"$base/proof.json" 2>"$base/proof.log"; then
     if [[ $owner == stock-php && -s $base/operation-audit.json ]]; then
         product=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run_id") or "")' "$base/operation-audit.json")
         if [[ $product =~ ^[0-9a-f-]{36}$ ]]; then
@@ -143,12 +160,27 @@ import json
 import sys
 from pathlib import Path
 base = Path(sys.argv[1])
-audit = json.loads((base / "operation-audit.json").read_text())
 proof = json.loads((base / "proof.json").read_text())
 assert proof["status"] == "succeeded"
+scenario = (base / "scenario").read_text().strip()
+if scenario == "conn_server_rollout":
+    assert not (base / "owns-service").exists()
+    summary = {
+        "owner": (base / "owner").read_text().strip(),
+        "scenario": "conn-linux-explicit-dry-run",
+        "proof_run_id": proof.get("runId") or proof["id"],
+        "operation_id": int((base / "operation").read_text()),
+        "version": (base / "version").read_text().strip(),
+        "checked_and_observed_version_matches": True,
+        "current_and_invocation_unchanged": True,
+        "service_leftovers": 0,
+    }
+    print(json.dumps(summary))
+    sys.exit(0)
+audit = json.loads((base / "operation-audit.json").read_text())
 summary = {"owner": audit["owner"], "proof_run_id": proof.get("runId") or proof["id"],
            "operation_id": audit["id"], "product_run_id": audit["run_id"], "leftovers": 0}
-if (base / "scenario").read_text().strip() == "cli_converge":
+if scenario == "cli_converge":
     summary.update(scenario="cli-converge-versioned-profile", ordered_outcomes=["unchanged", "converged"],
                    versioned_binary_and_profile_verified=True, observer_invocations_unchanged=True)
 else:
