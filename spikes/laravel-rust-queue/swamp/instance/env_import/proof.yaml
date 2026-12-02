@@ -1,7 +1,7 @@
 id: 048550bc-4f84-54b3-8cf4-2c879338c1e4
 name: php-stock-env-import
 version: 1
-description: Drive the stock PHP case host-env-import-adopts-owned-file on an isolated nested fleet.
+description: Drive host-env-import-adopts-owned-file with the selected worker on an isolated nested fleet.
 inputs:
   type: object
   properties:
@@ -23,7 +23,7 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 80;
+            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 75;
             driver="/home/orbit/mig-env-$FIXTURE/driver";
             test -x "$driver";
             timeout -k 10 180 "$driver" env_import setup "$FIXTURE" >/dev/null 2>&1;

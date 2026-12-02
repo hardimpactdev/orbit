@@ -124,6 +124,28 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
         });
     }
 
+    /** Projects the host-only unregister outcome while the subscriber holds the Operation row lock.
+     *
+     * @param array<string, mixed> $data
+     */
+    public function applyRustUnregister(Operation $operation, array $data): Operation
+    {
+        $this->direct->assertRun($operation, ValidatedData::string($data['run_id']));
+        $result = ValidatedData::object($data['result']);
+        $code = ValidatedData::nullableString($data['error_code']);
+        if ($data['status'] === 'succeeded' && ($result['removed'] ?? null) === true) {
+            $this->removed($operation, $result);
+        } elseif ($data['status'] === 'failed' && $code !== null) {
+            $this->failed($operation, $code, InstanceRemovalStep::RuntimeCleanup);
+        } elseif ($data['status'] === 'cancelled') {
+            $this->failed($operation, $code ?? 'operation.cancelled', InstanceRemovalStep::SourcePreparation);
+        } else {
+            throw new \RuntimeException('engine.instance_outcome_invalid');
+        }
+
+        return $this->direct->project($operation, $data, $result);
+    }
+
     public function applyEngine(Operation $operation, EngineRun $run): void
     {
         $this->direct->assertRun($operation, $run->runId());

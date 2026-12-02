@@ -6,6 +6,8 @@
 //! entry itself is, and a plain file's digest, owner, mode and range from one `--archive` copy.
 
 use std::fs as stdfs;
+use std::io::Read as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,14 @@ struct Input {
 struct Range {
     offset: u64,
     length: u32,
+}
+
+/// Preconditions for reading private bytes on this Node.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guard {
+    uid: u32,
+    max_size: u64,
 }
 
 /// How many directory names to answer. `after` is the last name a previous answer returned. A symlink answers its stored
@@ -167,18 +177,31 @@ pub enum Read {
 /// `host.input_invalid` for an input outside the admitted shape, and `file.read_failed` for any read that fails or `content`
 /// on anything but a plain file: only a path that is not there answers absent. `seal_to` without `content`, or a key that is
 /// not a contributory X25519 key, is `host.input_invalid`; a range that cannot be sealed is `file.read_failed`.
+/// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
-    let (input, range, seal_to, filesystem, entries) = match &input {
-        serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem", "entries"].iter().any(|field| fields.contains_key(*field)) => {
+    let (input, range, seal_to, filesystem, entries, guard) = match &input {
+        serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem", "entries", "guard"].iter().any(|field| fields.contains_key(*field)) => {
             let mut fields = fields.clone();
             let filesystem = fields.remove("filesystem");
             let range = fields.remove("content");
             let seal_to = fields.remove("seal_to");
             let entries = fields.remove("entries");
-            (serde_json::Value::Object(fields), range, seal_to, filesystem, entries)
+            let guard = fields.remove("guard");
+            (serde_json::Value::Object(fields), range, seal_to, filesystem, entries, guard)
         }
-        _ => (input, None, None, None, None),
+        _ => (input, None, None, None, None, None),
+    };
+    let guard = match guard {
+        None => None,
+        Some(value @ serde_json::Value::Object(_)) if at.is_none() && seal_to.is_some() && filesystem.is_none() && entries.is_none() => {
+            let guard: Guard = parse(&value)?;
+            if !(1..=SEALED_BOUND as u64).contains(&guard.max_size) {
+                return Err(invalid("guard max_size: 1 to 1048576"));
+            }
+            Some(guard)
+        }
+        Some(_) => return Err(invalid("guard: an object, with a sealed range on the Node")),
     };
     // Present at all, `filesystem` is `true`, alone: no range and no seal.
     match filesystem {
@@ -232,7 +255,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         return match (at, entries) {
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
-            (None, None) => read_node(system, &input.path, range.as_ref()),
+            (None, None) => read_node(system, &input.path, range.as_ref(), None),
             (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
         };
     };
@@ -240,7 +263,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     let sealed_failure = |step: &'static str| move |failure: Failure| Failure::new(failure.code, format!("the sealed read failed at {step}"));
     let read = match at {
         Some(at) => read_sealed_in(system, &at, &input.path, range.as_ref()).map_err(sealed_failure("the guest read"))?,
-        None => read_node(system, &input.path, range.as_ref()).map_err(sealed_failure("the Node read"))?,
+        None => read_node(system, &input.path, range.as_ref(), guard.as_ref()).map_err(sealed_failure("the Node read"))?,
     };
     seal(read, &key).map_err(sealed_failure("the seal"))
 }
@@ -278,15 +301,16 @@ fn seal(mut read: Read, key: &str) -> Result<Read, Failure> {
 }
 
 /// The Node's own path, read without following a final link.
-fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
+fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Option<&Guard>) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
+    let guard_unmet = || Failure::new("file.read_guard_unmet", "the file did not meet the read guard");
     let path = system.path(shown);
     let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
         Ok(held) => held,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
         Err(error) => return Err(failed(error)),
     };
-    let meta = held.metadata().map_err(failed)?;
+    let mut meta = held.metadata().map_err(failed)?;
     let kind = meta.file_type();
     let kind = if kind.is_file() {
         "file"
@@ -304,16 +328,44 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result
         "block_device"
     };
     if range.is_some() && kind != "file" {
-        return Err(failed(std::io::Error::other(format!("content of a {kind}"))));
+        return Err(if guard.is_some() {
+            guard_unmet()
+        } else {
+            failed(std::io::Error::other(format!("content of a {kind}")))
+        });
     }
     let (sha256, content, size) = if kind == "file" {
         // A path descriptor cannot be read: the file opens again, and it must still be the file just looked at.
-        let mut stream = stdfs::File::options().read(true).custom_flags(NOFOLLOW | NONBLOCK | NOATIME).open(&path).map_err(failed)?;
+        let mut stream = if guard.is_some() {
+            // Reopen the held regular inode. A path replacement cannot substitute a special file.
+            stdfs::File::options().read(true).custom_flags(NOATIME).open(format!("/proc/self/fd/{}", held.as_raw_fd()))
+        } else {
+            stdfs::File::options().read(true).custom_flags(NOFOLLOW | NONBLOCK | NOATIME).open(&path)
+        }.map_err(failed)?;
         let again = stream.metadata().map_err(failed)?;
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
-        let (sha256, content, size) = pass(&mut stream, range).map_err(failed)?;
+        let (sha256, content, size) = match guard {
+            Some(guard) => {
+                if !again.is_file() || again.uid() != guard.uid || again.len() > guard.max_size {
+                    return Err(guard_unmet());
+                }
+                let mut bytes = Vec::new();
+                (&mut stream).take(guard.max_size + 1).read_to_end(&mut bytes).map_err(failed)?;
+                let after = stream.metadata().map_err(failed)?;
+                if bytes.len() as u64 != again.len()
+                    || after.len() != again.len()
+                    || after.uid() != again.uid()
+                    || (after.ctime(), after.ctime_nsec()) != (again.ctime(), again.ctime_nsec())
+                {
+                    return Err(guard_unmet());
+                }
+                meta = after;
+                pass(&mut bytes.as_slice(), range).map_err(failed)?
+            }
+            None => pass(&mut stream, range).map_err(failed)?,
+        };
         (Some(sha256), content, size)
     } else {
         (None, None, None)

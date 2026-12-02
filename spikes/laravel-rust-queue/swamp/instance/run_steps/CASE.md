@@ -13,8 +13,10 @@ Run the idempotent cleanup again on interruption. Remove the driver directory af
 
 ## Empty Project setup
 
-Run `./run-empty php` and `./run-empty rust /path/to/locked-build` from the outer Instance. Both use [proof-empty.yaml](proof-empty.yaml) as `orbit` on `nested-gateway`. The launcher starts each leg with a unique private repository, database, network namespace and identity, holds the outer fleet lock, and verifies teardown. Both legs admit through the ordinary PHP setup endpoint and poll the public Operation. The Rust leg binds only the fixture's queued Operation, then invokes the PHP engine event entry point twice to exercise the production PHP-to-Rust worker relay on a private socket. It does not publish to the fleet bus.
+Run `./run-empty php` and `./run-empty rust /path/to/locked-gateway-build /path/to/nats-server` from the outer Instance. Use the same committed source for the PHP fixture and the Rust build. Both use [proof-empty.yaml](proof-empty.yaml) as `orbit` on `nested-gateway`. The launcher starts each leg with a unique private repository, database, network namespace and identity, holds the outer fleet lock, and verifies teardown.
 
-The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and stable duplicate delivery on Rust. The nonempty case above requires an approved runner.
+Both legs admit through the ordinary PHP setup endpoint and poll the public Operation. The Rust leg starts an authenticated JetStream server, the production PHP engine subscriber and a Rust worker on a private Unix socket. Family routing selects Rust ownership during the normal setup admission. The subscriber relays the admitted Operation's start event, and the proof waits for public terminal state.
 
-Both legs passed with HTTP 202 and the same terminal result. See the [PHP evidence](evidence/php-empty.json) and [Rust evidence](evidence/rust-empty.json) for the run IDs, assertions, timings and teardown verdicts.
+The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and the worker owner that settled the Operation. The nonempty case above requires an approved runner.
+
+The prior [PHP evidence](evidence/php-empty.json) and [fixture-driven Rust evidence](evidence/rust-empty.json) used an earlier execution path. The earlier Rust run bound ownership in its fixture.

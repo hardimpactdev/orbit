@@ -8,4 +8,6 @@ The workflow submits one ordinary `POST /api/v1/instances/1/environment/import` 
 
 The final job stops the fixture's transient unit and checks that its cgroup is gone. The launcher's exit trap repeats the stop check and deletes the private repository, database and credentials, including on interruption and failed setup. The launcher emits the sanitized evidence only after both cleanup checks pass.
 
-The passing stock run is recorded in [php-stock.json](evidence/php-stock.json).
+For the candidate, set `MIG_FIXTURE_OWNER=rust` and provide `MIG_RUST_BINARY`, `MIG_EXECUTOR_BINARY`, and `MIG_NATS_BINARY` from the committed candidate and the pinned broker release. The fixture starts the broker, signed-read executor, and Rust worker in private namespaces and uses the ordinary admission and durable engine consumer. It checks the Rust owner, two confirmed point reads, removal of the sealed ranges, and replay with the same idempotency key. The host checkout is local to the fixture and needs no Incus application copy.
+
+The paired run at `46b4f75c95` recorded the same public result on both legs with zero leftovers. To repeat that revision, set `MIG_GATEWAY_REVISION=46b4f75c95` on both invocations and use binaries built from the corresponding Rust sources. [PHP evidence](evidence/wave3-paired-php.json) · [Rust evidence](evidence/wave3-paired-rust.json)

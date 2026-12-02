@@ -5,17 +5,14 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 case_name=${MIG_FIXTURE_CASE:-env_import}
 owner=${MIG_FIXTURE_OWNER:-php}
 case "$case_name:$owner" in
-    env_import:php) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
+    env_import:php|env_import:rust) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
     run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
     *) exit 2 ;;
 esac
-revision=09fa067316d9cab98609f71769f9785ffd5e3a11
-if [[ $case_name == run_steps ]]; then
-    revision=$(git rev-parse 86b4fb28ed)
-fi
+revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
-df -P /home/agent | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
+df -P / /srv/inner-pool | awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1 }'
 remote() { sudo -n incus exec nested-gateway -- "$@"; }
 orbit() {
     remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
@@ -24,7 +21,7 @@ orbit() {
 fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 base=/home/orbit/mig-env-$fixture
 unit=mig-env-$fixture.service
-orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
+orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
 orbit mkdir -m 700 "$base"
 cleanup() {
     local status=$?
@@ -50,7 +47,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tar -C "$here" -cf - driver runtime fixture.php | orbit tar -xf - -C "$base"
+tar -C "$here" -cf - driver runtime fixture.php rust-runtime | orbit tar -xf - -C "$base"
 orbit tee "$base/proof.yaml" <"$proof" >/dev/null
 printf '%s\n' "$case_name" "$owner" "$workflow" | orbit tee "$base/case" >/dev/null
 if [[ $case_name == run_steps ]]; then
@@ -59,11 +56,10 @@ fi
 if [[ $owner == rust ]]; then
     orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
     orbit chmod 700 "$base/rust-gateway"
-    git rev-parse HEAD | orbit tee "$base/rust-source" >/dev/null
+    printf '%s\n' "$revision" | orbit tee "$base/rust-source" >/dev/null
     sha256sum "${MIG_RUST_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/rust-binary-sha256" >/dev/null
-    sed -n 's/^pub const ENGINE_START: &str = "\([^"]*\)";$/\1/p' \
-        "$here/../../../../../apps/agent/crates/orbit-nats/src/subjects.rs" |
-        orbit tee "$base/start-subject" >/dev/null
+    orbit tee "$base/nats-server" <"${MIG_NATS_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/nats-server"
 fi
 orbit bash -euo pipefail -c '
     cd "$1"
@@ -74,18 +70,14 @@ orbit bash -euo pipefail -c '
     cd repo
     swamp workflow validate "$2" --json >../validate.out 2>../validate.err
 ' _ "$base" "$workflow" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
+orbit mkdir "$base/source"
+git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml     swamp/workflows/workflow-operation-instance-env-import.yaml     swamp/workflows/workflow-operation-instance-setup-direct.yaml     swamp/extensions/behaviors/operations/instance-env-import | orbit tar -xf - -C "$base/source"
 orbit bash -euo pipefail -c '
     base=$1; revision=$2
     cd /home/orbit/orbit
-    git cat-file -e "$revision^{commit}"
     for package in apps/gateway packages/php-sdk; do
-        git show "$revision:$package/composer.lock" | cmp - "$package/composer.lock"
+        cmp "$base/source/$package/composer.lock" "$package/composer.lock"
     done
-    mkdir "$base/source"
-    git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml \
-        swamp/workflows/workflow-operation-instance-env-import.yaml \
-        swamp/workflows/workflow-operation-instance-setup-direct.yaml \
-        swamp/extensions/behaviors/operations/instance-env-import | tar -xf - -C "$base/source"
     for package in apps/gateway packages/php-sdk; do
         cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
     done
@@ -94,6 +86,11 @@ orbit bash -euo pipefail -c '
     cp -a --reflink=auto swamp/.swamp/pulled-extensions/@swamp/ssh/models/. "$base/source/swamp/extensions/models/ssh/"
     printf "%s\n" "$revision" >"$base/source-revision"
 ' _ "$base" "$revision" || { echo 'Stock source staging failed' >&2; exit 1; }
+if [[ $case_name == env_import && $owner == rust ]]; then
+    orbit tee "$base/executor" <"${MIG_EXECUTOR_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/executor"
+    sha256sum "${MIG_EXECUTOR_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/executor-sha256" >/dev/null
+fi
 orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
     orbit "$base/driver" "$case_name" diagnostic "$fixture"
     exit 1

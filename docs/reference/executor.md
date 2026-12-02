@@ -179,6 +179,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
+| `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -1082,6 +1083,8 @@ With `at`, inside a verified local container as above, the path resolves from th
 
 **`file.read` `seal_to`** (feature `file.read_sealed`): an X25519 public key in standard base64, checked as the Conn primitives check theirs (32 bytes, contributory), and only with `content`. It answers `content: {"offset", "length", "sealed"}`, the range's bytes sealed to that key (a sealed box) in place of `base64`. The digest of the whole file stays in the answer as the guard of the write that follows.
 
+**Guarded sealed reads** (feature `file.read_sealed_guard`) take `guard: {"uid", "max_size"}` with a sealed range on the Node. The byte limit must be between 1 and 1048576 inclusive. The opened regular file must belong to that numeric UID and fit the whole-file limit before reading. An unsuitable file or a change during the bounded read returns `file.read_guard_unmet`. Match the size and SHA-256 across range receipts before joining their contents.
+
 On the Node the range is read as without the option. With `at`, inside a verified local container as above, the parent opens with no link or mount on the way, and the entry is read once as a regular file of at most 1 MiB. A link, folder, device, FIFO or larger file at the path fails `file.read_failed`, and nothing else is read. That answer holds no `uid`, `gid` or `mode`.
 
 The clear bytes appear in no answer, receipt, journal or log. `file.read` is a read outside the journal. A failed sealed read answers its code with the fixed detail `the sealed read failed at <step>`, where the step is the guest read, the Node read or the seal, so no guest diagnostic reaches the log. `seal_to` without `content`, `null`, or a key that is not a contributory X25519 key fails `host.input_invalid`. `instance.create`'s checkout reads the default's `.env` this way.
@@ -1581,6 +1584,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
+| `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
@@ -2465,6 +2469,12 @@ Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Anot
 `incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. A retake of the seed for the PHP index stages the new snapshot under `next-` and keeps the old seed until both halves succeed. Deleting the old seed first loses that recovery point if the new snapshot fails. The old seed stays until the new snapshot is whole. Staged promotion remains the caller's step.
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.snapshot.rename
+
+`incus.snapshot.rename` takes `project`, `instance`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.instance.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks both names and the source identity before sending an Incus snapshot rename request. An occupied destination, missing source or mismatched creation time fails with `incus.snapshot_conflict`. A parent with an expanded dependent disk fails with `incus.device_dependent` before the rename.
+
+After Incus settles the request, the executor verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes. The Gateway orders staged promotion and recovery.
 
 #### incus.volume.snapshot.ensure
 

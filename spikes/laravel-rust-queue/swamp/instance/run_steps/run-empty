@@ -5,5 +5,6 @@ export MIG_FIXTURE_CASE=run_steps
 export MIG_FIXTURE_OWNER=${1:?pass php or rust}
 if [[ $MIG_FIXTURE_OWNER == rust ]]; then
     export MIG_RUST_BINARY=${2:?pass a locked build of the Rust Gateway binary}
+    export MIG_NATS_BINARY=${3:?pass the pinned nats-server binary}
 fi
 exec "$here/../env_import/run-stock"

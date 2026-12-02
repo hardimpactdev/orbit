@@ -19,6 +19,9 @@ if [[ $phase == hold ]]; then
     printf '127.0.0.1 localhost swamp.orbit\n' >hosts
     chmod 644 "$base/hosts"
     mount --bind "$base/hosts" /etc/hosts
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        unshare --mount -- "$base/rust-runtime" "$base" executor >"$base/executor.log" 2>&1 &
+    fi
     exec runuser -u orbit -- sh -ec 'exec "$1/runtime" "$1" services >"$1/services.out" 2>"$1/services.err"' _ "$base"
 fi
 
@@ -26,6 +29,9 @@ fi
 export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_HOME="$base/swamp-home" DENO_DIR="$base/deno"
 if [[ $phase == provision ]]; then
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        touch "$base/executor.log"
+    fi
     cd "$base/source/swamp"
     sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
     umask 077
@@ -114,25 +120,54 @@ services)
     cd "$base/source/apps/gateway"
     export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/api")"
     export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
-    php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
     if [[ $owner == rust ]]; then
-        # The local plan sends no machine orders. Only the private worker socket is used.
-        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" SPIKE_NATS_SEED_FILE="$base/keys/unused"
+        key_fixture="$base/setup-fixture.php"
+        if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        echo bus-keys >"$base/stage"
+        php "$key_fixture" "$base" bus-keys
+        if [[ $case_name == env_import ]]; then
+            export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
+        fi
+        export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+        export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
+        export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+        echo broker >"$base/stage"
+        "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+        for ((i=0;i<50;i++)); do
+            if grep -Fq 'Server is ready' "$base/nats.log"; then break; fi
+            sleep .1
+        done
+        grep -Fq 'Server is ready' "$base/nats.log"
+        echo rust-listener >"$base/stage"
         "$base/rust-gateway" engine:worker >"$base/engine.log" 2>&1 &
         for ((i=0;i<50;i++)); do
             [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break
             sleep .1
         done
         test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        echo engine-consumer >"$base/stage"
+        php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+        for ((i=0;i<100;i++)); do
+            if grep -Fq 'consuming receipts and engine events' "$base/consumer.log"; then break; fi
+            sleep .1
+        done
+        grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+        if [[ $case_name == env_import ]]; then
+            echo executor-capabilities >"$base/stage"
+            touch "$base/bus-ready"
+            php "$base/fixture.php" "$base" capabilities
+        fi
     else
         php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
     fi
+    php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
     cd "$product"
     echo readiness >"$base/stage"
     for ((i=0;i<45;i++)); do
         kill -0 "$worker"
         if grep -q 'Enrolled' "$base/worker.log"; then
-            api --fail http://127.0.0.1:18431/up >/dev/null
+            api --fail http://127.0.0.1:18431/up >/dev/null 2>/dev/null || { sleep 1; continue; }
             echo ready >"$base/stage"
             touch "$base/ready"
             wait -n
@@ -155,20 +190,15 @@ act)
     date +%s%3N >accepted.ms
     id=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance."+sys.argv[1] and d["target_id"]==1 and type(d["id"]) is int and d["id"]>0; print(d["id"])' "$case_name" <accepted.json)
     echo settlement >stage
-    if [[ $owner == rust ]]; then
-        php "$base/setup-fixture.php" "$base" bind
-        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
-        for delivery in 1 2; do
-            php "$base/setup-fixture.php" "$base" deliver
-            api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >"delivery-$delivery.json"
-        done
-    fi
     for ((i=0;i<75;i++)); do
         if [[ $owner == php ]]; then php "$base/fixture.php" "$base" settle; fi
         api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >terminal.json
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
             date +%s%3N >terminal.ms
+            if [[ $case_name == env_import && $owner == rust ]]; then
+                api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
+            fi
             exit 0
         fi
         [[ $status == queued || $status == running || $status == waiting ]]

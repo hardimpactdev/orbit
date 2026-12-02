@@ -1,0 +1,42 @@
+{
+  "scenario_id": "host-env-import-adopts-owned-file",
+  "run_id": "39f298dd-47dc-4410-a666-aaff608386f0",
+  "php_build": "46b4f75c95085e3107ff8a75b2447f245bf4c6a4",
+  "owner": "php",
+  "status": "succeeded",
+  "steps": {
+    "stock": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "971bf94c-03a5-48fd-b321-7e1b7639de1b",
+  "http_status": 202,
+  "public_result": {
+    "instance_id": 1,
+    "operation": "import",
+    "changed": true,
+    "key_count": 2
+  },
+  "accepted_to_terminal_ms": 8039,
+  "checks": {
+    "public_result_matches": true,
+    "vault_copy_absent": true,
+    "owned_regular_file": true,
+    "file_digest_unchanged": true,
+    "stored_value_encrypted": true,
+    "existing_value_preserved": true,
+    "public_results_value_free": true,
+    "staging_absent": true
+  },
+  "leftovers": 0
+}

@@ -462,10 +462,15 @@ pub(crate) fn receipt_step(line: &Value) -> laravel::Result<Option<(i64, String)
     Ok(Some((id, name)))
 }
 
-pub async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+pub async fn on_receipt(node: i64, line: Value, message_id: Option<String>) -> laravel::Result<()> {
     let Some((id, _)) = receipt_step(&line)? else { return Ok(()) };
     if let Some(kind) = rust_kind(id).await? {
-        crate::families::on_receipt(&kind, node, line).await?;
+        let delivery = if matches!(kind.as_str(), "instance.sleep" | "instance.wake") {
+            json!({"line": line, "message_id": message_id})
+        } else {
+            line
+        };
+        crate::families::on_receipt(&kind, node, delivery).await?;
     }
     Ok(())
 }
@@ -714,8 +719,12 @@ pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &
 
 /// Signed point read on the Node's authenticated core NATS read subject, separate from ORDERS.
 pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> laravel::Result<Option<Value>> {
+    request_read(operation, node, "guard-read", "file.read", input).await
+}
+
+pub(crate) async fn request_read(operation: i64, node: i64, name: &str, action: &str, input: Value) -> laravel::Result<Option<Value>> {
     let step = StepRow {
-        id: 0, name: "guard-read".into(), node_id: node, action: "file.read".into(), target: node.to_string(),
+        id: 0, name: name.into(), node_id: node, action: action.into(), target: node.to_string(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
     };
@@ -726,7 +735,7 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
     if line["status"] == "refused" || !line.is_object() {
         return Ok(None);
     }
-    if line["operation"] != format!("{operation}:guard-read")
+    if line["operation"] != format!("{operation}:{name}")
         || line["action"] != step.action || line["target"] != step.target
     {
         return Err(fail("engine.receipt_mismatch"));
@@ -1143,7 +1152,10 @@ async fn handle_receipt(message: &jetstream::Message) -> Handled {
     if !receipt.line.is_object() {
         return Handled::Malformed("engine.receipt_invalid".into());
     };
-    match on_receipt(node.parse().unwrap_or_default(), receipt.line).await {
+    let message_id = message.headers.as_ref()
+        .and_then(|headers| headers.get("Nats-Msg-Id"))
+        .map(|value| value.as_str().to_owned());
+    match on_receipt(node.parse().unwrap_or_default(), receipt.line, message_id).await {
         Ok(()) => Handled::Done,
         Err(e) => Handled::Failed(e.to_string()),
     }
