@@ -104,6 +104,8 @@ The host executor advertises `file.stat` for a file’s modification time and `s
 
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
+A Node that advertises `program.version.read` can read an executable's version from a verified read-only guest mount as the named account. The Gateway uses the reported version to check the pinned server during a live switch.
+
 ## Where it runs
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.
