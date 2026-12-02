@@ -103,3 +103,15 @@ Every draft includes one proposed native PHP-comparable happy path. The owners v
 The delegated approval covers the qualified Node-owned ordinary app-dev host systemd worker only. Both `control-restart-unit` legs passed. Stock PHP run `6f1a4735-5a27-4d12-b3d2-1b149ba04d1f` reached first terminal read in 2,339 ms from 202. Rust run `d935b63b-73e3-4cef-9c4a-6eb908da8c8e` took 6,096 ms at the same two-second cadence. Each leg stored one start, two signed orders, two correlated output receipts, two terminal deadlines and zero redeliveries. The guard used the independently read original InvocationID and the new InvocationID matched the signed restart receipt and independent SSH observation. Both cleanups passed. [Comparison and assertion IDs](/home/agent/.t3/userdata/worktrees/workspace/t3-1b44a4b0-05563c99af596d73/spikes/laravel-rust-queue/swamp/process-restart/evidence/comparison.json)
 
 The tested Rust candidate is `fc0acb75c6b833261df2324a3bb8eb6e240a01a9`, release SHA-256 `ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6`. Evidence commit `fc44d3af2f40d35a0b305005bcf310eec54e61ac` preserves the partial stock collector timeout and successful cleanup first pinned at `7a594324ec`. The exact disk-backed build, 82 Rust and 178 PHP tests, PHPStan and Pint passed. `bin/task-check` stopped in CI planning at the existing unregistered `spikes/` source root. [Complete handoff](/home/agent/.t3/userdata/worktrees/workspace/t3-1b44a4b0-05563c99af596d73/spikes/laravel-rust-queue/swamp/process-restart/README.md)
+
+### Lifecycle R3 capability revisions
+
+The existing author revised only Destroy, Update and Upgrade. Earlier charts and approvals retain their own pins. These revisions are draft and the comparisons remain planned.
+
+| Kind | Revision commit | Chart blob | Brief blob |
+|---|---|---|---|
+| `process.destroy` | `bffc73286b501aef1b09f606c034d959679a18d9` | `c1e81836a16d2d42b2d937071b9b46efdc7b785f` | `38200d53665218e9259e935979b3bf49d255796a` |
+| `process.update` | `1a6cba7fee61929e383f85365ad4cb4175925893` | `fecb4c16a898e6273687b1e881750cc0eee3259f` | `55f9203019bd73672ee72beaeb48f18893b5c0aa` |
+| `process.upgrade` | `a47aa0ead5fb27ce6f39d8ba5b7037b2622db1e8` | `79e340315b04ac054949db2b87b1ee0bdbb9e34c` | `04b9c175edb4d9125e0b6446689843cf10b77e6c` |
+
+#4451 `a5ae47041137f8d3e7a2d90f8aae5e0e6fe1a5e0` and #4463 `6b96305b02febc1a2d80ccb7034b77935360588b` supply manager convergence, guarded file/reload handling and invocation-bound restart. Destroy still needs two ordered positive unloaded-unit observations with MainPID, ControlPID, cgroup and Job. Update retains its root-path read and unconditional-reload evidence limits. Upgrade uses #4461 `45d58a64d0d3b1b9e0cbf0aaad8bd8896d0981d6` for opened-symlink target and bounded directory reads, and #4438 for matched local archive unpack. Remote fetch, contextual version and restart readbacks, publication and pruning retain separate guards. [R3 chart and brief directory](/home/agent/.t3/userdata/worktrees/workspace/t3-d1ccbcd9-68afb8e8acd0503f/spikes/laravel-rust-queue/process-lifecycle)
