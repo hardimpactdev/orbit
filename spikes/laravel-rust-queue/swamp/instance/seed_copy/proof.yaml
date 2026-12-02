@@ -20,14 +20,7 @@ jobs:
           env:
             FIXTURE: '${{ inputs.fixture }}'
             CARGO_TARGET_DIR: /home/agent/cargo-target
-          run: >-
-            set -eu;
-            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 80;
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
-            test -x "$driver";
-            timeout -k 10 180 "$driver" seed_copy setup "$FIXTURE" >/dev/null 2>&1;
-            printf '%s\n' 'fixture-ready'
+          run: '/home/orbit/mig-seed-copy-"$FIXTURE"/driver seed_copy setup "$FIXTURE"'
     - name: check-setup
       dependsOn: [{step: setup, condition: {type: succeeded}}]
       task:
@@ -46,13 +39,7 @@ jobs:
           env:
             FIXTURE: '${{ inputs.fixture }}'
             CARGO_TARGET_DIR: /home/agent/cargo-target
-          run: >-
-            set -eu;
-            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
-            test -x "$driver";
-            timeout -k 10 4200 "$driver" seed_copy act "$FIXTURE" >/dev/null 2>&1;
-            printf '%s\n' 'operation-checked'
+          run: '/home/orbit/mig-seed-copy-"$FIXTURE"/driver seed_copy act "$FIXTURE"'
     - name: check-act
       dependsOn: [{step: act, condition: {type: succeeded}}]
       task:
@@ -71,13 +58,7 @@ jobs:
           env:
             FIXTURE: '${{ inputs.fixture }}'
             CARGO_TARGET_DIR: /home/agent/cargo-target
-          run: >-
-            set -eu;
-            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
-            test -x "$driver";
-            timeout -k 10 180 "$driver" seed_copy observe "$FIXTURE" >/dev/null 2>&1;
-            printf '%s\n' 'effects-checked'
+          run: '/home/orbit/mig-seed-copy-"$FIXTURE"/driver seed_copy observe "$FIXTURE"'
     - name: check-observe
       dependsOn: [{step: observe, condition: {type: succeeded}}]
       task:
@@ -102,13 +83,7 @@ jobs:
           env:
             FIXTURE: '${{ inputs.fixture }}'
             CARGO_TARGET_DIR: /home/agent/cargo-target
-          run: >-
-            set -eu;
-            printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            driver="/run/orbit-instance-proof/$FIXTURE/driver";
-            test -x "$driver";
-            timeout -k 10 300 "$driver" seed_copy cleanup "$FIXTURE" >/dev/null 2>&1;
-            printf '%s\n' 'zero-leftovers'
+          run: '/home/orbit/mig-seed-copy-"$FIXTURE"/driver seed_copy cleanup "$FIXTURE"'
     - name: check-cleanup
       dependsOn: [{step: cleanup, condition: {type: succeeded}}]
       task:

@@ -177,19 +177,24 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.push` | One stopped Incus instance at a pinned remote | Built; [its contract](#incus-push) | The remote holder of `instance.seed_copy` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.listener.read` | One Incus listener's address and public TLS identity, read only | Built; [its contract](#incus-push) | Qualifying the destination of `instance.seed_copy` |
 | `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.profile.ensure` | One profile's description, configuration and devices, or its absence | Built; [its contract](#incusprofileensure) | The container-host default profile, merging the keys and device properties named |
 | `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
+| `incus.remote.read` | One remote Incus connection's TLS identity and client trust, read only | Built; [its contract](#incus-push) | Verify the pin and client before renaming any destination snapshots |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
 | `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
+| `incus.volume.push` | One custom volume at a pinned remote | Built; [its contract](#incus-push) | The remote holder volume of `instance.seed_copy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
-| `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
+| `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot |
+| `incus.volume.snapshot.rename` | One custom volume snapshot name | Built; [its contract](#incusvolumesnapshotrename) | Renaming one custom volume snapshot while preserving its creation time |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
@@ -2567,11 +2572,27 @@ It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>
 
 A snapshot row that is already there is not converged by that GET. Incus 7.0.2 inserts the row before the storage driver and removes it if that driver fails. A recovered order lists `GET /1.0/operations?project=<project>&recursion=1` and waits for a running `Creating storage volume snapshot` whose resources name this snapshot. The project in that query is percent-encoded once. One that fails answers `incus.api_failed`. One still running at the deadline answers `incus.operation_timeout`. When no such operation is running, the action answers 0. A waited create that succeeds, and whose read-back still names this snapshot, also answers 0.
 
-This action creates or deletes one custom volume snapshot. Deleting one and creating the same name again stores the volume as it is now. That new snapshot does not hold the bytes the deleted one saved. The delete can also remove the only recovery point. Rename and restore are separate operations, and neither is built here.
+Deleting a snapshot and creating the same name again stores the volume as it is now and can remove the only recovery point. To preserve the saved bytes under another name, use [snapshot rename](#incusvolumesnapshotrename).
 
 The seed phase stages a new volume snapshot under another name when the seed name is taken, and renames that pair only after both the container snapshot and the volume snapshot exist. `incus.volume.read` already lists snapshot names and creation times. A container volume's snapshot is not this resource.
 
 It meets the [five conditions](#what-a-primitive-may-be): one custom volume snapshot, no Orbit name, the project, pool, volume and name from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.volume.snapshot.rename
+
+`incus.volume.snapshot.rename` takes `project`, `pool`, `volume`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.volume.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks that the project owns its volumes before reading either name. It returns `incus.snapshot_conflict` if the destination is occupied or the source creation time has changed.
+
+The executor waits for the rename and verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes.
+
+#### Incus push
+
+`incus.listener.read` takes the expected socket `address`, `timeout_ms` and optional local Incus `socket`. It reads the local daemon and returns the address and public server certificate when the configured listener matches.
+
+`incus.remote.read` takes `remote`, `address`, `certificate`, `client_config` and `project`. It uses the same temporary configuration as a push and performs an authenticated TLS probe. A successful response contains the admitted address and `trusted: true`.
+
+Each push takes a `destination` with `remote`, `address`, `certificate`, `client_config` and `project`, plus `source_project`, `source_name` and `target_name`. The client uses its own temporary remote configuration, with the supplied certificate as its TLS trust root and the existing local client credentials from `client_config`. It verifies the authenticated server identity before it sends a copy. Both actions push and refresh snapshots.
+
+`incus.volume.push` also takes `source_pool` and `target_pool`. The destination project must own its custom volumes. The executor retries only Incus filesystem freeze contention. `incus.instance.push` refuses a running destination. It takes the `nic` and `nic_acl` for the NIC address and ACL override, and an optional `disk` with its `name` and replacement `source`.
 
 #### Caller steps
 

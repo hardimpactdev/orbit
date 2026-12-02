@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::instance::seed_copy;
 
 use crate::{
     activity_http::gateway_db,
@@ -82,6 +83,12 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     .iter()
                     .any(|step| step.status == "failed" && step.optional == 0);
             let conn_restart = row.kind == restart::KIND;
+            let seed = row.kind == seed_copy::KIND;
+            if seed && !stop && seed_copy::expand_release(&mut tx, &row, &steps, &mut state).await? {
+                engine::change(&mut tx, id, false, "state=?", vec![state]).await?;
+                tx.commit().await?;
+                continue;
+            }
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
@@ -99,6 +106,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 step.status == "sent"
                     && (!stop || step.first_order_expires_ms.is_some() || cleanup(step))
             });
+            if let Some(step) = waiting.filter(|step| {
+                seed && step.first_order_expires_ms.is_some()
+                    && (stop || step.first_sent_ms.is_some_and(|first| now >= first + step.budget_ms))
+            }) {
+                // A delivered push may still be open. Keep the seed hold and ask PHP to
+                // consult the actual Node's journal again without issuing another order.
+                tx.commit().await?;
+                drop(_writer);
+                engine::schedule_deadline(id, &format!("reconcile-{}", step.name), step.sends, now + 10_000).await?;
+                return Ok(());
+            }
             let next = match waiting {
                 _ if settled.is_some() => None,
                 Some(step)
@@ -126,6 +144,20 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
+                }
+                if seed && !seed_copy::resolve(&row, &steps, step, &mut spec)? {
+                    if step.first_order_expires_ms.is_some() {
+                        return Err(engine::fail("instance.seed_plan_changed"));
+                    }
+                    engine::step_update(
+                        &mut tx,
+                        step.id,
+                        "status='skipped', done_ms=?",
+                        vec![json!(now)],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    continue;
                 }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
@@ -166,7 +198,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 }
             } else {
                 let completed = steps.iter().all(|step| {
-                    matches!(step.status.as_str(), "done" | "failed")
+                    matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
@@ -194,6 +226,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
                     });
+                    if seed {
+                        state["engine"]["receipt_outcome"]["targets"] =
+                            json!(seed_copy::reports(&row, &steps)?);
+                    }
                     engine::change(
                         &mut tx,
                         id,
@@ -238,7 +274,9 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         step.resend_at_ms.unwrap_or_default(),
     )
     .await?;
-    let result = if conn_restart {
+    let result = if !seed_copy::qualify(spec).await? {
+        Some(receipt_bound::Receipt::Failed { code: "instance.seed_cohort_unsupported".into() })
+    } else if conn_restart {
         restart::read(id, step, spec).await
     } else {
         let result = engine::request_read(
@@ -250,6 +288,21 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         )
         .await;
         match result {
+            Ok(Some(line)) if spec["seed"].is_object() && line["status"] == "output" => {
+                line["stdout"]
+                    .as_str()
+                    .map(|stdout| seed_copy::read_receipt(step, spec, stdout))
+            }
+            Ok(None) | Err(_)
+                if spec["seed"].is_object()
+                    && step
+                        .first_sent_ms
+                        .is_some_and(|first| first + step.budget_ms <= engine::now_ms()) =>
+            {
+                Some(receipt_bound::Receipt::Failed {
+                    code: "instance.seed_read_timed_out".into(),
+                })
+            }
             Ok(Some(line))
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>

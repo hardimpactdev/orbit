@@ -28,41 +28,37 @@ sequenceDiagram
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
   %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
-  par Snapshot inventories
   EN->>S: Read source base snapshots<br/>pinned · incus.instance.read
-  %%> Read the nested source once for this bound seed and cohort. Its base name determines whether to inspect the target holders for a matching previous seed.
+  %%> Read the nested source once for this bound seed and cohort. Require the admitted seed's snapshot. Its base name determines whether to inspect target holders for a matching previous seed.
+  EN->>CI: Verify listener identity<br/>incus.listener.read
+  %%> Observe every target's actual configured listener address and public server certificate over the authenticated executor channel.
+  loop Independent target plans
+  EN->>S: Verify the remote pin<br/>incus.remote.read
+  %%> Require the whole cohort to support the bound actions before the first write. The source probes each target over WireGuard with the observed certificate as its TLS trust root and the local Incus client identity. The probe and each push use private temporary client configuration.
   opt Source has a base
-  par Target holder inventories
   EN->>CI: Read holder snapshots<br/>pinned · incus.instance.read
-  %%> Fan out local reads across targets in the admitted project. A missing holder has no prior snapshot to rename.
-  and Target inner volumes, when present
+  %%> A missing holder has no prior snapshot to rename.
+  opt Source has an inner volume
   EN->>CI: Read volume snapshots<br/>pinned · incus.volume.read
   %%> Read each applicable proof-seed-inner on its bound pool independently of the holder instance. Compare snapshot names for each half separately.
   end
   end
-  and Target listener identities
-  EN->>CI: Verify listener identity<br/>WireGuard address:8444 · TLS
-  %%> Alongside the source inventory, obtain each target's actual Incus listener address and server certificate. Qualify those observations independently of the snapshot-read actions.
-  end
-  loop Independent target plans
-  EN->>S: Pin the target remote<br/>blocked · TLS-bound remote
-  %%> Require the whole cohort to qualify first. Bind proof-node-ID to the observed listener and certificate, serialize additions to root's shared remotes and verify the stored pin. This is the first missing write contract.
   opt Matching previous snapshot and base name absent
-  EN->>CI: Rename matched snapshots<br/>blocked · one order per snapshot
+  EN->>CI: Rename matched snapshots<br/>one order per snapshot
   %%> For each matching half require a named rename preserving creation time. Join the source base and that target's inventory before renaming. A fresh holder needs no rename.
   end
   opt Source has an inner volume
-  EN->>S: Push inner volume first<br/>blocked · remote volume refresh
+  EN->>S: Push inner volume first<br/>incus.volume.push
   %%> After remote pinning and applicable renames, push the volume to this target's pool/project. Bound retry to the stock freeze contention. Await the volume receipt before pushing the holder that references it.
   end
-  EN->>S: Push stopped holder copy<br/>blocked · remote instance refresh
+  EN->>S: Push stopped holder copy<br/>incus.instance.push
   %%> Push the container to proof-seed on the pinned remote with the static address removed, the common ACL and any inner-pool mapped to proof-seed-inner. Keep the holder stopped.
   EN->>CI: Verify the copied seed<br/>pinned · separate reads per half
   %%> After a completed copy, read the holder and any inner volume independently. Both applicable lists must contain seed-<commit> before recording this target as passed.
   end
   opt Release authorized and all targets passed
   EN->>S: Recheck source snapshots<br/>pinned · one read per owner
-  %%> Read the source instance and applicable volume in parallel. Require the admitted seed still present by name on the source instance. Select each named base from its own fresh inventory.
+  %%> Read the source instance and applicable volume separately. Require the admitted seed still present by name on the source instance. Select each named base from its own fresh inventory.
   EN->>S: Release eligible bases<br/>one snapshot order per owner
   %%> Use incus.snapshot.ensure or incus.volume.snapshot.ensure with state absent for each selected source base. Await the applicable deletes. A failed target prevents release.
   end

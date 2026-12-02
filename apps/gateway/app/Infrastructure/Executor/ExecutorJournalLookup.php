@@ -58,9 +58,10 @@ final readonly class ExecutorJournalLookup
      *
      * @throws RuntimeException when the Node cannot be read.
      */
-    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null, ?string $target = null): array|string
+    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null, ?string $target = null, ?int $nodeId = null): array|string
     {
-        $node = $operation->node_id === null ? null : Node::query()->find($operation->node_id);
+        $nodeId ??= $operation->node_id;
+        $node = $nodeId === null ? null : Node::query()->find($nodeId);
         if ($node === null || ! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
             throw new RuntimeException('The Operation has no reachable Node.');
         }

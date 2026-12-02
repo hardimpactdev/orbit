@@ -1,5 +1,5 @@
 //! The incus family of the executor (ADR 0271 N3; docs/reference/executor.md#primitives): primitives on one Incus resource,
-//! through the Incus REST API over its unix socket. No primitive here runs the `incus` command.
+//! through the Incus REST API over its unix socket. Remote push uses the Incus client's migration protocol.
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent;
 //!   with `unshift`, a copy's root shifted back by its source's id map before its first start.
@@ -20,6 +20,7 @@
 //! - [`snapshot_ensure`] (`incus.snapshot.ensure`): one snapshot of one instance, or its absence.
 //! - [`snapshot_rename`] (`incus.snapshot.rename`): rename one instance snapshot.
 //! - [`volume_snapshot_ensure`] (`incus.volume.snapshot.ensure`): one snapshot of one custom storage volume, or its absence.
+//! - [`volume_snapshot_rename`] (`incus.volume.snapshot.rename`): rename one custom volume snapshot.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
 //!
@@ -38,11 +39,13 @@ mod exec_tests;
 #[cfg(test)]
 mod fake;
 mod instance;
+mod listener;
 mod list;
 mod network;
 mod pool;
 mod profile;
 mod project;
+mod push;
 mod read;
 mod shift;
 mod snapshot;
@@ -73,16 +76,18 @@ pub use config::config_ensure;
 pub use device::device_ensure;
 pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
+pub use listener::{listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
+pub use push::{instance_push, remote_read, volume_push, RemoteIdentity};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use snapshot::{snapshot_ensure, snapshot_rename};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
-pub use volume_snapshot::volume_snapshot_ensure;
+pub use volume_snapshot::{volume_snapshot_ensure, volume_snapshot_rename};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

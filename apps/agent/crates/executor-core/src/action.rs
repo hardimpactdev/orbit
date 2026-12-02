@@ -271,9 +271,13 @@ actions! {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
+    /// Push and refresh one instance on a pinned remote Incus server. Its target is the source Node.
+    IncusInstancePush = "incus.instance.push", Incus, Node, fenced, at_most_once;
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// One Incus listener's configured address and public TLS identity. Its target is the Node.
+    IncusListenerRead = "incus.listener.read", Incus, Node, read_only;
     /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusNetworkEnsure = "incus.network.ensure", Incus, Node, fenced;
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
@@ -287,6 +291,8 @@ actions! {
     IncusProjectEnsure = "incus.project.ensure", Incus, Node, fenced;
     /// Read one Incus project's description, configuration and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
     IncusProjectRead = "incus.project.read", Incus, Node, read_only;
+    /// Verify the TLS identity and client trust for one remote Incus connection. Its target is the source Node.
+    IncusRemoteRead = "incus.remote.read", Incus, Node, read_only;
     /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
     /// Rename one Incus instance snapshot after checking its creation time; the target is the Node.
@@ -297,11 +303,15 @@ actions! {
     /// Read the type and name of each storage volume of one Incus pool in one project through the Incus API (ADR 0271 N3).
     /// Read-only. Its target is the Node.
     IncusVolumeList = "incus.volume.list", Incus, Node, read_only;
+    /// Push and refresh one custom volume on a pinned remote Incus server. Its target is the source Node.
+    IncusVolumePush = "incus.volume.push", Incus, Node, fenced, at_most_once;
     /// Read the state, description, configuration, users and snapshots of one Incus storage volume through the Incus API (ADR
     /// 0271 N3). Read-only. Its target is the Node, because the volume may not exist.
     IncusVolumeRead = "incus.volume.read", Incus, Node, read_only;
     /// One snapshot of one custom Incus storage volume, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusVolumeSnapshotEnsure = "incus.volume.snapshot.ensure", Incus, Node, fenced;
+    /// Rename one custom Incus volume snapshot after checking its creation time. Its target is the Node.
+    IncusVolumeSnapshotRename = "incus.volume.snapshot.rename", Incus, Node, fenced;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target

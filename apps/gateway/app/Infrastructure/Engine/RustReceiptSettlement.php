@@ -9,6 +9,7 @@ use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
+use App\Domain\Proof\ProofSeeds;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ReleaseToolProjection;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -31,8 +32,7 @@ final readonly class RustReceiptSettlement
         $now = now()->getTimestampMs();
         if (! is_array($publication) || ! is_int($expiry = $publication['expires_ms'] ?? null)
             || ! is_string($name = $publication['step'] ?? null) || ! is_int($deadline)
-            || isset($engine['finished_ms']) || $now < $expiry
-            || ($now < $deadline && $operation->cancel_requested_at === null)) {
+            || isset($engine['finished_ms']) || $now < $expiry) {
             return;
         }
         $step = OperationEngineStep::query()->where('operation_id', $operation->id)
@@ -40,10 +40,14 @@ final readonly class RustReceiptSettlement
         if ($step === null || $step->first_order_expires_ms === null) {
             return;
         }
+        if ($now < $deadline && $operation->cancel_requested_at === null
+            && ($operation->kind !== ProofSeeds::Kind || $step->first_sent_ms === null || $now < $step->first_sent_ms + $step->budget_ms)) {
+            return;
+        }
         try {
             $result = app(ExecutorJournalLookup::class)->find($operation, $step->action,
                 $expiry - ExecutorOrderSigner::ExpiresAfterMs, $step->first_sent_ms,
-                identity: $operation->id.':'.$step->name, target: $step->target);
+                identity: $operation->id.':'.$step->name, target: $step->target, nodeId: $step->node_id);
         } catch (RuntimeException) {
             return;
         }

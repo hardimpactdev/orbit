@@ -124,20 +124,27 @@ impl Run for Families {
             Action::IncusConfigEnsure => incus(order, orbit_executor_incus::config_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
+            Action::IncusInstancePush => incus(order, orbit_executor_incus::instance_push),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusListenerRead => incus_read(order, orbit_executor_incus::listener_read),
             Action::IncusNetworkEnsure => incus(order, orbit_executor_incus::network_ensure),
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
             Action::IncusProfileEnsure => incus(order, orbit_executor_incus::profile_ensure),
             Action::IncusProfileRead => incus_read(order, orbit_executor_incus::profile_read),
             Action::IncusProjectEnsure => incus(order, orbit_executor_incus::project_ensure),
             Action::IncusProjectRead => incus_read(order, orbit_executor_incus::project_read),
+            Action::IncusRemoteRead => incus_read(order, orbit_executor_incus::remote_read),
             Action::IncusSnapshotEnsure => incus(order, orbit_executor_incus::snapshot_ensure),
             Action::IncusSnapshotRename => incus(order, orbit_executor_incus::snapshot_rename),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
+            Action::IncusVolumePush => incus(order, orbit_executor_incus::volume_push),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
             Action::IncusVolumeSnapshotEnsure => {
                 incus(order, orbit_executor_incus::volume_snapshot_ensure)
+            }
+            Action::IncusVolumeSnapshotRename => {
+                incus(order, orbit_executor_incus::volume_snapshot_rename)
             }
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),

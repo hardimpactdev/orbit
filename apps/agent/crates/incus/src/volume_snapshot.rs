@@ -1,4 +1,4 @@
-//! `incus.volume.snapshot.ensure`: one snapshot of one custom storage volume, or its absence.
+//! Create, delete or rename one snapshot of one custom storage volume.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -53,6 +53,77 @@ pub fn volume_snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
         State::Absent => remove(&client, &path, &input, found),
         State::Present => apply(&client, &path, &input, found),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    socket: Option<String>,
+    project: String,
+    pool: String,
+    volume: String,
+    from: String,
+    to: String,
+    created_at: String,
+    timeout_ms: u64,
+}
+
+/// Rename one custom volume snapshot, verifying the creation time before and after the write.
+///
+/// # Errors
+/// Refuses invalid names, a project that does not own its storage, an occupied destination,
+/// a changed source, or an unconfirmed Incus write.
+pub fn volume_snapshot_rename(raw: &Value) -> Result<u32, Failure> {
+    let order: Rename = input(raw)?;
+    resources(&[
+        &order.project,
+        &order.pool,
+        &order.volume,
+        &order.from,
+        &order.to,
+    ])?;
+    if order.from == order.to || order.created_at.is_empty() || order.created_at.len() > 64 {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "invalid snapshot rename names or creation time",
+        ));
+    }
+
+    let client = connect(order.socket.as_deref(), order.timeout_ms, &[])?;
+    crate::volume::owns_storage(&client, &order.project)?;
+    let path = |name| {
+        format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}?project={}",
+            encode(&order.pool),
+            encode(&order.volume),
+            encode(name),
+            encode(&order.project),
+        )
+    };
+    let from = path(&order.from);
+    let to = path(&order.to);
+    let same = |snapshot: &Value, name: &str| {
+        owned(snapshot, name).is_ok() && snapshot["created_at"] == order.created_at
+    };
+    match (client.get(&from)?, client.get(&to)?) {
+        (None, Some((snapshot, _))) if same(&snapshot, &order.to) => return Ok(0),
+        (Some((snapshot, _)), None) if same(&snapshot, &order.from) => {}
+        _ => {
+            return Err(Failure::new(
+                "incus.snapshot_conflict",
+                "snapshot identity or destination changed",
+            ));
+        }
+    }
+    client.change("POST", &from, Some(&json!({"name": order.to})), None)?;
+    if client.get(&from)?.is_none()
+        && client
+            .get(&to)?
+            .is_some_and(|(snapshot, _)| same(&snapshot, &order.to))
+    {
+        return Ok(1);
+    }
+    Err(not_converged(&order.to))
 }
 
 fn remove(
@@ -113,7 +184,10 @@ fn apply(
 /// Creates of this snapshot that are still running. Incus names the snapshot on the operation, so another snapshot's create
 /// does not count. The description is Incus's `VolumeSnapshotCreate`.
 fn running_creates(client: &crate::NodeSystem, input: &Input) -> Result<Vec<String>, Failure> {
-    let path = format!("/1.0/operations?project={}&recursion=1", encode(&input.project));
+    let path = format!(
+        "/1.0/operations?project={}&recursion=1",
+        encode(&input.project)
+    );
     let (operations, _) = client
         .get(&path)?
         .ok_or_else(|| Failure::new("incus.api_failed", "no operations list"))?;
@@ -208,6 +282,65 @@ mod tests {
             "/1.0/operations?project=default&recursion=1",
             json!({"running": []}),
         );
+    }
+
+    fn rename_order(fake: &Fake) -> Value {
+        json!({
+            "socket": fake.socket(),
+            "project": "default",
+            "pool": "default",
+            "volume": "spare",
+            "from": NAME,
+            "to": "base",
+            "created_at": "2026-11-28T13:00:00Z",
+            "timeout_ms": 5000,
+        })
+    }
+
+    const BASE: &str =
+        "/1.0/storage-pools/default/volumes/custom/spare/snapshots/base?project=default";
+
+    #[test]
+    fn rename_preserves_creation_time_and_can_be_repeated() {
+        let fake = Fake::new();
+        prepared(&fake);
+        fake.insert(&path(), json!({"name": NAME, "created_at": NAME}));
+        let order = rename_order(&fake);
+
+        assert_eq!(volume_snapshot_rename(&order), Ok(1));
+        assert_eq!(volume_snapshot_rename(&order), Ok(0));
+        assert!(fake.doc(&path()).is_none());
+        assert_eq!(
+            fake.doc(BASE),
+            Some(json!({"name": "base", "created_at": NAME}))
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "POST")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rename_refuses_a_changed_source_or_an_occupied_destination() {
+        let fake = Fake::new();
+        prepared(&fake);
+        let order = rename_order(&fake);
+        fake.insert(&path(), json!({"name": NAME, "created_at": "changed"}));
+        assert_eq!(
+            volume_snapshot_rename(&order).unwrap_err().code,
+            "incus.snapshot_conflict"
+        );
+
+        fake.insert(&path(), json!({"name": NAME, "created_at": NAME}));
+        fake.insert(BASE, json!({"name": "base", "created_at": NAME}));
+        assert_eq!(
+            volume_snapshot_rename(&order).unwrap_err().code,
+            "incus.snapshot_conflict"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
     }
 
     #[test]

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Swamp invokes each phase as the fixture user on the nested Gateway.
+set -euo pipefail
+umask 077
+[[ $# == 3 && $1 == seed_copy && $3 =~ ^p1-[a-f0-9]{16}$ && $(id -un) == orbit ]]
+phase=$2 fixture=$3
+base="/home/orbit/mig-seed-copy-$fixture"
+unit="mig-seed-copy-$fixture.service"
+[[ $(realpath -- "$0") == "$base/driver" ]]
+cd "$base"
+
+inside() {
+    local pid
+    pid=$(sudo -n systemctl show -p MainPID --value "$unit")
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+    sudo -n nsenter -t "$pid" --mount -- runuser -u orbit -- "$base/runtime" "$fixture" "$1"
+}
+
+fixture_ssh() {
+    local address=$1
+    shift
+    ssh -i keys/identity -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+        -o "UserKnownHostsFile=$base/keys/known_hosts" -o BatchMode=yes -o ConnectTimeout=5 "orbit@$address" "$@"
+}
+
+case "$phase" in
+    setup)
+        sudo -n systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min --property=TimeoutStopSec=10s \
+            --property=StandardOutput="append:$base/services.out" --property=StandardError="append:$base/services.err" \
+            unshare --mount -- "$base/runtime" "$fixture" hold
+        for ((try=0;try<100;try++)); do
+            if [[ -f ready ]]; then
+                if [[ $(cat owner) == rust ]]; then
+                    node_base="/var/tmp/mig-seed-copy-$fixture"
+                    for address in 10.45.0.2 10.45.0.3; do
+                        fixture_ssh "$address" "sudo -n tee $node_base/gateway.pub >/dev/null" <keys/executor-public
+                        fixture_ssh "$address" "sudo -n systemd-run --quiet --collect --unit=mig-seed-copy-$fixture --property=RuntimeMaxSec=15min --property=TimeoutStopSec=10s unshare --mount -- $node_base/rust-node $fixture"
+                    done
+                fi
+                printf '%s\n' 'fixture-ready'
+                exit 0
+            fi
+            sudo -n systemctl is-active --quiet "$unit"
+            sleep 1
+        done
+        exit 1
+        ;;
+    act)
+        inside act >act.out 2>act.err
+        printf '%s\n' 'operation-checked'
+        ;;
+    observe)
+        inside observe >projection.json 2>observe.err
+        fixture_ssh 10.45.0.3 "sudo -n bash -s -- observe-target $fixture" <incus-fixture >incus.json 2>>observe.err
+        if [[ $(cat scenario) == refresh ]]; then
+            fixture_ssh 10.45.0.2 "sudo -n bash -s -- observe-source-release $fixture" <incus-fixture >source.json 2>>observe.err
+        else
+            printf '%s\n' '{}' >source.json
+        fi
+        python3 -c '
+            import json
+            from pathlib import Path
+            data = json.loads(Path("projection.json").read_text()) | json.loads(Path("incus.json").read_text()) | json.loads(Path("source.json").read_text())
+            print(json.dumps(data))
+        ' >observed.json
+        printf '%s\n' 'effects-checked'
+        ;;
+    cleanup)
+        if [[ $(sudo -n systemctl show -p LoadState --value "$unit") != not-found ]]; then
+            sudo -n systemctl stop "$unit"
+            sudo -n systemctl reset-failed "$unit" 2>/dev/null || :
+        fi
+        [[ $(sudo -n systemctl show -p MainPID --value "$unit") == 0 ]]
+        [[ ! -d /sys/fs/cgroup/system.slice/$unit ]]
+        if [[ $(cat owner) == rust ]]; then
+            for address in 10.45.0.2 10.45.0.3; do
+                fixture_ssh "$address" "sudo -n systemctl stop $unit"
+            done
+        fi
+        node_id=$((1000000000 + 16#${fixture:3:7}))
+        fixture_ssh 10.45.0.3 "sudo -n bash -s -- cleanup-target $fixture" <incus-fixture
+        fixture_ssh 10.45.0.2 "sudo -n bash -s -- cleanup-source $fixture proof-node-$node_id" <incus-fixture
+        touch cleaned
+        printf '%s\n' 'zero-leftovers'
+        ;;
+    *) exit 2 ;;
+esac

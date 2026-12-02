@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Source after provisioning the fixture database. The Gateway service owns these child processes.
+seed_copy_bus_env() {
+    export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+    export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
+    export ORBIT_NATS_PORT=14227
+    export SPIKE_NATS_URL=nats://10.45.0.1:14227
+    export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS=instance.seed_copy
+}
+
+seed_copy_bus() {
+    [[ $(id -un) == orbit && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+    [[ $base == "/home/orbit/mig-seed-copy-$fixture" ]]
+    cd "$base/source/apps/gateway"
+    php "$base/rust-bus.php" "$base" seed "$fixture"
+    seed_copy_bus_env
+    php "$base/rust-bus.php" "$base" config "$fixture"
+    "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+    nats=$!
+    for ((attempt=0;attempt<80;attempt++)); do
+        kill -0 "$nats"
+        if grep -Fq 'Server is ready' "$base/nats.log"; then break; fi
+        sleep .25
+    done
+    grep -Fq 'Server is ready' "$base/nats.log"
+    "$base/rust-gateway" engine:worker >"$base/rust-worker.log" 2>&1 &
+    rust_worker=$!
+    for ((attempt=0;attempt<80;attempt++)); do
+        kill -0 "$rust_worker"
+        if [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; then break; fi
+        sleep .25
+    done
+    test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    consumer=$!
+    for ((attempt=0;attempt<80;attempt++)); do
+        kill -0 "$consumer"
+        if grep -Fq 'consuming receipts and engine events' "$base/consumer.log"; then break; fi
+        sleep .25
+    done
+    grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+    touch "$base/bus-ready"
+}
