@@ -41,8 +41,8 @@ if ($phase === 'bus-keys') {
         jetstream: { store_dir: "{$base}/jetstream" }
         authorization: {
           users: [{nkey: "{$public}"}, {nkey: "{$relay}"}, {user: "fixture-executor", password: "unused"}]
-          no_auth_user: "fixture-executor"
         }
+        no_auth_user: "fixture-executor"
         CONF);
     return;
 }
