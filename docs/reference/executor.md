@@ -5,6 +5,7 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
+  - spikes/laravel-rust-queue/swamp/tool/apt_repository_add/{baseline.py,nested/bus.php}
   - spikes/laravel-rust-queue/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
@@ -628,7 +629,7 @@ These actions take object inputs on the Node. Signed reads run outside the journ
 | `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
 | `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |
 
-Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`.
+Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`. The Gateway requires a complete reply to select the Rust worker for an APT Tool mutation. The stock workflow keeps the request on an oversized reply. [Tool plan selection](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
 

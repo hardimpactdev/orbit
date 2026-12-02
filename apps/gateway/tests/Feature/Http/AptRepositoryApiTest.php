@@ -13,6 +13,7 @@ use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\AptRepository;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Tool;
 use App\Models\ToolManagerRecord;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -412,3 +413,43 @@ it('projects a committed Rust repository receipt exactly once and restores a nev
     $settlement->apply($id);
     expect($ended->refresh()->sequence)->toBe($sequence);
 })->with([true, false]);
+
+it('settles guarded APT removal with the receipt and verified package state', function (string $receipt): void {
+    $removed = $receipt === 'removed';
+    $neverRan = $receipt === 'never ran';
+    $tool = repositoryTool('tree', null);
+    $id = repositoryApi('DELETE', 'tools/'.$tool->id)->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    $operation->wasRecentlyCreated = true;
+    $read = ['action' => 'package.read', 'input' => ['package' => 'tree'], 'expect' => (object) []];
+    app(RustReceiptPlan::class)->bind($operation, [
+        'prior' => $read, 'apply' => ['action' => 'apt.apply', 'input' => ['package' => 'tree']], 'verify' => $read,
+    ]);
+    $steps = OperationEngineStep::query()->where('operation_id', $id)->get()->keyBy('name');
+    $steps['prior']->update(['status' => 'done', 'output' => '{"present":true,"coordinate":"1.0"}']);
+    $steps['apply']->update(['status' => $removed ? 'done' : 'failed', 'output' => $removed ? '1' : null,
+        'error_code' => match ($receipt) {
+            'removed' => null,
+            'never ran' => 'engine.order_not_run',
+            default => 'apt.prior_changed',
+        }]);
+    if (! $neverRan) {
+        $steps['verify']->update(['status' => 'done',
+            'output' => $removed ? '{"present":false,"coordinate":null}' : '{"present":true,"coordinate":"1.0"}']);
+    }
+    $state = $operation->state;
+    $now = now()->getTimestampMs();
+    $state['engine'] = [...$state['engine'], 'started_ms' => $now, 'finished_ms' => $now,
+        'receipt_outcome' => ['status' => $removed ? 'succeeded' : 'failed', 'timed_out' => $neverRan, 'published' => ! $neverRan, 'failed_step' => $removed ? null : 'apply']];
+    $operation->update(['status' => OperationStatus::Running, 'state' => $state]);
+    app(RustReceiptSettlement::class)->apply($id);
+
+    expect($operation->refresh()->lock_key)->toBeNull()
+        ->and($operation->error_code)->toBe(match ($receipt) {
+            'removed' => null,
+            'never ran' => 'operation.timed_out',
+            default => 'tool.remove_failed',
+        })
+        ->and($operation->result['installed_version'])->toBe($removed ? null : '1.0')
+        ->and($tool->fresh()?->owned)->toBe($removed ? null : true);
+})->with(['removed', 'refused', 'never ran']);

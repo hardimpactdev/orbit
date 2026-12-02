@@ -1,0 +1,44 @@
+{
+  "assert_step": "parity",
+  "candidate": "c150087ab0e2cb3e3aefa6a07f8878db3c176237",
+  "case": "tool.install",
+  "cleanup_assert_step": "retired",
+  "expected": {
+    "effects_verified": true,
+    "http": 202,
+    "replay": true,
+    "terminal": "succeeded"
+  },
+  "fixture_leftovers": 0,
+  "job": "pair",
+  "observed": {
+    "php": {
+      "effects_verified": true,
+      "elapsed_seconds": 17.827,
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 0,
+        "signed_orders": 0,
+        "signed_reads": 0
+      }
+    },
+    "rust": {
+      "effects_verified": true,
+      "elapsed_seconds": 5.737,
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 1,
+        "signed_orders": 1,
+        "signed_reads": 7
+      }
+    }
+  },
+  "php_vs_rust_parity": true,
+  "run_id": "000cd611-cd43-4ae8-978e-83bfd1c769f0",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T21:03:47Z"
+}

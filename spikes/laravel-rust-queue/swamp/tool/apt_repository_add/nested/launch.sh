@@ -35,6 +35,15 @@ timeout 45 deno bundle --platform deno --no-lock \
     --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1
 rm "$base/ansible-input.bundle.js"
 cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
+case $(cat "$base/case") in
+    tool.install|tool.remove|tool.update|tool.converge)
+        # Stock Swamp registers all pulled models before it reports ready. Warm the missing
+        # model dependencies through the instance egress proxy before entering the private network.
+        timeout 45 deno cache --no-lock \
+            .swamp/pulled-extensions/@swamp/cfgmgmt/models/{copy_file,template}.ts \
+            >>"$base/deno-prime.log" 2>&1
+        ;;
+esac
 sed -i '/^trustedCollectives:/d' .swamp.yaml
 printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
 mkdir -p grants
@@ -46,6 +55,11 @@ base=$1
 owner=$2
 readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
 mount --make-rprivate /
+case $(cat "$base/case") in
+    tool.install|tool.remove|tool.update|tool.converge)
+        mount -t tmpfs -o mode=1777 router-tool-var-tmp /var/tmp
+        ;;
+esac
 for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl/certs /etc/ufw /etc/default /usr/local/share/ca-certificates /opt; do
     upper="$base/mounts$path/upper"
     work="$base/mounts$path/work"

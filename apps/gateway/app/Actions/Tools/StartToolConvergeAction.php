@@ -9,11 +9,13 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AptRepositoryOutcomes;
+use App\Domain\Tools\RustAptToolAdmission;
 use App\Domain\Tools\ToolConvergeIntent;
 use App\Domain\Tools\ToolManagerName;
 use App\Domain\Tools\ToolNodeEligibility;
 use App\Domain\Tools\ToolOperation;
 use App\Domain\Tools\ToolStatus;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
@@ -58,8 +60,13 @@ final readonly class StartToolConvergeAction
             $seconds = ToolConvergeIntent::phaseSeconds(count($tools));
             $intent = ['node_id' => $node->id, 'user' => $node->user, 'tools' => $tools, 'repositories' => $repositories, 'tools_seconds' => $seconds, 'ssh' => $this->ssh->forNode($node)];
 
+            $steps = $toolIds !== null && $releaseIds === [] && $repositories === []
+                ? app(RustAptToolAdmission::class)->converge($node->id, $tools) : null;
             $operation = $this->start->execute('tool.converge', 'node_tools', $node->id, $node->id, ['intent' => $intent, 'run_budget_seconds' => $seconds + 200, 'release_operations' => $releases],
-                'operator', $requestId, lockKey: "node_tools:{$node->id}:converge:{$scopes}");
+                'operator', $requestId, lockKey: "node_tools:{$node->id}:converge:{$scopes}", start: $steps === null);
+            if ($steps !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $steps);
+            }
             if ($operation->wasRecentlyCreated) {
                 ToolConvergeIntent::admitDesired($tools);
                 AptRepositoryOutcomes::claim(array_column($repositories, 'id'), $operation->id);

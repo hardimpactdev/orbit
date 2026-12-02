@@ -25,10 +25,24 @@ if ($update) {
     $worker->roles()->create(['role' => 'app-dev', 'status' => 'active']);
     $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps'], 'instance_host' => true]])->saveQuietly();
 }
-$pin = explode(' ', trim(file_get_contents($argv[2].($update ? '/host.pub' : '/worker-host.pub'))));
+$proof = trim(file_get_contents($argv[2].'/proof'));
+$pin = explode(' ', trim(file_get_contents($argv[2].($update || $proof === 'ssh_access_converge' ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([
     'ssh_host_key_type' => $pin[0],
     'ssh_host_key' => $pin[1],
     'ssh_host_fingerprint' => 'SHA256:'.rtrim(base64_encode(hash('sha256', base64_decode($pin[1], true), true)), '='),
 ])->saveQuietly();
 assert($worker->id === 1 && $target->id === 2);
+
+if ($proof === 'base_inventory') {
+    $target->deleteQuietly();
+    $pin = explode(' ', trim(file_get_contents($argv[2].'/host.pub')));
+    $services = Node::withoutEvents(static fn () => Node::query()->forceCreate([
+        'id' => 17, 'name' => 'services-fixture', 'wireguard_ip' => '127.0.0.3', 'status' => 'active',
+        'platform' => 'linux', 'architecture' => 'x86_64', 'public_ssh_host' => '127.0.0.3', 'user' => 'orbit',
+        'ssh_host_key_type' => $pin[0], 'ssh_host_key' => $pin[1],
+        'ssh_host_fingerprint' => 'SHA256:'.rtrim(base64_encode(hash('sha256', base64_decode($pin[1], true), true)), '='),
+        'agent_secret_hash' => hash_file('sha256', $argv[2].'/fact-token'),
+    ]));
+    $worker->accessibleNodes()->attach($services);
+}

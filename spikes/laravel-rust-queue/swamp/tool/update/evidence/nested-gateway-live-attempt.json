@@ -1,0 +1,14 @@
+{
+  "assert_step": "parity",
+  "candidate": "90c326160820e51892a233f9b946f31141ce193a",
+  "case": "tool.update",
+  "fixture_leftovers": 0,
+  "gap": "stock inventory could not read the fixture APT source list; candidate Swamp startup did not complete",
+  "job": "pair",
+  "observed": {},
+  "paired": false,
+  "php_vs_rust_parity": false,
+  "run_id": "e43c7070-4e10-4000-a22c-cc06c1190493",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T20:40:48Z"
+}

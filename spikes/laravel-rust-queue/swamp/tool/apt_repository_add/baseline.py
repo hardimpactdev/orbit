@@ -50,6 +50,8 @@ def run(fixture, case, owner):
     config = json.loads((fixture / "config.json").read_text())
     require(config["owner"] == owner, "Fixture owner mismatch")
     require(config["case"] == case, "Fixture case mismatch")
+    oversized = config.get("oversized_plan", False)
+    terminal = "failed" if oversized else "succeeded"
     before = adapter(fixture, "observe")
     require(before["qualified"] is True, "Fixture qualification failed")
 
@@ -69,6 +71,15 @@ def run(fixture, case, owner):
                 "Expected absent repository record and files")
         path, method = "apt-repositories", "POST"
         body = {"node_id": node, "name": config["name"], "definition": config["definition"]}
+    elif case == "tool.install":
+        path, method = "tools", "POST"
+        body = {"node_id": node, "manager": "apt", "package": "orbit-proof-fixture", "desired_version": "1.0.0"}
+    elif case == "tool.update":
+        path, method, body = "tools/1/update", "POST", {"desired_version": "2.0.0"}
+    elif case == "tool.remove":
+        path, method, body = "tools/1", "DELETE", None
+    elif case == "tool.converge":
+        path, method, body = f"nodes/{node}/tools/converge", "POST", {"tool_ids": [1, 2]}
     elif case == "tool.release":
         require(not before["link_present"], "Expected an absent release link")
         path, method = "tools", "POST"
@@ -84,15 +95,17 @@ def run(fixture, case, owner):
     admitted = api(path, 202, method, body, key)
     identifier = int(admitted["id"])
     require(admitted["kind"] == case, "Unexpected Operation kind")
+    if owner == "rust" and case in ("tool.install", "tool.remove", "tool.update", "tool.converge") and not oversized:
+        require(adapter(fixture, "observe")["operation_owner"] == "rust", "Rust admission did not bind the Tool plan")
     deadline = started + 300
     while time.monotonic() < deadline:
-        if owner == "php":
+        if owner == "php" or oversized:
             adapter(fixture, "reconcile")
         operation = api(f"operations/{identifier}", 200)
-        require(operation["status"] not in {"failed", "cancelled", "interrupted"},
-                f"Operation reached {operation['status']}: {operation.get('error_code')}")
-        if operation["status"] == "succeeded":
+        if operation["status"] == terminal:
             break
+        require(operation["status"] not in {"succeeded", "failed", "cancelled", "interrupted"},
+                f"Operation reached {operation['status']}: {operation.get('error_code')}")
         time.sleep(2)
     else:
         raise BaselineError("Operation polling deadline elapsed")
@@ -101,15 +114,42 @@ def run(fixture, case, owner):
     require(replay["id"] == identifier and replay["kind"] == case,
             "Keyed replay selected a different Operation")
     after = adapter(fixture, "observe")
-    require(after["operation_owner"] == owner, "The requested worker did not own the Operation")
+    require(after["operation_owner"] == ("php" if oversized else owner), "The requested worker did not own the Operation")
     require(after["neighbors_digest"] == before["neighbors_digest"], "Neighbor resources changed")
     result = operation["result"]
-    if case == "cluster.router_set":
+    if oversized:
+        require(operation["error_code"] == "tool.removal_plan_unsafe", "Unexpected stock removal refusal")
+        require(after["membership"] == ["failed", "1.0.0", 1]
+                and after["package_state"] == before["package_state"] and after["conffile"] == before["conffile"],
+                "Oversized plan changed package state or ownership")
+        if owner == "rust":
+            require(json.loads((fixture / "plan-limit.json").read_text()) == {"code": "apt.plan_too_large"},
+                    "Executor did not report the reply limit")
+    elif case == "cluster.router_set":
         require(all(result[field] is True for field in ("ready", "selected", "cleanup_complete")),
                 "Incomplete Router projection")
         require(after["router_ids"] == [node] and after["packages_at_floor"]
                 and after["artifact_digest"] == config["artifact_digest"],
                 "Unexpected Router assignment, packages or artifact")
+    elif case in ("tool.install", "tool.remove", "tool.update", "tool.converge"):
+        want = "1.0.0" if case == "tool.install" else "2.0.0"
+        require(after["held_neighbor"] and after["manager_active"] and after["staging_leftovers"] == 0,
+                "Neighbor, manager, or staging changed")
+        require(after["conffile"] == ("fixture default" if case == "tool.install" else "fixture local conffile"),
+                "Conffile behavior differed")
+        require(result.get("outcome") == "applied", "Unexpected package outcome")
+        if case == "tool.remove":
+            require(after["membership"] is None and after["package_state"] == "deinstall ok config-files 1.0.0",
+                    "Physical removal did not retain the conffile")
+        else:
+            require(after["membership"] == ["installed", want, 1]
+                    and after["package_state"] == f"install ok installed {want}", "Package or membership differed")
+        if case == "tool.converge":
+            require(result["changed"] == 1 and result["cleanup_complete"] is True
+                    and result["release_operations"] == [] and result["tools"] == [
+                        {"id": 1, "status": "installed", "installed_version": "2.0.0"},
+                        {"id": 2, "status": "installed", "installed_version": "1.0.0"},
+                    ], "Converge report differed")
     elif case == "tool.release":
         require(result.get("outcome") == "installed" and result.get("installed_version") == config["version"]
                 and result.get("error_code") is None, "Unexpected release projection")
@@ -130,10 +170,12 @@ def run(fixture, case, owner):
         require(result["repository"] == config["name"] and result["error_code"] is None,
                 "Unexpected repository projection")
     wire = json.loads(subprocess.check_output(
-        [sys.executable, str(fixture / "check-wire.py"), case, owner, str(identifier), str(fixture / "wire.log")],
+        [sys.executable, str(fixture / "check-wire.py"), "tool.remove-oversized" if oversized else case, owner, str(identifier), str(fixture / "wire.log")],
         timeout=5,
     ))
-    return {"case": case, "owner": owner, "http": 202, "terminal": "succeeded", "wire": wire,
+    return {"case": case, "owner": owner, "http": 202, "terminal": terminal, "wire": wire,
+            **({"scenario": "oversized-plan", "public_error": operation["error_code"],
+                **({"executor_error": "apt.plan_too_large"} if owner == "rust" else {})} if oversized else {}),
             "replay": True, "effects_verified": True, "result": result,
             "elapsed_seconds": round(time.monotonic() - started, 3)}
 

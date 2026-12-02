@@ -44,6 +44,9 @@ Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGI
 
 Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE` and `ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE` to the target and caller Node IDs in the disposable first-pin fixture. Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE` to the absolute path of the fixture's qualification file. The PHP Gateway account must own the file and set its mode to `0600`. The selected request requires a qualified active worker, its matching signer and the private `ORBIT_RUST_ENGINE_SOCKET` on the same Gateway SQLite store. A failed qualification rolls back the pin with `node.worker_known_hosts_unqualified`. Keep the subscriber, worker and exclusive file access available until the admitted publication settles.
 
+Set `ORBIT_RUST_NODE_SSH_CONTROL_NODE` on PHP and the Rust engine worker to the Node ID of the Swamp role identity holder. Run the worker on that holder with access to `/etc/orbit/swamp-role-worker/ssh-identity` and the same Gateway SQLite store and application key. This qualifies services inventory on Node 17. To qualify SSH access convergence, also set `ORBIT_RUST_NODE_SSH_ACCESS_NODE` on PHP to the pinned Linux Node with the `orbit` account, its standard home directory, and the authorized-key executor action. Both settings default to empty. Keep the identity holder and worker available until admitted work settles.
+
+
 ### Vault, Analytics, and Metrics
 
 Set `ORBIT_RUST_VAULT_SOCKET` on PHP to the listener configured by Rust's `SPIKE_VAULT_SOCKET` to opt in to keep-items teardown. Keep the Gateway engine subscriber running to relay the committed notices.

@@ -342,7 +342,7 @@ final readonly class ExecutorOrderSigner
             'nonce' => $nonce,
             'expires_ms' => $expiresMs,
             ...($powerCheck === null ? [] : ['power_check' => $powerCheck]),
-            ...($input === [] ? [] : ['input' => $input]),
+            ...($input !== [] ? ['input' => $input] : ($action === 'apt.manager_version' ? ['input' => (object) []] : [])),
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 }

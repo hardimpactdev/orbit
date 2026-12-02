@@ -11,6 +11,7 @@ use App\Domain\Nodes\NodeRemovalPlan;
 use App\Domain\Nodes\NodeRemovalPolicy;
 use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Nodes\RustNodeSettingsAdmission;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
@@ -45,6 +46,7 @@ final readonly class AdmitNodeRemovalOperationAction
             if (RustNodeSettingsAdmission::held($node->id)) {
                 throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
             }
+            RustNodeSshPlan::assertAccountFree($node, RustNodeSshPlan::Access);
             $this->consent($node, $offline, $force);
             $this->policy->protected($node, $caller);
             $this->policy->resources($node, $offline);

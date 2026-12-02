@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -35,6 +36,17 @@ case 'configuration':
     file_put_contents("$base/executor/nats.json", json_encode(['url'=>$intent['bus_url']], JSON_THROW_ON_ERROR));
     file_put_contents("$base/executor/bus-guard.nft", $intent['bus_guard']);
     file_put_contents("$base/nats.conf", str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config()));
+    break;
+case 'oversized-plan':
+    $order = ExecutorOrderSigner::fromConfig()->signRead(1, 'apt.plan', '1',
+        ['package' => 'orbit-proof-fixture', 'state' => 'absent']);
+    [$reply] = app(EngineBus::class)->readAll(1, [$order], hrtime(true) / 1e9 + 4);
+    if (($reply['operation'] ?? null) !== $order->operation || ($reply['action'] ?? null) !== 'apt.plan'
+        || ($reply['target'] ?? null) !== '1' || ($reply['status'] ?? null) !== 'failed'
+        || ($reply['code'] ?? null) !== 'apt.plan_too_large') {
+        throw new RuntimeException('Unexpected fixture APT plan outcome.');
+    }
+    echo '{"code":"apt.plan_too_large"}';
     break;
 case 'ready':
     $bus=app(EngineBus::class);

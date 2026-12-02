@@ -71,11 +71,16 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "tool.apt_repository_add.r1",
         "tool.apt_repository_remove.r1",
         "tool.release.r1",
+        "tool.install.r1",
+        "tool.remove.r1",
+        "tool.update.r1",
+        "tool.converge.r1",
         "cluster.router_set.r1",
         "conn.environment_renew.r1",
         "conn.environment_restart.r1",
     ]
     .into_iter()
+    .chain(crate::families::node_tool::ssh_operations::plans())
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
     .chain(crate::families::core_ops::PROCESS_LIFECYCLE_PLANS.iter().copied())
     .collect::<Vec<_>>();

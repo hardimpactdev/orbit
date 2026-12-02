@@ -40,9 +40,11 @@ case 'ready':
     $bus=app(EngineBus::class);
     $bus->ensureNode(1);
     $deadline=hrtime(true)+15_000_000_000;
+    $actions = trim(file_get_contents("$base/proof")) === 'ssh_access_converge'
+        ? ['ssh.authorized_key.ensure'] : ['file.ensure', 'file.read'];
     do {
-        if (!array_diff(['file.ensure','file.read'], $bus->nodeActions(1))
-            && !array_diff(['file.ensure','file.read'], $bus->nodeTargetActions(1))) {
+        if (!array_diff($actions, $bus->nodeActions(1))
+            && !array_diff($actions, $bus->nodeTargetActions(1))) {
             exit(0);
         }
         usleep(200_000);

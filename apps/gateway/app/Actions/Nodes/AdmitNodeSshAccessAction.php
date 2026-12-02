@@ -6,6 +6,7 @@ namespace App\Actions\Nodes;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Nodes\NodeSshAccessProjection;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
@@ -30,14 +31,23 @@ final readonly class AdmitNodeSshAccessAction
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
             $intent = $this->intent($node);
 
-            return $this->existing($node, $intent) ?? $this->operations->execute('node.ssh_access_converge', 'node', $node->id, $node->id,
-                ['intent' => $intent, 'execution_secrets' => [],
-                    'participant_node_ids' => array_values(array_unique([SwampNode::id(), $node->id]))], 'operator', $requestId);
+            if (($existing = $this->existing($node, $intent)) !== null) {
+                return $existing;
+            }
+            RustNodeSshPlan::assertAccountFree($node, 'node.remove');
+            RustNodeSshPlan::assertAccountFree($node, RustNodeSshPlan::Access);
+            $input = ['intent' => $intent, 'execution_secrets' => [],
+                'participant_node_ids' => array_values(array_unique([SwampNode::id(), $node->id]))];
+
+            return app(RustNodeSshPlan::class)->admit(RustNodeSshPlan::Access, $node, $input, $intent, $requestId)
+                ?? $this->operations->execute('node.ssh_access_converge', 'node', $node->id, $node->id, $input,
+                    'operator', $requestId, lockKey: RustNodeSshPlan::accountHold($node));
         });
     }
 
-    /** @return array<string,mixed> The SSH target, its platform, which picks how the keys are written, and Orbit's keys: the swamp role
-     * key, then operator keys Orbit records (none yet). */
+    /**
+     * @return array{control_node_id:int,identity_file:string,public_key:string,target:array{name:string,node_id:int,host:string,user:string,port:int,host_keys:?list<string>},platform:?string,keys:list<string>,digest:string}
+     */
     private function intent(Node $node): array
     {
         $intent = $this->ssh->forNode($node);

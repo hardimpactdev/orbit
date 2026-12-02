@@ -11,6 +11,7 @@ use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ReleaseToolProjection;
+use App\Domain\Tools\RustAptToolSettlement;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -93,6 +94,14 @@ final readonly class RustReceiptSettlement
             if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
                 throw new RuntimeException('engine.receipt_outcome_invalid');
+            }
+            if (in_array($operation->kind, ['tool.install', 'tool.remove', 'tool.update', 'tool.converge'], true)) {
+                app(RustAptToolSettlement::class)->apply($operation, [
+                    ...(new EngineRun($id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+                    'status' => $status,
+                ], $timedOut, $published);
+
+                return;
             }
             $projection = $this->direct->projection($operation);
             $succeeded = $status === 'succeeded';

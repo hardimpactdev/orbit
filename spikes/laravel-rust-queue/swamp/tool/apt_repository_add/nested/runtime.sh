@@ -10,12 +10,16 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly
 cd "$base/repo"
 swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
 serve=$!
-for i in {1..90}; do
-    if curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
+ready_attempts=90
+case $(cat "$base/case") in
+    tool.install|tool.remove|tool.update|tool.converge) ready_attempts=210 ;;
+esac
+for ((i=1; i<=ready_attempts; i++)); do
+    if curl --max-time 2 --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready; then break; fi
     kill -0 "$serve" 2>/dev/null || { echo private-serve-exited; exit 1; }
     sleep 1
 done
-curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
+curl --max-time 2 --noproxy '*' -sf -o /dev/null http://127.0.0.1:9418/ready
 worker_node=1
 if [[ $(cat "$base/case") == cluster.router_set ]]; then worker_node=209; fi
 swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label "node=$worker_node" >"$base/worker.log" 2>&1 &
@@ -104,6 +108,12 @@ if [[ $owner == rust ]]; then
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
     export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
+    case $ORBIT_RUST_RECEIPT_PLANS in
+        tool.install|tool.remove|tool.update|tool.converge)
+            python3 -c 'import json,sys; assert sys.argv[2] + ".r1" in json.load(open(sys.argv[1]))["plans"]' \
+                "$base/plans.json" "$ORBIT_RUST_RECEIPT_PLANS"
+            ;;
+    esac
 fi
 php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"
@@ -116,6 +126,9 @@ fi
 sudo -n env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     "${executor[@]}" >"$base/executor.log" 2>&1 &
 php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
+if [[ $owner == rust && -f $base/oversized-plan ]]; then
+    php "$base/bus.php" oversized-plan "$base" >"$base/plan-limit.json" 2>"$base/plan-limit.log"
+fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'

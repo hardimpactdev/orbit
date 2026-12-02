@@ -114,7 +114,7 @@ Unsupported platform/manager pairs return `tool.manager_unsupported` (422); abse
 
 Linux Tool Manager setup installs only the missing OS prerequisites of its manager, such as Homebrew's `build-essential procps curl file git ca-certificates`, with `apt-get install --no-upgrade`. A prerequisite installed at any version counts as present. Installed prerequisites are never upgraded, and held packages never move. apt may still upgrade an unheld dependency that a missing prerequisite needs.
 
-Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`); `apt-get update` and `dpkg --remove` fail immediately if locked. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
+Stock Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`). Stock `apt-get update` and `dpkg --remove` fail immediately when locked. The [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans) checks the admitted package state under the APT frontend lock before changing the package. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
 
 ### Release Tools
 

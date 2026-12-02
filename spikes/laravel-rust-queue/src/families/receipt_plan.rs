@@ -192,6 +192,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
+                if let Some(parent) = spec["requires"].as_str() {
+                    let prerequisite = steps.iter().find(|other| other.name == parent)
+                        .ok_or_else(|| engine::fail("engine.steps_missing"))?;
+                    if prerequisite.status != "done" {
+                        engine::step_update(&mut tx, step.id,
+                            "status='failed', done_ms=?, error_code='engine.prerequisite_failed'",
+                            vec![json!(now)]).await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                }
                 let Some(mut spec) = prepare(spec, step, &steps)? else {
                     if step.status != "pending" {
                         return Err(engine::fail("engine.order_invalid"));

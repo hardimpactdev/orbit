@@ -8,7 +8,7 @@ private() {
         SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
 }
 for utilization in "$(df --output=pcent / | tail -1)" "$(guest df --output=pcent / | tail -1)"; do
-    (( ${utilization%%%} < 80 ))
+    (( ${utilization%%%} < 75 ))
 done
 base=$(private mktemp -d /home/orbit/inventory-ssh.XXXXXXXX)
 fixture="$base/ssh"

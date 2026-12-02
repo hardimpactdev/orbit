@@ -10,6 +10,7 @@ use App\Domain\Analytics\PlausibleProcess;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\NodeDesiredConvergeInput;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\SwampRoleUnits;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Processes\ProcessRuntime;
@@ -66,10 +67,15 @@ final readonly class AdmitNodeBaseInventoryAction
         ];
 
         return DB::transaction(function () use ($node, $requestId, $ssh, $verifier, $bound): Operation {
-            $operation = $this->operations->execute('node.base_inventory', 'node', $node->id, $node->id, [
+            $input = [
                 'participant_node_ids' => array_values(array_unique([$node->id, $ssh['control_node_id']])),
                 'profile' => $bound['profile'],
-            ], 'operator', $requestId);
+            ];
+            $rust = app(RustNodeSshPlan::class)->admit(RustNodeSshPlan::Inventory, $node, $input, $ssh, $requestId, $bound, $verifier);
+            if ($rust !== null) {
+                return $rust;
+            }
+            $operation = $this->operations->execute('node.base_inventory', 'node', $node->id, $node->id, $input, 'operator', $requestId);
             if ($operation->wasRecentlyCreated) {
                 $value = json_encode(['admission' => [...$bound, 'operation_id' => $operation->id], 'verifier' => $verifier], JSON_THROW_ON_ERROR);
                 $copy = $this->swamp->executionCopy('orbit-control-inputs', 'node-base-inventory-'.$operation->id.'-verifier', $value);

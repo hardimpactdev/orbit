@@ -20,6 +20,25 @@ if [[ $proof == update && $owner == stock-php ]]; then
     swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
     swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
 fi
+if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
+    mkdir -p "$SWAMP_HOME" .swamp
+    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+    sed -i '/^trustedCollectives:/d' .swamp.yaml
+    printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+    if [[ $owner == stock-php ]]; then
+        swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
+        if [[ $proof == ssh_access_converge ]]; then
+            swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+        fi
+    fi
+    if [[ $proof == base_inventory && $owner == stock-php ]]; then
+        cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
+        swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+        DENO_DIR="$SWAMP_HOME/deno-cache" timeout 45 deno bundle --platform deno --no-lock \
+            extensions/behaviors/operations/ansible-input/write.ts --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1
+        rm "$base/ansible-input.bundle.js"
+    fi
+fi
 mkdir -p grants
 cp "$base/grants/"*.yaml grants/
 for name in serve-driver user-run user-read worker-access; do
@@ -73,12 +92,16 @@ if [[ $(<"$base/proof") == update ]]; then
     runuser -u orbit -- bash -c 'read -r type key _ <"$1/host.pub"; printf "127.0.0.1 %s %s\n" "$type" "$key" >"$1/ssh/known_hosts"' _ "$base"
     install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
 fi
+authorized_keys=$base/id.pub
+if [[ -f $base/setup.sh ]]; then
+    source "$base/setup.sh"
+fi
 cat >"$base/sshd.conf" <<SSHD
 ListenAddress $ssh_host
 Port 22
 HostKey $base/host
 PidFile $base/sshd.pid
-AuthorizedKeysFile $base/id.pub
+AuthorizedKeysFile $authorized_keys
 UsePAM yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -88,6 +111,9 @@ PermitRootLogin no
 AllowUsers orbit
 SSHD
 ip link set lo up
+if [[ -f $base/setup.sh ]]; then
+    install -o root -g orbit -m 0640 /dev/null "$base/sshd.log"
+fi
 /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
 if [[ $(<"$base/proof") == update ]]; then
     runuser -u orbit -- touch "$base/ssh-preflight.log"

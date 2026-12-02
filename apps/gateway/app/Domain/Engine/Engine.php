@@ -7,6 +7,7 @@ namespace App\Domain\Engine;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
@@ -263,6 +264,11 @@ final readonly class Engine
     public function nudgeIfStalled(Operation $operation): void
     {
         $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        if (RustNodeSshPlan::owns($operation) && isset($engine['finished_ms']) && ! $operation->status->terminal()) {
+            $this->finishRustProjection($operation->id);
+
+            return;
+        }
         if (RustEngineWorker::owns($operation) && ($engine['start_pending'] ?? null) === true
             && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
             try {
@@ -352,7 +358,7 @@ final readonly class Engine
         if (RustReceiptPlan::nativeMember($operation)) {
             return RustReceiptPlan::nativeMemberPending($operation);
         }
-        if (RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.destroy', 'database.import', 'database_server.destroy'], true) && RustEngineWorker::owns($operation))) {
+        if (RustNodeSshPlan::owns($operation) || RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.destroy', 'database.import', 'database_server.destroy'], true) && RustEngineWorker::owns($operation))) {
             return true;
         }
 
@@ -600,6 +606,11 @@ final readonly class Engine
             ->whereNotNull('state->engine->finished_ms')->first();
         if ($operation === null) {
             return false;
+        }
+        if (RustNodeSshPlan::owns($operation)) {
+            app(RustNodeSshPlan::class)->settle($id);
+
+            return true;
         }
         $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
             || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));

@@ -35,3 +35,7 @@ Use ADR 0275 and #4490 from the migration base `f9f06d2cb1`. Sign shared `orbit_
 ## Planned comparison
 
 tool-converge-two-pins-one-repair. Use equivalent already-provisioned disposable hosts with no Homebrew directory, active standard manager, one matching exact Tool and one selected owned drifted Tool. Independently query both versions, held neighbors and catalog. Submit ordinary keyed converge with those IDs per owner. Assert stock-equivalent per-member results, changed count, cleanup and no release Operations. Independently query both final versions and the neighbor. Compare ten candidate exchanges for N=2 and D=1 against zero signed stock requests. Native comparison pending.
+
+## Default APT source in the paired fixture
+
+The candidate qualifies a private fixture with one regular `/etc/apt/sources.list`, an absent source-parts directory and an absent Linux Homebrew prefix. Each repaired member refreshes that source before checking the resolver plan again. The fixture keeps both paths stable for the run. [APT resolver reply limit](tool-install-review.md#apt-resolver-reply-limit)

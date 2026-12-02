@@ -170,6 +170,36 @@ def router(root, db, config):
     }, neighbors
 
 
+def packages(root, db, config):
+    def installed(package):
+        query = command(root, "dpkg-query", "-W", "-f=${Status} ${Version}", package)
+        return query.stdout.decode().strip()
+
+    package = "orbit-proof-fixture"
+    row = db.execute(
+        """SELECT t.status, t.installed_version, t.owned FROM tools t
+           JOIN tool_managers m ON m.id=t.tool_manager_id
+           WHERE t.node_id=? AND t.package=? AND m.name='apt'""",
+        (config["node_id"], package),
+    ).fetchone()
+    manager = db.execute("SELECT status FROM tool_managers WHERE node_id=? AND name='apt'",
+                         (config["node_id"],)).fetchone()
+    target = installed(package)
+    neighbor = installed("orbit-proof-neighbor")
+    conf = root / "opt/orbit-clients/proof-client/proof-fixture.conf"
+    facts = {
+        "package_state": target, "held_neighbor": neighbor == "hold ok installed 1.0.0",
+        "membership": list(row) if row is not None else None,
+        "manager_active": manager == ("active",),
+        "conffile": conf.read_text().strip() if conf.is_file() else None,
+        "staging_leftovers": len(list((root / "var/tmp").glob("apt-apply-*"))),
+    }
+    neighbors = [neighbor, tree(root / "etc/apt")]
+    if config.get("oversized_plan"):
+        neighbors.append(digest((root / "var/lib/dpkg/status").read_bytes()))
+    return facts, neighbors
+
+
 def observe(config, root, database):
     # A fixture must supply a live, private mount, never use the host root.
     if root == Path("/"):
@@ -193,11 +223,11 @@ def observe(config, root, database):
             identifier, raw_state, status = rows[0]
             state = json.loads(raw_state)
             operation = (identifier, state)
-            if status == "succeeded":
-                if state.get("engine", {}).get("owner") == "rust":
-                    owner = "rust"
-                elif state.get("swamp_run_id"):
-                    owner = "php"
+            if state.get("engine", {}).get("owner") == "rust":
+                owner = "rust"
+            elif state.get("swamp_run_id") and (status == "succeeded" or
+                                                 (config.get("oversized_plan") and status == "failed")):
+                owner = "php"
         if case == "cluster.router_set":
             facts, neighbors = router(root, db, config)
             os_release = (root / "usr/lib/os-release").read_text().splitlines()
@@ -212,6 +242,13 @@ def observe(config, root, database):
                          and f"VERSION_CODENAME={config['ubuntu_codename']}" in os_release
                          and facts["packages_at_floor"] and facts["artifact_digest"] is None
                          and not facts["router_ids"])
+        elif case in ("tool.install", "tool.remove", "tool.update", "tool.converge"):
+            facts, neighbors = packages(root, db, config)
+            qualified = facts["held_neighbor"] and facts["manager_active"] and (
+                (facts["membership"] is None and not facts["package_state"]) if case == "tool.install"
+                else (facts["membership"] == ["installed", "1.0.0", 1]
+                      and facts["package_state"] == "install ok installed 1.0.0")
+            )
         elif case == "tool.release":
             facts, neighbors = release(root, db, config, operation)
             qualified = (not facts["link_present"] and facts["staging_leftovers"] == 0

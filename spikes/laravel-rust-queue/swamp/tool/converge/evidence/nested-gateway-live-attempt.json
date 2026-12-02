@@ -1,0 +1,27 @@
+{
+  "assert_step": "parity",
+  "candidate": "bb7ab70efa80f0fd274817edf84ee87a99213139",
+  "case": "tool.converge",
+  "fixture_leftovers": 0,
+  "gap": "the Rust leg passed; stock Swamp did not finish starting",
+  "job": "pair",
+  "observed": {
+    "rust": {
+      "effects_verified": true,
+      "elapsed_seconds": 9.087,
+      "http": 202,
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 2,
+        "signed_orders": 2,
+        "signed_reads": 15
+      }
+    }
+  },
+  "paired": false,
+  "php_vs_rust_parity": false,
+  "run_id": "9045d073-a018-42ed-a098-fc8d2d90a908",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T20:47:31Z"
+}

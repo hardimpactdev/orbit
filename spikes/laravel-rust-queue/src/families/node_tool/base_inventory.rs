@@ -12,7 +12,8 @@ const PROFILE: &str = "services";
 const SOURCE: &str = include_str!(
     "../../../../../swamp/extensions/behaviors/operations/node-base-inventory/collect.py"
 );
-const SOURCE_SHA256: &str = "602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417";
+pub(super) const SOURCE_SHA256: &str =
+    "602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417";
 
 /// Frozen inventory intent and the verifier resolved by the bound Operation owner.
 #[derive(Serialize)]
@@ -80,9 +81,9 @@ pub(super) async fn collect(
     if report["node_id"] != NODE_ID
         || report["profile"] != PROFILE
         || report.to_string().contains(verifier)
+        || !super::inventory_receipt::valid(&report)
     {
         return Err(ReadError::Output);
     }
-    // The Gateway owner must apply the stock strict receipt schema before projection.
     Ok(report)
 }

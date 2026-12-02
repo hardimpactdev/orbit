@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Entered by apt-setup only after it verifies the namespace and private package mounts.
+set -euo pipefail
+base=$1
+mountpoint -q /opt/orbit-clients
+mountpoint -q /var/tmp
+rmdir /etc/apt/sources.list.d
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 "$base/public/repository.gpg" /etc/apt/keyrings/proof.gpg
+printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/proof.gpg] https://fixture.test/apt resolute main\n' >/etc/apt/sources.list
+chmod 0644 /etc/apt/sources.list
+apt-get -o APT::Update::Error-Mode=any update
+apt-get install -y --no-remove orbit-proof-neighbor=1.0.0
+apt-mark hold orbit-proof-neighbor
+if [[ $(cat "$base/case") != tool.install ]]; then
+    apt-get install -y --no-remove orbit-proof-fixture=1.0.0
+    printf 'fixture local conffile\n' >/opt/orbit-clients/proof-client/proof-fixture.conf
+fi
+
+if [[ -f $base/oversized-plan ]]; then
+    # Populate only the private dpkg status file. These synthetic dependents have
+    # no files or maintainer scripts. The resolver JSON exceeds the 64 KiB reply limit.
+    python3 - <<'PYTHON'
+with open("/var/lib/dpkg/status", "a") as status:
+    for index in range(320):
+        name = f"orbit-proof-dependent-{index:02d}-" + "x" * 190
+        status.write(f"Package: {name}\nStatus: install ok installed\n"
+                     "Architecture: amd64\nVersion: 1.0.0\n"
+                     "Maintainer: Orbit Proof <fixture@example.invalid>\n"
+                     "Depends: orbit-proof-fixture\nDescription: Disposable dependency\n\n")
+PYTHON
+fi
