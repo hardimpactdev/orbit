@@ -16,7 +16,7 @@ use App\Infrastructure\Swamp\SwampVaultExecutionCopy;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
-use Carbon\CarbonImmutable;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -112,8 +112,8 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
     {
         DB::transaction(function () use ($id): void {
             $operation = Operation::query()->lockForUpdate()->findOrFail($id);
-            $state = $operation->state;
-            $engine = $state['engine'] ?? [];
+            $state = ValidatedData::object($operation->state ?? []);
+            $engine = ValidatedData::object($state['engine'] ?? []);
             $outcome = $engine['instance_outcome'] ?? null;
             if ($operation->status->terminal() || $operation->kind !== 'instance.env_import'
                 || ($engine['owner'] ?? null) !== 'rust' || ($engine['instance_plan'] ?? null) !== 'instance.env_import.host'
@@ -136,16 +136,18 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
                 $result = ['error_code' => $code];
             }
 
-            unset($state['engine']['instance_outcome']['sealed_ranges'], $state['engine']['seal_recipient']);
-            $state['engine']['start_pending'] = false;
+            unset($outcome['sealed_ranges'], $engine['seal_recipient']);
+            $engine['instance_outcome'] = $outcome;
+            $engine['start_pending'] = false;
+            $state['engine'] = $engine;
             $operation->forceFill(['state' => $state])->save();
             $finished = ValidatedData::integer($engine['finished_ms']);
             $this->direct->project($operation, [
                 'run_id' => 'engine-'.$id,
                 'status' => $status,
                 'error_code' => $code,
-                'started_at' => CarbonImmutable::createFromTimestampMs($engine['started_ms'] ?? $finished)->toISOString(),
-                'finished_at' => CarbonImmutable::createFromTimestampMs($finished)->toISOString(),
+                'started_at' => Carbon::createFromTimestampMs(ValidatedData::integer($engine['started_ms'] ?? $finished))->toIso8601ZuluString(),
+                'finished_at' => Carbon::createFromTimestampMs($finished)->toIso8601ZuluString(),
             ], $result);
         }, attempts: 3);
     }

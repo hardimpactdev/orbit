@@ -16,6 +16,8 @@ covers:
 
 The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands.
 
+The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).
+
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
 - **Observer (`orbit-agent`):** A long-running systemd service that reports presence, Process states, facts, task workspaces, and live logs, and forwards `executor-order` events.
