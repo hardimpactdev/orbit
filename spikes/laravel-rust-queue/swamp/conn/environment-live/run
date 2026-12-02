@@ -257,7 +257,9 @@ for owner in stock rust; do
     [[ $before =~ ^[0-9a-f]{32}$ && $after =~ ^[0-9a-f]{32}$ ]]
     if [[ $proof == renew || $proof == launch ]]; then [[ $before == "$after" ]]; else [[ $before != "$after" ]]; fi
     if [[ $launch_case == lost-reply ]]; then
-        [[ $(node "$remote/node" dropped "$owner") == $'send\ndrop' ]]
+        expected=$'send\ndrop'
+        if [[ $owner == rust ]]; then expected+=$'\nhistory'; fi
+        [[ $(node "$remote/node" dropped "$owner") == "$expected" ]]
     fi
     managed cat "$bundle/$owner.json"
 done >"$scratch/observed"
@@ -269,4 +271,5 @@ jq --arg source "$source_commit" --arg proof "$proof" --slurpfile observations "
      conn_version:"0.7.0", jobs:[.jobs[]?|{name,status,steps:[.steps[]|{name,status,duration}]}],
      binaries_sha256:{worker:$worker,executor:$executor,conn:$conn,nats:$nats},
      proof:$proof, observed:$observations, invocation_changed:($proof == "restart" or $proof == "both")}
-     + (if $proof == "launch" then {launch_case:$launch_case,dropped_reply_verified:($launch_case == "lost-reply")} else {} end)' "$scratch/results" >"$scratch/evidence"
+     + (if $proof == "launch" then {launch_case:$launch_case,dropped_reply_verified:($launch_case == "lost-reply"),
+          rust_history_read_verified:($launch_case == "lost-reply")} else {} end)' "$scratch/results" >"$scratch/evidence"

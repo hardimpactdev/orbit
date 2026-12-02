@@ -7,6 +7,7 @@ use App\Actions\Instances\StartDevelopmentInstanceCreateAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Instances\CreateInstanceData;
 use App\Domain\Broadcasting\NamedBroadcast;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Instances\ContainerProcesses;
@@ -42,6 +43,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\ProcessDefinition;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionCommitting;
@@ -59,7 +61,9 @@ use Orbit\Extensions\Conn\Actions\PublishConnLaunchAction;
 use Orbit\Extensions\Conn\Domain\ConnLaunchChild;
 use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchInstances;
+use Orbit\Extensions\Conn\Domain\ConnLaunchNativeProjection;
 use Orbit\Extensions\Conn\Domain\ConnLaunchNativeWork;
+use Orbit\Extensions\Conn\Domain\ConnLaunchReceiptPlan;
 use Orbit\Extensions\Conn\Domain\ConnLaunchRustSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchStage;
@@ -297,6 +301,40 @@ beforeEach(function (): void {
     $this->key = (string) Str::uuid();
     $this->body = launchBody($this->phone, $this->profile);
 });
+
+it('projects Conn launch receipt failures and retires the sealed step output', function (string $kind, string $fate, string $code): void {
+    $inspect = $kind === OperationKinds::ConnLaunchInspect;
+    $operation = Operation::query()->create(['kind' => $kind, 'target_type' => 'instance', 'target_id' => $this->instance->id,
+        'node_id' => $this->host->id, 'input' => ['intent' => ['action' => $inspect ? 'inspect-launch' : 'launch']],
+        'status' => OperationStatus::Running, 'sequence' => 1, 'attempts' => 0]);
+    $rejectedBinding = in_array($fate, ['wrong action', 'wrong node', 'wrong target'], true);
+    $operation->forceFill(['state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+        'owner' => 'rust', 'started_ms' => (int) now()->subSecond()->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
+        'receipt_plan' => ['kind' => $kind], 'receipt_outcome' => ['status' => $rejectedBinding ? 'succeeded' : 'failed', 'timed_out' => $fate === 'timeout'],
+    ]]])->save();
+    $step = new OperationEngineStep(['operation_id' => $operation->id, 'name' => ConnLaunchReceiptPlan::Step,
+        'action' => $inspect || $fate === 'wrong action' ? ConnLaunchReceiptPlan::Inspect : ConnLaunchReceiptPlan::Send,
+        'node_id' => $fate === 'wrong node' ? $this->otherHost->id : $this->host->id,
+        'target' => (string) ($fate === 'wrong target' ? $this->otherHost->id : $this->host->id),
+        'after' => [], 'budget_ms' => 180000, 'resend_ms' => 10000]);
+    $step->forceFill(['status' => $rejectedBinding ? 'done' : 'failed', 'first_order_expires_ms' => (int) now()->getTimestampMs(),
+        'error_code' => $fate === 'changed' ? 'conn.launch_server_changed' : null,
+        'output' => json_encode(['accepted_at' => now()->toISOString(), 'sealed_catalog' => 'test-only'], JSON_THROW_ON_ERROR)])->save();
+
+    app(ConnLaunchNativeProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe($code)
+        ->and($step->refresh()->output)->toBeNull();
+})->with([
+    [OperationKinds::ConnLaunchInspect, 'workspace', 'conn.launch_workspace_failed'],
+    [OperationKinds::ConnLaunchInspect, 'changed', 'conn.launch_server_changed'],
+    [OperationKinds::ConnLaunchDispatch, 'timeout', 'operation.timed_out'],
+    [OperationKinds::ConnLaunchDispatch, 'unconfirmed', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong action', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong node', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong target', 'conn.launch_first_message_unconfirmed'],
+]);
 
 it('completes a clone launch whose create an automatic role converge was admitted beside at its wait limit', function (bool $convergeEnded): void {
     $default = launchFixtureDefault();

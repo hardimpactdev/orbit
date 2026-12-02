@@ -284,13 +284,15 @@ A rewrite may refine a planned primitive's input. It may not weaken the five con
 
 ### Primitives that span more than one file or call
 
-Three groups of primitives hold work that splitting would break. Each names one resource, and each takes explicit input once its rewrite lands.
+These primitives hold work that splitting would break. Each names one resource, and each takes explicit input once its rewrite lands.
 
 | Primitive | What it holds together | Why it stays one call |
 | --- | --- | --- |
 | `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq, sudoers), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
 | `sleep`, `wake`, `discard` | A container's frozen state, its memory plan and its marker | A wake runs inside a visitor's request and holds that state under one lock ([The wake inside the request](#the-wake-inside-the-request)). |
 | `conn.session.issue`, `conn.pairing.issue` | The call to the Conn Server and the sealing of its answer | The answer is sealed to the Gateway's key on the Node, so a token never travels in a readable receipt. |
+| `conn.guest_project.inspect` | One guest project observation and its database incarnation witness | The same guest and server identity must enclose session acquisition, the witness write, the observation and session revocation. |
+| `conn.guest_thread.send`, `conn.guest_thread.read` | One first message in one guest thread | The same incarnation fences session acquisition, the send or acceptance read, and session revocation. |
 
 ### Add a primitive
 
@@ -1402,9 +1404,9 @@ An executor reports `hostname.ensure` in its actions from agent 0.42.0, so the G
 
 #### The Conn Server primitives
 
-`conn.guest_project.inspect` takes the Incus guest in `at`, the absolute `workspace`, and a `server` with its pinned `binary`, state `home`, non-root numeric `uid` and `gid`, expected `environment_id`, and a leaf `witness_folder`. It connects to the server's literal loopback origin inside the verified guest and uses a one-minute session with orchestration read access. It returns the existing unarchived project's identity and a witness for the server database. The requested `seal_to` key encrypts the bounded provider catalogue. The Gateway selects the model from that catalogue.
+`conn.guest_project.inspect` takes the Incus guest in `at`, the absolute `workspace`, and a `server` with its pinned `binary`, state `home`, non-root numeric `uid` and `gid`, expected `environment_id`, and a leaf `witness_folder`. It connects to the server's literal loopback origin inside the verified guest and uses a one-minute session with orchestration read access. It creates an empty mode-0600 marker named for the probe session in the supplied witness folder. The marker is part of the incarnation fence and lives with the database state through recovery. The result returns the existing unarchived project's identity and the witness. The requested `seal_to` key encrypts the bounded provider catalogue. The Gateway selects the model from that catalogue.
 
-`conn.guest_thread.send` and `conn.guest_thread.read` take the same guest and server fields, the expected `incarnation`, and one sealed request. The envelope binds the action, target, Operation and expected incarnation. The open journal record omits the envelope, so recovery answers an interrupted send as uncertain. The read checks the exact project, thread, message ID and message digest in the Conn thread projection. The transport caps the projection at 1 MiB. Both actions return the accepted timestamp and incarnation.
+`conn.guest_thread.send` and `conn.guest_thread.read` take the same guest and server fields, the expected `incarnation`, and one sealed request. The envelope binds the action, target, Operation and expected incarnation. The open journal record omits the envelope, so recovery answers an interrupted send as uncertain. The read checks the exact project, thread, message ID and message digest in the Conn thread projection. If the projection omits the message, Conn 0.7.0’s bounded history window is read by its turn-item ID. The transport caps each reply at 1 MiB under the same deadline. Both actions return the accepted timestamp and incarnation.
 
 The executor opens the envelope with the Node's `conn.key` beside its pinned Gateway public key. The file contains the raw 32-byte X25519 private key and belongs to root with mode 0600. The capability report names `conn.guest_thread.recipient.<sha256>` for the public key fingerprint. Set `ORBIT_CONN_LAUNCH_RECIPIENTS` to a JSON object keyed by Node ID with each Node's base64-encoded raw public key as its value, such as `{"42":"<base64 public key>"}`. The Gateway requires the reported fingerprint to match before admitting either action.
 

@@ -80,7 +80,7 @@ UNIT
                 fs.writeFileSync(file, JSON.stringify(runtime), { mode: 0o600 });
             '
             guest systemd-run --quiet --unit=conn-launch-drop-reply --uid=agent --gid=agent \
-                /opt/orbit-runtime/current/bin/bun /run/conn-launch-drop-reply.mjs
+                /opt/orbit-runtime/current/bin/bun /run/conn-launch-drop-reply.mjs "$owner"
             for _ in {1..50}; do
                 if guest curl -fsS --max-time 1 http://127.0.0.1:3773/.well-known/t3/environment >/dev/null 2>&1; then break; fi
                 sleep .2

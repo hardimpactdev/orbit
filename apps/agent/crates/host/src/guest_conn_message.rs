@@ -2,14 +2,15 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use orbit_executor_core::order::VerifiedOrder;
+use reqwest::Method;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::at::{self, At};
-use crate::guest_conn_project::{inspect_descriptor, ProjectServer, Target};
+use crate::guest_conn_project::{ProjectServer, Target, inspect_descriptor};
 use crate::private_file::private_contents;
-use crate::{invalid, Failure, System};
+use crate::{Failure, System, invalid};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,15 +136,9 @@ impl Launch {
         if !id(&self.command_id)
             || self.title.is_empty()
             || self.title.len() > 255
-            || !self.initial_message.attachments.is_empty()
             || self.initial_message.text.is_empty()
             || !self.model_selection.is_object()
-            || self.workspace_strategy != json!({"type": "root"})
-            || !matches!(
-                self.runtime_mode.as_str(),
-                "approval-required" | "auto-accept-edits" | "auto" | "full-access"
-            )
-            || !matches!(self.interaction_mode.as_str(), "default" | "plan")
+            || !self.workspace_strategy.is_object()
             || !id(&self.creation_source)
         {
             return Err(invalid("Conn first message"));
@@ -164,7 +159,7 @@ impl Launch {
             "title": self.title, "generateTitle": self.generate_title, "modelSelection": self.model_selection,
             "runtimeMode": self.runtime_mode, "interactionMode": self.interaction_mode,
             "workspaceStrategy": self.workspace_strategy, "creationSource": self.creation_source,
-            "initialMessage": {"messageId": self.initial_message.message_id, "text": self.initial_message.text, "attachments": []}
+            "initialMessage": {"messageId": self.initial_message.message_id, "text": self.initial_message.text, "attachments": self.initial_message.attachments}
         })
     }
 }
@@ -218,6 +213,27 @@ impl Expected {
         accepted_at(&message["createdAt"])
             .map(Some)
             .ok_or_else(unconfirmed)
+    }
+
+    fn history_acceptance(&self, page: &Value) -> Result<String, Failure> {
+        let mut matches = page["items"]
+            .as_array()
+            .ok_or_else(unconfirmed)?
+            .iter()
+            .filter(|row| row["item"]["messageId"] == self.message_id);
+        let row = matches.next().ok_or_else(unconfirmed)?;
+        let item = &row["item"];
+        if matches.next().is_some()
+            || row["visibility"] != "local"
+            || row["sourceThreadId"] != self.thread_id
+            || item["threadId"] != self.thread_id
+            || item["type"] != "user_message"
+            || item["createdBy"] != "user"
+            || !self.same_text(&item["text"])
+        {
+            return Err(unconfirmed());
+        }
+        accepted_at(&item["startedAt"]).ok_or_else(unconfirmed)
     }
 }
 
@@ -273,7 +289,22 @@ pub fn guest_thread_read(
                         &json!({"threadId": expected.thread_id}),
                     )
                     .await?;
-                let time = expected.initial(&projection)?.ok_or_else(unconfirmed)?;
+                let time = match expected.initial(&projection)? {
+                    Some(time) => time,
+                    None => {
+                        // Conn 0.7.0 indexes user messages by their turn-item ID.
+                        // IDs were validated above and cannot escape the path or query.
+                        let path = format!(
+                            "/api/orchestration/threads/{}/window?entryId=turn-item%3A{}",
+                            expected.thread_id, expected.message_id
+                        );
+                        let page = transport
+                            .http(Method::GET, &path, true)
+                            .await
+                            .map_err(|_| unconfirmed())?;
+                        expected.history_acceptance(&page)?
+                    }
+                };
                 inspect_descriptor(&transport, environment, version).await?;
                 Ok(time)
             })
@@ -285,6 +316,30 @@ pub fn guest_thread_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_conn_message_history_requires_one_exact_local_user_message() {
+        let expected = Expected {
+            thread_id: "thread".to_owned(),
+            project_id: "project".to_owned(),
+            message_id: "message".to_owned(),
+            message_sha256: crate::sha256(b"first turn"),
+        };
+        let row = json!({"visibility": "local", "sourceThreadId": "thread", "item": {
+            "messageId": "message", "threadId": "thread", "type": "user_message",
+            "createdBy": "user", "text": "first turn", "startedAt": "2026-12-02T20:16:00Z"
+        }});
+        let mut page = json!({"items": [row]});
+        assert_eq!(
+            expected.history_acceptance(&page).expect("accepted"),
+            "2026-12-02T20:16:00.000Z"
+        );
+        page["items"] = json!([row.clone(), row]);
+        assert!(expected.history_acceptance(&page).is_err());
+        page["items"] = json!([row]);
+        page["items"][0]["item"]["text"] = json!("another turn");
+        assert!(expected.history_acceptance(&page).is_err());
+    }
 
     #[test]
     fn guest_conn_message_requires_one_exact_accepted_user_message() {

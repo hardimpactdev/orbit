@@ -2,6 +2,7 @@ import { appendFileSync } from "node:fs";
 
 const upstream = "http://127.0.0.1:3774";
 const marker = "/home/agent/conn-launch-drop.log";
+const hideProjectionMessages = process.argv[2] === "rust";
 const frames = (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 
 Bun.serve({
@@ -16,7 +17,12 @@ Bun.serve({
     }
     const headers = new Headers(request.headers);
     headers.delete("host");
-    return fetch(target, { method: request.method, headers, body: request.body, redirect: "manual" });
+    return fetch(target, { method: request.method, headers, body: request.body, redirect: "manual" }).then((response) => {
+      if (hideProjectionMessages && url.pathname.endsWith("/window") && response.ok) {
+        appendFileSync(marker, "history\n", { mode: 0o600 });
+      }
+      return response;
+    });
   },
   websocket: {
     open(socket) {
@@ -35,7 +41,17 @@ Bun.serve({
           socket.close(1011);
           peer.close();
         } else {
-          socket.send(text);
+          if (!hideProjectionMessages || socket.data.projectionId === undefined) {
+            socket.send(text);
+            return;
+          }
+          socket.send(frames(text).map((frame) => {
+            if (frame._tag === "Exit" && String(frame.requestId) === socket.data.projectionId &&
+                frame.exit?._tag === "Success" && Array.isArray(frame.exit.value?.messages)) {
+              frame.exit.value.messages = [];
+            }
+            return JSON.stringify(frame);
+          }).join("\n"));
         }
       });
       peer.addEventListener("close", () => socket.close());
@@ -47,6 +63,9 @@ Bun.serve({
         if (frame._tag === "Request" && frame.tag === "orchestration.launchThread") {
           socket.data.launchId = String(frame.id);
           appendFileSync(marker, "send\n", { mode: 0o600 });
+        }
+        if (frame._tag === "Request" && frame.tag === "orchestration.getThreadProjection") {
+          socket.data.projectionId = String(frame.id);
         }
       }
       const peer = socket.data.peer;
