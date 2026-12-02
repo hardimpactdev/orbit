@@ -5,8 +5,10 @@ declare(strict_types=1);
 use App\Domain\Nodes\RoleName;
 use App\Domain\Tasks\TaskBriefLinter;
 use App\Domain\Tasks\TaskExtensionState;
+use App\Domain\Tasks\TaskStatus;
 use App\Models\Node;
 use App\Models\Project;
+use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 
 uses(LazilyRefreshDatabase::class);
@@ -817,12 +819,12 @@ MARKDOWN;
         $groupId = $created->json('data.id');
         $finishedSubtaskId = $created->json('data.subtasks.1.id');
 
-        \App\Models\Task::query()->whereKey($finishedSubtaskId)->update(['status' => \App\Domain\Tasks\TaskStatus::Completed]);
+        Task::query()->whereKey($finishedSubtaskId)->update(['status' => TaskStatus::Completed]);
         $this->getJson("/api/v1/tasks/{$groupId}")
             ->assertOk()
             ->assertJsonPath('data.todo_readiness.warnings', []);
 
-        \App\Models\Task::query()->whereKey($finishedSubtaskId)->update(['status' => \App\Domain\Tasks\TaskStatus::Cancelled]);
+        Task::query()->whereKey($finishedSubtaskId)->update(['status' => TaskStatus::Cancelled]);
         $this->getJson("/api/v1/tasks/{$groupId}")
             ->assertOk()
             ->assertJsonPath('data.todo_readiness.warnings', []);
