@@ -2,6 +2,7 @@
 title: "Tasks"
 description: "How the optional Gateway Tasks extension runs planned coding work in container task copies: the model, deliverables, checks, agent turns, handoffs, review, pull requests, insights, and the outer loop."
 covers:
+  - spikes/laravel-rust-queue/src/families/conn_tasks/tasks*.rs
   - "apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}"
   - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**}"
   - "apps/gateway/app/Http/{Requests/Tasks/**,Controllers/Api/{TasksController,TaskGroupsController,TaskPullRequestController,TaskInsightsController,TaskSwampRunsController,AgentThreadsController,TaskQuestionsController}.php}"
@@ -14,7 +15,7 @@ covers:
 
 # Tasks
 
-Tasks is an optional Gateway extension (`orbit extension:enable tasks`) that runs planned coding work in container [task copies](#task-copy) cloned from a Project's default container Instance. Swamp executes every task Operation (provision, turns, checks, sync, publish, and cleanup), while the Gateway stores the board, validates state transitions, and enforces handoff gates.
+Tasks is an optional Gateway extension (`orbit extension:enable tasks`) that runs planned coding work in container [task copies](#task-copy) cloned from a Project's default container Instance. The Gateway stores the board, validates state transitions, and enforces handoff gates. Swamp runs the default workflows. Selected Operations can use the private Rust worker.
 
 Enable or disable the extension with `orbit extension:enable tasks` and `orbit extension:disable tasks` (requires `ai-router` to be set up first). While disabled, every task endpoint except `task:status` (`GET /api/v1/tasks/status`) returns HTTP `409 extension.disabled`. `task:status` returns `enabled`, `assistance`, `last_tick_at`, `merges`, and `releases`.
 
@@ -440,6 +441,8 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 `POST /api/v1/tasks/{task}/pr-ready` (`tasks.pr_ready`), `POST /api/v1/tasks/{task}/pr-merge` (`tasks.pr_merge`), and `POST /api/v1/projects/{project}/pr-merge` (`project.pr_merge`) mark PRs ready and execute App-authenticated merges.
 
 `tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
+
+The development worker checks the admitted head before acting and records `tasks_pr.head_moved` if it changed. See [Task pull request plans](/reference/gateway-engine#task-pull-request-plans) for opt-in scope and reconciliation.
 
 ### No merge
 
