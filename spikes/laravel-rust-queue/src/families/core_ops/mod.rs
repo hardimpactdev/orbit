@@ -1,6 +1,8 @@
 pub(crate) mod process_control;
 pub(crate) mod schedule_enable;
 pub(crate) mod metrics_exporter;
+mod metrics_credentials_reset;
+mod metrics_credentials_worker;
 mod vault_retention;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
@@ -79,6 +81,16 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
 }
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    super::EngineHandler {
+        supports: |kind| kind == "analytics.update",
+        advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
+    super::EngineHandler {
+        supports: metrics_credentials_worker::for_kind,
+        advance: |id, deadline| Box::pin(metrics_credentials_worker::advance(id, deadline)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
     super::EngineHandler {
         supports: metrics_exporter::for_kind,
         advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),

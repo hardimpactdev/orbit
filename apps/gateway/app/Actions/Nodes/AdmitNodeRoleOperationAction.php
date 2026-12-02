@@ -113,6 +113,8 @@ final readonly class AdmitNodeRoleOperationAction
                 return $operation;
             }
             if ($role === RoleName::Analytics) {
+                EngineTargetFence::processesFree(Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)
+                    ->where('name', PlausibleProcess::NAME)->pluck('id')->all());
                 app(ProcessOwnershipClaim::class)->forNode($node->id, PlausibleProcess::NAME);
                 $analytics ??= $this->analytics->find($node);
                 if ($analytics === null) {

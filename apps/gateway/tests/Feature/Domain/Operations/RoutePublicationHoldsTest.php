@@ -5,12 +5,15 @@ declare(strict_types=1);
 use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Actions\Operations\CancelOperationAction;
 use App\Data\Operations\OperationData;
+use App\Domain\Analytics\AnalyticsIntentProjection;
+use App\Domain\Analytics\AnalyticsPublicationHold;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\NativeRouteConvergenceProjection;
 use App\Domain\Routes\RoutePublicationSites;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Swamp\SwampDispatch;
@@ -116,6 +119,30 @@ it('holds every Analytics publication Node until its operation settles', functio
     finish($analytics);
     expect(holder(5))->toBeNull()
         ->and(holder(6))->toBeNull();
+});
+
+it('projects an Analytics receipt only while it retains the admitted publication hold', function (): void {
+    $analytics = routeWrite([], 'analytics.enable');
+    $time = now()->getTimestampMs();
+    $analytics->update(['target_type' => 'instance', 'input' => ['tracking' => ['caddy_node_ids' => [5]], 'site' => []],
+        'state' => ['swamp_run_id' => 'engine-'.$analytics->id, 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'analytics.enable'], 'started_ms' => $time, 'finished_ms' => $time,
+            'receipt_outcome' => ['status' => 'failed', 'failed_step' => 'probe-0'],
+        ]]]);
+    $projection = app(AnalyticsIntentProjection::class);
+
+    expect(fn () => $projection->applyReceipt($analytics))->toThrow(ResourceOperationException::class, 'The Analytics publication no longer holds its admitted Router.');
+    expect($analytics->refresh()->status)->toBe(OperationStatus::Queued);
+
+    app(AnalyticsPublicationHold::class)->acquire($analytics);
+    expect(holder(5))->toBe($analytics->id);
+    $projection->applyReceipt($analytics);
+
+    expect($analytics->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($analytics->error_code)->toBe('route.probe_failed')
+        ->and($analytics->failed_step)->toBe('Probe the tracking host')
+        ->and(holder(5))->toBeNull();
+    $projection->applyReceipt($analytics);
 });
 
 it('holds the Metrics Gateway and every publishing exporter until settlement', function (string $kind): void {

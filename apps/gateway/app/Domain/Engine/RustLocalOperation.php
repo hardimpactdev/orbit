@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Engine;
 
+use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
@@ -17,6 +18,8 @@ final readonly class RustLocalOperation
 {
     public const string MetricsExporter = 'metrics.exporter_preference';
 
+    public const string MetricsCredentialReset = 'metrics.credentials_reset';
+
     public const array MetricsKinds = ['metrics.exporter_enable', 'metrics.exporter_disable'];
 
     private const int NudgeGraceMs = 30_000;
@@ -27,13 +30,13 @@ final readonly class RustLocalOperation
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $plan
      */
-    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, string $requestId, string $name, array $plan): Operation
+    public function admit(string $kind, string $targetType, int $targetId, int $nodeId, array $input, string $requestId, string $name, array $plan, ?string $lockKey = null): Operation
     {
         if (DB::transactionLevel() === 0) {
             throw new LogicException('A local Operation requires an admission transaction.');
         }
         app(DirectOperation::class)->writer($kind);
-        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, 'operator', $requestId, prepareNativeStart: false);
+        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, 'operator', $requestId, lockKey: $lockKey, prepareNativeStart: false);
         if (! $operation->wasRecentlyCreated) {
             return $operation;
         }
@@ -74,10 +77,25 @@ final readonly class RustLocalOperation
 
         $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
+            self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation, $engine['source'] ?? null),
             default => false,
         };
 
         return $valid ? ['deadline_ms' => $engine['deadline_ms'], 'budget_seconds' => $engine['budget_seconds'], 'start_pending' => $engine['start_pending']] : null;
+    }
+
+    private static function ownsMetricsCredentialReset(Operation $operation, mixed $source): bool
+    {
+        $target = $operation->input['address'] ?? null;
+        $fingerprint = $operation->input['pending_fingerprint'] ?? null;
+
+        return $operation->kind === self::MetricsCredentialReset
+            && $operation->operation_version === 1 && $operation->parent_operation_id === null
+            && $operation->target_type === 'metrics' && $operation->node_id !== null && $operation->target_id === $operation->node_id
+            && ($operation->status->terminal() || $operation->lock_key === MetricsMutationFence::LockKey)
+            && is_string($source) && filter_var($source, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+            && is_string($target) && filter_var($target, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+            && is_string($fingerprint) && preg_match('/\A[a-f0-9]{64}\z/', $fingerprint) === 1;
     }
 
     private static function ownsMetricsExporter(Operation $operation, mixed $observed): bool

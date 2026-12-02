@@ -7,7 +7,10 @@ namespace App\Actions\Analytics;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Analytics\AnalyticsRoleSettingsRepository;
 use App\Domain\Analytics\PlausibleProcess;
+use App\Domain\Analytics\RustAnalyticsUpdate;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\DesiredProcessState;
 use App\Domain\Processes\ProcessLifecycleInput;
 use App\Domain\Processes\ProcessRuntime;
@@ -35,6 +38,14 @@ final readonly class AdmitAnalyticsUpdateAction
 
     public function execute(string $version): Operation
     {
+        return DB::transaction(fn (): Operation => $this->admit($version));
+    }
+
+    private function admit(string $version): Operation
+    {
+        if (($existing = app(OperationIdempotency::class)->replay(RustAnalyticsUpdate::Kind)) !== null) {
+            return $existing;
+        }
         $assignment = NodeRole::query()->where('role', RoleName::Analytics)->where('status', LifecycleStatus::Active)->with('node')->first();
         if (! $assignment instanceof NodeRole) {
             throw new ResourceOperationException('analytics.role_missing', 'No Node has an active analytics role.', 409);
@@ -48,6 +59,7 @@ final readonly class AdmitAnalyticsUpdateAction
         if ($process->desired_state !== DesiredProcessState::Running) {
             throw new ResourceOperationException('analytics.runtime_stopped', 'Start the Plausible Process before updating its version.', 409);
         }
+        RustAnalyticsUpdate::assertAvailable($node->id, $process->id);
         $target = $this->targets->forInstallation($process);
         $environment = ValidatedData::stringMap($process->runtime_config['environment'] ?? []);
         ksort($environment);
@@ -65,20 +77,22 @@ final readonly class AdmitAnalyticsUpdateAction
         $after = $this->docker->containerInput($changed, $target);
         unset($after['environment']);
 
-        return DB::transaction(function () use ($version, $assignment, $node, $process, $before, $after, $changed, $target, $environmentContent): Operation {
-            $operation = $this->operations->execute('analytics.update', 'node', $node->id, $node->id,
-                ['version' => $version, 'assignment_id' => $assignment->id, 'process_id' => $process->id,
-                    'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($target->node),
-                    'before' => $before, 'after' => [...$after, 'process_id' => $process->id, 'container' => $before['container'], 'desired' => 'running', 'spec' => $this->docker->specHash($changed, $target)],
-                    'health_url' => 'http://'.$target->node->wireguard_ip.':'.PlausibleProcess::PORT.'/api/health',
-                    'previous_version' => $this->settings->version($node)],
-                'operator', request()->attributes->getString('orbit.request_id'));
-            if ($operation->wasRecentlyCreated) {
-                $reference = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'process-create-operation-'.$operation->id, $environmentContent);
-                $operation->update(['input' => [...$operation->input, 'execution_secrets' => ['environment' => $reference]]]);
-            }
+        $input = ['version' => $version, 'assignment_id' => $assignment->id, 'process_id' => $process->id,
+            'before' => $before, 'after' => [...$after, 'process_id' => $process->id, 'container' => $before['container'], 'desired' => 'running', 'spec' => $this->docker->specHash($changed, $target)],
+            'health_url' => 'http://'.$target->node->wireguard_ip.':'.PlausibleProcess::PORT.'/api/health',
+            'previous_version' => $this->settings->version($node)];
+        $rust = app(RustAnalyticsUpdate::class);
+        if (($plan = $rust->plan($target->node, $input)) !== null) {
+            return $rust->admit($node, $process, $input, $plan);
+        }
+        $operation = $this->operations->execute(RustAnalyticsUpdate::Kind, 'node', $node->id, $node->id,
+            [...$input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($target->node)],
+            'operator', request()->attributes->getString('orbit.request_id'), lockKey: OperationStore::lockKey('process', $process->id));
+        if ($operation->wasRecentlyCreated) {
+            $reference = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'process-create-operation-'.$operation->id, $environmentContent);
+            $operation->update(['input' => [...$operation->input, 'execution_secrets' => ['environment' => $reference]]]);
+        }
 
-            return $operation;
-        });
+        return $operation;
     }
 }

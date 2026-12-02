@@ -9,9 +9,15 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
+use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationRunBudgets;
+use App\Domain\Settings\SettingRepository;
+use App\Domain\Settings\SettingScope;
+use App\Domain\Settings\SettingScopeType;
+use App\Domain\Settings\SettingValueProtection;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Metrics\NativeMetricsCredentialManager;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -271,3 +277,37 @@ it('blocks generic Metrics role mutations during credential reset', function (st
     $this->assertDatabaseCount('operations', 1);
     Bus::assertNotDispatched(StartAdmittedSwampRun::class);
 })->with(['add', 'converge', 'remove', 'relocate']);
+
+it('persists credential reset ownership only for the matching worker store', function (bool $matching): void {
+    $this->target->roles()->create(['role' => RoleName::Metrics, 'status' => 'active']);
+    $scope = new SettingScope(SettingScopeType::Node, $this->target->id);
+    $settings = app(SettingRepository::class);
+    $settings->put($scope, NativeMetricsCredentialManager::ActivePasswordKey, 'credential-fixture', SettingValueProtection::Secret);
+    $worker = $this->worker;
+    $worker['plans'] = [RustLocalOperation::MetricsCredentialReset];
+    if (! $matching) {
+        $worker['store']['inode']++;
+    }
+    Http::fake(['*/engine/local-plans' => function () use ($worker) {
+        expect(DB::transactionLevel())->toBe(0);
+
+        return Http::response($worker);
+    }]);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->times($matching ? 1 : 0);
+    $id = $this->call('POST', '/api/v1/metrics/credentials/reset', server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
+        ->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    $pending = $settings->get($scope, NativeMetricsCredentialManager::PendingPasswordKey);
+
+    expect(RustLocalOperation::owns($operation))->toBe($matching)
+        ->and($operation->lock_key)->toBe(MetricsMutationFence::LockKey)
+        ->and($operation->input['pending_fingerprint'])->toBe(hash('sha256', $pending))
+        ->and($operation->state['engine']['source'] ?? null)->toBe($matching ? $this->gateway->wireguard_ip : null)
+        ->and($operation->state['swamp_start']['workflow'] ?? null)->toBe($matching ? null : 'operation-metrics-credentials-reset');
+    $this->assertDatabaseCount('operation_engine_steps', 0);
+    if ($matching) {
+        Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+    } else {
+        Bus::assertDispatched(StartAdmittedSwampRun::class, fn ($job): bool => $job->operationId === $id);
+    }
+})->with(['matching worker store' => true, 'different worker store' => false]);

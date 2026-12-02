@@ -184,6 +184,13 @@ final class RoutePublicationHolds
         return $nodes === [] || (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes));
     }
 
+    /** @param list<int> $nodes */
+    public function holdsRun(Operation $operation, array $nodes): bool
+    {
+        return DB::table('route_publication_holds')->where('operation_id', $operation->id)
+            ->whereIn('node_id', $nodes)->whereNull('lease_until')->count() === count($nodes);
+    }
+
     /** A Route write that waits for a held Node: native workflows report `waiting` too, and those are not ours. */
     public static function waitsForNodes(Operation $operation): bool
     {
