@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ $# == 3 && $1 == env_import && $3 =~ ^p1-[a-f0-9]{16}$ ]]
+[[ $# == 3 && ( $1 == env_import || $1 == run_steps ) && $3 =~ ^p1-[a-f0-9]{16}$ ]]
 phase=$2 fixture=$3
 base=/home/orbit/mig-env-$fixture
 unit=mig-env-$fixture.service
 [[ $(realpath -- "$0") == "$base/driver" && $(id -un) == orbit ]]
 cd "$base"
+[[ $1 == "$(head -n1 case)" ]]
 inside() {
     local pid
     pid=$(sudo -n systemctl show -p MainPID --value "$unit")
@@ -33,7 +34,11 @@ case $phase in
         done
         exit 1
         ;;
-    act|observe) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    act) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    observe)
+        inside "$phase" >"$phase.out" 2>"$phase.err"
+        python3 -c 'import json,sys; checks=json.load(sys.stdin)["checks"]; assert checks and all(v is True for v in checks.values())' <observe.out
+        ;;
     cleanup) stop; touch cleaned ;;
     diagnostic|evidence)
         python3 - "$phase" <<'PY'
@@ -87,22 +92,29 @@ if sys.argv[1] == "diagnostic":
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
+        "fixture_checks_failed": sorted(set(re.findall(
+            r"(?m)^fixture-check: ([a-z0-9_]+)$", read("observe.err") + read("act.err")
+        ))),
         "cleanup_verified": Path("cleaned").is_file(),
     }
     print(json.dumps(diagnostic), file=sys.stderr)
 else:
     run = runs[-1]
     assert run["status"] == "succeeded"
-    for job, checks in {"stock": ["check-setup", "check-act", "check-observe"], "cleanup": ["check-cleanup"]}.items():
+    case, owner, _ = read("case").splitlines()
+    job = "stock" if case == "env_import" else "empty-setup"
+    for job, checks in {job: ["check-setup", "check-act", "check-observe"], "cleanup": ["check-cleanup"]}.items():
         assert all(facts(run)[job][step] == "succeeded" for step in checks)
     assert Path("cleaned").is_file()
     observed = json.loads(read("observe.out"))
     assert all(value is True for value in observed["checks"].values())
     print(json.dumps({
-        "scenario_id": "host-env-import-adopts-owned-file",
+        "scenario_id": "host-env-import-adopts-owned-file" if case == "env_import" else "empty-project-setup",
         "run_id": run["id"],
         "php_build": read("source-revision").strip(),
-        "owner": "php",
+        "owner": owner,
+        **({"rust_source": read("rust-source").strip(),
+            "rust_binary_sha256": read("rust-binary-sha256").strip()} if owner == "rust" else {}),
         "status": run["status"],
         "steps": facts(run),
         **observed,

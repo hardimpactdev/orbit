@@ -25,3 +25,7 @@ Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects
 R1 remains at `8d944f2d63a1d3b7d8520e0a0fdc18e685911fbd`, chart `ea908c362990d85edd76df5162ef106f6962ffd8`, brief `8f6c0acd3c06de12e7ef02d5d9ab1ae2c8cc252e`. R2 supersedes the concurrent read and late UID/size check.
 
 The pinned Orbit renderer opened all 13 numbered R2 explanations. Scratch placement passed `bin/docs-flows` and `bin/check-flows`.
+
+## Phase 2 stock rerun
+
+The [sanitized stock evidence](../swamp/instance/env_import/evidence/php-stock-phase2.json) records a second passing run of the private host-checkout fixture. The sealed Node read at the migration base still hashes bytes before applying any caller-supplied UID or whole-file limit. Rust admission remains blocked for this fixture.

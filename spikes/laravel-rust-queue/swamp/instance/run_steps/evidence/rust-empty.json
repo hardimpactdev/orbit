@@ -1,0 +1,43 @@
+{
+  "scenario_id": "empty-project-setup",
+  "run_id": "7fd829cf-7b99-4135-8d38-0425244396a9",
+  "php_build": "86b4fb28ed96d3afad30cd6247e3913ccab5867f",
+  "owner": "rust",
+  "rust_source": "938d0ed0b0e753f144626c8acce7ec7c7d219dde",
+  "rust_binary_sha256": "fc42af306664659c829b03a8672ad74885984672ce0d3514dfcb719498d27850",
+  "status": "succeeded",
+  "steps": {
+    "empty-setup": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "engine-1",
+  "http_status": 202,
+  "result": {
+    "instance_id": 1,
+    "outcome": "succeeded",
+    "no_op": true
+  },
+  "accepted_to_terminal_ms": 4173,
+  "checks": {
+    "public_identity_and_status": true,
+    "public_result_matches": true,
+    "setup_state_cleared": true,
+    "checkout_unchanged": true,
+    "no_machine_steps": true,
+    "no_member_executed": true,
+    "owner_matches": true,
+    "duplicate_delivery_is_stable": true
+  },
+  "leftovers": 0
+}

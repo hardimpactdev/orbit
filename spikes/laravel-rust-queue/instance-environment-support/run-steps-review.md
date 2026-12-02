@@ -27,3 +27,9 @@ The stock workflow discards command stdout at execution. It retains stderr in na
 R1 remains at `27077a3606a48b42a6de82ccaf727edcb99466c9`, chart `1f174e7e6c6cf3e168f1f9ae59add83fcee181d3`, brief `56cbe8b405a94c48037197c9e341bf45ccc99d17`.
 
 The pinned Orbit renderer opened all 12 numbered R2 explanations. Scratch placement passed `bin/docs-flows` and `bin/check-flows`.
+
+## Phase 2 empty setup
+
+The Rust family handler settles only a root, version 1 Operation bound to `instance.run_steps.empty_setup`. PHP admits the request and captures the Project configuration, target and execution account. The worker rechecks that capture and the empty list under the SQLite writer before atomically settling the Operation and clearing the setup failure and pending state. There are no machine steps, orders or receipts.
+
+The [empty setup workflow](../swamp/instance/run_steps/proof-empty.yaml) exercises the stock PHP workflow and the Rust worker through separate private databases. The Rust fixture binds a queued PHP admission and delivers a start event at the PHP engine boundary, including duplicate delivery. Production owner selection and durable start publication for this plan remain integration work. The nonempty case still requires the approved setup runner.

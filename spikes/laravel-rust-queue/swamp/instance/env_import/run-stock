@@ -2,7 +2,17 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+case_name=${MIG_FIXTURE_CASE:-env_import}
+owner=${MIG_FIXTURE_OWNER:-php}
+case "$case_name:$owner" in
+    env_import:php) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
+    run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
+    *) exit 2 ;;
+esac
 revision=09fa067316d9cab98609f71769f9785ffd5e3a11
+if [[ $case_name == run_steps ]]; then
+    revision=$(git rev-parse 86b4fb28ed)
+fi
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
 df -P /home/agent | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'
@@ -40,7 +50,21 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tar -C "$here" -cf - driver runtime fixture.php proof.yaml | orbit tar -xf - -C "$base"
+tar -C "$here" -cf - driver runtime fixture.php | orbit tar -xf - -C "$base"
+orbit tee "$base/proof.yaml" <"$proof" >/dev/null
+printf '%s\n' "$case_name" "$owner" "$workflow" | orbit tee "$base/case" >/dev/null
+if [[ $case_name == run_steps ]]; then
+    orbit tee "$base/setup-fixture.php" <"$here/../run_steps/fixture.php" >/dev/null
+fi
+if [[ $owner == rust ]]; then
+    orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/rust-gateway"
+    git rev-parse HEAD | orbit tee "$base/rust-source" >/dev/null
+    sha256sum "${MIG_RUST_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/rust-binary-sha256" >/dev/null
+    sed -n 's/^pub const ENGINE_START: &str = "\([^"]*\)";$/\1/p' \
+        "$here/../../../../../apps/agent/crates/orbit-nats/src/subjects.rs" |
+        orbit tee "$base/start-subject" >/dev/null
+fi
 orbit bash -euo pipefail -c '
     cd "$1"
     export SWAMP_HOME="$1/swamp-home" DENO_DIR="$1/deno"
@@ -48,8 +72,8 @@ orbit bash -euo pipefail -c '
     swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
     cp proof.yaml repo/workflows/workflow-stock.yaml
     cd repo
-    swamp workflow validate php-stock-env-import --json >../validate.out 2>../validate.err
-' _ "$base" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
+    swamp workflow validate "$2" --json >../validate.out 2>../validate.err
+' _ "$base" "$workflow" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
 orbit bash -euo pipefail -c '
     base=$1; revision=$2
     cd /home/orbit/orbit
@@ -60,6 +84,7 @@ orbit bash -euo pipefail -c '
     mkdir "$base/source"
     git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml \
         swamp/workflows/workflow-operation-instance-env-import.yaml \
+        swamp/workflows/workflow-operation-instance-setup-direct.yaml \
         swamp/extensions/behaviors/operations/instance-env-import | tar -xf - -C "$base/source"
     for package in apps/gateway packages/php-sdk; do
         cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
@@ -70,15 +95,15 @@ orbit bash -euo pipefail -c '
     printf "%s\n" "$revision" >"$base/source-revision"
 ' _ "$base" "$revision" || { echo 'Stock source staging failed' >&2; exit 1; }
 orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
-    orbit "$base/driver" env_import diagnostic "$fixture"
+    orbit "$base/driver" "$case_name" diagnostic "$fixture"
     exit 1
 }
 status=0
 orbit bash -ec '
     cd "$1/repo"
     export SWAMP_HOME="$1/swamp-home" DENO_DIR="$1/deno"
-    swamp workflow run php-stock-env-import --input "fixture=$2" --skip-reports --timeout 12m --json >../run.json 2>../run.err
-' _ "$base" "$fixture" || status=$?
-orbit "$base/driver" env_import diagnostic "$fixture"
+    swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout 12m --json >../run.json 2>../run.err
+' _ "$base" "$fixture" "$workflow" || status=$?
+orbit "$base/driver" "$case_name" diagnostic "$fixture"
 (( status == 0 )) || exit "$status"
-summary=$(orbit "$base/driver" env_import evidence "$fixture")
+summary=$(orbit "$base/driver" "$case_name" evidence "$fixture")

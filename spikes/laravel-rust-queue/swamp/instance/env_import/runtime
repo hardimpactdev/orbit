@@ -5,6 +5,8 @@ base=$1
 phase=$2
 [[ $base =~ ^/home/orbit/mig-env-p1-[a-f0-9]{16}$ ]]
 cd "$base"
+mapfile -t fixture_case <case
+case_name=${fixture_case[0]} owner=${fixture_case[1]}
 
 if [[ $phase == hold ]]; then
     exec >"$base/holder.out" 2>"$base/holder.err"
@@ -86,6 +88,9 @@ services)
     cd source/apps/gateway
     php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
     php "$base/fixture.php" "$base" seed
+    if [[ $case_name == run_steps ]]; then
+        php "$base/setup-fixture.php" "$base" seed
+    fi
     test -f "$base/seeded"
     cd "$product"
     principal="user:${base##*/}"
@@ -110,7 +115,18 @@ services)
     export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/api")"
     export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
     php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
-    php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
+    if [[ $owner == rust ]]; then
+        # The local plan sends no machine orders. Only the private worker socket is used.
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" SPIKE_NATS_SEED_FILE="$base/keys/unused"
+        "$base/rust-gateway" engine:worker >"$base/engine.log" 2>&1 &
+        for ((i=0;i<50;i++)); do
+            [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break
+            sleep .1
+        done
+        test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    else
+        php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
+    fi
     cd "$product"
     echo readiness >"$base/stage"
     for ((i=0;i<45;i++)); do
@@ -128,15 +144,27 @@ services)
     ;;
 act)
     echo admission >stage
+    suffix=environment/import data='{"replace":false}'
+    if [[ $case_name == run_steps ]]; then
+        suffix=setup data='{}'
+    fi
     status=$(api -o accepted.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-        -H "Idempotency-Key: ${base##*/}" --data '{"replace":false}' http://127.0.0.1:18431/api/v1/instances/1/environment/import)
+        -H "Idempotency-Key: ${base##*/}" --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix")
     printf '%s\n' "$status" >accepted.status
     [[ $status == 202 ]]
     date +%s%3N >accepted.ms
-    id=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.env_import" and d["target_id"]==1 and type(d["id"]) is int and d["id"]>0; print(d["id"])' <accepted.json)
+    id=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance."+sys.argv[1] and d["target_id"]==1 and type(d["id"]) is int and d["id"]>0; print(d["id"])' "$case_name" <accepted.json)
     echo settlement >stage
+    if [[ $owner == rust ]]; then
+        php "$base/setup-fixture.php" "$base" bind
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+        for delivery in 1 2; do
+            php "$base/setup-fixture.php" "$base" deliver
+            api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >"delivery-$delivery.json"
+        done
+    fi
     for ((i=0;i<75;i++)); do
-        php "$base/fixture.php" "$base" settle
+        if [[ $owner == php ]]; then php "$base/fixture.php" "$base" settle; fi
         api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >terminal.json
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
@@ -150,7 +178,11 @@ act)
     ;;
 observe)
     echo observations >stage
-    php "$base/fixture.php" "$base" observe
+    if [[ $case_name == run_steps ]]; then
+        php "$base/setup-fixture.php" "$base" observe
+    else
+        php "$base/fixture.php" "$base" observe
+    fi
     ;;
 *) exit 2 ;;
 esac
