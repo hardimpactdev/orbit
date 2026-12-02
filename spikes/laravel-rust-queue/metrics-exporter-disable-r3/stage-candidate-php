@@ -9,8 +9,8 @@ sha=${2:?approved PHP archive SHA-256}
 source=${3:?builder manifest}
 [[ $revision =~ ^[0-9a-f]{40}$ && $sha =~ ^[0-9a-f]{64}$ ]]
 archive=/home/agent/metrics-exporter-r3-handoff/php-$revision.tar.gz
-[[ $(jq -er '.php_source_commit' "$source") == "$revision" ]]
-[[ $(jq -er '.php_archive_sha256' "$source") == "$sha" ]]
+[[ $(jq -er '.source.php_commit // .php_source_commit' "$source") == "$revision" ]]
+[[ $(jq -er '.php.archive_sha256 // .php_archive_sha256' "$source") == "$sha" ]]
 printf '%s  %s\n' "$sha" "$archive" | sha256sum -c
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 stage="$base/php-$revision"

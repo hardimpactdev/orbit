@@ -41,7 +41,7 @@ case $action in
             unshare --net --pid --fork --mount-proc --kill-child -- \
             "$base/proof/namespace" "$owner" "$attempt" || status=$?
         if ((status != 0)); then
-            for log in migrate caddy fpm swamp queue observer; do
+            for log in migrate caddy fpm swamp queue observer rust-worker consumer scheduler; do
                 path="$attempt/runtime/$log.log"
                 [[ ! -f $path ]] || tail -n 12 "$path" >&2
             done

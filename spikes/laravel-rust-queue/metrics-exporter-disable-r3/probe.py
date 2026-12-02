@@ -302,7 +302,7 @@ return $packages;
             assert digest(binary) == pin['binary_sha256']
             assert source.splitlines()[0] == f"commit={pin['php_source_commit']}"
             socket = work / 'engine.sock'
-            env.update(ORBIT_RUST_METRICS_EXPORTER_PREFERENCE='true', ORBIT_RUST_ENGINE_SOCKET=str(socket))
+            env.update(ORBIT_RUST_METRICS_EXPORTER_PREFERENCE='1', ORBIT_RUST_ENGINE_SOCKET=str(socket))
             rust_env = {
                 'PATH': env['PATH'], 'HOME': env['HOME'], 'DB_DATABASE': str(db),
                 'SPIKE_NATIVE_DB': str(work / 'native.sqlite'), 'SPIKE_NATS_URL': 'nats://10.231.0.1:14222',
@@ -315,10 +315,12 @@ return $packages;
             launch('consumer', [*cli, 'artisan', 'orbit:engine-consume'], exe=PHP)
             wait(lambda: 'consuming receipts and engine events' in (work / 'consumer.log').read_text())
             save(attempt / 'jetstream-before.json', json_helper('jetstream'))
-        launch('queue', [*cli, 'artisan', 'queue:work', 'database', '--queue=operation-starts,operations-prompt',
+        launch('queue', [*cli, 'artisan', 'queue:work', 'database', '--queue=operation-starts,operations-prompt,operations',
                          '--sleep=1', '--tries=1', '--timeout=120', '-v'], exe=PHP)
         if owner == 'stock':
             launch('observer', [*helper, 'watch'], exe=PHP)
+        else:
+            launch('scheduler', [*cli, 'artisan', 'schedule:work'], exe=PHP)
         (work / 'fpm.conf').write_text(f"""
 [global]
 pid={work}/fpm.pid

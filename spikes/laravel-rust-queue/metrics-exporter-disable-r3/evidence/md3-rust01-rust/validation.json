@@ -1,0 +1,92 @@
+{
+  "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+  "workflowName": "exporter-disable-without-metrics-owner",
+  "validations": [
+    {
+      "name": "Schema validation",
+      "passed": true
+    },
+    {
+      "name": "Unique job names",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'case'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "Unique step names in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Valid job dependency references",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'case'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "Valid step dependency references in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic job dependencies",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'setup'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'case'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'parity'",
+      "passed": true
+    },
+    {
+      "name": "No cyclic step dependencies in job 'cleanup'",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'verify' in job 'setup' (${{ \"md3-verify-\" + inputs.fixture + \"-\" + inputs.owner }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'ordinary-delete' in job 'case' (${{ \"md3-delete-\" + inputs.fixture + \"-\" + inputs.owner }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'compare' in job 'parity' (${{ \"md3-compare-\" + inputs.fixture }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Step inputs for 'dispose' in job 'cleanup' (${{ \"md3-cleanup-\" + inputs.fixture + \"-\" + inputs.owner }}.execute)",
+      "passed": true
+    },
+    {
+      "name": "Tags",
+      "passed": true
+    }
+  ],
+  "totalWarnings": 0,
+  "passed": true
+}

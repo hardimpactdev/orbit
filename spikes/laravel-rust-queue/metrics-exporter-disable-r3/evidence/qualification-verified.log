@@ -1,0 +1,15 @@
+/home/agent/metrics-exporter-r3-handoff/qualification/php-focused-12e31ef.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/real-worker-check-final.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/worker-deliveries.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/check-local-worker.py: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/cargo-release.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/phpstan-focused.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/pint-12e31ef.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/docs-build-final.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/docs-lint-final.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/docs-impact-final.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/docs-unaffected.txt: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/task-check.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/php-focused.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/real-worker-check.log: OK
+/home/agent/metrics-exporter-r3-handoff/qualification/worker-deliveries-first.log: OK

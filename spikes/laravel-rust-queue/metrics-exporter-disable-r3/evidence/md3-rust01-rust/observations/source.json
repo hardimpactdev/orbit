@@ -1,0 +1,7 @@
+{
+  "composer_lock_sha256": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+  "front": "/home/orbit/metrics-exporter-r3-disable-81337f55/rust/apps/gateway/public/index.php",
+  "front_sha256": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+  "manifest": "commit=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a\ngateway_tree=8b12ef457a5b657ad9747a12e5ab849895041c0d\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n",
+  "source_manifest_sha256": "a6764abf1bd74f65b4891a3a7a95e5448bace98a9f0fb6723531283426f45f14"
+}

@@ -1,0 +1,266 @@
+[
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:34:43+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "scrape_wait": [
+            "timeout",
+            "60",
+            "sh",
+            "-c",
+            "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+            "scrape-wait",
+            "http://127.0.0.1:9090/api/v1/targets?state=active",
+            "\"10.231.0.2:9100\""
+          ],
+          "service": null,
+          "ssh_execution": {
+            "control_node_id": 1,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICe+WzUH/++HoTyYITSurRBqEHS2vfdb48YdgTqfuuO6 md3-fixture-worker",
+            "target": {
+              "host": "10.231.0.2",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDcM/9nRwD2RsM8pi5zneN0xw78/Qrty7IPLVOetPpc/"
+              ],
+              "name": "target",
+              "node_id": 2,
+              "port": 22,
+              "user": "root"
+            }
+          }
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "e41fe4e2-0f4d-4cb8-bf4f-c1ddc9452af9"
+      }
+    },
+    "key": "md3-rust01-rust-exporter-disable",
+    "method": "DELETE",
+    "path": "/api/v1/metrics/exporters/2",
+    "received_ns": 1952361235482556,
+    "request_id": "e41fe4e2-0f4d-4cb8-bf4f-c1ddc9452af9",
+    "response_request_id": "e41fe4e2-0f4d-4cb8-bf4f-c1ddc9452af9",
+    "started_ns": 1952360702843088,
+    "status": 202
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:34:43+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": 2,
+        "ready_at": null,
+        "result": null,
+        "sequence": 1,
+        "started_at": null,
+        "status": "queued",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "6bce0c72-f720-4c45-9106-59ee9c3212eb"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1952361276013474,
+    "request_id": "6bce0c72-f720-4c45-9106-59ee9c3212eb",
+    "response_request_id": "6bce0c72-f720-4c45-9106-59ee9c3212eb",
+    "started_ns": 1952361235653027,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:34:43+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": "2026-12-02T02:34:43+00:00",
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "service": null
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "node_id": 2,
+          "preference_only": true,
+          "status": "disabled"
+        },
+        "sequence": 2,
+        "started_at": "2026-12-02T02:34:43+00:00",
+        "status": "succeeded",
+        "steps": [],
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "35d39058-5712-4a47-981d-551561bfe9c4"
+      }
+    },
+    "key": null,
+    "method": "GET",
+    "path": "/api/v1/operations/1",
+    "received_ns": 1952361349798793,
+    "request_id": "35d39058-5712-4a47-981d-551561bfe9c4",
+    "response_request_id": "35d39058-5712-4a47-981d-551561bfe9c4",
+    "started_ns": 1952361326255253,
+    "status": 200
+  },
+  {
+    "body": {
+      "data": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "created_at": "2026-12-02T02:34:43+00:00",
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "finished_at": "2026-12-02T02:34:43+00:00",
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "enabled": false,
+          "exporter_address": "10.231.0.2",
+          "exporter_node_id": 2,
+          "metrics_address": null,
+          "runtime": null,
+          "scrape_wait": [
+            "timeout",
+            "60",
+            "sh",
+            "-c",
+            "until body=$(curl -fs \"$1\") && ! printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+            "scrape-wait",
+            "http://127.0.0.1:9090/api/v1/targets?state=active",
+            "\"10.231.0.2:9100\""
+          ],
+          "service": null,
+          "ssh_execution": {
+            "control_node_id": 1,
+            "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICe+WzUH/++HoTyYITSurRBqEHS2vfdb48YdgTqfuuO6 md3-fixture-worker",
+            "target": {
+              "host": "10.231.0.2",
+              "host_keys": [
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDcM/9nRwD2RsM8pi5zneN0xw78/Qrty7IPLVOetPpc/"
+              ],
+              "name": "target",
+              "node_id": 2,
+              "port": 22,
+              "user": "root"
+            }
+          }
+        },
+        "kind": "metrics.exporter_disable",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "node_id": 2,
+          "preference_only": true,
+          "status": "disabled"
+        },
+        "sequence": 2,
+        "started_at": "2026-12-02T02:34:43+00:00",
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "metrics",
+        "triggered_by": "operator"
+      },
+      "meta": {
+        "request_id": "c7234b30-6576-484e-b24a-6a9f78e768c6"
+      }
+    },
+    "key": "md3-rust01-rust-exporter-disable",
+    "method": "DELETE",
+    "path": "/api/v1/metrics/exporters/2",
+    "received_ns": 1952361373783053,
+    "request_id": "c7234b30-6576-484e-b24a-6a9f78e768c6",
+    "response_request_id": "c7234b30-6576-484e-b24a-6a9f78e768c6",
+    "started_ns": 1952361350023386,
+    "status": 202
+  }
+]
