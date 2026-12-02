@@ -109,6 +109,7 @@ class RequiredGateTest(unittest.TestCase):
         # The key names the compiler that the action's own step installed.
         self.assertLess(next(index for index, step in enumerate(steps) if step.get('id') == 'rust'), steps.index(restore))
         self.assertIn('steps.rust.outputs.version', save['with']['key'])
+        self.assertTrue(save['with']['key'].endswith('-dependencies'))
 
         uses = './.github/actions/agent-cargo-cache'
         agent = workflow['agent']
@@ -124,12 +125,16 @@ class RequiredGateTest(unittest.TestCase):
         cache = next(step for step in warm['steps'] if step.get('uses') == uses)
         self.assertEqual({'save': True}, cache['with'])
         # An entry with the exact key needs no build. Otherwise the job builds what the Rust agent job compiles and
-        # runs no test: Clippy reuses the dependencies of `cargo check`.
+        # runs no test. Clippy reuses the dependencies of `cargo check` and fresh checkouts rebuild workspace crates.
         build = warm['steps'][-1]
         self.assertLess(warm['steps'].index(cache), len(warm['steps']) - 1)
         self.assertEqual(build['if'], f"steps.{cache['id']}.outputs.cache-hit != 'true'")
         self.assertEqual('apps/agent', build['working-directory'])
-        self.assertEqual(['cargo check --locked --all-targets', 'scripts/check-crates test --locked --no-run'], build['run'].splitlines())
+        self.assertEqual([
+            'cargo check --locked --all-targets',
+            'scripts/check-crates test --locked --no-run',
+            'cargo clean --locked --workspace',
+        ], build['run'].splitlines())
         commands = [step.get('run', '').strip() for step in agent['steps']]
         self.assertIn('cargo check --locked --all-targets', commands)
         self.assertIn('scripts/check-crates test --locked', commands)
