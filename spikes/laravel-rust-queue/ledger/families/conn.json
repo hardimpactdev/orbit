@@ -294,10 +294,7 @@
       ]
     },
     "conn.launch": {
-      "blockers": [
-        "Typed inspect, first-message send, and authoritative readback under the exact guest-local incarnation witness.",
-        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -310,21 +307,19 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": "2388a9183d45156d87e3d5ef347bf36a8efc1ecd",
-        "missing_primitives": [
-          "Guest-equivalent typed Conn launch inspection, first-message send, and exact-incarnation acceptance readback."
-        ],
+        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn.rs",
           "spikes/laravel-rust-queue/src/families/conn_tasks/conn/gateway.rs",
-          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/launch.rs"
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn/launch.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn_launch_receipts.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": false
+        "uses_orbit_nats": true
       },
       "kind": "conn.launch",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch",
@@ -345,14 +340,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:10.810Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/paired/proof.yaml"
+        },
+        {
+          "case_id": "conn-launch-live-accepted",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
+          "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:41:45.235Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-live-lost-reply",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-lost-reply.json",
+          "notes": "The fixture forwarded exactly one real send per owner and dropped its successful reply. Both parents retired the settled first child and recovered the same persisted message through one read-only child. The Rust child used conn.guest_thread.read with authenticated JetStream and both streams drained. Fixture teardown left zero resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "1488fdbd-1fe5-4aa8-8f1e-07a3dc27de7a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:44:15.111Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
     },
     "conn.launch_dispatch": {
-      "blockers": [
-        "Typed Conn send and authoritative readback with guest-equivalent authority",
-        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -365,17 +377,17 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Typed Conn send and authoritative readback with guest-equivalent authority"
+        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn_launch_receipts.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "conn.launch_dispatch",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch-dispatch",
@@ -386,14 +398,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:35:43.964Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch_dispatch/proof.yaml"
+        },
+        {
+          "case_id": "conn-launch-live-accepted",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
+          "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:41:45.235Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
+        },
+        {
+          "case_id": "conn-launch-live-lost-reply",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-lost-reply.json",
+          "notes": "The fixture forwarded exactly one real send per owner and dropped its successful reply. Both parents retired the settled first child and recovered the same persisted message through one read-only child. The Rust child used conn.guest_thread.read with authenticated JetStream and both streams drained. Fixture teardown left zero resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "1488fdbd-1fe5-4aa8-8f1e-07a3dc27de7a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:44:15.111Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
     },
     "conn.launch_inspect": {
-      "blockers": [
-        "Typed Conn preparation with guest-equivalent authority",
-        "The typed guest transport requires a new registered executor action. The executor action gate requires its Built catalogue row in docs/reference/executor.md. Using the existing pinned WebSocket stack from the host primitive also requires updating apps/agent/Cargo.lock. Both files are outside the Shark edit scope."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:37:58Z",
         "approved_by": "delegated-parent",
@@ -406,17 +435,17 @@
       },
       "family": "conn",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Typed Conn preparation with guest-equivalent authority"
+        "commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/conn_launch_receipts.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "conn.launch_inspect",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "stock-conn-launch-inspect",
@@ -427,6 +456,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:37:39.663Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch_inspect/proof.yaml"
+        },
+        {
+          "case_id": "conn-launch-live-accepted",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/shark-live-accepted.json",
+          "notes": "Paired public admission on disposable Conn 0.7.0 guests. Native stock Swamp versus authenticated signed Rust inspect and first send. Both accepted the byte-exact first message, projected readiness, published once, and replayed the same parent. The Rust order and receipt streams drained and fixture teardown left zero resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:41:45.235Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/live-pair.yaml"
         }
       ]
     },
@@ -783,5 +822,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:01:24.991Z"
+  "updated_at": "2026-12-02T22:44:15.111Z"
 }

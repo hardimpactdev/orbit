@@ -1,0 +1,115 @@
+{
+  "scenario_id": "conn-launch-live-pair",
+  "source_commit": "a89085731e80a4bfbca612f193a974ef9a211384",
+  "run_id": "a77f24ce-9bb5-4675-b0ea-a3b7c0c37be5",
+  "status": "succeeded",
+  "verified_at": "2026-12-02T22:41:45.235Z",
+  "duration_ms": 62488,
+  "conn_version": "0.7.0",
+  "jobs": [
+    {
+      "name": "compare",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "run",
+          "status": "succeeded",
+          "duration": 62378
+        },
+        {
+          "name": "verify",
+          "status": "succeeded",
+          "duration": 4
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "clear-gateway-copies",
+          "status": "succeeded",
+          "duration": 74
+        }
+      ]
+    }
+  ],
+  "binaries_sha256": {
+    "worker": "57df8a345a4731cd9a1eff242348be9e04fb7922c0a620bb4b550800f72789df",
+    "executor": "2fc7f3defc747dd7f3dc85f28634828abdff9e62ee15f1f7fedc06d3da5d6bc5",
+    "conn": "3927a4ba0ebc1ab0a15c5fe525c0f1efffce0d951882eb981f0b6ed75a881e3f",
+    "nats": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "proof": "launch",
+  "observed": [
+    {
+      "owner": "stock",
+      "parent_id": 1,
+      "children": {
+        "conn.launch_inspect": {
+          "id": 2,
+          "run_id": "1dec8de3-6ecd-47be-9045-5bf96aedad1d"
+        },
+        "conn.launch_dispatch": {
+          "id": 3,
+          "run_id": "aff37e4e-b986-4e03-b5fd-126c356408ee"
+        }
+      },
+      "launch": {
+        "status": "succeeded",
+        "phase": "ready",
+        "readiness": {
+          "workspace_server": true,
+          "first_message": true,
+          "application_preview": null
+        },
+        "requested_provider_available": true,
+        "model_selection": null,
+        "exact_guest_message": true,
+        "published_once": true,
+        "idempotent_replay": true,
+        "private_intent_removed": true
+      }
+    },
+    {
+      "owner": "rust",
+      "parent_id": 1,
+      "children": {
+        "conn.launch_inspect": {
+          "id": 2,
+          "run_id": "engine-2",
+          "receipt_actions": [
+            "conn.guest_project.inspect"
+          ]
+        },
+        "conn.launch_dispatch": {
+          "id": 3,
+          "run_id": "engine-3",
+          "receipt_actions": [
+            "conn.guest_thread.send"
+          ]
+        }
+      },
+      "pending_orders": 0,
+      "pending_receipts": 0,
+      "launch": {
+        "status": "succeeded",
+        "phase": "ready",
+        "readiness": {
+          "workspace_server": true,
+          "first_message": true,
+          "application_preview": null
+        },
+        "requested_provider_available": true,
+        "model_selection": null,
+        "exact_guest_message": true,
+        "published_once": true,
+        "idempotent_replay": true,
+        "private_intent_removed": true
+      }
+    }
+  ],
+  "invocation_changed": false,
+  "fixture_leftovers": 0
+}
