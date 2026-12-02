@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\Engine;
 use App\Domain\Operations\OperationRequestFingerprint;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentCommands\AgentDelivery;
@@ -183,4 +184,13 @@ it('routes an enabled node family only after peer access and leaves other famili
     $this->getJson($url)->assertForbidden();
     Http::assertSentCount(1);
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
+});
+
+it('keeps the receipt fence for Rust-owned database server removal', function (): void {
+    $removal = new Operation;
+    $removal->forceFill(['id' => 1, 'kind' => 'database_server.destroy', 'state' => ['engine' => ['owner' => 'rust']]]);
+    expect(Engine::requiresReceipt($removal))->toBeTrue();
+
+    $removal->forceFill(['state' => []]);
+    expect(Engine::requiresReceipt($removal))->toBeFalse();
 });
