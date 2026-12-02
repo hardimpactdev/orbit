@@ -177,7 +177,7 @@ pub(crate) fn ensure(
             return Ok(0);
         }
     }
-    let bytes = Zeroizing::new(content.bytes(system)?);
+    let bytes = Zeroizing::new(content.private_bytes(system)?);
     if bytes.len() > MAX_BYTES {
         return Err(invalid("account file content exceeds its bound"));
     }
@@ -320,5 +320,19 @@ mod tests {
         assert_eq!(after.mode() & 0o7777, 0o640);
         assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
         assert_eq!(std::fs::read_dir(system.root()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn account_file_private_content_lives_only_for_its_blocking_order() {
+        let cache = tempfile::tempdir().unwrap();
+        let system = crate::NodeSystem::new(cache.path());
+        let digest = sha256(b"replacement");
+        std::fs::write(cache.path().join(&digest), b"replacement").unwrap();
+        assert!(system.private_blob(&digest).is_err());
+        crate::NodeSystem::with_private_blob(digest.clone(), b"replacement".to_vec(), || {
+            assert_eq!(system.private_blob(&digest).unwrap(), b"replacement");
+            assert!(system.private_blob(&sha256(b"other")).is_err());
+        });
+        assert!(system.private_blob(&digest).is_err());
     }
 }

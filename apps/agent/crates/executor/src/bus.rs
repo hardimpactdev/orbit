@@ -315,17 +315,28 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                if let Err(code) = self.fetch_blobs(verified.action(), verified.input()).await {
-                    log(&format!("content of {} unavailable: {code}", verified.operation()));
-                    let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
-                        "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
-                    (line, dedup)
+                let blob = if private_account_file(verified.action(), verified.input()) {
+                    let left = verified.expires_ms().saturating_sub(server::now_ms());
+                    tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input())).await
+                        .unwrap_or(Err(orbit_executor_core::executor::ORDER_EXPIRED))
+                        .map(Some)
                 } else {
-                    let line = self.run(&message, executor, verified, now, log).await;
-                    // Only the order's own result uses the nonce as its message id. A refusal, such as the replay of a
-                    // redelivered order, must never take that id, or JetStream would drop the real result as a duplicate.
-                    let dedup = if line["status"] == "refused" { format!("refused-{dedup}") } else { dedup };
-                    (line, dedup)
+                    self.fetch_blobs(verified.action(), verified.input()).await.map(|()| None)
+                };
+                match blob {
+                    Err(code) => {
+                        log(&format!("content of {} unavailable: {code}", verified.operation()));
+                        let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
+                            "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
+                        (line, dedup)
+                    }
+                    Ok(blob) => {
+                        let line = self.run(&message, executor, verified, now, log, blob).await;
+                        // Only the order's own result uses the nonce as its message id. A refusal, such as the replay of a
+                        // redelivered order, must never take that id, or JetStream would drop the real result as a duplicate.
+                        let dedup = if line["status"] == "refused" { format!("refused-{dedup}") } else { dedup };
+                        (line, dedup)
+                    }
                 }
             }
         };
@@ -379,9 +390,16 @@ impl Job {
         verified: orbit_executor_core::order::VerifiedOrder,
         now: u64,
         log: Log,
+        private_blob: Option<(String, Vec<u8>)>,
     ) -> serde_json::Value {
         let executor = Arc::clone(executor);
-        let mut work = tokio::task::spawn_blocking(move || server::run_line(&executor, &verified, now, log, "nats"));
+        let mut work = tokio::task::spawn_blocking(move || {
+            let run = |started| server::run_line(&executor, &verified, started, log, "nats");
+            match private_blob {
+                Some((digest, bytes)) => orbit_executor_host::NodeSystem::with_private_blob(digest, bytes, || run(server::now_ms())),
+                None => run(now),
+            }
+        });
         let mut progress = tokio::time::interval(PROGRESS_EVERY);
         progress.tick().await;
         loop {
@@ -444,6 +462,20 @@ impl Job {
         }
         Ok(())
     }
+
+    async fn fetch_private_blob(&self, input: &serde_json::Value) -> Result<(String, Vec<u8>), &'static str> {
+        let digest = input.pointer("/content/blob/sha256").and_then(serde_json::Value::as_str)
+            .filter(|value| valid_digest(value)).ok_or("blob.input_invalid")?;
+        let reply = self.client.request(subjects::content_get_subject(&self.node, digest), "".into())
+            .await.map_err(|_| "blob.fetch_failed")?;
+        if reply.status.is_some_and(|status| status != async_nats::StatusCode::OK) {
+            return Err("blob.missing");
+        }
+        if reply.payload.len() > 1024 * 1024 || hex_digest(&reply.payload) != digest {
+            return Err("blob.hash_mismatch");
+        }
+        Ok((digest.to_owned(), reply.payload.to_vec()))
+    }
 }
 
 /// A refusal before verification carries the unverified Operation, action and target when the payload decodes, so the
@@ -472,6 +504,10 @@ fn with_unverified_identity(mut line: serde_json::Value, wire: &[u8]) -> serde_j
 fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
     use orbit_executor_core::action::Action;
     action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
+}
+
+fn private_account_file(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
+    action == orbit_executor_core::action::Action::FileEnsure && input["state"] == "account_file"
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {

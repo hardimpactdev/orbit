@@ -424,6 +424,13 @@ pub trait System {
     /// A message when the blob is not in the local cache.
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String>;
 
+    /// Reads an order-local blob. Test systems may supply it directly.
+    /// # Errors
+    /// The order has no private in-memory content with this digest.
+    fn private_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        self.blob(sha256)
+    }
+
     /// The kernel's host name (`uname`).
     ///
     /// # Errors
@@ -523,6 +530,27 @@ impl NodeSystem {
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
         Self { blobs: blobs.into() }
     }
+
+    /// Make one private blob available to this blocking order without writing it to the content cache.
+    pub fn with_private_blob<T>(digest: String, bytes: Vec<u8>, run: impl FnOnce() -> T) -> T {
+        struct Clear;
+
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                PRIVATE_BLOB.with(|slot| {
+                    slot.take();
+                });
+            }
+        }
+
+        PRIVATE_BLOB.with(|slot| slot.replace(Some((digest, zeroize::Zeroizing::new(bytes)))));
+        let _clear = Clear;
+        run()
+    }
+}
+
+thread_local! {
+    static PRIVATE_BLOB: std::cell::RefCell<Option<(String, zeroize::Zeroizing<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
 }
 
 impl System for NodeSystem {
@@ -596,6 +624,12 @@ impl System for NodeSystem {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
     }
+
+    fn private_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        PRIVATE_BLOB.with(|slot| {
+            slot.borrow().as_ref().filter(|(digest, _)| digest == sha256).map(|(_, bytes)| bytes.to_vec())
+        }).ok_or_else(|| "the order has no matching private blob".to_owned())
+    }
 }
 
 /// How a command run by [`System::exec`] ended.
@@ -625,10 +659,18 @@ pub(crate) struct BlobDigest {
 impl BlobRef {
     /// The blob's bytes, only when the reference is a SHA-256 and the bytes read hash to it.
     pub(crate) fn bytes(&self, system: &impl System) -> Result<Vec<u8>, Failure> {
+        self.checked_bytes(|digest| system.blob(digest))
+    }
+
+    pub(crate) fn private_bytes(&self, system: &impl System) -> Result<Vec<u8>, Failure> {
+        self.checked_bytes(|digest| system.private_blob(digest))
+    }
+
+    fn checked_bytes(&self, read: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, Failure> {
         if !DIGEST.is_match(&self.blob.sha256) {
             return Err(invalid("blob reference"));
         }
-        let bytes = system.blob(&self.blob.sha256).map_err(|detail| Failure::new("host.content_missing", detail))?;
+        let bytes = read(&self.blob.sha256).map_err(|detail| Failure::new("host.content_missing", detail))?;
         if sha256(&bytes) != self.blob.sha256 {
             return Err(Failure::new("host.content_missing", "the blob does not hash to its reference"));
         }

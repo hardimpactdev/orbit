@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
@@ -73,6 +74,10 @@ final readonly class RustEngineWorker
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'event' && $operation->kind === RustInstanceEnvironmentSync::Kind
+            && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
+            return true;
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
