@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: internal · maintenance observe
+  %% kind: project.observe
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  %% lane DB icon=server pill=target tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  participant DB as Gateway store<br/>Durable records
+  Note over GW: Accept the maintenance tick
+  %%> Requirements:
+  %%> - Use normal ScheduledProjectMaintenance replay and validate exact tick, timing and Project identity. Choose observe only after routine priority and when a group waits.
+  GW->>EN: Bind the observed groups
+  %%> How:
+  %%> - Hold the Project fence and pin the watched PR set, group states and repository. Group and child eligibility stay checked by the projection.
+  EN->>GH: Read the watched PRs
+  %%> How:
+  %%> - Use the dedicated scoped read lease. Parse exact repository, URL and provider state. Bounded licensed data matches the existing evidence contract.
+  EN->>DB: Refresh findings snapshot
+  %%> How:
+  %%> - Use the shared findings refresh owner with the same bounded rows. Select the initial candidate only for a controlled non-maintenance watched group with no pending admission or finish effect.
+  Note over GW: Project matching observations
+  %%> Result:
+  %%> - Match the still-current watch, admitted Project and observed state. Delayed evidence cannot overwrite a replaced watch. Suppress stale child admissions after cancel.
