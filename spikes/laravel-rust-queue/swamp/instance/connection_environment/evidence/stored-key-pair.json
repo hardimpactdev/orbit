@@ -1,0 +1,93 @@
+{
+  "scenario_id": "container-sync-sets-one-stored-key",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "operation_id": 1,
+    "product_run_id": "c97f774a-b2ae-4057-9e8f-ba0d872fb26b",
+    "http_status": 202,
+    "result": {
+      "environment": {
+        "status": "changed",
+        "written": [
+          "PROOF_CONNECTION"
+        ],
+        "added": [],
+        "kept": [],
+        "unchanged": []
+      },
+      "network": {
+        "egress_added": 0,
+        "firewall": 0
+      },
+      "restarted": [
+        "orbit-frankenphp.service"
+      ]
+    },
+    "elapsed_ms": 20724,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "key_ownership": true,
+      "private_values": true,
+      "vault_staging_absent": true,
+      "exact_bytes_and_metadata": true,
+      "application_cache_cleared": true,
+      "active_web_unit_replaced": true,
+      "guest_staging_absent": true
+    },
+    "owner": "php",
+    "gateway_build": "1df9839af1d4872e74df82e534abf1ea55dbe6d8",
+    "run_id": "791ed7f7-e3f5-4887-8877-d406dcd14802",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0
+  },
+  "rust": {
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "result": {
+      "environment": {
+        "status": "changed",
+        "written": [
+          "PROOF_CONNECTION"
+        ],
+        "added": [],
+        "kept": [],
+        "unchanged": []
+      },
+      "network": {
+        "egress_added": 0,
+        "firewall": 0
+      },
+      "restarted": [
+        "orbit-frankenphp.service"
+      ]
+    },
+    "elapsed_ms": 4345,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "key_ownership": true,
+      "private_values": true,
+      "vault_staging_absent": true,
+      "exact_bytes_and_metadata": true,
+      "application_cache_cleared": true,
+      "active_web_unit_replaced": true,
+      "guest_staging_absent": true
+    },
+    "orders": 8,
+    "owner": "rust",
+    "gateway_build": "1df9839af1d4872e74df82e534abf1ea55dbe6d8",
+    "run_id": "3cf0566f-b754-40b7-ad60-f0a2a53a02d5",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "binary_source": "6abb6e337dcf993d9d9074df93f8979c85b4a0ba",
+    "worker_sha256": "c9a4fd7b197a2d73546e36bc81e93ab7dbed59fd367595b7be26ee1dbb758e0e",
+    "executor_sha256": "6d6dd8f7e7018567116f80a228e8933286c5f3c47c8ff8f5b07da5277beeb969",
+    "leftovers": 0
+  }
+}

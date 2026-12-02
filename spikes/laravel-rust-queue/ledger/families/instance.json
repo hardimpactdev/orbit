@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-02T23:41:01Z",
+  "updated_at": "2026-12-02T23:51:43Z",
   "operations": {
     "instance.clone": {
       "blockers": [
@@ -102,10 +102,7 @@
       ]
     },
     "instance.connection_environment": {
-      "blockers": [
-        "Persistent paired stored-key fixture and key-level result verification are pending.",
-        "Composed guest proxy-environment convergence and pre-application-account migration remain outside the selected Rust scope."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -113,36 +110,35 @@
         "brief_path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment-review.md",
         "path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit.",
+        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit. Composed NO_PROXY convergence and older guest app-account migration remain on PHP.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
         "commit": "21fa97bc9a",
-        "missing_primitives": [
-          "Composed guest proxy-environment convergence for paths requiring a non-default NO_PROXY value."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/connection_environment.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
-          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed."
+          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed.",
+          "Paired nested-fleet stored-key proof passed with 8 signed Rust orders and zero leftovers in both legs. Focused bridge endpoint tests cover endpoint ownership reconciliation. The paired stored-key fixture supplied no endpoint."
         ]
       },
       "kind": "instance.connection_environment",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "container-sync-sets-one-stored-key",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/evidence/stored-key-pair.json",
+          "notes": "PHP run 791ed7f7-e3f5-4887-8877-d406dcd14802. Both owners returned HTTP 202 and identical public results. The stored-key fixture verified file bytes and metadata, a real Laravel configuration cache clear, selected web unit restart, key ownership, private values and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "3cf0566f-b754-40b7-ad60-f0a2a53a02d5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:43:03Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/proof.yaml"
         }
       ]
@@ -418,10 +414,7 @@
       ]
     },
     "instance.mail_update": {
-      "blockers": [
-        "Persistent paired SMTP delivery fixture and cache-clear observation are pending.",
-        "Older guests that still need app-account migration keep their PHP owner."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -429,7 +422,7 @@
         "brief_path": "spikes/laravel-rust-queue/instance-environment-support/mail-update-review.md",
         "path": "spikes/laravel-rust-queue/instance-environment-support/mail-update.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "Active running development container with an eligible unit, plain mailer line, and a scoped Mailpit endpoint; preserve conflict skips.",
+        "scope_notes": "Active running development container with an eligible unit, plain mailer line, and a scoped Mailpit endpoint; preserve conflict skips. Older guests that need app-account migration remain on PHP.",
         "status": "approved"
       },
       "family": "instance",
@@ -439,24 +432,25 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/mail_update.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
-          "Focused Gateway Pest tests passed (62 tests, 406 assertions). Guest dotenv literal and bridge endpoint tests passed."
+          "Focused Gateway Pest tests passed (62 tests, 406 assertions). Guest dotenv literal and bridge endpoint tests passed.",
+          "Paired nested-fleet Swamp proof passed with 34 signed Rust orders and zero disposable leftovers in both legs."
         ]
       },
       "kind": "instance.mail_update",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "development-mail-delivers-through-socket",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/mail_update/evidence/mailpit-pair.json",
+          "notes": "PHP run 615a69d1-2801-49aa-a6a2-8526044a434c. Both owners returned HTTP 202 and identical public results. The Mailpit fixture verified two guest SMTP deliveries, the scoped SMTP ACL, exact mailer edit and metadata, Laravel configuration cache clear, selected web unit restart and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "cdcbd35d-f946-4500-b8ea-45f900dc8c05",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:48:29Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/mail_update/proof.yaml"
         }
       ]
