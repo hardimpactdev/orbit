@@ -421,23 +421,36 @@ def pest_argv(project, files, limit, workers=1):
             *[str(Path(file).relative_to(project)) for file in files or ()]]
 
 
+def openapi_stat():
+    """Return (mtime_ns, size) for docs/openapi.json, or None when absent."""
+    try:
+        st = (ROOT / 'docs/openapi.json').stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def build_api_artifacts(name, deadline, openapi_built=False, mcp_built=False, need_mcp=True):
-    """Run bin/docs-openapi and/or bin/mcp-tools as needed, tracking each step independently."""
-    seconds = 0.0
-    if not openapi_built:
+    """Run bin/docs-openapi (when need_mcp is False) or bin/build-api (when need_mcp is True), tracking each step."""
+    if not need_mcp:
+        if openapi_built:
+            return None, 0.0, True, mcp_built
         build = timed(name, [['bin/docs-openapi']], deadline, cwd=ROOT)
-        seconds += build.seconds
         if build.status != 'passed':
-            return build, seconds, False, mcp_built
-        openapi_built = True
-    if need_mcp and not mcp_built:
-        build = timed(name, [['bin/mcp-tools']], deadline, cwd=ROOT)
-        seconds += build.seconds
-        if build.status != 'passed':
-            build.seconds = seconds
-            return build, seconds, openapi_built, False
-        mcp_built = True
-    return None, seconds, openapi_built, mcp_built
+            return build, build.seconds, False, mcp_built
+        return None, build.seconds, True, mcp_built
+    if openapi_built and mcp_built:
+        return None, 0.0, True, True
+    before = None if openapi_built else openapi_stat()
+    env = {'ORBIT_REUSE_OPENAPI': '1'} if openapi_built else None
+    build = timed(name, [['bin/build-api']], deadline, cwd=ROOT, env=env)
+    if build.status != 'passed':
+        if not openapi_built:
+            after = openapi_stat()
+            if after is not None and after != before and openapi_is_valid():
+                openapi_built = True
+        return build, build.seconds, openapi_built, False
+    return None, build.seconds, True, True
 
 
 def pest(name, project, files, detail, deadline, api_built=False, openapi_built=None, mcp_built=None):
@@ -516,7 +529,7 @@ def pest(name, project, files, detail, deadline, api_built=False, openapi_built=
 
 
 def openapi_is_valid():
-    """Return True when docs/openapi.json exists and is a JSON object with non-empty 'openapi' and 'paths'."""
+    """Return True when docs/openapi.json exists and is a JSON object with non-empty 'openapi', 'info', and 'paths'."""
     path = ROOT / 'docs/openapi.json'
     if not path.is_file():
         return False
@@ -524,7 +537,9 @@ def openapi_is_valid():
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return False
-    return isinstance(data, dict) and bool(data.get('openapi')) and bool(data.get('paths'))
+    info = data.get('info') if isinstance(data, dict) else None
+    return (isinstance(data, dict) and bool(data.get('openapi')) and bool(data.get('paths'))
+            and isinstance(info, dict) and bool(info.get('title')) and bool(info.get('version')))
 
 
 def web_check(deadline, openapi_built=False):
@@ -894,7 +909,7 @@ def main(argv=None):
             docs_lint = None
             openapi_exists = (ROOT / 'docs/openapi.json').is_file()
             needs_openapi = (jobs['api-reference']
-                             or (jobs.get('web') and not openapi_is_valid())
+                             or (want('web-check') and jobs.get('web') and not openapi_is_valid())
                              or (openapi_exists and not openapi_is_valid()))
             if needs_openapi and not openapi_built:
                 docs_lint, build_seconds, openapi_built, mcp_built = build_api_artifacts(
