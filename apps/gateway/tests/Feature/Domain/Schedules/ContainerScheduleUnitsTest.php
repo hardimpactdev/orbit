@@ -59,7 +59,7 @@ it('stops recurring and manual timers before freeze and re-arms only enabled tim
     $wake = ContainerSchedulePower::steps('wake', 42, 'orbit-instances', 'instance-42', [$enabled, $disabled], false, false);
 
     expect(array_keys($sleep))->toBe(['timer-0', 'manual-0', 'timer-1', 'manual-1', 'power-transition', 'check-running', 'restore-0'])
-        ->and($sleep['timer-0']['input'])->toMatchArray(['enabled' => true, 'state' => 'stopped'])
+        ->and($sleep['timer-0']['input'])->toMatchArray(['enabled' => false, 'state' => 'stopped'])
         ->and($sleep['timer-1']['input'])->toMatchArray(['enabled' => false, 'state' => 'stopped'])
         ->and($sleep['power-transition'])->toMatchArray(['action' => 'sleep', 'target' => '42', 'power_check' => 'route'])
         ->and(array_keys($wake))->toBe(['power-transition', 'timer-0'])

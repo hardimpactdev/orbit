@@ -9,6 +9,7 @@ covers:
   - apps/gateway/{app/Models/Schedule.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/2027_01_10_120000_add_native_trigger_to_schedules.php,database/migrations/2027_04_03_000003_create_native_schedule_runtime.php}
   - apps/gateway/app/{Infrastructure/Swamp/SwampScheduleWorkflows.php,Jobs/Operations/ProjectSwampScheduleFire.php}
   - packages/php-sdk/src/{Requests,Responses}/Schedules/**
+  - spikes/laravel-rust-queue/swamp/schedule/container-schedule/observe.py
   - swamp/workflows/workflow-task-command-run.yaml
 ---
 
@@ -126,6 +127,8 @@ Commands migrated into a container must be a single literal invocation of `php`,
 A development container Schedule uses a local `orbit-schedule-<uuid>.timer` and `.service`. Use a systemd calendar such as `minutely`. The service runs as `www-data` in the workspace application directory with its `.env` and Project runtime path. The protected command file uses the literal invocation rules above.
 
 The timer uses `Persistent=false` to skip elapsed slots when it starts and `DeferReactivation=true` to prevent overlapping timer invocations. Create, enable, disable, manual Run and destroy use signed executor receipts on development Gateways configured with `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`. A stopped or sleeping development container returns `schedule.target_inactive` without a wake. Manual Run acknowledges submission to systemd. The service outcome and output come from the container journal.
+
+Managed sleep stops the recurring and manual timers inside the running guest before sending the freeze order. It keeps the desired enablement in the Schedule record and leaves the service alone. Managed wake re-arms enabled recurring timers after the executor confirms thaw. Disabled timers stay inactive. A fresh timer activation skips calendar slots that elapsed while frozen.
 
 Automatic timer fires run without a Gateway Operation or Swamp workflow. A production release handover disables the previous release's timers before enabling the candidate's timers and leaves in-flight services independent. Clones strip ad hoc Schedule units and command files before first boot.
 

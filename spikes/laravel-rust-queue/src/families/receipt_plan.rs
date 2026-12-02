@@ -597,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn schedule_power_advances_only_on_a_matching_power_receipt() {
+        let mut power = step(1, "power-transition", None);
+        power.action = "sleep".into();
+        power.target = "42".into();
+        power.first_order_expires_ms = Some(1500);
+        let mut line = json!({"status":"done", "operation":"1:power-transition", "action":"sleep",
+            "target":"42", "receipt":{"sleep":"frozen"}});
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(value)) if value == r#"{"sleep":"frozen"}"#));
+        line["target"] = json!("43");
+        assert!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]).is_none());
+        line["target"] = json!("42");
+        line["receipt"] = Value::Null;
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Failed { code }) if code == "executor.sleep_receipt_missing"));
+        power.action = "wake".into();
+        line["action"] = json!("wake");
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(_))));
+    }
+
+    #[test]
     fn stability_observation_waits_and_pins_the_previous_restart_count() {
         let next = step(3, "verify-stability", None);
         let mut first = step(2, "verify-active", Some(r#"{"n_restarts":2}"#));

@@ -12,4 +12,4 @@ MIG_POWER_NATS=<nats-server-binary> \
 
 The runner starts Swamp in the nested Gateway and stages a private Gateway, executor and Incus guest on the nested app-dev Node. The workflow submits create, enable, disable, manual Run and destroy through the ordinary Gateway routes. It inspects the installed files and observes the command's journal marker only after the workspace environment and account checks succeed. The cleanup job removes the guest, services and fixture data. The outer runner checks that the authenticated fixture listener and staging paths are gone.
 
-This control proof has no managed freeze/thaw case.
+The workflow also sleeps and wakes the guest through the Gateway while a calendar slot elapses. It checks the signed timer and power step order, the frozen Run refusal, the enabled timer after thaw, the disabled timer and the journal count.

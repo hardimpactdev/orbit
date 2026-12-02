@@ -45,7 +45,7 @@ final readonly class ContainerSchedulePower
         return $operation;
     }
 
-    /** @param iterable<Schedule> $schedules
+    /** @param iterable<int, Schedule> $schedules
      * @return array<string,array<string,mixed>>
      */
     public static function steps(string $action, int $id, string $project, string $guest, iterable $schedules, bool $route, bool $web): array
@@ -67,7 +67,7 @@ final readonly class ContainerSchedulePower
 
                 continue;
             }
-            $timers[$timer] = RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', $enabled, false);
+            $timers[$timer] = RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', false, false);
             $timers['manual-'.$index] = RustContainerSchedule::timerStep($project, $guest, $prefix.'-manual.timer', false, false);
             if ($enabled) {
                 $restore['restore-'.$index] = [...RustContainerSchedule::timerStep($project, $guest, $prefix.'.timer', true, true),

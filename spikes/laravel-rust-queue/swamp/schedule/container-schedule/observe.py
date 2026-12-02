@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 
 base = Path(sys.argv[1])
@@ -21,7 +22,7 @@ def guest(*args, input_text=None):
     ).stdout
 
 
-def request(method, path, status, payload=None):
+def request(method, path, status, payload=None, error_code=None):
     command = [
         "curl", "--noproxy", "*", "--silent", "--show-error", "--max-time", "10",
         "--resolve", "power-gateway.test:18443:127.0.0.1",
@@ -36,6 +37,8 @@ def request(method, path, status, payload=None):
     if int(code) != status:
         error = body.get("error", {})
         raise RuntimeError(f"{method} returned HTTP {code} ({error.get('code', 'unknown')})")
+    if error_code is not None:
+        assert body.get("error", {}).get("code") == error_code
     return body.get("data")
 
 
@@ -142,11 +145,13 @@ def main():
     if time.time() % 60 > 35:
         time.sleep(61 - time.time() % 60)
     apply("POST", path + "/activate", "enable")
+    assert guest("systemctl", "is-active", prefix + ".timer").strip() == "active"
     before = journal_count(prefix)
     sleep_steps = power("sleep")
     assert sleep_steps[-1] == "power-transition"
-    assert power_state() == "Frozen"
-    request("POST", path + "/run", 409)
+    if power_state() != "Frozen":
+        raise RuntimeError(f"expected a frozen guest, observed {power_state()}")
+    request("POST", path + "/run", 409, error_code="schedule.target_inactive")
     assert power_state() == "Frozen"
     time.sleep(63 - time.time() % 60)
     wake_steps = power("wake")
@@ -171,5 +176,6 @@ def main():
 try:
     main()
 except (AssertionError, subprocess.SubprocessError, RuntimeError) as error:
-    print("Observer", type(error).__name__, str(error) if isinstance(error, RuntimeError) else "", file=sys.stderr)
+    line = traceback.extract_tb(error.__traceback__)[-1].lineno
+    print("Observer", type(error).__name__, "at line", line, str(error) if isinstance(error, RuntimeError) else "", file=sys.stderr)
     raise SystemExit(1)
