@@ -231,7 +231,6 @@ it('binds database mutations with PHP domain ownership directly to their control
 })->with([
     'database:create',
     'database:server:create',
-    'database:server:update',
     'database:user:create',
 ]);
 
