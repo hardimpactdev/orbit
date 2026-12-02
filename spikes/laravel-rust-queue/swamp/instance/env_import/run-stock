@@ -11,7 +11,7 @@ case "$case_name:$owner" in
 esac
 revision=09fa067316d9cab98609f71769f9785ffd5e3a11
 if [[ $case_name == run_steps ]]; then
-    revision=$(git rev-parse HEAD)
+    revision=$(git rev-parse "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 fi
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
@@ -59,7 +59,7 @@ fi
 if [[ $owner == rust ]]; then
     orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
     orbit chmod 700 "$base/rust-gateway"
-    git rev-parse HEAD | orbit tee "$base/rust-source" >/dev/null
+    printf '%s\n' "$revision" | orbit tee "$base/rust-source" >/dev/null
     sha256sum "${MIG_RUST_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/rust-binary-sha256" >/dev/null
     orbit tee "$base/nats-server" <"${MIG_NATS_BINARY:?}" >/dev/null
     orbit chmod 700 "$base/nats-server"
