@@ -13,6 +13,7 @@ swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
 proof=$(<"$base/proof")
 cp "$base/workflow.yaml" "workflows/workflow-operation-node-${proof//_/-}.yaml"
 if [[ $proof == update && $owner == stock-php ]]; then
+    mkdir -p "$SWAMP_HOME"
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     export DENO_DIR="$SWAMP_HOME/deno-cache"
     printf 'trustedCollectives: [swamp]\n' >>.swamp.yaml
