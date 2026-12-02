@@ -1,6 +1,13 @@
 # project.pr_merge
 
-Draft for owner review on Beast 4225. [Numbered chart](pr-merge.mmd) · chart blob `0108518f2dfdd5ccbb903938d1876f0e7e5d3667`.
+Phase 1 chart approval applies to the scope below. [Numbered chart](pr-merge.mmd) · chart blob `c581119df458158aca6ff96e70f236350d992d0f`.
+
+
+## Phase 1 review
+
+Same-repository open non-draft PR, targeting the default branch, with a green configured check at the expected head. PHP keeps admission and the Project lock. Candidate activation requires bounded GitHub squash, authoritative readback and scoped token custody.
+
+PHP checked at `origin/main` (`3c2770a9d8`) and migration base `f9f06d2cb1`. The latter includes Conn Server 0.7.0 and the `orbit-nats` rename. ADR 0275 owns shared machine and realtime transport contracts. None of the reviewed host primitives implements this operation’s application protocol. The stock proof workflow covers the PHP contract in a disposable Pest fixture with synthetic external boundaries. The full ordinary comparison below remains planned.
 
 ## Scope and ownership
 
@@ -8,13 +15,13 @@ Select a same-repository, open, eligible PR with green required checks and a fix
 
 ## One ordinary PHP comparison
 
-Use one authorized ordinary request on each of two equivalent disposable PRs. Verify the base before calling and independently assert exact closed/merged PR identity, head SHA and merge commit on the base afterwards. Expect one logical squash PUT and one short-lived write token grant/revoke per successful leg. Candidate adds one PR readback after PUT. Stock uses its native merge reply and cleanup, and the same independent readback is measured separately. Admission reads and request polls are reported separately because the check/approval read has polling and pagination branches. Zero Node orders.
+Use one authorized ordinary request on each of two equivalent disposable PRs. Verify the base before calling and independently assert exact closed/merged PR identity, head SHA and merge commit on the base afterwards. Expect one logical squash PUT and one short-lived write token grant and one best-effort revoke attempt per successful leg. Candidate adds one PR readback after PUT. Stock uses its native merge reply and cleanup, and the same independent readback is measured separately. Admission reads and request polls are reported separately because check reads can paginate. Zero Node orders.
 
 Comparison proposed and unrun.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+All blobs are from `f9f06d2cb1`.
 
 - `f609b85cfba95dbf9d0247db1a0d8e1d676f8a24` `docs/cli/project/pr-merge.mmd`
 - `8247f19a5ae9385c0750a1689e305232a78bedc0` `apps/gateway/routes/api/project.php`
@@ -25,8 +32,8 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `be37df3974c94917e6199e9da0914ef1aceaa951` `apps/gateway/app/Domain/Tasks/TaskGitHubTokens.php`
 - `be7e64e604824a0a4c757f778494b7dd599f606d` `swamp/workflows/workflow-operation-task-pr-merge.yaml`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `14a4ac349f790009bec251380a6aaeda19c71280` `docs/reference/executor.md`

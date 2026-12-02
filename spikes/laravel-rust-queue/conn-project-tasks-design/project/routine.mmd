@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
-  %% status: draft
+  %% Phase 1 PHP reference f9f06d2cb1. See the paired brief for exact source blobs.
+  %% status: approved
   %% command: project:maintenance:routine
   %% kind: project.routine
   autonumber
@@ -13,15 +13,15 @@ sequenceDiagram
   CLI->>GW: maintenance:routine ID
   %%> Command:
   %%> - POST /api/v1/projects/{project}/maintenance/routine with Idempotency-Key. The scheduled minute also admits the kind using the existing dedupe key.
-  Note over GW: Fence project maintenance
+  Note over GW: Capture routine input
   %%> Requirements:
-  %%> - Check Tasks, opted-in App repository, default branch and configured check. Capture the groups and policy inputs under the project fence.
+  %%> - Check Tasks, opted-in App repository, default branch and configured check. Capture the ordered groups and UTC admission time under the Project row lock. The worker checks the source-owned policy.
   GW-->>CLI: 202 · Operation
   %%> Returns:
   %%> - The PHP response keeps the current envelope.
   Note over EN: Select the weekly slot
   %%> How:
-  %%> - Evaluate the pinned routine selector under the durable owner without a provider credential. Recheck captured Project identity before projecting any follow-up group admission.
+  %%> - Evaluate the pinned routine selector under the durable owner without a provider credential. Preserve weekly schedule-key reuse including pre-upgrade briefs. Recheck Project identity before projecting follow-ups.
   Note over GW: Project the decision
   %%> Result:
-  %%> - Use the same result schema. Candidate first scope accepts the deterministic no-op only. Group creation and provisioning require an approved child plan before routing.
+  %%> - Use the same result schema. Candidate first scope accepts the deterministic no-op only. Group creation and provisioning stay with stock. Failed policy validation or settled cancel or timeout admits no groups.

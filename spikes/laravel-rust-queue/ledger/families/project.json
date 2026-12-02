@@ -1,0 +1,160 @@
+{
+  "branch": "migration/conn-tasks",
+  "family": "project",
+  "operations": {
+    "project.detect": {
+      "blockers": [
+        "Authenticated continuation for changed sources",
+        "Bound non-native terminal result and prefix failure adapter"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "888a9c386f7736a378111b29de19847b7edac325",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/detect-r2.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/detect-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Manual open=false with a fresh worker-time registry snapshot and unchanged policy sources. PHP owns the two-read prefix and projection. Candidate activation requires authenticated native continuation for changed sources and a bound non-native result and failure adapter.",
+        "status": "approved"
+      },
+      "family": "project",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "project.detect",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-project-detect",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/detect/evidence/stock-php.json",
+          "notes": "Stock PHP contract fixture with synthetic external boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "db08c330-9b76-4665-ba24-746568777a79",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:32:09.377Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/detect/proof.yaml"
+        }
+      ]
+    },
+    "project.observe": {
+      "blockers": [
+        "Typed authoritative findings read and refresh contract"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "151ff72961d65530dcb012128bf863f515077d40",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/observe.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/observe.mmd",
+        "revision": "R1",
+        "scope_notes": "Scheduled stock trigger, one stable watched PR and a group with no possible maintenance finish or provision effect. Candidate activation requires an authoritative typed findings read and refresh contract.",
+        "status": "approved"
+      },
+      "family": "project",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "project.observe",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-project-observe",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/observe/evidence/stock-php.json",
+          "notes": "Stock PHP contract fixture with synthetic external boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "8fabff9d-ede3-4a64-ae0d-22c3220a8df6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:30:56.733Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/observe/proof.yaml"
+        }
+      ]
+    },
+    "project.pr_merge": {
+      "blockers": [
+        "Bound GitHub squash effect, scoped token custody and authoritative ambiguous-effect readback"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c581119df458158aca6ff96e70f236350d992d0f",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/pr-merge.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/pr-merge.mmd",
+        "revision": "R1",
+        "scope_notes": "Same-repository open non-draft PR, targeting the default branch, with a green configured check at the expected head. PHP keeps admission and the Project lock. Candidate activation requires bounded GitHub squash, authoritative readback and scoped token custody.",
+        "status": "approved"
+      },
+      "family": "project",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "project.pr_merge",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-project-pr-merge",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/pr_merge/evidence/stock-php.json",
+          "notes": "Stock PHP contract fixture with synthetic external boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "d0acf15a-ed27-4890-a20a-d6937e7ac9ae",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:16.195Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/pr_merge/proof.yaml"
+        }
+      ]
+    },
+    "project.routine": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "50dac712e85ce4120759d2221f7a532300d42f6e",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/routine.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/project/routine.mmd",
+        "revision": "R1",
+        "scope_notes": "Manual keyed routine with an already fulfilled weekly slot, using the captured groups and admission time. Preserve legacy schedule-key reuse and admit no provision child in this fixture.",
+        "status": "approved"
+      },
+      "family": "project",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "project.routine",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-project-routine",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/routine/evidence/stock-php.json",
+          "notes": "Stock PHP contract fixture with synthetic external boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "7ef35c86-9520-4c35-b8c0-cb7ef6572225",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:34:01.592Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-conn-tasks",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:37:58Z"
+}

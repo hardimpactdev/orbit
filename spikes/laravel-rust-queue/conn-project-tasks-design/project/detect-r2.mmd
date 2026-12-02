@@ -1,6 +1,6 @@
 sequenceDiagram
   %% R2 for manual open=false, unchanged policy sources and a fresh registry snapshot. See the paired brief for exact PHP, collector and policy pins.
-  %% status: draft
+  %% status: approved
   %% command: project:maintenance:inspect
   %% kind: project.detect
   autonumber
@@ -46,11 +46,11 @@ sequenceDiagram
     else Changed sources
       GW->>SW: Continue the stock scan
       %%> How:
-      %%> - The qualified continuation consumes the exact prefix outputs and original input snapshot on the same Operation. Run the existing changed-blob, package, registry and update phases. Record the actual native run identity and use its original projection. The continuation contract is missing from both pinned sources.
+      %%> - The qualified continuation consumes the exact prefix outputs and original input snapshot on the same Operation. Run the existing changed-blob, package, registry and update phases. Record the actual native run identity and use its original projection. The continuation contract is absent at the reviewed migration base.
     else Collector refuses
       Note over GW: Apply stock failure
       %%> Result:
-      %%> - An unsuccessful head read sends no tree request. Keep the failure on the admitted Operation with the corresponding start or collector failure contract. Prior inspection remains intact. A classifier crash before durable evidence resumes the same bounded claim. Cancellation or expiry can win before a result or owner binds.
+      %%> - An unsuccessful head read sends no tree request. Use the corresponding start or collector failure contract, including selector refusal, on the admitted Operation. Prior inspection remains intact. A classifier crash before durable evidence resumes the same bounded claim. Cancellation or expiry can win before a result or owner binds.
     end
   else Scheduled, due or bridge unavailable
     GW->>SW: Start the full stock run

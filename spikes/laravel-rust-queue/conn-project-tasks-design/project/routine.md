@@ -1,6 +1,13 @@
 # project.routine
 
-Draft for owner review on Beast 4225. [Numbered chart](routine.mmd) · chart blob `6db77e094f389088bede56ffe67556f5224b942b`.
+Phase 1 chart approval applies to the scope below. [Numbered chart](routine.mmd) · chart blob `50dac712e85ce4120759d2221f7a532300d42f6e`.
+
+
+## Phase 1 review
+
+Manual keyed routine with an already fulfilled weekly slot, using the captured groups and admission time. Preserve legacy schedule-key reuse and admit no provision child in this fixture.
+
+PHP checked at `origin/main` (`3c2770a9d8`) and migration base `f9f06d2cb1`. The latter includes Conn Server 0.7.0 and the `orbit-nats` rename. ADR 0275 owns shared machine and realtime transport contracts. None of the reviewed host primitives implements this operation’s application protocol. The stock proof workflow covers the PHP contract in a disposable Pest fixture with synthetic external boundaries. The full ordinary comparison below remains planned.
 
 ## Scope and ownership
 
@@ -14,20 +21,20 @@ Comparison proposed and unrun.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+All blobs are from `f9f06d2cb1`.
 
 - `ce1127ffe3535c2b9814dca7dbf84f78086e8062` `docs/cli/project/routine.mmd`
 - `8247f19a5ae9385c0750a1689e305232a78bedc0` `apps/gateway/routes/api/project.php`
 - `fc4b364ebd9672044619f3b44073a7270908cb03` `apps/gateway/app/Http/Controllers/Api/ProjectMaintenanceController.php`
 - `59052c0c2e4fc2bb196cb2ea97db62c3c72099d1` `apps/gateway/app/Domain/Projects/ProjectMaintenanceIntent.php`
-- `d1a4f4865376f68ff5ae260bf43d8cb81e6caac5` `apps/gateway/app/Domain/Projects/ProjectMaintenanceProjection.php`
+- `0542fb433cbf11c98b1ec885b3d07928e3d1cf3b` `apps/gateway/app/Domain/Projects/ProjectMaintenanceProjection.php`
 - `e073ecb09be5584ead4fcf20bd51070584c2c679` `apps/gateway/app/Domain/Projects/ScheduledProjectMaintenance.php`
 - `18f356a5913f4bd7ee7ae580b58f807fbd2bbddd` `apps/gateway/app/Domain/Projects/direct-operations.php`
 - `6c5ef69e28fb3e7f683f761a8b1d64a81b968cd3` `swamp/workflows/workflow-project-routine.yaml`
-- `16f0d43069c0f7dccd8275a25664d81cd4a7755a` `swamp/extensions/behaviors/operations/project-maintenance/metadata.ts`
+- `063b0cbb6fb8c2fa554654916d186b6d567b3c99` `swamp/extensions/behaviors/operations/project-maintenance/metadata.ts`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `14a4ac349f790009bec251380a6aaeda19c71280` `docs/reference/executor.md`

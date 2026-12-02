@@ -1,6 +1,13 @@
 # conn.launch_dispatch
 
-Draft for owner review on Beast 4225. [Numbered chart](launch-dispatch.mmd) · chart blob `4f5fe3e4537a304fc6ce137b857d658781778af0`.
+Phase 1 chart approval applies to the scope below. [Numbered chart](launch-dispatch.mmd) · chart blob `cbc2edf639b893e8a4f46d169669957679319435`.
+
+
+## Phase 1 review
+
+First-message handoff for the frozen attempt, including exact-incarnation read-only reconciliation, refusal of late cancel, and retirement of the private copy before publication or recovery. Candidate activation requires typed send and readback with equivalent authority and provider semantics.
+
+PHP checked at `origin/main` (`3c2770a9d8`) and migration base `f9f06d2cb1`. The latter includes Conn Server 0.7.0 (T3 server 0.1.10 contract) and the `orbit-nats` rename. ADR 0275 owns shared machine and realtime transport contracts. None of the reviewed host primitives implements this operation’s application protocol. The stock proof workflow covers the PHP contract in a disposable Pest fixture with synthetic external boundaries. The full ordinary comparison below remains planned.
 
 ## Scope and ownership
 
@@ -16,7 +23,7 @@ The private children are in OperationKinds::PrivateConnKinds. Keep public visibi
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+All blobs are from `f9f06d2cb1`.
 
 - `32f906692d178f185ed30903e8d0b5376f7083e2` `docs/cli/conn/launch-dispatch.mmd`
 - `7340d765d674fddff9aa2d1fa1102728d6abc808` `apps/gateway/extensions/conn/routes/api.php`
@@ -30,8 +37,11 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `565d1b7ebaf88319f15a7471d92786bdc0f105d5` `apps/gateway/extensions/conn/src/Actions/PublishConnLaunchAction.php`
 - `0a5ce4c27c6af0d8018c6461e71b0323a0726452` `swamp/ansible/conn-launch.yml`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `14a4ac349f790009bec251380a6aaeda19c71280` `docs/reference/executor.md`
+- `2af2959fcb88ba7d43e62bb301a8fff8fd07ba1e` `swamp/ansible/t3_copy_rpc.mjs`
+- `55001f149f7d35aab0ed6139debcf698ce3d9f82` `apps/gateway/tests/Fixtures/conn-server-release.json`
+- `621e3a211a8d7b89e478402ad348d3ff6d9bd64c` `docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md`
