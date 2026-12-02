@@ -6,7 +6,6 @@
       "blockers": [
         "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
@@ -103,8 +102,7 @@
     "instance.connection_environment": {
       "blockers": [
         "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Isolated stock fixture driver pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -231,7 +229,6 @@
     "instance.destroy": {
       "blockers": [
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Rust worker and disposable clone fixture driver are outstanding."
       ],
       "chart": {
@@ -270,8 +267,7 @@
     },
     "instance.env_import": {
       "blockers": [
-        "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -299,12 +295,12 @@
       "swamp_proofs": [
         {
           "case_id": "host-env-import-adopts-owned-file",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/php-stock.json",
-          "notes": "Live stock PHP baseline passed. Native assertions verified the public response, encrypted storage, preservation of existing values and the source file, and zero fixture leftovers.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/php-stock-phase2.json",
+          "notes": "Stock PHP rerun passed with zero leftovers. Rust remains blocked on guarded whole-file reads.",
           "php_vs_rust_parity": false,
-          "run_id": "9928a04e-ff2a-452d-817e-cdbdc17c9968",
+          "run_id": "2b85684a-7c36-42a9-a27f-461de54ce2c7",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:08:33Z",
+          "verified_at": "2026-12-02T14:47:42Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
         }
       ]
@@ -392,8 +388,7 @@
     "instance.mail_update": {
       "blockers": [
         "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Isolated stock fixture driver pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -435,7 +430,6 @@
       "blockers": [
         "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
@@ -477,8 +471,7 @@
     "instance.node_service_detach": {
       "blockers": [
         "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Isolated stock fixture driver pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -519,8 +512,7 @@
     "instance.php_index": {
       "blockers": [
         "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Isolated stock fixture driver pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -602,7 +594,6 @@
       "blockers": [
         "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
@@ -687,8 +678,7 @@
     "instance.run_steps": {
       "blockers": [
         "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Empty setup production owner selection and durable start publication and recovery remain open. The nonempty fixture driver is pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -702,17 +692,19 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "23bc73bfef",
         "missing_primitives": [
           "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/run_steps.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "instance.run_steps",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "project-setup-stops-at-first-failure",
@@ -723,6 +715,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof.yaml"
+        },
+        {
+          "case_id": "empty-project-setup",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/evidence/rust-empty.json",
+          "notes": "Empty setup paired result matched PHP run e45a0023-e1ff-43c3-af39-ec00fd48f1e8. Both cleaned up; Rust used fixture-bound owner selection and the private PHP worker relay.",
+          "php_vs_rust_parity": true,
+          "run_id": "7fd829cf-7b99-4135-8d38-0425244396a9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof-empty.yaml"
         }
       ]
     },
@@ -730,7 +732,6 @@
       "blockers": [
         "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
@@ -907,8 +908,7 @@
     "instance.sync_environment": {
       "blockers": [
         "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision.",
-        "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping."
+        "Isolated stock fixture driver pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -950,7 +950,6 @@
       "blockers": [
         "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
         "Isolated stock fixture driver pending.",
-        "Task-check CI planner has no spikes/ source-root mapping.",
         "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
       ],
       "chart": {
@@ -1070,5 +1069,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:44:29Z"
+  "updated_at": "2026-12-02T14:47:42Z"
 }
