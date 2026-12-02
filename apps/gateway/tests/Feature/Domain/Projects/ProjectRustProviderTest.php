@@ -78,6 +78,7 @@ it('pins the authenticated native result before waking the Project worker', func
         'project.detect' => ['manifests' => ['commit' => $head, 'manifests' => [], 'changed' => [], 'fetch' => '']],
         'project.observe' => ['maintenance' => [
             'project_id' => 32, 'requests' => [], 'resume_group_ids' => [],
+            'findings_refresh' => ['status' => 'refreshed', 'revision' => '73a1e6af-1db2-49e5-ae67-d5de086832ba'],
             'observations' => [['group_id' => $group->id, 'url' => $pr, 'state' => 'closed', 'head' => $head]],
         ]],
         'project.pr_merge' => ['pr_receipt' => json_encode(['merged' => true, 'sha' => $sha], JSON_THROW_ON_ERROR)],
@@ -124,9 +125,6 @@ it('pins the authenticated native result before waking the Project worker', func
             'error_code' => $timeout || $refused ? 'operation.native_failed' : null,
             'failure' => ['failed_step' => 'Squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
-            'native_run' => ['jobs' => [['name' => 'observe', 'steps' => [[
-                'name' => 'Read the watched PRs', 'status' => 'succeeded', 'outputs' => ['evidence' => ['previous_index' => null]],
-            ]]]]],
         ];
 
         return app(DirectOperation::class)->projection($operation)->apply($operation, $result);

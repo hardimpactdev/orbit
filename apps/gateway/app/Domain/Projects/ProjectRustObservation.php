@@ -6,6 +6,7 @@ namespace App\Domain\Projects;
 
 use App\Domain\GitHub\GitHubRepository;
 use App\Models\Operation;
+use Illuminate\Support\Str;
 
 final readonly class ProjectRustObservation
 {
@@ -15,8 +16,9 @@ final readonly class ProjectRustObservation
      */
     public function handoff(Operation $operation, array $data, array $result): bool
     {
+        $findings = $result['findings_refresh'] ?? null;
         if (($result['requests'] ?? null) !== [] || ($result['resume_group_ids'] ?? null) !== []
-            || ! $this->withoutIndex($data['native_run']['jobs'] ?? [])) {
+            || ! is_array($findings) || ! $this->qualified($findings)) {
             return false;
         }
         $project = $operation->input['project'];
@@ -42,27 +44,17 @@ final readonly class ProjectRustObservation
         }
 
         return app(ProjectRustSettlement::class)->completed($operation, $data, 'project_observe', [
-            'project' => $project, 'readings' => array_values($readings), 'findings' => ['status' => 'no_index'],
+            'project' => $project, 'readings' => array_values($readings), 'findings' => $findings,
         ]);
     }
 
-    /** @param list<array<string, mixed>> $jobs */
-    private function withoutIndex(array $jobs): bool
+    /** @param array<string, mixed> $findings */
+    private function qualified(array $findings): bool
     {
-        foreach ($jobs as $job) {
-            if (($job['name'] ?? null) !== 'observe') {
-                continue;
-            }
-            foreach ($job['steps'] ?? [] as $step) {
-                if (($step['name'] ?? null) !== 'Read the watched PRs' || ($step['status'] ?? null) !== 'succeeded') {
-                    continue;
-                }
-                $evidence = $step['outputs']['evidence'] ?? null;
-
-                return is_array($evidence) && array_key_exists('previous_index', $evidence) && $evidence['previous_index'] === null;
-            }
-        }
-
-        return false;
+        return match ($findings['status'] ?? null) {
+            'no_index' => count($findings) === 1,
+            'refreshed' => count($findings) === 2 && is_string($findings['revision'] ?? null) && Str::isUuid($findings['revision']),
+            default => false,
+        };
     }
 }

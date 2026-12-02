@@ -299,7 +299,7 @@ it('compares Project maintenance from the native forge reads', function (string 
                 ]]]
                 : [['name' => 'observe', 'steps' => [
                     ['name' => 'Read the watched PRs', 'status' => 'succeeded', 'outputs' => ['evidence' => $result]],
-                    ['name' => 'Refresh the findings index', 'status' => 'succeeded', 'outputs' => ['result' => $result['result']]],
+                    ['name' => 'Refresh the findings index', 'status' => 'succeeded', 'outputs' => ['result' => [...$result['result'], 'findings_refresh' => ['status' => 'no_index']]]],
                 ]]];
             projectForgeSettle($serve, $operation, $run, 'succeeded', $jobs);
             $proof?->deliverStart($operation);
