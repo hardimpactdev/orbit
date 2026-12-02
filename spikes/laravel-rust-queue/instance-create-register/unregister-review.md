@@ -35,3 +35,11 @@ Stock PHP and docs revision `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Each lin
 Nick’s source-retention and owned-database decisions are in the original `0cb353654d` raw chart, unchanged at the PHP pin. The registered terminal selector predates the Rust drafts.
 
 Draft against spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. The [common trace](../instance-review.md) records the effective registry at `b18b3ea16b43c90e869173f6111710377258dc62`. The [Optimized raw chart](unregister.mmd) proposes execution. The original draft recorded no native case, runtime count or timing.
+
+## Phase 2 Rust worker handoff
+
+The family registers `instance.unregister` in `instance_fleet/mod.rs` with handlers in `unregister.rs`. The worker accepts a version-1 instance Operation with PHP's stored intent, `state.swamp_run_id = engine-<operation ID>` and `state.engine = {owner: rust, instance_plan: instance.unregister.host}`. It checks the stored single-member removal and the Node's typed capability report before claiming. It owns three durable file-removal steps and checks the three paths with signed Node reads. It stores the checked result in `state.engine.instance_outcome` alongside `started_ms` and `finished_ms`.
+
+The PHP integration must select the scoped plan during stock admission, atomically bind the owner and pending start, and project the checked result using the stock unregister projector before acknowledging the delivery. Keep cancellation, recovery wakes and terminal notices on the PHP path. The current generic worker bridge forwards an already owned delivery and has no instance outcome projection hook.
+
+The persistent stock proof reran inside `nested-gateway` and checked terminal success, disappearance of the Instance and its three hibernation files, retention of the checkout and its tracked and dirty state, and zero fixture leftovers. [Native Swamp evidence](../swamp/instance/unregister/evidence/phase-2-stock.json)

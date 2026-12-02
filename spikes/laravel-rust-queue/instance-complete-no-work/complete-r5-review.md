@@ -63,3 +63,9 @@ Keep the existing prepared-clone case and matched stock and Rust fixtures. Send 
 | Metrics PHP | `apps/gateway/app/Infrastructure/Engine/RustEngineWorker.php` | `527b0760f2b015638e1dfd66e73e5c3e95ca4214` |
 | Metrics PHP | `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php` | `df139ed68daca1ba5b03a02c71d7128853c6db4b` |
 | Metrics Rust | `spikes/laravel-rust-queue/src/local_operation.rs` | `b17549ae8d7c4b58bbd4a459267557f355514388` |
+
+## Phase 2 Rust worker handoff
+
+The family registers `instance.complete` in `instance_fleet/mod.rs` with the zero-step handler in `complete.rs`. It expects a version-1 public owning-Node Operation with the retained Instance lock, `state.swamp_run_id = engine-<operation ID>` and `state.engine = {owner: rust, instance_plan: instance.complete.r5}`. It checks the captured no-work input and ended seed create, then saves the checked outcome in `state.engine.instance_outcome` alongside `started_ms` and `finished_ms`.
+
+PHP still needs the R5 compatibility and admission binding, zero-step recovery and timeout hooks, and projection with the under-lock cancellation recheck. The persistent stock workflow validated inside `nested-gateway`. The prepared retained clone driver and PHP binding are required to run the pair.

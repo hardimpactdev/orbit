@@ -179,9 +179,14 @@ if ($scenario === 'peer_dns') {
         'no_route_or_process_created' => Route::query()->count() === 0 && Process::query()->count() === 0,
     ];
 } else {
+    $public = json_decode(file_get_contents($data.'/public-operation.json'), true, 512, JSON_THROW_ON_ERROR);
+    requireFact($public['data']['id'] === $id && $public['data']['kind'] === $kind
+        && $public['data']['status'] === 'succeeded' && $public['data']['result']['removed'] === true, 'public operation result disagreed');
     requireFact(($operation->result['removed'] ?? false) === true, 'missing removal result');
     requireFact(! Instance::query()->whereKey(1)->exists(), 'instance still present');
     $observed += [
+        'public_operation_correct' => true,
+        'public_instance_missing' => true,
         'removed_instance' => true,
         'three_hibernation_files_absent' => true,
         'checkout_retained' => true,

@@ -272,6 +272,18 @@ if [[ $case_name == peer_dns ]]; then
         >"$state/data/native-search.json" 2>"$state/native-search.stderr"
     chown orbit:orbit "$state/data/native-search.json"
 elif [[ $case_name == unregister ]]; then
+    public_get() {
+        as_orbit curl --interface "$caller" --max-time 10 --silent --show-error \
+            -o "$2" -w '%{http_code}' -H 'Accept: application/json' "http://127.0.0.1:8080/api/v1/$1"
+    }
+    id=$(php -r '
+        $response = json_decode(file_get_contents($argv[1]), true, 512, JSON_THROW_ON_ERROR);
+        $id = $response["data"]["id"] ?? null;
+        if (!is_int($id) || $id <= 0) exit(1);
+        echo $id;
+    ' "$state/data/http.json")
+    [[ $(public_get "operations/$id" "$state/data/public-operation.json") == 200 ]]
+    [[ $(public_get instances/1 "$state/data/public-instance.json") == 404 ]]
     test ! -e "$guest/dev/shm/orbit/hibernation/app-instance-1.awake"
     test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.cold"
     test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.log"

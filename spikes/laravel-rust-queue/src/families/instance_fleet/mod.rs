@@ -1,7 +1,12 @@
+mod complete;
 mod sleep;
 mod sleep_bus;
+mod unregister;
 
-use laravel::routing::Routing;
+use laravel::{db::AnyTransaction, routing::Routing};
+use serde_json::{Value, json};
+
+use crate::{activity_http::gateway_db, engine::now_ms};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -9,4 +14,136 @@ pub(super) fn register(routing: &mut Routing) {
     });
 }
 
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[sleep::ENGINE_HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    sleep::ENGINE_HANDLER,
+    super::EngineHandler {
+        supports: |kind| kind == unregister::KIND,
+        advance: |id, deadline| Box::pin(unregister::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(unregister::receipt(node, line)),
+    },
+    super::EngineHandler {
+        supports: |kind| kind == complete::KIND,
+        advance: |id, _| Box::pin(complete::advance(id)),
+        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+    },
+];
+
+#[derive(laravel::db::FromRow)]
+struct Operation {
+    kind: String,
+    operation_version: i64,
+    parent_operation_id: Option<i64>,
+    target_type: String,
+    target_id: i64,
+    node_id: i64,
+    triggered_by: Option<String>,
+    lock_key: Option<String>,
+    status: String,
+    cancel_requested_at: Option<String>,
+    input: String,
+    state: String,
+}
+
+fn incompatible() -> laravel::Error {
+    laravel::abort_with(503, "engine.instance_plan_mismatch")
+}
+
+fn timestamp() -> String {
+    laravel::time::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+async fn load(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    kind: &str,
+    plan: &str,
+) -> laravel::Result<Option<(Operation, Value, Value)>> {
+    tx.query("update operations set id = id where id = ?")
+        .bind(id)
+        .statement()
+        .await?;
+    let Some(row) = tx
+        .query(
+            "select kind, operation_version, parent_operation_id, target_type,
+        target_id, node_id, triggered_by, lock_key, status, cancel_requested_at, input, state
+        from operations where id = ?",
+        )
+        .bind(id)
+        .select_one_as::<Operation>()
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !matches!(row.status.as_str(), "queued" | "running") {
+        return Ok(None);
+    }
+    let input: Value = serde_json::from_str(&row.input).map_err(|_| incompatible())?;
+    let state: Value = serde_json::from_str(&row.state).map_err(|_| incompatible())?;
+    if row.kind != kind
+        || row.operation_version != 1
+        || row.parent_operation_id.is_some()
+        || row.target_type != "instance"
+        || row.target_id <= 0
+        || row.node_id <= 0
+        || input["instance_id"] != row.target_id
+        || input["node_id"] != row.node_id
+        || state["swamp_run_id"] != format!("engine-{id}")
+        || state["engine"]["owner"] != "rust"
+        || state["engine"]["instance_plan"] != plan
+    {
+        return Err(incompatible());
+    }
+    Ok(Some((row, input, state)))
+}
+
+async fn claim(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    row: &Operation,
+    state: &mut Value,
+) -> laravel::Result<()> {
+    if row.status == "queued" {
+        if row.cancel_requested_at.is_some() {
+            return Err(incompatible());
+        }
+        let at = timestamp();
+        state["engine"]["started_ms"] = json!(now_ms());
+        tx.query(
+            "update operations set status = 'running', started_at = ?, dispatched_at = ?,
+            sequence = sequence + 1, updated_at = ?, state = ? where id = ?",
+        )
+        .bind(&at)
+        .bind(&at)
+        .bind(&at)
+        .bind(state.to_string())
+        .bind(id)
+        .statement()
+        .await?;
+    }
+    if state["engine"]["started_ms"].as_i64().is_none() {
+        return Err(incompatible());
+    }
+    Ok(())
+}
+
+/// The PHP subscriber still owns terminal projection and acknowledgement of projection retries.
+async fn end(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    mut state: Value,
+    outcome: Value,
+) -> laravel::Result<()> {
+    state["engine"]["finished_ms"] = json!(now_ms());
+    state["engine"]["instance_outcome"] = outcome;
+    tx.query(
+        "update operations set state = ?, sequence = sequence + 1, updated_at = ? where id = ?",
+    )
+    .bind(state.to_string())
+    .bind(timestamp())
+    .bind(id)
+    .statement()
+    .await?;
+    Ok(())
+}
