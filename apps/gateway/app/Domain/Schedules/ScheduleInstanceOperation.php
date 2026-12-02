@@ -151,7 +151,7 @@ final readonly class ScheduleInstanceOperation implements DirectOperationProject
             if ($operation->status->terminal() || ! RustReceiptPlan::owns($operation)) {
                 return;
             }
-            $engine = ValidatedData::object($operation->state['engine']);
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
             $outcome = ValidatedData::object($engine['receipt_outcome']);
             $status = ValidatedData::string($outcome['status']);
             $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));

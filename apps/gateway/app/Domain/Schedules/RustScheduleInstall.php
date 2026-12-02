@@ -39,8 +39,8 @@ final readonly class RustScheduleInstall
         $plans = [];
         foreach ($members as $member) {
             $input = $member['input'];
-            if (isset($input['container']) || isset($input['production_control']) || $input['desired'] !== 'disabled'
-                || ScheduleTrigger::forCalendar($input['calendar']) !== ScheduleTrigger::Node
+            if (isset($input['container']) || isset($input['production_control']) || ($input['desired'] ?? null) !== 'disabled'
+                || ! is_string($calendar = $input['calendar'] ?? null) || ScheduleTrigger::forCalendar($calendar) !== ScheduleTrigger::Node
                 || ($units = ScheduleInstallUnits::render($input)) === null) {
                 return self::outsideScope($previouslyOwned);
             }
@@ -58,7 +58,7 @@ final readonly class RustScheduleInstall
         return $steps;
     }
 
-    private static function outsideScope(bool $previouslyOwned): ?array
+    private static function outsideScope(bool $previouslyOwned): null
     {
         if ($previouslyOwned) {
             throw new ResourceOperationException('schedule.target_unavailable', 'The Schedule installation owner is unavailable for retry.', 409);
