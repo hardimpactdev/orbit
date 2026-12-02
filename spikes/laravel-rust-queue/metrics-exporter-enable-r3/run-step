@@ -27,6 +27,11 @@ inside() {
     sudo -n nsenter -t "$(holder)" --net --mount --pid -- runuser -u orbit --         env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin "$tools/runtime" "$D" "$release" "$owner" "$1"
 }
 case "$action" in
+retained-stock)
+    [[ $name == me3-stock02 && $owner == stock && ! -e $D ]]
+    ! systemctl is-active --quiet "$unit"
+    exec python3 "$tools/probe.py" "$E" "$owner" "$action"
+    ;;
 setup)
     ! systemctl is-active --quiet "$unit"
     mkdir -m700 "$D" "$E"

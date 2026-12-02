@@ -1,0 +1,73 @@
+{
+  "method": "PUT",
+  "path": "/api/v1/metrics/exporters/2",
+  "http": 202,
+  "body": {
+    "data": {
+      "id": 1,
+      "kind": "metrics.exporter_enable",
+      "target_type": "metrics",
+      "target_id": 2,
+      "input": {
+        "exporter_node_id": 2,
+        "enabled": true,
+        "ssh_execution": {
+          "control_node_id": 1,
+          "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEvQ3oW+IMCT4MMaDjcvjAp1YArX1b8/MW+0uvu7ZlzR orbit@nested-gateway",
+          "target": {
+            "name": "target",
+            "node_id": 2,
+            "host": "127.0.0.2",
+            "user": "root",
+            "port": 22,
+            "host_keys": [
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOidq6APP7DWcCaGiLKtOUs/J9v7Ui6j4SpQszkiBKDA"
+            ]
+          }
+        },
+        "exporter_address": "127.0.0.2",
+        "metrics_address": null,
+        "runtime": null,
+        "scrape_wait": [
+          "timeout",
+          "60",
+          "sh",
+          "-c",
+          "until body=$(curl -fs \"$1\") && printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+          "scrape-wait",
+          "http://127.0.0.1:9090/api/v1/targets?state=active",
+          "\"127.0.0.2:9100\""
+        ],
+        "service": null
+      },
+      "status": "queued",
+      "sequence": 1,
+      "current_step": null,
+      "failed_step": null,
+      "error_code": null,
+      "result": null,
+      "cancel_requested": false,
+      "attempts": 0,
+      "triggered_by": "operator",
+      "caller_node_id": null,
+      "caller_node_name": null,
+      "created_at": "2026-12-02T02:17:16+00:00",
+      "started_at": null,
+      "finished_at": null,
+      "poll_after_seconds": 2,
+      "assistance": null,
+      "error": null,
+      "current_step_started_at": null,
+      "current_step_observed_at": null,
+      "overdue_since": null,
+      "hold_wait_reason": null,
+      "ready_at": null
+    },
+    "meta": {
+      "request_id": "844d3e58-de0b-47fc-ab96-355736be2132"
+    }
+  },
+  "received_ns": 1951314544654928,
+  "duration_ms": 252.588
+}

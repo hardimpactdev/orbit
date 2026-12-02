@@ -46,10 +46,41 @@ with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
         sha256sum stock/source.sha256 /usr/local/bin/swamp
     ' _ "$base"
     ;;
+php)
+    manifest=${2:?source manifest}
+    commit=999f9ec99eebefff89ce6d08f5b85a089901c81b
+    expected=4dc4910157e2a4f8728e4cbe240057ebb3c98ca8b9d0e5df681d63e7749715ac
+    archive=$(jq -er .php_archive "$manifest")
+    [[ $(jq -er .php_source_commit "$manifest") == "$commit" ]]
+    [[ $(jq -er .php_archive_sha256 "$manifest") == "$expected" ]]
+    [[ $(sha256sum "$archive" | cut -d' ' -f1) == "$expected" ]]
+    [[ $(gzip -dc "$archive" | git get-tar-commit-id) == "$commit" ]]
+    remote bash -ec 'umask 077; test ! -e "$1/candidate/php-path"; mkdir -p -m700 "$1/candidate/php"' _ "$base"
+    remote tar -xzf - -C "$base/candidate/php" <"$archive"
+    remote bash -ec 'cat > "$1/candidate/source.json"' _ "$base" <"$manifest"
+    gzip -dc "$archive" | python3 -c 'import hashlib,sys,tarfile
+with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
+    for item in archive:
+        if item.isfile():
+            digest = hashlib.file_digest(archive.extractfile(item), "sha256").hexdigest()
+            print(f"{digest}  {item.name}")' | remote bash -ec 'cat > "$1/candidate/source.sha256"' _ "$base"
+    remote bash -ec '
+        cd "$1/candidate/php"
+        sha256sum --quiet -c ../source.sha256
+        deps="$1/stock/apps/gateway"
+        cmp apps/gateway/composer.lock "$deps/composer.lock"
+        cp -al "$deps/vendor" apps/gateway/
+        test -f apps/gateway/vendor/autoload.php
+        printf "%s\n" "$PWD" > ../php-path
+        cat ../source.json
+        sha256sum ../source.sha256 apps/gateway/public/index.php apps/gateway/composer.lock
+    ' _ "$base"
+    ;;
 tools)
-    tar -cf - namespace run-step runtime probe.py observe.php native.yaml |
+    tar -cf - namespace run-step runtime probe.py observe.php native.yaml correlation.yaml |
         remote tar -xf - -C "$base/tools"
     remote cp "$base/tools/native.yaml" "$base/repo/workflows/workflow-metrics-exporter-enable-r3.yaml"
+    remote cp "$base/tools/correlation.yaml" "$base/repo/workflows/workflow-metrics-exporter-enable-r3-correlation.yaml"
     ;;
 *) exit 2 ;;
 esac

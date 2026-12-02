@@ -139,8 +139,13 @@ def validate_notices(notices, operation_id, terminal):
     envelope_keys = {"type", "id", "at", "data"}
     data_keys = {"id", "kind", "target_type", "target_id", "status", "sequence", "current_step"}
     channels = {f"private-operation.{operation_id}", "private-orbit"}
+    if not notices:
+        raise AssertionError("No Gateway notices were captured.")
+    terminal_sequence = min(row["envelope"]["data"]["sequence"] for row in notices
+                            if row["envelope"]["data"]["status"] == "succeeded")
     per_channel = Counter()
     created = []
+    committed = {}
     for row in notices:
         envelope = row["envelope"]
         data = envelope["data"]
@@ -148,17 +153,21 @@ def validate_notices(notices, operation_id, terminal):
         require((data["kind"], data["id"], envelope["id"], data["target_type"], data["target_id"]) ==
                 (kind, operation_id, operation_id, "metrics", 2), row)
         require(row["channel"] in channels and isinstance(envelope["at"], str), row)
+        sequence = data["sequence"]
+        require(committed.setdefault(sequence, data) == data, row)
         if envelope["type"] == "operation.created":
             created.append(row["channel"])
-            require(data["sequence"] == 1 and data["status"] == "queued", row)
+            require(sequence == 1 and data["status"] == "queued", row)
         else:
             require(envelope["type"] == "operation.updated", row)
-            require(1 < data["sequence"] <= terminal["sequence"], row)
-            if data["sequence"] == terminal["sequence"]:
+            require(1 < sequence <= terminal["sequence"], row)
+            if sequence >= terminal_sequence:
                 require(data["status"] == "succeeded" and data["current_step"] == terminal["current_step"], row)
+            if sequence == terminal_sequence:
                 per_channel[row["channel"]] += 1
     require(created == ["private-orbit"] and per_channel == Counter({channel: 1 for channel in channels}), notices)
-    return dict(Counter(row["channel"] for row in notices))
+    require(max(committed) == terminal["sequence"], notices)
+    return dict(Counter(row["channel"] for row in notices)), terminal_sequence, committed
 
 
 def product_history(run):
@@ -173,11 +182,7 @@ def product_history(run):
     return history, index
 
 
-def collect():
-    fresh = load("accepted.json")
-    polls = load("polls.json")["reads"]
-    terminal = polls[-1]["body"]["data"]
-    operation_id = terminal["id"]
+def operation_row(operation_id):
     with sqlite3.connect(root / "gateway.sqlite") as db:
         db.row_factory = sqlite3.Row
         operation = dict(db.execute("select * from operations where id=?", (operation_id,)).fetchone())
@@ -186,11 +191,26 @@ def collect():
         save("gateway-row.json", operation)
         require(db.execute("select count(*) from operations").fetchone()[0] == 1, operation)
         require(db.execute("select count(*) from failed_jobs").fetchone()[0] == 0, "A Gateway job failed.")
+        return operation
+
+
+def collect():
+    fresh = load("accepted.json")
+    polls = load("polls.json")["reads"]
+    terminal = polls[-1]["body"]["data"]
+    operation_id = terminal["id"]
+    retained = action == "retained-stock"
+    operation = load("gateway-row.json") if retained else operation_row(operation_id)
     require((operation["node_id"], operation["target_id"], operation["sequence"]) ==
             (2, 2, terminal["sequence"]), operation)
     require(operation["input"] == fresh["body"]["data"]["input"], operation)
     notices = rows("notices.jsonl")
-    notice_counts = validate_notices(notices, operation_id, terminal)
+    notice_counts, terminal_notice_sequence, committed = validate_notices(notices, operation_id, terminal)
+    for poll in polls:
+        seen = poll["body"]["data"]
+        event = committed[seen["sequence"]]
+        for field in ("status", "target_id", "target_type", "current_step"):
+            require(seen[field] == event[field], (seen, event))
     ingress = rows("ingress.jsonl")
     case_ingress = [line for line in ingress if line["path"] != "/up"]
     require([(line["method"], line["path"], line["remote_addr"]) for line in case_ingress] ==
@@ -207,26 +227,51 @@ def collect():
               "public_states": [[p["body"]["data"]["status"], p["body"]["data"]["sequence"]] for p in polls],
               "timestamps": {key: operation[key] for key in ("created_at", "started_at", "dispatched_at", "finished_at")},
               "nats_subject_counts": dict(subjects), "stock_wire_sends": dict(sends), "signed_orders": 0, "receipts": 0}
-    save("comparison.json", record)
+    record["terminal_notice_sequence"] = terminal_notice_sequence
+    record["final_public_sequence"] = terminal["sequence"]
+    ssh_log = root / ("target-sshd.log" if retained else "target/sshd.log")
+    if ssh_log.exists():
+        sessions = [line for line in ssh_log.read_text().splitlines() if line.startswith("Accepted publickey")]
+        require(len(sessions) == 2, sessions)
+        record["host_ssh_sessions"] = len(sessions)
     if owner == "stock":
         run = operation["state"]["swamp_run_id"]
         require(str(uuid.UUID(run)) == run and operation["dispatched_at"] is not None, operation)
         starts = [line for line in wire if line["direction"] == "send" and line["type"] == "workflow.run"]
         require(len(starts) == 1 and starts[0]["workflow"] == workflow
                 and starts[0]["start_key"] == f"operation:{operation_id}", wire)
-        require(sends["run.attach"] >= 1 and sends["workflow.history.get"] >= 1, sends)
-        history, index = product_history(run)
-        require(history["workflowName"] == workflow and history["id"] == run and history["status"] == "succeeded", history)
-        require(history["inputs"]["intent"] == operation["input"] and history["inputs"]["operation_id"] == operation_id, history)
-        job = history["jobs"][0]
-        require(job["name"] == "exporter", job)
-        statuses = {step["name"]: step["status"] for step in job["steps"]}
-        require(statuses.pop("Prove the exporter state", None) == "succeeded", job)
-        require(all(status == "skipped" for status in statuses.values()), job)
-        require(len(index["results"]) == 1, index)
+        histories = [line for line in wire if line["direction"] == "send" and line["type"] == "workflow.history.get"]
+        require(len(histories) == 1 and histories[0]["workflow"] == run, wire)
+        run_reply = [line for line in wire if line["direction"] == "receive" and line["type"] == "workflow.history.get"
+                     and line["id"] == histories[0]["id"] and line["code"] is None]
+        require(len(run_reply) == 1 and sends["workflow.run.search"] == 1, wire)
+        native = operation["state"]["native_progress"]
+        require(native["run"] == run and native["active"] == [], native)
+        statuses = {step["name"]: step["status"] for step in native["steps"].values() if step["job"] == "exporter"}
+        require(statuses == {"Install the exporters": "skipped", "Allow the Metrics Node": "skipped",
+                             "Check the endpoints": "skipped", "Publish the config": "skipped",
+                             "Prove the exporter state": "succeeded"}, native)
+        require({step["name"]: step["status"] for step in terminal["steps"]} == statuses, terminal)
+        if retained:
+            require((root / "cleanup").read_text().strip() ==
+                    "fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=disabled", "Stock cleanup evidence")
+            before, after = load("before.json"), load("after.json")
+            require(before["managed"] and before["metrics_assignments"] == after["metrics_assignments"] == 0
+                    and before["roles"] == after["roles"] and before["kind_counts"] == []
+                    and after["kind_counts"] == [{"kind": kind, "count": 1}]
+                    and before["preference"] == "disabled" and after["preference"] == "enabled", (before, after))
+            require((root / "host-before").read_text() == (root / "host-after").read_text(), "Stock host state changed")
+            replay = load("replay.json")
+            require(replay["http"] == 202 and replay["body"]["data"]["id"] == operation_id, replay)
+        else:
+            history, index = product_history(run)
+            require(history["workflowName"] == workflow and history["id"] == run and history["status"] == "succeeded", history)
+            require(history["inputs"]["intent"] == operation["input"] and history["inputs"]["operation_id"] == operation_id, history)
+            require(len(index["results"]) == 1, index)
         require(not bus and not (root / "worker.log").exists(), bus)
-        record.update(native_run=run, native_workflow=history["workflowId"], native_assertion="exporter/Prove the exporter state",
-                      native_other_steps=statuses, native_host_steps=0, native_starts=1, engine_starts=0, private_deliveries=0)
+        record.update(native_run=run, native_workflow=workflow, native_assertion="exporter/Prove the exporter state",
+                      native_step_statuses=statuses, raw_product_history_exported=not retained,
+                      native_host_steps=0, native_starts=1, engine_starts=0, private_deliveries=0)
         print("native_starts=1 native_terminal_assert=yes native_host_steps=0 engine_starts=0 private_deliveries=0")
     else:
         require(not wire and not sends and operation["dispatched_at"] is None, operation)
@@ -243,7 +288,10 @@ def collect():
         require(len(private) == 1 and private[0]["status"] == 204, private)
         record.update(native_calls=0, engine_starts=1, private_deliveries=private, private_status=204)
         print("native_calls=0 engine_starts=1 private_deliveries=1 private_status=204")
-    save("comparison.json", record)
+    if retained:
+        print(json.dumps(record))
+    else:
+        save("comparison.json", record)
     print("notice_channels=2 notices_redacted=yes signed_orders=0 receipts=0")
 
 
@@ -251,7 +299,7 @@ if action in {"before", "after"}:
     before_after()
 elif action == "act":
     act()
-elif action == "collect":
+elif action in {"collect", "retained-stock"}:
     collect()
 elif action == "namespace-gone":
     namespace = (root / "namespace").read_text().strip()

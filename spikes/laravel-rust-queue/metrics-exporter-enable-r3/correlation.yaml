@@ -1,0 +1,24 @@
+id: 20a1b47d-2b9e-4d15-acdc-dc8319a08cae
+name: metrics-exporter-enable-r3-correlation
+version: 1
+description: Verify the retained original stock evidence without accessing a running Gateway.
+jobs:
+- name: stock
+  steps:
+  - name: retained-evidence
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: me3-stock02-retained
+      methodName: execute
+      inputs:
+        run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step me3-stock02 stock retained-stock'
+  - name: original-wire-and-notices
+    dependsOn: [{step: retained-evidence, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["retained-evidence"].outputs.stdout.contains("native_starts=1 native_terminal_assert=yes native_host_steps=0 engine_starts=0 private_deliveries=0") &&
+        steps["retained-evidence"].outputs.stdout.contains("notice_channels=2 notices_redacted=yes signed_orders=0 receipts=0")
+      message: The original admission, native projection, notices, independent host observations and cleanup agree without a second stock admission.
+      severity: high
