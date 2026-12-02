@@ -39,7 +39,7 @@ while ($peer->isConnected()) {
             throw new RuntimeException('The stock Gateway order signature did not verify.');
         }
         file_put_contents("$dir/stock-orders.jsonl", $bytes."\n", FILE_APPEND);
-        $process = proc_open(['setpriv', '--reuid=61890', '--regid=61890', '--clear-groups', $agent, 'execute', 'relay'],
+        $process = proc_open(['setpriv', '--reuid=61890', '--regid=61890', '--clear-groups', $agent, ...(basename($agent) === 'fixture-executor' ? [] : ['execute']), 'relay'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
         fwrite($pipes[0], $data['order']."\n");
         fclose($pipes[0]);

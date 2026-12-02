@@ -5,6 +5,8 @@ declare(strict_types=1);
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\WebSocket\WebSocketRegistry;
+use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\WebSocket\NativeWebSocketCredentialManager;
 use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Models\DatabaseConnection;
@@ -22,6 +24,16 @@ $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 
 [$script, $mode, $dir, $id] = $argv;
+if ($mode === 'nats-seed') {
+    file_put_contents("$dir/nats-seed", NatsCredentials::newSeed());
+    exit;
+}
+if ($mode === 'nats-config') {
+    $config = GatewayBus::config() ?? throw new RuntimeException('Private bus configuration unavailable.');
+    file_put_contents("$dir/nats.conf", str_replace('/var/lib/nats', "$dir/jetstream", $config));
+    file_put_contents("$dir/nats-worker", GatewayBus::gatewaySeed());
+    exit;
+}
 if ($mode === 'keys') {
     $power = sodium_crypto_sign_keypair();
     file_put_contents("$dir/signing", base64_encode(sodium_crypto_sign_secretkey($power)));

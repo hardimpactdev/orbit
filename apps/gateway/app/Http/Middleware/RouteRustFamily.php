@@ -51,7 +51,9 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
-        if ($family === 'instance' && RustInstanceAdmission::keepsPhpAdmission($request, $route)) {
+        if ($family === 'instance') {
+            RustInstanceAdmission::select($request, $route);
+
             return $next($request);
         }
 
@@ -66,7 +68,7 @@ final readonly class RouteRustFamily
         }
 
         if ($family === 'route' && $route->named('route:target:set')) {
-            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $route, $family, $socket));
+            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket));
         }
 
         if ($family === 'schedule') {

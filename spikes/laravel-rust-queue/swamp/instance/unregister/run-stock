@@ -4,10 +4,15 @@ umask 077
 export CARGO_TARGET_DIR=/home/agent/cargo-target
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git -C "$here" rev-parse --show-toplevel)"
-revision=09fa067316
+revision=${MIG_UNREGISTER_GATEWAY_REVISION:-09fa067316}
 scenario=${1:-unregister}
-[[ $scenario == unregister || $scenario == register || $scenario == peer_dns || $scenario == register-rust ]]
+[[ $scenario == unregister || $scenario == register || $scenario == peer_dns || $scenario == register-rust || $scenario == unregister-rust ]]
 case $scenario in
+    unregister-rust)
+        revision=$(git rev-parse "${MIG_UNREGISTER_GATEWAY_REVISION:-HEAD}^{commit}")
+        case_dir="$here"; workflow=instance-unregister-rust; case_id=$workflow
+        proof=proof-rust.yaml
+        ;;
     register-rust)
         revision=$(git rev-parse HEAD)
         case_dir="$here/../register"; workflow=instance-register-rust; case_id=$workflow
@@ -18,7 +23,7 @@ case $scenario in
 esac
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 900 9
-usage_ok() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'; }
+usage_ok() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'; }
 df -P /home/agent | usage_ok
 remote() { sudo -n incus exec nested-gateway -- "$@"; }
 remote df -P /home/orbit | usage_ok
@@ -64,6 +69,14 @@ scratch=$(mktemp -d /home/agent/mig-peer-result-XXXXXXXX)
 stage() { orbit bash -ec 'cat > "$1"' _ "$base/$1" < "$2"; }
 for file in step runtime stock.php namespace-gone.py relay.py native-failure.py; do stage "$file" "$here/$file"; done
 if [[ $scenario == peer_dns ]]; then stage dns-fixture "$case_dir/dns-fixture"; fi
+if [[ $scenario == unregister-rust ]]; then
+    stage rust-runtime "$case_dir/rust-runtime"
+    stage rust.php "$case_dir/rust.php"
+    stage rust-gateway "${MIG_UNREGISTER_RUST:?set the pinned Rust Gateway binary}"
+    stage rust-executor "${MIG_UNREGISTER_EXECUTOR:?set the pinned executor binary}"
+    stage nats-server "${MIG_UNREGISTER_NATS:?set the pinned nats-server binary}"
+    orbit chmod 700 "$base/"{rust-gateway,rust-executor,nats-server}
+fi
 if [[ $scenario == register-rust ]]; then
     stage rust-runtime "$case_dir/rust-runtime"
     stage rust.php "$case_dir/rust.php"

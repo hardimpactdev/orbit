@@ -11,6 +11,7 @@ use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceServerSwitch;
 use App\Domain\Instances\NestedFleetIntent;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -210,6 +211,10 @@ final readonly class InstanceWake extends InstancePower
             return parent::admit($instance, $runtime, $input, $caller, $requestId);
         }
         if (ExecutorPowerIntent::forInstance($instance, $runtime)) {
+            if (($rust = app(RustInstanceAdmission::class)->power('wake', $instance, $runtime, $input, $caller, $requestId)) !== null) {
+                return $rust;
+            }
+
             return app(ExecutorWake::class)->admit($instance, [...$input, ExecutorPowerIntent::Managed => true], $caller, $requestId);
         }
         if (ExecutorWake::enabled() && ExecutorPowerIntent::frozenSleep($instance, $runtime) === null) {

@@ -15,3 +15,7 @@ The cleanup job stops the fixture processes, deletes the tagged guest, and remov
 The earlier paired stock and Rust proof used a different PHP revision and executor. [Archived workflow](../../instance-sleep/proof.yaml) · [Archived evidence](../../instance-sleep/evidence.json)
 
 The stock PHP run passed all workflow assertions and teardown checks. [Native evidence](evidence/php-signed-routed.json)
+
+Pass `php` or `rust` as the second argument to run matched public admissions. Set `MIG_POWER_GATEWAY_REVISION` and `MIG_POWER_EXECUTOR` to the same committed source and executor binary on both legs. The Rust leg also requires `MIG_POWER_RUST` and `MIG_POWER_NATS`, pointing to the locked Gateway build and pinned NATS server. The Rust leg uses the real executor NATS connection, PHP subscriber and Rust worker. The observer correlates the order nonce with the JetStream receipt header and journal record.
+
+Both legs passed through the public endpoint using the same Gateway revision and executor binary. They froze the guest under the same init, kept the marker and published matcher, released the hold and left no resources behind. [PHP proof](evidence/php-public-pair.json) · [Rust proof](evidence/rust-public-pair.json)

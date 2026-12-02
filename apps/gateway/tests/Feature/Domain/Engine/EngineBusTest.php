@@ -6,8 +6,8 @@ use App\Domain\Engine\Engine;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\NatsCredentials;
-use Basis\Nats\Client;
 use App\Models\Operation;
+use Basis\Nats\Client;
 use Basis\Nats\Message\Msg;
 use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -161,7 +161,10 @@ it('takes a receipt\'s Node from its subject and ignores the Node its body names
     expect(EngineBus::receipt($payload))->toBe(['node' => 3, 'line' => ['operation' => '5:ensure-0', 'status' => 'applied']]);
 });
 
-/** Parse a push delivery using the same HMSG decoder as the live Basis client. */
+/** Parse a push delivery using the same HMSG decoder as the live Basis client.
+ *
+ * @param  array<string, mixed>  $body
+ */
 function engineReceiptFromWire(array $body, string $messageId): Payload
 {
     $headers = "NATS/1.0\r\nNats-Msg-Id: {$messageId}\r\n\r\n";
@@ -198,7 +201,9 @@ it('relays the wire message ID and intact line only for a Rust owner, acknowledg
 it('rejects a receipt body that would replace the wire header through the NATS client', function (): void {
     $payload = engineReceiptFromWire(['line' => ['operation' => '5:sleep'],
         'message' => ['hdrs' => base64_encode("NATS/1.0\r\nNats-Msg-Id: body-value\r\n\r\n")]], 'wire-value');
-    $handle = EngineBus::settle(static fn (Payload $payload) => EngineBus::receipt($payload));
+    $handle = EngineBus::settle(static function (Payload $payload): void {
+        EngineBus::receipt($payload);
+    });
 
     expect($handle($payload))->toBe(EngineBus::Term);
 });

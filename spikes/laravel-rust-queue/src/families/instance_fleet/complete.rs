@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{claim, end, gateway_db, incompatible, load};
 
 pub(super) const KIND: &str = "instance.complete";
-const PLAN: &str = "instance.complete.r5";
+pub(crate) const PLAN: &str = "instance.complete.r5";
 
 fn create_id(input: &Value, target: i64) -> Option<i64> {
     let plan = &input["direct_provisioning"];

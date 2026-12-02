@@ -1,14 +1,15 @@
 id: 374ffe84-983c-4f93-bd13-473692c3903d
 name: instance-wake-php-frozen-web
 version: 1
-description: Exercise the stock PHP wake case in an isolated nested fleet.
+description: Exercise the public wake case in an isolated nested fleet.
 inputs:
   type: object
   properties:
+    owner: {type: string, enum: [php, rust], default: php}
     fixture: {type: string, pattern: '^ifp-wake-[a-f0-9]{12}$'}
   required: [fixture]
 jobs:
-- name: php
+- name: power
   steps:
   - name: setup
     task:
@@ -22,7 +23,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" wake setup 2>/dev/null)"
           test "$verdict" = "incus_frozen same_fixture_sleep marker_present"
           printf '%s\n' "incus_frozen same_fixture_sleep marker_present"
@@ -42,19 +43,20 @@ jobs:
       methodName: execute
       inputs:
         env:
+          OWNER: '${{ inputs.owner }}'
           FIXTURE: '${{ inputs.fixture }}'
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" wake request-and-poll 2>/dev/null)"
-          test "$verdict" = "http_202 kind_wake succeeded php_owner original_operation"
-          printf '%s\n' "http_202 kind_wake succeeded php_owner original_operation"
+          test "$verdict" = "http_202 kind_wake succeeded ${OWNER}_owner original_operation"
+          printf '%s\n' "http_202 kind_wake succeeded ${OWNER}_owner original_operation"
   - name: assert-request-and-poll
     dependsOn: [{step: request-and-poll, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps["request-and-poll"].outputs.stdout.trim() == "http_202 kind_wake succeeded php_owner original_operation"'
+      expr: 'steps["request-and-poll"].outputs.stdout.trim() == "http_202 kind_wake succeeded " + inputs.owner + "_owner original_operation"'
       message: Check the fixed sanitized request-and-poll verdict for this fixture.
       severity: high
   - name: observe
@@ -70,7 +72,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s "/home/orbit/mig-power-${FIXTURE##*-}/invoke" wake observe 2>/dev/null)"
           test "$verdict" = "incus_running same_init marker_absent route_healthy receipt_bound fence_released follow_up_delivered"
           printf '%s\n' "incus_running same_init marker_absent route_healthy receipt_bound fence_released follow_up_delivered"
@@ -82,7 +84,7 @@ jobs:
       message: Check the fixed sanitized observe verdict for this fixture.
       severity: high
 - name: cleanup
-  dependsOn: [{job: php, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  dependsOn: [{job: power, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
   steps:
   - name: cleanup
     task:

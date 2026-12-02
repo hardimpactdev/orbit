@@ -5,6 +5,7 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
+  - spikes/laravel-rust-queue/src/families/instance_fleet/wake.rs
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
 ---
@@ -2983,6 +2984,8 @@ The helper must answer `{"outcome": "discarded"}`. Any other answer or failure r
 ## Rust wake
 
 Signed `wake` validates the container state (returning `instance.container_stopped` if stopped) and verifies plan bounds and live process identity via `pidfd_open` and start times. It faults non-resident pages back in parallel through the 32-thread restore pool (`process_madvise(MADV_WILLNEED)` when permitted plus `process_vm_readv`, capped at 2 seconds with a 250 ms grace). Finally, it unfreezes via Incus, restores exact cgroup swap limits, probes web port 8080 until an answer below 500 within `input.web.ready_seconds` (default 30 seconds), and removes the asleep marker.
+
+A Wake admitted to the development Gateway's Rust worker keeps the decimal Operation identity on the signed order and journal entry. The Gateway can recover that receipt after a missed bus delivery and uses the same Operation to boot a guest that the executor found stopped.
 
 | Result | Meaning |
 | --- | --- |

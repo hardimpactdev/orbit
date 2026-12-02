@@ -61,7 +61,7 @@ final readonly class StartInstanceStepListAction
             'configuration_digest' => $this->configurationDigest($instance->project, $phase),
             ...$this->appStepAdmission($instance, $phase),
         ];
-        if (! RustInstanceAdmission::selected() || $phase !== LifecyclePhase::Setup || $input['steps'] !== [] || $instance->runtime()->exists()) {
+        if (! RustInstanceAdmission::selected('instance:setup') || $phase !== LifecyclePhase::Setup || $input['steps'] !== [] || $instance->runtime()->exists()) {
             return $this->operations->execute('instance.run_steps', 'instance', $instance->id, $instance->node_id, $input, $triggeredBy, $requestId);
         }
 

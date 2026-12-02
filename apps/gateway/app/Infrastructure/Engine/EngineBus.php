@@ -528,7 +528,8 @@ final class EngineBus implements MachineBus, NodeReadBus
         $line = $body['line'] ?? null;
         // The client also hydrates headers from JetStream API response bodies. A pushed receipt
         // has no message.hdrs wrapper, so it must not be able to replace a transport header.
-        if (! is_array($line) || isset($body['message']['hdrs'])) {
+        $wrapper = $body['message'] ?? null;
+        if (! is_array($line) || (is_array($wrapper) && isset($wrapper['hdrs']))) {
             throw new MalformedMessage('engine.receipt_invalid');
         }
 
