@@ -41,17 +41,19 @@ def private(path, directory=False):
 def load_lease(job, leg):
     state = private(job / leg, directory=True)
     lease = json.loads(private(state / "lease.json").read_text())
-    if lease["fixture"] != f"{NAMESPACE}-{leg}" or not all(
-        re.fullmatch(r"[a-z0-9][a-z0-9-]+", lease[key]) for key in ("gateway", "target")
+    fixture = f"{NAMESPACE}-{leg}"
+    if lease["fixture"] != fixture or lease["project"] != fixture or any(
+        lease[role] != f"{fixture}-{role}" for role in ("gateway", "target")
     ):
         raise RuntimeError("The lease does not identify this fixture.")
-    if lease["gateway"] == lease["target"] or not isinstance(lease["node"], int) or lease["node"] <= 0:
-        raise RuntimeError("The lease must identify distinct Gateway and target guests.")
+    if type(lease["node"]) is not int or lease["node"] <= 0:
+        raise RuntimeError("The lease must identify the target Node.")
     return state, lease
 
 
 def guest(lease, role, *args):
-    return run(["sudo", "-n", "incus", "exec", lease[role], "--", *args], f"{role} {args[0]}")
+    return run(["sudo", "-n", "incus", "--project", lease["project"], "exec", lease[role], "--", *args],
+               f"{role} {args[0]}")
 
 
 def gateway_probe(lease, leg, action):
@@ -152,9 +154,16 @@ def act(state, lease, leg):
 def cleanup(state, lease):
     retire = private(state / "retire")
     run([str(retire), lease["fixture"]], "retire disposable fixture")
-    guests = json.loads(run(["sudo", "-n", "incus", "list", "--format", "json"], "list fixture residue"))
+    guests = json.loads(run(["sudo", "-n", "incus", "list", "--all-projects", "--format", "json"],
+                            "list fixture guests"))
+    projects = json.loads(run(["sudo", "-n", "incus", "project", "list", "--format", "json"],
+                              "list fixture projects"))
     left = sum(guest["name"] in (lease["gateway"], lease["target"]) for guest in guests)
-    return {"fixture": lease["fixture"], "fixture_guests_left": left}
+    return {
+        "fixture": lease["fixture"],
+        "fixture_guests_left": left,
+        "fixture_project_left": any(project["name"] == lease["project"] for project in projects),
+    }
 
 
 def main():

@@ -91,6 +91,6 @@ jobs:
         dependsOn: [{step: retire, condition: *ok}]
         task:
           type: assert
-          expr: 'steps.retire.outputs.stdout.contains(''"fixture_guests_left":0'')'
-          message: The disposable fixture guests are gone after their teardown.
+          expr: 'steps.retire.outputs.stdout.contains(''"fixture_guests_left":0'') && steps.retire.outputs.stdout.contains(''"fixture_project_left":false'')'
+          message: The disposable guests and their Incus project are gone after teardown.
           severity: high
