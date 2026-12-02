@@ -81,9 +81,11 @@ final readonly class VaultRustResultProjection implements DirectOperationProject
         $intent = ValidatedData::object($operation->input['intent'] ?? []);
         $entries = $intent['wanted'] ?? null;
         $wanted = is_array($entries) ? ValidatedData::object($entries[0] ?? []) : [];
-        $create = ValidatedData::object($effects['cipher-create'] ?? []);
-        $cipher = $create['cipher'] ?? null;
-        if ($wanted === [] || ($data['sources'] ?? null) !== [$wanted['source']] || ($data['fingerprints'] ?? null) !== [$wanted['fingerprint']]
+        $change = ValidatedData::object($effects['cipher-edit'] ?? $effects['cipher-create'] ?? []);
+        $cipher = $change['cipher'] ?? null;
+        $sources = $wanted === [] ? [] : [$wanted['source']];
+        $fingerprints = $wanted === [] ? [] : [$wanted['fingerprint']];
+        if (($data['sources'] ?? null) !== $sources || ($data['fingerprints'] ?? null) !== $fingerprints
             || ($cipher !== null && ($data['cipher_ids'] ?? null) !== [$cipher])) {
             throw new VaultException('operation.completion_unproven', 'The Vault sync result does not match the admitted item.', 409);
         }

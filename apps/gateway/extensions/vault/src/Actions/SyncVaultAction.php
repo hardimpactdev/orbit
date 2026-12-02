@@ -42,7 +42,8 @@ final readonly class SyncVaultAction
         return $this->operations->execute('sync', [
             ...$configuration->toStoredArray(), 'wanted' => $wanted,
             'ledger' => $ledger,
-        ], $trigger, $local && count($wanted) === 1 && $ledger === []);
+        ], $trigger, $local && count($wanted) <= 1 && count($ledger) <= 1
+            && ($wanted === [] || $ledger === [] || $wanted[0]['source'] === $ledger[0]['source']));
     }
 
     /** A tick records at most one intent and skips an unchanged collection between hourly checks. */
