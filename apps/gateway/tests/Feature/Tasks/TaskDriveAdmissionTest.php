@@ -646,6 +646,10 @@ it('releases claim and task atomically only for the matching claimant on keyed s
         ->assertStatus(409)
         ->assertJsonPath('error.code', 'tasks.already_claimed');
 
+    // An ordinary eligible todo task with an unused `drive:` key (no recorded claim row) is allowed for manual start.
+    $ordinaryTodo = createTaskViaApi($this, $this->project->id, ['title' => 'Manual with drive prefix', 'mode' => 'manual']);
+    app(TaskProvisionIntent::class)->assertProvisionable(Task::topLevel()->findOrFail($ordinaryTodo['id']), 'drive:nightly');
+
     // Late releaseClaimedGroup after another retry already bound a copy leaves both the reserved task and its active claim untouched.
     $this->withHeaders(['Idempotency-Key' => 'drive:late-release'])
         ->postJson('/api/v1/tasks/drive/claim', ['node_id' => $this->gateway->id])
@@ -788,79 +792,115 @@ it('serializes overlapping two-process 1-slot claim-vs-claim and claim-vs-manual
             'CACHE_PREFIX' => 'race_'.basename($tmpDir),
         ]);
 
-        $setupScript = <<<'PHP'
+        $gatewayPath = var_export(base_path(), true);
+        $setupScript = <<<PHP
 <?php
-require '/srv/workspace/apps/gateway/vendor/autoload.php';
-$app = require '/srv/workspace/apps/gateway/bootstrap/app.php';
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+require {$gatewayPath}.'/vendor/autoload.php';
+\$app = require {$gatewayPath}.'/bootstrap/app.php';
+\$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
-$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->create([
+\$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->create([
     'name' => 'race-node', 'status' => 'active', 'platform' => 'linux',
     'public_ssh_host' => '10.44.0.2', 'wireguard_ip' => '10.44.0.2', 'user' => 'orbit', 'tasks_max' => 1,
 ]));
-$node->forceFill(['instance_bridge' => '10.210.0.0/24'])->save();
-$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Gateway, 'status' => 'active']);
+\$node->forceFill(['instance_bridge' => '10.210.0.0/24'])->save();
+\$node->roles()->create(['role' => App\Domain\Nodes\RoleName::Gateway, 'status' => 'active']);
 app(App\Domain\Tasks\TaskExtensionState::class)->enable();
-$project = App\Models\Project::query()->create([
+\$project = App\Models\Project::query()->create([
     'name' => 'race', 'slug' => 'race', 'repository_url' => 'https://github.com/example/race.git',
     'default_branch' => 'main', 'root' => 'public', 'source_facts_captured_at' => now(),
 ]);
-$default = App\Models\Instance::query()->create([
-    'project_id' => $project->id, 'node_id' => $node->id, 'name' => App\Domain\Instances\DefaultInstanceName::Name,
+\$default = App\Models\Instance::query()->create([
+    'project_id' => \$project->id, 'node_id' => \$node->id, 'name' => App\Domain\Instances\DefaultInstanceName::Name,
     'status' => App\Domain\Instances\InstanceState::Active, 'branch' => 'main', 'checkout_path' => '/srv/workspace',
 ]);
 App\Models\InstanceRuntime::query()->create([
-    'instance_id' => $default->id, 'node_id' => $node->id, 'incus_project' => 'default',
+    'instance_id' => \$default->id, 'node_id' => \$node->id, 'incus_project' => 'default',
     'container_name' => 'race-default', 'bridge_address' => '10.210.0.10',
     'power_state' => App\Domain\Instances\InstanceRuntimePowerState::Running,
     'runtime_version' => 'v1', 'agent_version' => 'v1', 'seed_commit' => str_repeat('a', 40), 'seed_taken_at' => now(),
 ]);
-$brief = "**Problem:**\n- Race.\n\n**Expected outcome:**\n- One wins.\n\n**Guardrails:**\n- Cap 1.\n\n**Proof:**\n- Test.";
-$t1 = App\Models\Task::topLevel()->create(['project_id' => $project->id, 'title' => 'T1', 'brief' => $brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
-$t2 = App\Models\Task::topLevel()->create(['project_id' => $project->id, 'title' => 'T2', 'brief' => $brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
-echo json_encode(['node_id' => $node->id, 't1' => $t1->id, 't2' => $t2->id]);
+\$brief = "**Problem:**\n- Race.\n\n**Expected outcome:**\n- One wins.\n\n**Guardrails:**\n- Cap 1.\n\n**Proof:**\n- Test.";
+\$t1 = App\Models\Task::topLevel()->create(['project_id' => \$project->id, 'title' => 'T1', 'brief' => \$brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
+\$t2 = App\Models\Task::topLevel()->create(['project_id' => \$project->id, 'title' => 'T2', 'brief' => \$brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Automatic]);
+\$t3 = App\Models\Task::topLevel()->create(['project_id' => \$project->id, 'title' => 'T3 Manual', 'brief' => \$brief, 'status' => App\Domain\Tasks\TaskGroupStatus::Todo, 'mode' => App\Domain\Tasks\TaskMode::Manual]);
+echo json_encode(['node_id' => \$node->id, 't1' => \$t1->id, 't2' => \$t2->id, 't3' => \$t3->id]);
 PHP;
         $setupFile = $tmpDir.'/setup.php';
         file_put_contents($setupFile, $setupScript);
         $setupOut = shell_exec(sprintf('DB_CONNECTION=sqlite DB_DATABASE=%s CACHE_STORE=file php %s', escapeshellarg($dbPath), escapeshellarg($setupFile)));
         $ids = json_decode((string) $setupOut, true, 512, JSON_THROW_ON_ERROR);
 
-        $workerScript = <<<'PHP'
+        $workerScript = <<<PHP
 <?php
-require '/srv/workspace/apps/gateway/vendor/autoload.php';
-$app = require '/srv/workspace/apps/gateway/bootstrap/app.php';
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-$key = $argv[1];
-$nodeId = (int) $argv[2];
-$res = app(App\Actions\Tasks\ClaimTaskDriveAction::class)->execute($key, $nodeId);
-echo json_encode(['claimed' => $res['claimed'], 'status' => $res['status'], 'task_id' => $res['task']['id'] ?? null]);
+require {$gatewayPath}.'/vendor/autoload.php';
+\$app = require {$gatewayPath}.'/bootstrap/app.php';
+\$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+\$mode = \$argv[1];
+\$arg2 = \$argv[2];
+\$nodeId = (int) \$argv[3];
+if (\$mode === 'claim') {
+    \$res = app(App\Actions\Tasks\ClaimTaskDriveAction::class)->execute(\$arg2, \$nodeId);
+    echo json_encode(['won' => \$res['claimed'], 'status' => \$res['status']]);
+} else {
+    \$group = App\Models\Task::topLevel()->findOrFail((int) \$arg2);
+    try {
+        App\Domain\Tasks\TaskNodeCapacity::lock(\$nodeId, static function (App\Models\Node \$node) use (\$group): void {
+            App\Domain\Tasks\TaskNodeCapacity::assertRoom(\$node);
+            \$group->update(['status' => App\Domain\Tasks\TaskGroupStatus::Reserved, 'reserved_at' => now()]);
+        });
+        echo json_encode(['won' => true, 'status' => 'reserved']);
+    } catch (App\Domain\Shared\ResourceOperationException \$e) {
+        echo json_encode(['won' => false, 'status' => \$e->errorCode === 'tasks.node_full' ? 'node_full' : \$e->errorCode]);
+    }
+}
 PHP;
         $workerFile = $tmpDir.'/worker.php';
         file_put_contents($workerFile, $workerScript);
 
-        $pipes1 = $pipes2 = [];
-        $p1 = proc_open(['php', $workerFile, 'drive:conc-1', (string) $ids['node_id']], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes1, base_path(), $env);
-        $p2 = proc_open(['php', $workerFile, 'drive:conc-2', (string) $ids['node_id']], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes2, base_path(), $env);
+        $runPair = static function (array $cmd1, array $cmd2) use ($env): array {
+            $pipes1 = $pipes2 = [];
+            $p1 = proc_open($cmd1, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes1, base_path(), $env);
+            $p2 = proc_open($cmd2, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes2, base_path(), $env);
+            $out1 = stream_get_contents($pipes1[1]);
+            $err1 = stream_get_contents($pipes1[2]);
+            $out2 = stream_get_contents($pipes2[1]);
+            $err2 = stream_get_contents($pipes2[2]);
+            fclose($pipes1[1]);
+            fclose($pipes1[2]);
+            fclose($pipes2[1]);
+            fclose($pipes2[2]);
+            expect(proc_close($p1))->toBe(0, (string) $err1);
+            expect(proc_close($p2))->toBe(0, (string) $err2);
 
-        $out1 = stream_get_contents($pipes1[1]);
-        $err1 = stream_get_contents($pipes1[2]);
-        $out2 = stream_get_contents($pipes2[1]);
-        $err2 = stream_get_contents($pipes2[2]);
-        fclose($pipes1[1]);
-        fclose($pipes1[2]);
-        fclose($pipes2[1]);
-        fclose($pipes2[2]);
-        $code1 = proc_close($p1);
-        $code2 = proc_close($p2);
+            return [
+                json_decode((string) $out1, true, 512, JSON_THROW_ON_ERROR),
+                json_decode((string) $out2, true, 512, JSON_THROW_ON_ERROR),
+            ];
+        };
 
-        expect($code1)->toBe(0, (string) $err1);
-        expect($code2)->toBe(0, (string) $err2);
-        $r1 = json_decode((string) $out1, true, 512, JSON_THROW_ON_ERROR);
-        $r2 = json_decode((string) $out2, true, 512, JSON_THROW_ON_ERROR);
-        $claimedCount = ($r1['claimed'] ? 1 : 0) + ($r2['claimed'] ? 1 : 0);
-        $fullCount = ($r1['status'] === 'node_full' ? 1 : 0) + ($r2['status'] === 'node_full' ? 1 : 0);
-        expect($claimedCount)->toBe(1);
-        expect($fullCount)->toBe(1);
+        // 1) Overlapping claim-vs-claim on 1-slot Node.
+        [$r1, $r2] = $runPair(
+            ['php', $workerFile, 'claim', 'drive:conc-1', (string) $ids['node_id']],
+            ['php', $workerFile, 'claim', 'drive:conc-2', (string) $ids['node_id']],
+        );
+        expect(($r1['won'] ? 1 : 0) + ($r2['won'] ? 1 : 0))->toBe(1);
+        expect(($r1['status'] === 'node_full' ? 1 : 0) + ($r2['status'] === 'node_full' ? 1 : 0))->toBe(1);
+
+        // Reset T1 to completed so 1 slot is free again, then run 2) overlapping claim-vs-manual-start.
+        $resetCmd = sprintf(
+            'DB_CONNECTION=sqlite DB_DATABASE=%s php -r %s',
+            escapeshellarg($dbPath),
+            escapeshellarg("require {$gatewayPath}.'/vendor/autoload.php'; \$a = require {$gatewayPath}.'/bootstrap/app.php'; \$a->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap(); App\\Models\\Task::topLevel()->whereKey({$ids['t1']})->update(['status' => 'completed']);")
+        );
+        shell_exec($resetCmd);
+
+        [$c1, $m1] = $runPair(
+            ['php', $workerFile, 'claim', 'drive:conc-3', (string) $ids['node_id']],
+            ['php', $workerFile, 'manual', (string) $ids['t3'], (string) $ids['node_id']],
+        );
+        expect(($c1['won'] ? 1 : 0) + ($m1['won'] ? 1 : 0))->toBe(1);
+        expect(($c1['status'] === 'node_full' ? 1 : 0) + ($m1['status'] === 'node_full' ? 1 : 0))->toBe(1);
     } finally {
         @unlink($dbPath);
         @unlink($tmpDir.'/setup.php');
