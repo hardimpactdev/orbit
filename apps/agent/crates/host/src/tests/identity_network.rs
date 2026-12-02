@@ -320,6 +320,74 @@ fn wireguard_reconciles_public_peers_and_refuses_a_mismatched_interface_key() {
 }
 
 #[test]
+fn guarded_wireguard_reconciliation_repairs_settings_and_refuses_peer_drift() {
+    let system = std::rc::Rc::new(Fake::new());
+    let observed = std::rc::Rc::downgrade(&system);
+    let hub = STANDARD.encode([1; 32]);
+    let neighbor = STANDARD.encode([2; 32]);
+    let departed = STANDARD.encode([3; 32]);
+    let revision = format!("{neighbor}\t10.0.0.2/32\n{departed}\t10.0.0.3/32\n");
+    let expected_key = hub.clone();
+    let expected_departure = departed.clone();
+    let repaired = std::cell::Cell::new(false);
+    system.on_run.replace(Some(Box::new(move |argv| {
+        let reply = match &argv[1..] {
+            [show, name, field] if show == "show" && name == "wg0" => match field.as_str() {
+                "public-key" => expected_key.clone(),
+                "allowed-ips" if repaired.get() => format!("{neighbor}\t10.0.0.2/32\n"),
+                "allowed-ips" => revision.clone(),
+                "listen-port" if repaired.get() => "51820".into(),
+                "listen-port" => "51999".into(),
+                "fwmark" if repaired.get() => "0xca6c".into(),
+                "fwmark" => "off".into(),
+                _ => panic!("unexpected field: {field}"),
+            },
+            _ => {
+                assert_eq!(
+                    &argv[1..],
+                    [
+                        "set",
+                        "wg0",
+                        "listen-port",
+                        "51820",
+                        "fwmark",
+                        "51820",
+                        "peer",
+                        &expected_departure,
+                        "remove"
+                    ],
+                );
+                assert!(!repaired.replace(true));
+                String::new()
+            }
+        };
+        observed
+            .upgrade()
+            .expect("fixture")
+            .answers
+            .replace(vec![("/usr/bin/wg", reply)]);
+    })));
+    let neighbor = STANDARD.encode([2; 32]);
+    let mut input = json!({
+        "interface": "wg0",
+        "public_key": hub,
+        "peers": [{"public_key": neighbor, "allowed_ips": ["10.0.0.2/32"]}],
+        "settings": {"listen_port": 51820, "fwmark": 51820},
+        "from_peers": {(neighbor): ["10.0.0.2/32"]},
+    });
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input).unwrap_err().code,
+        "owned_revision_conflict"
+    );
+    input["from_peers"][departed] = json!(["10.0.0.3/32"]);
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input).expect("repair and verify"),
+        3
+    );
+    assert_eq!(wireguard_peers_ensure(&*system, &input).expect("repeat"), 0);
+}
+
+#[test]
 fn wireguard_link_read_observes_administrative_state_and_public_settings() {
     let system = Fake::new();
     let key = STANDARD.encode([1; 32]);

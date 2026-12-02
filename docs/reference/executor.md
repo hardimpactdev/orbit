@@ -267,7 +267,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
 | `wireguard.link.read` | The administrative state and public settings of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
-| `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
+| `wireguard.peers.ensure` | The public settings and peer set of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
 | `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
 Three notes apply to every row.
@@ -626,7 +626,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
-| `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
+| `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
 
 The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
