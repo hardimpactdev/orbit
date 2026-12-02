@@ -3,9 +3,6 @@ set -euo pipefail
 
 checkout=/home/orbit/apps/registration-proof/default
 install -d -o orbit -g orbit -m 0755 /home/orbit/apps /home/orbit/apps/registration-proof "$checkout"
-install -d -o orbit -g orbit -m 0700 /home/orbit/.ssh
-install -o orbit -g orbit -m 0600 /etc/orbit/restart-proof/authorized_keys /home/orbit/.ssh/authorized_keys
-
 git_as_owner() {
     runuser -u orbit -- env GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z         git -C "$checkout" "$@"
 }

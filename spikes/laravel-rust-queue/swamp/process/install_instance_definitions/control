@@ -23,6 +23,7 @@ phase=migrate
 php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
 phase=seed
 read -r key_type host_key _ <"$D/target/host.pub"
+printf '10.231.0.2 %s %s\n' "$key_type" "$host_key" >"$HOME/.ssh/known_hosts"
 fingerprint=$(ssh-keygen -lf "$D/target/host.pub" -E sha256 | awk '{print $2}')
 sqlite3 "$DB_DATABASE" "
     INSERT INTO nodes (id,name,status,platform,user,public_ssh_host,public_ssh_port,wireguard_ip,ssh_host_fingerprint,ssh_host_key_type,ssh_host_key)

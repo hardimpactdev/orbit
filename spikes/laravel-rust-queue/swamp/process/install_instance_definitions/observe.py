@@ -29,12 +29,15 @@ with sqlite3.connect(directory / "gateway.sqlite") as db:
     project_id, checkout = db.execute("select project_id, checkout_path from instances").fetchone()
 
 started = time.monotonic()
-status, envelope = request("/instances/register", {
+body = {
     "project_id": project_id, "source_path": checkout, "setup": True,
-})
+}
+status, envelope = request("/instances/register", body)
 assert status == 202, (status, envelope.get("error", {}).get("code"))
 operation_id = envelope["data"]["id"]
 accepted = time.monotonic()
+replayed, replay = request("/instances/register", body)
+assert replayed == 202 and replay["data"]["id"] == operation_id, replayed
 for _ in range(260):
     code, envelope = request(f"/operations/{operation_id}")
     assert code == 200

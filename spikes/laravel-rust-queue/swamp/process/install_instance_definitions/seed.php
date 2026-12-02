@@ -7,6 +7,7 @@ use App\Domain\NodeFacts\NodeFactKind;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Models\NodeAccess;
 use App\Models\NodeFact;
 use App\Models\ProcessDefinition;
 use App\Models\Project;
@@ -23,6 +24,7 @@ if (preg_match('/\A[a-f0-9]{40}\z/D', $head) !== 1) {
 }
 $node = Node::query()->findOrFail(2);
 $node->update(['user' => 'orbit', 'settings' => ['apps' => ['path' => '/home/orbit/apps']]]);
+NodeAccess::query()->create(['consumer_node_id' => $node->id, 'serving_node_id' => 1]);
 $project = Project::query()->create([
     'name' => 'Registration proof', 'slug' => 'registration-proof', 'type' => 'node-package',
     'repository_url' => 'https://github.com/example/registration-proof.git', 'root' => '.', 'default_branch' => 'main',

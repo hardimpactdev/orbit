@@ -62,9 +62,9 @@ remote python3 "$base/process-restart/prepare.py" "$base"
 remote sed -i 's/orbit-pr-/orbit-pl-/' "$base/manager"
 remote sed -i "s|--wd=/|--wdns=/|" "$base/fixture/fx" "$base/fixture/target.sh"
 remote sed -i '/^Port 2222$/s/2222/22/; /^UsePAM no$/s/no/yes/; /^PermitRootLogin /c\PermitRootLogin no\nAllowUsers orbit' "$base/fixture/target.sh"
-remote sed -i '/^install .*authorized_keys$/c\chmod 0755 "$M/etc/orbit/restart-proof"\ninstall -o orbit -g orbit -m 0600 "$E/keys/fixture-ssh.pub" "$M/etc/orbit/restart-proof/authorized_keys"' "$base/fixture/target.sh"
+remote sed -i '/^install .*authorized_keys/c\chmod 0755 "$M" "$M/etc/orbit/restart-proof"\ninstall -o orbit -g orbit -m 0600 "$E/keys/fixture-ssh.pub" "$M/etc/orbit/restart-proof/authorized_keys"' "$base/fixture/target.sh"
 remote sed -i '/^units=/a for target in sysinit timers shutdown network-online; do mkdir -p "$units"; printf "[Unit]\\nDefaultDependencies=no\\n" >"$units/$target.target"; done' "$base/manager"
-remote sed -i '/^ip link set lo up/a mount --make-rprivate /\nsysctl -qw net.ipv4.ip_unprivileged_port_start=0\nmount -t tmpfs -o mode=0755 lifecycle-orbit /etc/orbit/swamp-role-worker\ninstall -o "$AGENT_UID" -g "$AGENT_GID" -m 0600 "$E/keys/fixture-ssh" /etc/orbit/swamp-role-worker/ssh-identity\nprintf "127.0.0.1 localhost swamp.orbit gateway.orbit\\n" >"$E/hosts"\nmount --bind "$E/hosts" /etc/hosts\nmount -t tmpfs -o mode=0755 registration-ca /usr/local/share/ca-certificates' "$base/fixture/holder.sh"
+remote sed -i '/^ip link set lo up/a mount --make-rprivate /\nsysctl -qw net.ipv4.ip_unprivileged_port_start=0\nmount -t tmpfs -o mode=0755 lifecycle-orbit /etc/orbit/swamp-role-worker\ninstall -o "$AGENT_UID" -g "$AGENT_GID" -m 0600 "$E/keys/fixture-ssh" /etc/orbit/swamp-role-worker/ssh-identity\nprintf "127.0.0.1 localhost swamp.orbit gateway.orbit\\n" >"$E/hosts"\nmount --bind "$E/hosts" /etc/hosts\nmount -t tmpfs -o mode=0755 registration-ca /usr/local/share/ca-certificates\nmount -t tmpfs -o mode=0700,uid="$AGENT_UID",gid="$AGENT_GID" registration-ssh /home/orbit/.ssh' "$base/fixture/holder.sh"
 remote chmod 700 "$base/fixture/fx" "$base/control"
 objcopy --strip-debug "$worker" "$bundle/worker"
 objcopy --strip-debug "$agent" "$bundle/orbit-agent"
@@ -90,8 +90,10 @@ from pathlib import Path
 import sys
 
 base = Path(sys.argv[1])
-if (base / "failure").exists():
-    print("proof phase and line:", (base / "failure").read_text().strip())
+for owner in ("php", "rust"):
+    failure = base / f"failure-{owner}"
+    if failure.exists():
+        print(f"{owner} proof phase and line:", failure.read_text().strip())
 pair = base / "pair.json"
 if pair.exists() and pair.stat().st_size:
     data = json.loads(pair.read_text())

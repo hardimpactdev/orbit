@@ -28,7 +28,7 @@ jobs:
 - name: cleanup
   dependsOn:
   - job: paired
-    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+    condition: {type: always}
   steps:
   - name: remove-legs
     task:
