@@ -362,14 +362,22 @@ actions! {
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
     PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
+    /// Drop one PostgreSQL database with a previously attested identity.
+    PostgresDatabaseDrop = "postgres.database.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Read live identity and blockers for one PostgreSQL database and its owner.
+    PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
     PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Load a guarded plain dump into one empty PostgreSQL database.
+    PostgresPlainLoad = "postgres.plain.load", Host, Node, fenced, once_per_order;
     /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
     PostgresRestore = "postgres.restore", Host, Node, fenced;
+    /// Drop one PostgreSQL role with a previously attested identity.
+    PostgresRoleDrop = "postgres.role.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Assign one integer column of one PostgreSQL row with durable commit evidence.
@@ -415,6 +423,8 @@ actions! {
     ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
     /// Read the database count of one exact Valkey run.
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
+    /// Probe passwordless access to one exact run on its published Valkey endpoint.
+    ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Derive the public key of one `WireGuard` private key file.
@@ -559,9 +569,14 @@ mod tests {
         let input = serde_json::json!({});
         for action in [
             Action::PostgresCatalogRead,
+            Action::PostgresDatabaseDrop,
+            Action::PostgresDatabaseGuard,
+            Action::PostgresPlainLoad,
+            Action::PostgresRoleDrop,
             Action::PostgresRowUpdate,
             Action::ValkeyAclUserEnsure,
             Action::ValkeyConfigRead,
+            Action::ValkeyEndpointRead,
         ] {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");

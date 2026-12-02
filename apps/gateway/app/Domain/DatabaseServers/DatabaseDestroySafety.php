@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\DatabaseServers;
 
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\DatabaseServer;
 use App\Models\Operation;
@@ -37,6 +38,7 @@ final readonly class DatabaseDestroySafety
 
     public function assertAcceptsCreates(DatabaseServer $server): void
     {
+        $this->assertNoRustMutation($server->id);
         $operations = Operation::query()->whereIn('kind', ['database.destroy', 'instance.destroy'])
             ->whereNotIn('status', OperationStatus::terminalValues())->get();
         foreach ($operations as $operation) {
@@ -49,8 +51,18 @@ final readonly class DatabaseDestroySafety
         }
     }
 
+    public function assertNoRustMutation(int $server): void
+    {
+        if (Operation::query()->whereIn('kind', ['database.destroy', 'database.import'])
+            ->where('lock_key', OperationStore::lockKey('database_server', $server))
+            ->where('state->engine->owner', 'rust')->whereIn('status', OperationStatus::openValues())->exists()) {
+            throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
+        }
+    }
+
     public function assertAcceptsRemoval(DatabaseServer $server): void
     {
+        $this->assertNoRustMutation($server->id);
         if (Operation::query()->whereIn('kind', ['database.create', 'database_user.create'])
             ->where('target_type', 'database_server')->where('target_id', $server->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {

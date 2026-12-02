@@ -1,0 +1,96 @@
+{
+  "case_id": "migration-database-connection-signed",
+  "run_id": "e430ebeb-c530-4ab6-9458-f7d97a090e4c",
+  "fixture": "mdbd-736b9ffcba875f70",
+  "status": "succeeded",
+  "duration_ms": 230681,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "observation": {
+          "keyed_replay": true,
+          "result": {
+            "tables": [
+              "alpha",
+              "zebra"
+            ]
+          }
+        },
+        "operation_id": 736,
+        "owner": "rust",
+        "receipted_actions": [
+          "docker.container.read",
+          "postgres.catalog.read"
+        ]
+      },
+      "matched": true,
+      "scenario": "read",
+      "stock": {
+        "observation": {
+          "keyed_replay": true,
+          "result": {
+            "tables": [
+              "alpha",
+              "zebra"
+            ]
+          }
+        },
+        "operation_id": 712,
+        "owner": "php"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

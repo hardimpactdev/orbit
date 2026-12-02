@@ -3,12 +3,7 @@
   "family": "database_server",
   "operations": {
     "database_server.close": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders",
-        "Public route uses the PHP domain action even with a Rust family socket configured"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -21,19 +16,18 @@
       },
       "family": "database_server",
       "implementation": {
-        "commit": "21db4b17ea",
-        "missing_primitives": [
-          "Fresh unauthenticated Valkey probe through the published endpoint"
-        ],
+        "commit": "c81cd5d231",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/server_close.rs"
+          "spikes/laravel-rust-queue/src/families/database/server_close.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database_server.close",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "migration-database-server-close-php",
@@ -74,6 +68,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:17:50.623Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/public-pair.yaml"
+        },
+        {
+          "case_id": "migration-database-server-close-signed-close",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/signed-public.json",
+          "notes": "Public stock PHP and Rust matched with signed executor receipts and zero fixture leftovers. Executor keys were enrolled in the disposable proof fleet.",
+          "php_vs_rust_parity": true,
+          "run_id": "7f88baed-81c3-4ea9-a82e-efa4d1849b1c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:08:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/signed.yaml"
         }
       ]
     },
@@ -237,5 +241,5 @@
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:20:40Z"
+  "updated_at": "2026-12-02T19:08:15Z"
 }

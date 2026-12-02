@@ -1,9 +1,9 @@
 //! Typed Valkey reads and a guarded password change for one ACL user.
 
 use std::io::{BufRead as _, BufReader, Read, Write as _};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orbit_executor_core::order::VerifiedOrder;
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
@@ -46,6 +46,64 @@ struct AclInput {
 struct Rotation {
     password: String,
     new_password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    id: String,
+    started_at: String,
+    port: u16,
+    endpoint: SocketAddr,
+}
+
+/// Tests passwordless PING on a fresh socket to an exact run's published TCP endpoint.
+///
+/// # Errors
+///
+/// The endpoint is not bound to the named run, or the reply is neither PONG nor NOAUTH.
+pub fn valkey_endpoint_read(_: &crate::NodeSystem, input: &Value) -> Result<Value, Failure> {
+    let input: Endpoint = serde_json::from_value(input.clone())
+        .map_err(|_| invalid("invalid published Valkey endpoint input"))?;
+    if input.port == 0 || input.endpoint.port() == 0 || input.endpoint.ip().is_unspecified() {
+        return Err(invalid(
+            "the published probe requires a specific TCP endpoint",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let docker = orbit_executor_docker::NodeSystem::new("/var/run/docker.sock", deadline);
+    let inspect = || {
+        docker
+            .exact_published_tcp(&input.id, &input.started_at, input.port, input.endpoint)
+            .map_err(|_| failed())
+    };
+    let pid = inspect()?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(failed)?;
+    let socket = TcpStream::connect_timeout(&input.endpoint, left).map_err(|_| failed())?;
+    let requires_password = probe(socket, deadline)?;
+    if inspect()? != pid {
+        return Err(failed());
+    }
+    Ok(json!({
+        "id": input.id,
+        "started_at": input.started_at,
+        "endpoint": input.endpoint,
+        "requires_password": requires_password,
+    }))
+}
+
+fn probe(socket: TcpStream, deadline: Instant) -> Result<bool, Failure> {
+    let mut client = Client {
+        socket: BufReader::new(socket),
+        deadline,
+    };
+    match client.command(&["PING"])? {
+        Resp::Pong => Ok(false),
+        Resp::NoAuth => Ok(true),
+        _ => Err(failed()),
+    }
 }
 
 /// Reads the configured database count from the exact authenticated Valkey run.
@@ -385,6 +443,8 @@ impl Read for DeadlineRead<'_> {
 }
 
 enum Resp {
+    Pong,
+    NoAuth,
     Text(String),
     Integer(i64),
     Array(Vec<Resp>),
@@ -394,6 +454,7 @@ impl Resp {
     fn text(&self) -> Result<&str, Failure> {
         match self {
             Self::Text(text) => Ok(text),
+            Self::Pong => Ok("PONG"),
             _ => Err(failed()),
         }
     }
@@ -442,7 +503,9 @@ fn response(reader: &mut impl Read, depth: u8) -> Result<Resp, Failure> {
         .map_err(|_| failed())?;
     let line = line.strip_suffix("\r\n").ok_or_else(failed)?;
     match marker[0] {
+        b'+' if line == "PONG" => Ok(Resp::Pong),
         b'+' => Ok(Resp::Text(line.to_owned())),
+        b'-' if line.starts_with("NOAUTH ") => Ok(Resp::NoAuth),
         b':' => line.parse().map(Resp::Integer).map_err(|_| failed()),
         b'$' => {
             let size = line
@@ -488,6 +551,40 @@ fn unknown() -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{acl_fields, acl_path, config_value, is_drained, response, saved_user};
+
+    #[test]
+    fn published_probe_sends_only_ping_and_requires_a_definitive_reply() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        for (reply, expected) in [
+            ("+PONG\r\n", Some(false)),
+            ("-NOAUTH Authentication required.\r\n", Some(true)),
+            ("-NOPERM permission denied\r\n", None),
+            ("-NOAUTHENTICATION unexpected\r\n", None),
+            ("$4\r\nPONG\r\n", None),
+            ("", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut ping = [0; 14];
+                socket.read_exact(&mut ping).unwrap();
+                assert_eq!(&ping, b"*1\r\n$4\r\nPING\r\n");
+                socket.write_all(reply.as_bytes()).unwrap();
+            });
+            assert_eq!(
+                super::probe(socket, Instant::now() + Duration::from_secs(2)).ok(),
+                expected
+            );
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn config_is_one_typed_key() {

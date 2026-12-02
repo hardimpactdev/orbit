@@ -369,11 +369,12 @@ def cleanup():
     emit(left=0, claimed=True)
 
 
-try:
-    {"setup": setup, "candidate": candidate, "exercise": exercise, "cleanup": cleanup}[phase]()
-except RuntimeError as error:
-    emit(failed_check=str(error))
-    sys.exit(1)
-except Exception as error:
-    emit(failed_check=type(error).__name__)
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        {"setup": setup, "candidate": candidate, "exercise": exercise, "cleanup": cleanup}[phase]()
+    except RuntimeError as error:
+        emit(failed_check=str(error))
+        sys.exit(1)
+    except Exception as error:
+        emit(failed_check=type(error).__name__)
+        sys.exit(1)

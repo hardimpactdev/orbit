@@ -83,10 +83,7 @@
       ]
     },
     "database.destroy": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -99,23 +96,19 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "494ba27409",
-        "missing_primitives": [
-          "Exact Docker-run and PostgreSQL cluster binding",
-          "Sealed PostgreSQL credential custody",
-          "OID-guarded database and role drops",
-          "Blocker reads",
-          "Durable connection fencing and guarded restoration"
-        ],
+        "commit": "3d5031574e",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/destroy.rs"
+          "spikes/laravel-rust-queue/src/families/database/destroy.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs",
+          "spikes/laravel-rust-queue/src/families/database/credentials.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.destroy",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "mig-database-destroy-stock",
@@ -156,15 +149,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:16:24Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/public-paired.yaml"
+        },
+        {
+          "case_id": "migration-managed-database-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/destroy/evidence/signed-managed-pair.json",
+          "notes": "The managed scenario matched live-session refusal and successful retry, and preserved the sibling database. Public PHP ingress, signed executor orders and zero fixture leftovers were verified.",
+          "php_vs_rust_parity": true,
+          "run_id": "87459549-96df-410a-948c-f19f373fe79e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:20:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/destroy/paired.yaml"
         }
       ]
     },
     "database.import": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Executor capabilities listed in implementation.missing_primitives",
-        "Public route uses the PHP domain action even with a Rust family socket configured"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:36:13Z",
         "approved_by": "delegated-parent",
@@ -177,21 +176,19 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "494ba27409",
-        "missing_primitives": [
-          "Exact Docker-run and PostgreSQL cluster binding",
-          "Sealed PostgreSQL credential custody",
-          "Guarded plain pg_dump loader with stock file, emptiness and result semantics"
-        ],
+        "commit": "3d5031574e",
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/import.rs"
+          "spikes/laravel-rust-queue/src/families/database/import.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs",
+          "spikes/laravel-rust-queue/src/families/database/credentials.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.import",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "mig-database-import-stock",
@@ -232,14 +229,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T16:15:44.782Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/public-pair.yaml"
+        },
+        {
+          "case_id": "migration-managed-database-import-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/import/evidence/signed-managed-pair.json",
+          "notes": "The guarded plain pg_dump scenario matched success into an empty database and refusal codes for a client directive and a nonempty destination. Public PHP ingress, signed executor orders and zero fixture leftovers were verified.",
+          "php_vs_rust_parity": true,
+          "run_id": "e7e193ff-592d-4d5b-967d-6fb6bc50ebe5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:20:54Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/import/paired.yaml"
         }
       ]
     },
     "database.read": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -252,17 +256,18 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "b0b4806d1a",
+        "commit": "e2666bac9f",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/read.rs"
+          "spikes/laravel-rust-queue/src/families/database/read.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.read",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "database-read-stock",
@@ -293,14 +298,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-read",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/signed-public.json",
+          "notes": "Public stock PHP and Rust matched with signed executor receipts and zero fixture leftovers. Executor keys were enrolled in the disposable proof fleet.",
+          "php_vs_rust_parity": true,
+          "run_id": "e430ebeb-c530-4ab6-9458-f7d97a090e4c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:08:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     },
     "database.update": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -313,17 +325,18 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "b0b4806d1a",
+        "commit": "e2666bac9f",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/update.rs"
+          "spikes/laravel-rust-queue/src/families/database/update.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.update",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "database-update-stock",
@@ -354,14 +367,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-update",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/update/evidence/signed-public.json",
+          "notes": "Public stock PHP and Rust matched with signed executor receipts and zero fixture leftovers. Executor keys were enrolled in the disposable proof fleet.",
+          "php_vs_rust_parity": true,
+          "run_id": "f3bb2b8b-1aa9-4e72-9332-f249c0a600f7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:08:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     },
     "database.write": {
-      "blockers": [
-        "Durable worker fencing and database operation dispatch and receipt integration",
-        "Node database X25519 key provisioning and public-key enrollment for signed fleet orders"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -374,17 +394,18 @@
       },
       "family": "database",
       "implementation": {
-        "commit": "b0b4806d1a",
+        "commit": "e2666bac9f",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/write.rs"
+          "spikes/laravel-rust-queue/src/families/database/write.rs",
+          "spikes/laravel-rust-queue/src/families/database/engine.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "database.write",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "database-write-stock",
@@ -415,11 +436,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:25:28.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "migration-database-connection-signed-write",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/write/evidence/signed-public.json",
+          "notes": "Public stock PHP and Rust matched with signed executor receipts and zero fixture leftovers. Executor keys were enrolled in the disposable proof fleet.",
+          "php_vs_rust_parity": true,
+          "run_id": "0a0877ca-7d3d-41b8-834b-7963a3aabfe1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:08:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/signed.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:20:40Z"
+  "updated_at": "2026-12-02T19:20:54Z"
 }

@@ -10,6 +10,7 @@ use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Http\Requests\Activities\ListActivitiesRequest;
+use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
 use App\Http\Requests\Routes\SetRouteTargetRequest;
@@ -55,6 +56,10 @@ final readonly class RouteRustFamily
             RustInstanceAdmission::select($request, $route);
 
             return $next($request);
+        }
+
+        if ($family === 'database_import') {
+            return $this->forward($request, 'database', $socket, ['file' => app(ImportDatabaseConnectionRequest::class)->dumpFile()]);
         }
 
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {

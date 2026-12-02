@@ -2,7 +2,7 @@
 title: "Database connections"
 description: "The Gateway-owned registry of mysql, pgsql, sqlite, and redis connections, the databases that Instances own, their test databases, and how an operator attaches a connection to an Instance."
 covers:
-  - swamp/workflows/workflow-operation-database-{read,write}.yaml
+  - {swamp/workflows/workflow-operation-database-{read,write}.yaml,spikes/laravel-rust-queue/swamp/database/read/signed.py}
   - apps/gateway/app/Actions/DatabaseConnections/**
   - apps/gateway/app/Domain/DatabaseConnections/**
   - apps/gateway/app/Infrastructure/DatabaseConnections/**
@@ -15,6 +15,8 @@ covers:
 # Database connections
 
 A Database connection is a Gateway record that describes one database: its driver, where it lives, and how to log in. The Gateway stores passwords encrypted. You can register an existing database, create one on a [Database server](/reference/database-servers), inspect it, and attach it to an Instance. The registry never starts or stops a database server. [`database`](/cli/database) lists the commands.
+
+The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports a managed PostgreSQL table list, a bounded single-row integer update and a managed Valkey index change. The Operation result records the table names, affected row count or index validation outcome.
 
 ## Drivers and fields
 
@@ -128,6 +130,8 @@ Orbit prevents the client from interpreting caller SQL:
 - `mysql` reads statements on standard input with `--skip-commands --skip-system-command`. A MySQL client older than 8.4.6 lacks these flags and fails with `database.query_failed`.
 
 Passwords always travel on the first line of standard input into the client's environment and never enter command arguments, files, or logs.
+
+The Rust-routed managed PostgreSQL removal holds the server through receipt settlement. PHP refuses a new attachment or connection identity change while that hold is active.
 
 ## Owned databases
 

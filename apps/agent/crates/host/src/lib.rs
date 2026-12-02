@@ -84,7 +84,10 @@ mod unit_once;
 mod unit_parity;
 mod database_run;
 mod postgres;
+mod postgres_load;
 mod postgres_managed;
+mod postgres_plain;
+mod postgres_removal;
 mod valkey;
 mod snapshot;
 
@@ -166,8 +169,10 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
+pub use postgres_load::postgres_plain_load;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
-pub use valkey::{valkey_acl_user_ensure, valkey_config_read};
+pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop};
+pub use valkey::{valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_read};
 pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";

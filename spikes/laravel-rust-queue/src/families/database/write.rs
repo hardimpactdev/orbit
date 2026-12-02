@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::LazyLock};
 
+use super::{engine as worker, read};
 use laravel::axum::{
     Extension,
     body::Bytes,
@@ -8,9 +9,10 @@ use laravel::axum::{
     response::Response,
 };
 use laravel::routing::Routing;
+use orbit_executor_core::action::Action;
 use pcre2::bytes::Regex;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::firewall_ingress::PhpIngress;
 
@@ -18,7 +20,10 @@ use super::read::{Candidate, handle, outside_scope, validation};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/database-connections/{database_connection}/query", write);
+        route.post(
+            "/v1/database-connections/{database_connection}/query",
+            write,
+        );
     });
 }
 
@@ -37,7 +42,7 @@ async fn write(
         Candidate {
             kind: "database.write",
             driver: "pgsql",
-            action: "postgres.row.update",
+            definition: &ENGINE,
         },
         |_| {
             let input: Query = serde_json::from_slice(&body).map_err(|_| {
@@ -52,10 +57,10 @@ async fn write(
                     "SQL statement is required and must be at most 16384 characters.",
                 ));
             }
-            if !write_flag(input.write.as_ref())? || !guarded_update(sql) {
+            if !write_flag(input.write.as_ref())? {
                 return Err(outside_scope());
             }
-            Ok(())
+            assignment(sql).ok_or_else(outside_scope)
         },
     )
     .await
@@ -90,7 +95,7 @@ fn write_flag(flag: Option<&Value>) -> Result<bool, crate::activity_http::Answer
 
 // This only selects the admitted SQL shape. Table kind, primary key, column
 // types and automatic effects require catalog checks in the executor's transaction.
-fn guarded_update(sql: &str) -> bool {
+fn assignment(sql: &str) -> Option<Value> {
     static UPDATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\Aupdate[ \t\r\n]+([a-z_][a-z0-9_]{0,62})\.([a-z_][a-z0-9_]{0,62})",
@@ -100,14 +105,18 @@ fn guarded_update(sql: &str) -> bool {
         ))
         .expect("fixed PostgreSQL UPDATE pattern")
     });
-    let Ok(Some(captures)) = UPDATE.captures(sql.as_bytes()) else {
-        return false;
-    };
+    let captures = UPDATE.captures(sql.as_bytes()).ok()??;
     let get = |index| captures.get(index).expect("fixed capture").as_bytes();
-    !get(3).eq_ignore_ascii_case(get(5))
-        && [4, 6].into_iter().all(|index| {
-            std::str::from_utf8(get(index)).is_ok_and(|operand| operand.parse::<i64>().is_ok())
-        })
+    if get(3).eq_ignore_ascii_case(get(5)) {
+        return None;
+    }
+    let text = |index| std::str::from_utf8(get(index)).ok();
+    let name = |index| text(index).map(str::to_ascii_lowercase);
+    let integer = |index| text(index)?.parse::<i64>().ok();
+    Some(
+        json!({"schema":name(1)?,"table":name(2)?,"value_column":name(3)?,"key_column":name(5)?,
+        "assignment":{"value":integer(4)?,"key":integer(6)?}}),
+    )
 }
 
 #[cfg(test)]
@@ -116,9 +125,7 @@ mod tests {
 
     #[test]
     fn selects_only_one_qualified_integer_assignment_to_a_distinct_column() {
-        assert!(guarded_update(
-            "UpDaTe public.items SET qty = -7 WHERE ID = +1;"
-        ));
+        assert!(assignment("UpDaTe public.items SET qty = -7 WHERE ID = +1;").is_some());
         for sql in [
             "UPDATE items SET qty = 7 WHERE id = 1",
             "UPDATE public.items SET id = 7 WHERE ID = 1",
@@ -129,7 +136,7 @@ mod tests {
             "UPDATE public.items SET qty = 7 WHERE id = 1 RETURNING id",
             "SELECT 1",
         ] {
-            assert!(!guarded_update(sql), "{sql}");
+            assert!(assignment(sql).is_none(), "{sql}");
         }
     }
 
@@ -142,3 +149,39 @@ mod tests {
         assert!(serde_json::from_str::<Query>(r#"{"sql":"x","sql":"y"}"#).is_err());
     }
 }
+
+pub(super) static ENGINE: worker::Definition = worker::Definition {
+    kind: "database.write",
+    fence: read::fence,
+    steps: &[
+        read::INSPECT,
+        worker::StepDefinition {
+            name: "write-row",
+            action: Action::PostgresRowUpdate,
+            budget_ms: 60_000,
+            resend_ms: 35_000,
+            order_input: |intent, previous| {
+                Ok(json!({
+                    "run":read::run(intent, previous, 5432)?,"database":intent["database"],
+                    "schema":intent["schema"],"table":intent["table"],
+                    "key_column":intent["key_column"],"value_column":intent["value_column"],
+                }))
+            },
+            evidence: |_, _, outcome| {
+                let output = read::output(outcome)?;
+                let count = output["row_count"].as_u64().filter(|count| *count <= 1)?;
+                (output["committed"] == true)
+                    .then_some(json!({"backend":"active","row_count":count,"truncated":false}))
+            },
+            failure_code: |code| {
+                if code == Some("postgres.write_outcome_unknown") {
+                    "database.write_outcome_unknown"
+                } else {
+                    "database.query_failed"
+                }
+            },
+        },
+    ],
+    project: read::project_result,
+    project_failure: Some(|_, _, _, _, _| Box::pin(async { Ok("Run the write") })),
+};

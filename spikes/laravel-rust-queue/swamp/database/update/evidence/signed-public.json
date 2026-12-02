@@ -1,0 +1,94 @@
+{
+  "case_id": "migration-database-connection-signed",
+  "run_id": "f3bb2b8b-1aa9-4e72-9332-f249c0a600f7",
+  "fixture": "mdbd-6a3b8c57a6050619",
+  "status": "succeeded",
+  "duration_ms": 213680,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "observation": {
+          "index": 1,
+          "keyed_replay": true,
+          "range_refusal": "database.index_invalid",
+          "result": {
+            "backend": "active"
+          }
+        },
+        "operation_id": 730,
+        "owner": "rust",
+        "receipted_actions": [
+          "docker.container.read",
+          "valkey.config.read"
+        ]
+      },
+      "matched": true,
+      "scenario": "update",
+      "stock": {
+        "observation": {
+          "index": 1,
+          "keyed_replay": true,
+          "range_refusal": "database.index_invalid",
+          "result": {
+            "backend": "active"
+          }
+        },
+        "operation_id": 716,
+        "owner": "php"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

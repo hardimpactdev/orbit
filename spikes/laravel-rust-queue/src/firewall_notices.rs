@@ -24,6 +24,15 @@ pub(crate) async fn committed_operation(tx: &mut AnyTransaction<'_>, id: i64, cr
     Ok(())
 }
 
+pub(crate) async fn database_deleted(tx: &mut AnyTransaction<'_>, connection: i64) -> laravel::Result<()> {
+    if shared_worker() {
+        tx.query("insert into rust_firewall_notices (type, fleet, notice)
+            select 'database.deleted', 1, json_object('id',id,'slug',slug)
+            from database_connections where id = ?").bind(connection).statement().await?;
+    }
+    Ok(())
+}
+
 pub async fn deleted(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<()> {
     if shared_worker() {
         tx.query("insert into rust_firewall_notices (type, fleet, notice)

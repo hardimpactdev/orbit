@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Domain\Engine\Engine;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationRequestFingerprint;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
@@ -13,6 +14,7 @@ use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Cluster;
+use App\Models\DatabaseConnection;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -208,14 +210,14 @@ it('routes an enabled node family only after peer access and leaves other famili
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
 });
 
-it('keeps the receipt fence for Rust-owned database server removal', function (): void {
+it('keeps the receipt fence for Rust-owned database mutations', function (string $kind): void {
     $removal = new Operation;
-    $removal->forceFill(['id' => 1, 'kind' => 'database_server.destroy', 'state' => ['engine' => ['owner' => 'rust']]]);
+    $removal->forceFill(['id' => 1, 'kind' => $kind, 'state' => ['engine' => ['owner' => 'rust']]]);
     expect(Engine::requiresReceipt($removal))->toBeTrue();
 
     $removal->forceFill(['state' => []]);
     expect(Engine::requiresReceipt($removal))->toBeFalse();
-});
+})->with(['database.destroy', 'database.import', 'database_server.destroy']);
 
 it('binds database mutations with PHP domain ownership directly to their controllers', function (string $name): void {
     $route = app('router')->getRoutes()->getByName($name);
@@ -228,8 +230,20 @@ it('binds database mutations with PHP domain ownership directly to their control
     expect(array_filter($middleware, fn (string $entry): bool => str_starts_with($entry, RouteRustFamily::class)))->toBe([]);
 })->with([
     'database:create',
-    'database:import',
     'database:server:create',
-    'database:server:update',
     'database:user:create',
 ]);
+
+it('sends an enabled database import through the authenticated family ingress', function (): void {
+    config(['orbit.rust_family_sockets.database_import' => '/test/database.sock']);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    DatabaseConnection::query()->create(['slug' => 'sample', 'driver' => 'pgsql']);
+    Http::fake(fn () => Http::response(['data' => ['kind' => 'database.import']], 202));
+
+    $this->postJson('/api/v1/database-connections/sample/import', ['file' => []])->assertUnprocessable();
+    Http::assertNothingSent();
+
+    $this->postJson('/api/v1/database-connections/sample/import', ['file' => '/home/orbit/sample.sql'])
+        ->assertAccepted()->assertJsonPath('data.kind', 'database.import');
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/database-connections/sample/import');
+});

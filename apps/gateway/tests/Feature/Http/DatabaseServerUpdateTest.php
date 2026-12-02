@@ -81,3 +81,16 @@ it('removes the old close route', function (): void {
     $this->postJson($this->path.'/close')->assertNotFound();
     expect(app('router')->getRoutes()->getByName('database:server:close'))->toBeNull();
 });
+
+it('selects the Rust route for a keyed close when the server socket is configured', function (): void {
+    config(['orbit.rust_family_sockets.database_server' => sys_get_temp_dir().'/orbit-database-'.bin2hex(random_bytes(8)).'.sock']);
+
+    $this->withHeader('Idempotency-Key', 'selected-close')
+        ->patchJson($this->path, ['require_password' => true])
+        ->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'database_server.gateway_unavailable');
+
+    expect(Operation::query()->count())->toBe(0)
+        ->and(DatabaseExecutionIntent::query()->count())->toBe(0)
+        ->and($this->server->refresh()->default_open)->toBeTrue();
+});
