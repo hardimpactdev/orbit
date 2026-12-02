@@ -180,12 +180,12 @@
       "name": "mig-conn-shark",
       "instance_id": 4271,
       "branch": "migration/conn-proof",
-      "head_sha": "e9f4230688",
+      "head_sha": "5ce766b311",
       "env_id": "3f394d82-20f6-4047-b75e-c085fe542ca0",
       "thread_id": "orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
       "root_disk_pct": "19%",
       "inner_pool_pct": "58%",
       "owned_families": [
@@ -197,7 +197,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 4,
-      "summary": "/laravel-rust-queue/ledger/families/executor.json) \u00b7 [Proof ledger](/srv/workspace/spikes/laravel-rust-queue/ledger/families/proof.json)  JSON validation and `git diff --check` passed. The worktree is clean. Approval records are pending the two Claude reviews."
+      "summary": "14/14 proven (conn 9/9, executor 2/2, proof 3/3) & 3/3 Claude Opus 5.5 approved; slept cleanly."
     },
     {
       "name": "mig-node-tool",
