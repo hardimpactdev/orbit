@@ -5,10 +5,11 @@ declare(strict_types=1);
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 use Orbit\Extensions\AiRouter\Http\Controllers\AiRouterController;
 
-Route::middleware(['api', RequireActiveWireGuardPeer::class, RequireNodeAccess::class, RequireEnabledExtension::class.':ai-router'])->prefix('api/v1')->group(function (): void {
+Route::middleware(['api', RequireActiveWireGuardPeer::class, RequireNodeAccess::class, RequireEnabledExtension::class.':ai-router', RouteRustFamily::class.':ai_router'])->prefix('api/v1')->group(function (): void {
     Route::post('ai-router', [AiRouterController::class, 'store'])->name('ai-router:setup');
     Route::delete('ai-router', [AiRouterController::class, 'destroy'])->name('ai-router:destroy');
     Route::get('ai-router', [AiRouterController::class, 'status'])->name('ai-router:status');

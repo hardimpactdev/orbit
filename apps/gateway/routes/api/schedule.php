@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\SchedulesController;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
@@ -21,6 +22,7 @@ Route::middleware([
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':schedule',
 ])->group(function (): void {
     Route::get('schedules', [SchedulesController::class, 'index'])
         ->name('schedule:list');

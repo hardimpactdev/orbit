@@ -6,11 +6,13 @@ use App\Http\Controllers\Api\ClusterRouterController;
 use App\Http\Controllers\Api\ClustersController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
+use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
+    RouteRustFamily::class.':cluster',
 ])->group(function (): void {
     Route::get('clusters', [ClustersController::class, 'index'])->name('cluster:list');
     Route::post('clusters', [ClustersController::class, 'store'])->name('cluster:create');
