@@ -1,5 +1,6 @@
 # Shared by the guard qualification and paired Gateway proof.
 provision_layout() {
+    local revision
     # The dispatcher and the signed Incus orders use this fixed project name.
     # Refuse to use an existing project. All its instance identities are run-specific.
     incus project list --format json | jq -e --arg project "$project" 'all(.[]; .name != $project)' >/dev/null
