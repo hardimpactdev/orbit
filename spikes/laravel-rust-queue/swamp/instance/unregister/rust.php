@@ -36,6 +36,13 @@ switch ($argv[1]) {
             array_push($required, 'wireguard.link.read', 'wireguard.dns_hook.ensure', 'resolved.link.ensure', 'resolved.query.read');
         }
         exit(array_diff($required, $bus->nodeTargetActions(1)) === [] && array_diff($required, $bus->nodeActions(1)) === [] ? 0 : 1);
+    case 'diagnose-admission':
+        try {
+            app(\App\Actions\Fleet\AdmitPeerDnsAction::class)->execute(Node::query()->findOrFail(1), 'gateway');
+        } catch (Throwable $error) {
+            echo $error::class, ' in ', basename($error->getFile()), ':', $error->getLine(), "\n";
+        }
+        exit;
     case 'id':
         $id = json_decode(file_get_contents($data.'/http.json'), true, flags: JSON_THROW_ON_ERROR)['data']['id'] ?? null;
         if (! is_int($id) || $id <= 0) {

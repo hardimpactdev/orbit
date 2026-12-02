@@ -76,7 +76,11 @@ status=$(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base#
     -o "$state/data/http.json" "http://127.0.0.1:8080/api/v1/$endpoint")
 progress "http_status=$status"
 if [[ $status != 202 ]]; then
-    php -r '$x=json_decode(file_get_contents($argv[1]),true); echo $x["error"]["code"] ?? "unknown";' "$state/data/http.json" >>"$base/progress"
+    php -r '$x=json_decode(file_get_contents($argv[1]),true); echo ($x["error"]["code"] ?? "unknown"), PHP_EOL;' "$state/data/http.json" >>"$base/progress"
+    if [[ $case_name == peer_dns-rust ]]; then
+        as_orbit php "$base/rust.php" diagnose-admission "$base" >>"$base/progress" 2>/dev/null || true
+    fi
+    failure "$LINENO" 0
     exit 1
 fi
 id=$(as_orbit php "$base/rust.php" id "$base")
