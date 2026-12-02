@@ -67,7 +67,7 @@ Leaving `backlog` (creating in `todo`, updating `backlog` to `todo`, or maintena
 
 #### Shape precedence
 
-Shape rules run first and keep their existing error codes. A standalone task needs non-empty own deliverables (`tasks.no_subtasks` or `tasks.subtask_deliverables_missing`). A multi-subtask task needs at least two subtasks, never one (`tasks.one_subtask`), and every subtask needs non-empty deliverables (`tasks.subtask_deliverables_missing`). Prefer small, complete standalone tasks and pull requests over splitting into subtasks.
+Shape rules run first and keep their existing error codes. A standalone task needs non-empty own deliverables (`tasks.no_subtasks` or `tasks.subtask_deliverables_missing`). A multi-subtask task needs at least two subtasks, never one (`tasks.one_subtask`), at least one open subtask (`tasks.no_open_subtasks`), and every open subtask needs non-empty deliverables (`tasks.subtask_deliverables_missing`). Completed and cancelled subtasks still count toward the two-subtask shape check, while brief and deliverable checks run only on open subtasks (`todo`, `reserved`, `running`, `reviewing`, `failed`). Prefer small, complete standalone tasks and pull requests over splitting into subtasks.
 
 #### Group brief structure (`422 tasks.brief_invalid`)
 
