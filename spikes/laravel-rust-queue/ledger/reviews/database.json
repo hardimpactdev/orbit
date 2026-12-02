@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "family": "database",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": null,
+  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+  "blocking_findings": [
+    "Out-of-scope database requests can reach the Rust listener and return candidate errors instead of preserving PHP behavior.",
+    "Definitive or unresolved database.create failures can leave a terminal Operation permanently holding the server fence."
+  ],
+  "notes": "Central review findings supplied by the user. Original review timestamp was not supplied."
+}
