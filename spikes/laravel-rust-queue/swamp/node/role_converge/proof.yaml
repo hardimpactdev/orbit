@@ -1,0 +1,43 @@
+id: e289d9ea-a40c-4ecf-ad4c-1bba617b114a
+name: node-role-converge-php-baseline
+version: 1
+description: Verify stock PHP node.role_converge and its persisted agent role effects.
+inputs:
+  type: object
+  properties:
+    runner: {type: string}
+  required: [runner]
+jobs:
+  - name: baseline
+    steps:
+      - name: exercise
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: node-role-converge-php-baseline-exercise
+          inputs:
+            env: &env {RUNNER: '${{ inputs.runner }}'}
+            run: 'bash "$RUNNER" run role_converge'
+      - name: effects
+        dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains(''"effects_verified":true'')'
+          message: Stock PHP receipt, replay and persisted effects match.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: node-role-converge-php-baseline-retire
+          inputs:
+            env: *env
+            run: 'bash "$RUNNER" cleanup role_converge'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fixture directory is absent.
+          severity: high
