@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: task:pr-merge
+  %% kind: tasks.pr_merge
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: Merge the admitted PR
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/pr-merge. Send the expected head and ordinary Idempotency-Key.
+  GW->>GH: Read the merge gate
+  %%> Requirements:
+  %%> - Require an open external group, no competing owner, exact head, eligible watched PR and the current approval and CI evidence.
+  Note over GW: Pin the repository and SHA
+  %%> How:
+  %%> - Replay before external reads. Hold the group fence and bind a typed provider effect before any write token or merge.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - Read the Operation through the same public projection.
+  EN->>GH: Squash on expected head
+  %%> How:
+  %%> - Lease the scoped App write credential for this repo. Persist the effect claim before a SHA-guarded squash PUT. Store a bounded merge verdict.
+  EN->>GH: Read back and revoke
+  %%> Retry:
+  %%> - Read the PR to resolve an uncertain dispatch before reissuing. Match the repository, PR, head and proven merge commit. Revoke the write lease on settlement.
+  Note over GW: Project the merge verdict
+  %%> Result:
+  %%> - Bind any group update to its admitted watch. Head drift is a refusal. Retain a possibly outstanding effect across cancel, timeout, rollback and restart.
