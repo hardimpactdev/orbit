@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -31,6 +32,18 @@ class Forge(ThreadingHTTPServer):
         self.put_received = False
         self.merged = False
         self.lock = threading.Lock()
+        self.tls = None
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(3)
+        try:
+            if self.tls and connection.recv(1, socket.MSG_PEEK) == b"\x16":
+                connection = self.tls.wrap_socket(connection, server_side=True)
+            return connection, address
+        except OSError:
+            connection.close()
+            raise
 
 
 class Request(BaseHTTPRequestHandler):
@@ -71,6 +84,17 @@ class Request(BaseHTTPRequestHandler):
                 pass
         return ""
 
+    def do_CONNECT(self):
+        if self.path != "api.github.com:443" or self.server.tls is None:
+            self.send(403)
+            return
+        self.send_response_only(200, "Connection established")
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as tunnel:
+            Request(tunnel, self.client_address, self.server)
+
     def audit(self, event):
         print(json.dumps({"event": event}), flush=True)
 
@@ -108,6 +132,17 @@ class Request(BaseHTTPRequestHandler):
             del self.server.tokens[token]
             self.audit("write_revoke" if permissions == WRITE else "read_revoke")
             return 204, None
+        if method == "POST" and path == "/graphql" and permissions.get("pull_requests") == "read":
+            variables = self.json_body().get("variables")
+            if variables != {"owner": "nckrtl", "repo": "launch", "pr_number": 43}:
+                # The CLI versions name the PR-number variable differently.
+                if variables != {"owner": "nckrtl", "repo": "launch", "number": 43}:
+                    return 403, {"message": "Unexpected pull request query"}
+            self.audit("watched_pr_read")
+            return 200, {"data": {"repository": {"pullRequest": {
+                "number": 43, "url": "https://github.com/" + REPOSITORY + "/pull/43",
+                "headRefOid": HEAD, "state": "CLOSED",
+            }}}}
         if method == "GET":
             return self.read(path, permissions)
         if method == "PUT" and path == ROOT + "/pulls/42/merge" and permissions == WRITE:
@@ -129,7 +164,9 @@ class Request(BaseHTTPRequestHandler):
                 return 200, HEAD
             if path == ROOT + "/git/trees/" + HEAD:
                 self.audit("tree_read")
-                return 200, {"sha": HEAD, "truncated": False, "tree": []}
+                paths = ["composer.json", "composer.lock", "package.json", "bun.lock"]
+                tree = [{"path": name, "type": "blob", "sha": "a" * 40} for name in paths]
+                return 200, {"sha": HEAD, "truncated": False, "tree": tree}
         if permissions.get("checks") == "read" and path == ROOT + "/commits/" + HEAD + "/check-runs":
             self.audit("checks_read")
             return 200, {"total_count": 1, "check_runs": [{
@@ -175,7 +212,7 @@ def main():
         if args.cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(args.cert, args.key)
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.tls = context
         args.ready.write_text(str(server.server_port), encoding="ascii")
         server.serve_forever()
 
