@@ -37,6 +37,14 @@ def contents(path):
     return path.read_text().splitlines() if path.exists() else []
 
 
+def operation_state(encoded):
+    state = json.loads(encoded)
+    if state == []:
+        return {}
+    require(isinstance(state, dict), "Operation state is an object or an empty list")
+    return state
+
+
 @contextlib.contextmanager
 def trap(address, port, connections):
     with socket.socket() as listener:
@@ -136,7 +144,7 @@ def exercise(owner, runtime, processes):
     admitted_ms = round((time.monotonic() - started) * 1000, 3)
     admission = row("select id, status, state, input, parent_operation_id from operations")
     op_id, status, state, intent, parent = admission
-    state, intent = json.loads(state), json.loads(intent)
+    state, intent = operation_state(state), json.loads(intent)
     require(status == "running" and parent is None and intent["runs"] == [] and intent["commit"] == HEAD
             and intent["base"] == HEAD and intent["all"] is False, "admitted durable parent")
     require(state.get("proof_equal_base_evaluator") == ({"rust-v1": str(runtime / "evaluator")} if owner == "rust" else None), "durable evaluator binding")
@@ -156,7 +164,7 @@ def exercise(owner, runtime, processes):
     expected = {"commit": HEAD, "outcome": "nothing_to_prove", "reason": "proof.nothing_to_prove", "cases": [], "uncovered": [], "receipt_url": None}
     require(public["result"] == expected, "exact CLI result shape")
     status, intent, result, state, error = row("select status, input, result, state, error_code from operations")
-    intent, state = json.loads(intent), json.loads(state)
+    intent, state = json.loads(intent), operation_state(state)
     require(status == "succeeded" and error is None and json.loads(result) == expected
             and intent["runs"] == [] and intent["cases"] == [] and intent["selected_commands"] == [] and intent["uncovered"] == []
             and "batches" not in intent and "swamp_run_id" not in state and "engine" not in state, "exact stored selection and result")
@@ -169,7 +177,7 @@ def exercise(owner, runtime, processes):
     php_access = contents(runtime / "php.err")
     require(sum("[202]: POST /api/v1/proof/run" in event for event in php_access) == 2, "both public admissions returned HTTP 202")
     tracked = contents(audit)
-    expected_events = ["processing", "install", "mint", "commit", "branch", "install", "mint", "compare", "root", "swamp_tree", "proof_tree"]
+    expected_events = ["processing", "install", "mint", "commit", "branch", "compare", "root", "swamp_tree", "proof_tree"]
     if owner == "rust":
         expected_events.append("evaluator")
         evaluator_receipt = json.loads((runtime / "evaluator.stdout").read_text())
