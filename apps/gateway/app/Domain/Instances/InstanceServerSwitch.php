@@ -5,24 +5,29 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\Power\InstanceAgentActivity;
 use App\Domain\Instances\Power\InstancePower;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Container\Attributes\Tag;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /**
  * Switches an existing container runtime from `t3` to `conn` (docs/reference/development-containers.md#container-server).
@@ -30,7 +35,7 @@ use Illuminate\Support\Facades\DB;
  * `conn` immediately and writes its drop-in before its server starts at the next wake. `conn` to `t3` and serverless runtimes
  * are refused.
  */
-final readonly class InstanceServerSwitch implements DirectOperationProjection
+final readonly class InstanceServerSwitch implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Kind = 'instance.server_switch';
 
@@ -104,7 +109,15 @@ final readonly class InstanceServerSwitch implements DirectOperationProjection
                 ],
             ];
 
-            return app(StartOperationAction::class)->execute(
+            $receipts = app(RustReceiptPlan::class);
+            $rust = $receipts->available(self::Kind, (int) $instance->node_id, [
+                'account.read', 'file.ensure', 'http.probe', 'incus.instance.read', 'program.version.read',
+                'systemd.manager.ensure', 'systemd.unit.read', 'systemd.unit.restart',
+            ], [
+                'file.ensure.guest_stopped', 'http.probe.at', 'http.probe.body', 'systemd.manager.ensure_force_at',
+                'systemd.unit.read_guest_processes', 'systemd.unit.restart_guest_members',
+            ]);
+            $operation = app(StartOperationAction::class)->execute(
                 self::Kind,
                 'instance',
                 $instance->id,
@@ -113,7 +126,13 @@ final readonly class InstanceServerSwitch implements DirectOperationProjection
                 $caller,
                 $requestId,
                 lockKey: OperationStore::lockKey('instance', $instance->id),
+                start: ! $rust,
             );
+            if ($rust) {
+                $receipts->bind($operation, [], dynamic: true);
+            }
+
+            return $operation;
         });
     }
 
@@ -154,6 +173,44 @@ final readonly class InstanceServerSwitch implements DirectOperationProjection
             ],
             'execution_secrets' => [],
         ];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.server_switch_outcome_invalid');
+            }
+
+            $result = ValidatedData::object($engine['receipt_result'] ?? []);
+            if ($status === 'failed') {
+                $result['error_code'] = ValidatedData::nullableString($outcome['error_code'] ?? null)
+                    ?? 'instance.container_server_switch_failed';
+                $written = OperationEngineStep::query()->where('operation_id', $current->id)
+                    ->where('name', 'switch-drop-in')->where('action', 'file.ensure')
+                    ->where('node_id', $current->node_id)->where('target', (string) $current->node_id)
+                    ->whereNotNull('first_order_expires_ms')->where('status', 'done')->exists();
+                if ($written) {
+                    $result['container_server'] = ContainerServer::Conn->value;
+                }
+            }
+
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status, 'result' => $result,
+            ]);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation
