@@ -4,7 +4,7 @@
   "operations": {
     "executor.power_proof": {
       "blockers": [
-        "Native parity still needs qualified disposable swap-backed clones with observed sleep and teardown.",
+        "The parent baseline inventory has no qualified swap-backed disposable sleep pair. The existing inner Instance in nested-app-dev is outside the proof scope.",
         "The managed helper must capture the Rust owner at admission and call the private transition adapter."
       ],
       "chart": {
@@ -51,12 +51,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:24:58.187Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:29.648Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     },
     "executor.proof": {
       "blockers": [
-        "Native parity still needs two enrolled disposable executors on the stock Reverb delivery path.",
+        "The parent baseline inventory has no enrolled disposable executor pair. The existing nested-app-dev guest has no executor unit.",
         "The managed helper must capture the Rust owner at admission and call the private transition adapter."
       ],
       "chart": {
@@ -103,11 +113,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:24:58.187Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
+        },
+        {
+          "case_id": "executor-gateway-transition-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "php_vs_rust_parity": false,
+          "run_id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:29.648Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:24:58.187Z"
+  "updated_at": "2026-12-02T14:47:29.648Z"
 }

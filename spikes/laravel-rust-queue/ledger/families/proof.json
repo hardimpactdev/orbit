@@ -4,8 +4,8 @@
   "operations": {
     "proof.command": {
       "blockers": [
-        "Native parity still needs an eligible warm CI proof copy per leg and observed group teardown.",
-        "The shared caller must capture the evaluator at admission."
+        "The parent baseline Gateway has zero undropped warm proof copies and zero nested-fleet Projects. A qualified CI warm copy pair is required.",
+        "Apply the staged report admission and projection patch to the isolated candidate Gateway and exercise it with its bound native report."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -50,6 +50,16 @@
           "run_id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:11.163Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "php_vs_rust_parity": false,
+          "run_id": "8238abb1-d1c7-4a3e-96a5-20a6be3aeff3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:21.027Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
@@ -125,8 +135,8 @@
     },
     "proof.verify": {
       "blockers": [
-        "Native parity still needs paired task-owned copies and observation of the last-batch state.",
-        "The shared caller must capture the evaluator at admission."
+        "The parent baseline Gateway has zero task-owned Instances and zero nested-fleet Projects. A qualified standalone copy pair is required.",
+        "Apply the staged report admission and projection patch to the isolated candidate Gateway and exercise it with its bound native report."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
@@ -172,11 +182,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:29:11.163Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
+        },
+        {
+          "case_id": "proof-report-reducer-parity",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component-e456184dbb.json",
+          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "php_vs_rust_parity": false,
+          "run_id": "8238abb1-d1c7-4a3e-96a5-20a6be3aeff3",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:21.027Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:29:28.217Z"
+  "updated_at": "2026-12-02T14:47:21.027Z"
 }

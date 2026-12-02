@@ -55,13 +55,17 @@ locked terminal write. The evaluator accepts the history and path inventory
 from that completed PHP source check. It requires equal valid SHAs, no
 intervening commits, and a valid unique path inventory.
 
-For Verify and Command, capture the same private state key
-`RustProofEvaluator::StateKey` at admission of each eligible Operation. The
-[report wiring](gateway-adapters/proof-reports.patch) reads the captured
-owner under the existing terminal guard and checks the native run binding
-before calling the evaluator. The PHP Command projection still owns the
-workspace error, partial batch history, parent settlement and group cleanup.
-Missing or invalid evaluator output fails the selected Rust evaluation.
+Apply the [report wiring](gateway-adapters/proof-reports.patch) only to the
+isolated candidate Gateway. In that checkout's `config/proof.php`, set
+`rust_report_evaluators.proof_verify` or `rust_report_evaluators.proof_command`
+to the absolute path of the candidate ELF.
+The patch writes the private evaluator path into the initial Operation state
+for standalone Verify and version-one Command children of Run. Each projection
+checks the captured owner under the existing terminal guard and validates the
+native run binding before calling the evaluator. PHP Command projection owns
+the workspace error, partial batch history, parent settlement and group
+cleanup. Missing or invalid evaluator output fails the selected Rust
+evaluation.
 
 ## Proof scope
 
@@ -71,7 +75,17 @@ HTTP contract and generated credentials. The proof asserts the two results,
 source call sequence, no copy or executor work, and isolated cleanup.
 Run it with `swamp/proof/run/run-pair PATH_TO_BINARY`.
 
-The report and executor component workflows exercise the local branches.
-The native Verify, Command, no-op and sleep scenarios require independent
-observations of the runner or executor and fixture teardown before they
-can advance to proven.
+The [report reducer](../swamp/proof/report-parity/evidence/component-e456184dbb.json)
+and [executor transition](../swamp/executor/gateway-parity/evidence/component-e456184dbb.json)
+workflows passed in nested-gateway. The candidate binary used the
+registration above in a temporary source tree over `e456184dbb`. The report
+workflow used synthetic bytes. The executor workflow used simulated waiter
+results against private SQLite and a Unix socket. Both workflows verified
+fixture cleanup. Native Verify, Command, no-op and sleep require independent
+observations of the runner or executor and fixture teardown.
+
+The [parent-baseline inventory](nested-preflight-e456184dbb.json) found
+no qualified disposable pairs. The shared app guest had no enrolled executor,
+and its one existing inner Incus Instance was outside the proof scope. The
+Gateway had no nested-fleet Project, task-owned Instance or warm proof copy. Native parity for the four operations
+requires provisioning and qualifying those fixtures before either leg starts.

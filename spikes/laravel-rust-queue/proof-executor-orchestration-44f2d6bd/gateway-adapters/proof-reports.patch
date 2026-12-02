@@ -36,3 +36,41 @@
              if (in_array($status, ['succeeded', 'failed'], true)) {
                  $passed = $status === 'succeeded' && ProofVerdicts::passed($verdicts['cases']);
                  $data['status'] = $passed ? 'succeeded' : 'failed';
+--- a/apps/gateway/app/Domain/Operations/OperationStore.php
++++ b/apps/gateway/app/Domain/Operations/OperationStore.php
+@@ -15,6 +15,7 @@
+ use App\Domain\Tasks\TaskEnd;
+ use App\Domain\Tasks\TaskLifecycle;
+ use App\Jobs\Operations\ReconcileSwampOperations;
++use App\Domain\Proof\RustProofEvaluator;
+ use App\Models\Operation;
+ use Illuminate\Database\QueryException;
+ use Illuminate\Database\UniqueConstraintViolationException;
+@@ -66,7 +67,9 @@
+                     'operation_version' => $version, 'child_versions' => $children, 'parent_operation_id' => $parent?->id,
+                     'kind' => $kind, 'idempotency_key' => $this->idempotency->key, 'idempotency_fingerprint' => $this->idempotency->fingerprint,
+                     'target_type' => $targetType, 'target_id' => $targetId, 'node_id' => $nodeId, 'lock_key' => $lockKey,
+-                    'input' => $input, 'state' => $beside === [] ? [] : ['admitted_beside' => $beside], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
++                    'input' => $input,
++                    'state' => [...($beside === [] ? [] : ['admitted_beside' => $beside]), ...RustProofEvaluator::reportBinding($kind, $version, $parent)],
++                    'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
+                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
+                 ]);
+                 // Every Operation under the Node's admission lock may change what a converge phase applied, so the next converge runs every
+--- a/apps/gateway/tests/Feature/Domain/Proof/ProofVerifyIntentTest.php
++++ b/apps/gateway/tests/Feature/Domain/Proof/ProofVerifyIntentTest.php
+@@ -82,2 +82,14 @@
+     // Task VMs are removed: no calling Node stands for a group, so the group is named or the request is refused before it reads anything.
++    it('pins the private evaluator at admission', function (): void {
++        config(['proof.rust_report_evaluators.proof_verify' => '/fixture/first-evaluator']);
++        [$mini, $group] = verifyCopy();
++
++        verifyGroup($mini, $group);
++        config(['proof.rust_report_evaluators.proof_verify' => '/fixture/second-evaluator']);
++
++        $operation = Operation::query()->where('kind', 'proof.verify')->sole();
++        expect($operation->state[\App\Domain\Proof\RustProofEvaluator::StateKey])->toBe('/fixture/first-evaluator')
++            ->and($operation->input)->not->toHaveKey(\App\Domain\Proof\RustProofEvaluator::StateKey);
++    });
++
+     it('refuses a request without a group, and records nothing', function (): void {

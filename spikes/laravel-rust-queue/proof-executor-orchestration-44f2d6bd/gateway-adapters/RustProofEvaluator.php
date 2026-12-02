@@ -13,6 +13,22 @@ final class RustProofEvaluator
 {
     public const string StateKey = 'proof_rust_evaluator_v1';
 
+    /** @return array<string,string> */
+    public static function reportBinding(string $kind, int $version, ?Operation $parent): array
+    {
+        if ($version !== 1) {
+            return [];
+        }
+        $setting = match (true) {
+            $kind === 'proof.verify' && $parent === null => 'proof_verify',
+            $kind === 'proof.command' && $parent?->kind === 'proof.run' => 'proof_command',
+            default => null,
+        };
+        $path = $setting === null ? null : config("proof.rust_report_evaluators.{$setting}");
+
+        return is_string($path) && str_starts_with($path, '/') ? [self::StateKey => $path] : [];
+    }
+
     /** @param array<string,mixed> $fields @return array<string,mixed> */
     private static function evaluate(Operation $operation, string $kind, string $command, array $fields): array
     {

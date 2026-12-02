@@ -1,0 +1,27 @@
+{
+  "base_commit": "e456184dbb",
+  "public_routing_ancestor": "a7b1c4cf1e",
+  "checked_at": "2026-12-02T14:43:23Z",
+  "gateway": {
+    "guest": "nested-gateway",
+    "nested_fleet_projects": 0,
+    "task_owned_instances": 0,
+    "undropped_warm_proof_copies": 0
+  },
+  "app_dev": {
+    "guest": "nested-app-dev",
+    "executor_unit_load_state": "not-found",
+    "inner_incus_instances": 1,
+    "qualified_inner_incus_instances": 0
+  },
+  "outer_incus_project_count": 1,
+  "qualified_disposable_pairs": {
+    "executor.proof": 0,
+    "executor.power_proof": 0,
+    "proof.verify": 0,
+    "proof.command": 0
+  },
+  "executor_orders_sent": 0,
+  "proof_operations_admitted": 0,
+  "native_parity": "unrun"
+}
