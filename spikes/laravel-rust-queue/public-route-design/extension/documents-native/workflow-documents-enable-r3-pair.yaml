@@ -1,0 +1,22 @@
+id: e70753dc-75fb-4762-b2c6-bd745aea7664
+name: documents-enable-r3-pair
+version: 1
+description: Compare ordinary Documents enable and repeat, followed by independent List.
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-cli-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: documents-enable-r3-pair
+      methodName: execute
+      inputs:
+        run: '/home/orbit/documents-enable-r3/tools/pair enable'
+  - name: verified-and-disposed
+    dependsOn: [{step: ordinary-cli-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-cli-pair"].outputs.stdout.contains("fixture_disposed=yes listener_gone=yes caller_profile_removed=yes")'
+      message: Both matched legs passed and the isolated Gateway and caller profile were removed.
+      severity: high

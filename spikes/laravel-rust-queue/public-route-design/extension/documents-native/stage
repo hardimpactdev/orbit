@@ -1,0 +1,135 @@
+#!/bin/bash
+# Archive the matched releases and normal CLI into isolated, owner-only native fixture paths.
+set -euo pipefail
+umask 077
+
+cd "$(git rev-parse --show-toplevel)"
+action=${1:?enable or disable}
+case "$action" in
+    enable)
+        chart=762939e60c59c2f3e7b82127e2708c3a5d9734a3
+        chart_blob=e2077e7234ed0a4a1d7489f156e695c2418cceb3
+        brief_blob=f7e79c57f375ae493435373f55bd5dfa87e72564
+        ;;
+    disable)
+        chart=207a83324cb6a7cd85195911ed0c1fb5cd9d1b14
+        chart_blob=fdbd2d1c5a734940b6c7c210e4922e06adb5fcaf
+        brief_blob=c2388ef9bb0a5ffc86a04bb11473cf984dfb6251
+        ;;
+    *) exit 2 ;;
+esac
+implementation=$(git rev-parse "${2:?Documents implementation commit}^{commit}")
+binary=$(realpath "${3:?Documents ELF from the matched source tree}")
+fixture=$(git rev-parse "${4:-HEAD}^{commit}")
+[[ -x $binary && ( $binary == /home/agent/* || $binary == /srv/inner-pool/* ) ]]
+approval=35adda7d930a41965bc3d1434cf5f7da525f4ff2
+php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
+path=spikes/laravel-rust-queue/public-route-design/extension
+[[ $(git rev-parse "$chart:$path/$action-r3.mmd") == "$chart_blob" ]]
+[[ $(git rev-parse "$chart:$path/$action-r3.md") == "$brief_blob" ]]
+git cat-file -e "$approval^{commit}"
+git merge-base --is-ancestor "$chart" "$implementation"
+git merge-base --is-ancestor "$implementation" "$fixture"
+git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+matched=$(git merge-tree --write-tree "$php" "$implementation")
+grep -Fxq "matched_tree=$matched" "$(dirname "$binary")/build-source"
+sha256sum --quiet -c "$(dirname "$binary")/executable.sha256"
+
+scratch=$(mktemp -d /home/agent/orbit-documents-native-clock.XXXXXXXX)
+base=/home/orbit/documents-$action-r3
+gateway() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+caller() { sudo -n incus exec nested-app-dev -- runuser -u orbit -- "$@"; }
+gateway_created=0
+caller_created=0
+cleanup_failed_stage() {
+    local result=$?
+    rm -rf -- "$scratch"
+    if (( result != 0 )); then
+        if (( caller_created )); then caller rm -rf --one-file-system -- "$base"; fi
+        if (( gateway_created )); then gateway rm -rf --one-file-system -- "$base"; fi
+    fi
+}
+trap cleanup_failed_stage EXIT
+git show "$fixture:$path/documents-native/fixture-clock.c" >"$scratch/fixture-clock.c"
+cc -Wall -Wextra -Werror -shared -fPIC -O2 "$scratch/fixture-clock.c" -o "$scratch/fixture-clock.so" -ldl
+gateway mkdir -m700 "$base"
+gateway_created=1
+caller mkdir -m700 "$base"
+caller_created=1
+gateway mkdir "$base"/{stock,rust,tools}
+caller mkdir "$base"/{release,profile}
+git archive "$php" apps/gateway packages/php-sdk | gateway tar -xf - -C "$base/stock"
+git archive "$matched" apps/gateway packages/php-sdk | gateway tar -xf - -C "$base/rust"
+git archive "$fixture:$path/documents-native" | gateway tar -xf - -C "$base/tools"
+git archive "$php" apps/cli packages/php-sdk | caller tar -xf - -C "$base/release"
+gateway sh -c 'umask 077; cat >"$1/rust-gateway"; chmod 500 "$1/rust-gateway"' sh "$base" <"$binary"
+gateway sh -c 'umask 077; cat >"$1/fixture-clock.so"; chmod 400 "$1/fixture-clock.so"' sh "$base" <"$scratch/fixture-clock.so"
+binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)
+
+caller bash -euc '
+    base=$1
+    cli=$base/release/apps/cli
+    reference=/home/orbit/orbit/apps/cli
+    cmp "$cli/composer.lock" "$reference/composer.lock"
+    mkdir "$cli/vendor"
+    for entry in "$reference"/vendor/*; do
+        case "${entry##*/}" in
+            composer|autoload.php) cp -a "$entry" "$cli/vendor/" ;;
+            nckrtl)
+                mkdir "$cli/vendor/nckrtl"
+                ln -s "$base/release/packages/php-sdk" "$cli/vendor/nckrtl/orbit-php-sdk"
+                ;;
+            *) ln -s "$entry" "$cli/vendor/" ;;
+        esac
+    done
+    cd "$base/release"
+    php -r '\''$loader = require "apps/cli/vendor/autoload.php";
+        foreach (["App\\Commands\\Extension\\EnableExtensionCommand", "App\\Commands\\Extension\\DisableExtensionCommand", "Orbit\\Sdk\\Requests\\Extensions\\SetExtensionRequest", "Orbit\\Sdk\\Responses\\Extensions\\ExtensionResponse"] as $class) {
+            $path = realpath($loader->findFile($class));
+            if ($path === false || !str_starts_with($path, getcwd()."/")) {
+                fwrite(STDERR, "CLI class is outside the pinned release: ".$class.PHP_EOL);
+                exit(1);
+            }
+        }'\''
+    sha256sum apps/cli/{orbit,composer.lock,app/Commands/Extension/{Enable,Disable}ExtensionCommand.php} \
+        packages/php-sdk/src/{Requests/Extensions/{Set,Enable,Disable}ExtensionRequest.php,Responses/Extensions/ExtensionResponse.php} > "$base/cli.sha256"
+    ORBIT_HOME="$base/profile" php apps/cli/orbit list --raw | awk '\''$1 ~ /^extension:(enable|disable)$/ { print; found++ } END { exit found != 2 }'\''
+' bash "$base"
+
+gateway bash -euc '
+    base=$1
+    action=$2
+    shift 2
+    cd "$base"
+    test -r /home/orbit/.config/swamp/api-key
+    test -r /home/orbit/.orbit/ssh/id_ed25519
+    reference=/home/orbit/orbit/apps/gateway
+    for owner in stock rust; do
+        gw=$base/$owner/apps/gateway
+        cmp "$gw/composer.lock" "$reference/composer.lock"
+        mkdir "$gw/vendor"
+        for entry in "$reference"/vendor/*; do
+            case "${entry##*/}" in
+                composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+                *) ln -s "$entry" "$gw/vendor/" ;;
+            esac
+        done
+    done
+    python3 - "$@" <<'"'"'PY'"'"' >sources.json
+import json
+import sys
+fields = ["approval", "chart_commit", "stock_php_and_cli", "rust_precedent", "implementation", "matched_tree", "fixture_commit", "rust_sha256", "chart_blob", "brief_blob"]
+print(json.dumps(dict(zip(fields, sys.argv[1:], strict=True)), indent=2))
+PY
+    printf "%s  rust-gateway\n" "$8" | sha256sum --quiet -c -
+    sha256sum sources.json rust-gateway fixture-clock.so tools/{pair,observe.php,compare.py,fixture-clock.c,workflow-*.yaml} \
+        {stock,rust}/apps/gateway/{public/index.php,bootstrap/app.php,config/orbit.php,routes/api/extension.php,app/Http/Controllers/Api/ExtensionsController.php,app/Actions/Extensions/{Enable,Disable}ExtensionAction.php} \
+        rust/apps/gateway/app/Infrastructure/{Extensions/RustExtensionWrite.php,Settings/WritableGatewayStore.php} >sources.sha256
+
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    swamp repo init repo --tool none --no-vault --json
+    cp "tools/workflow-documents-$action-r3-pair.yaml" repo/workflows/
+    printf "%s\n" "$base"
+' bash "$base" "$action" "$approval" "$chart" "$php" "$rust" "$implementation" "$matched" "$fixture" "$binary_sha" "$chart_blob" "$brief_blob"
