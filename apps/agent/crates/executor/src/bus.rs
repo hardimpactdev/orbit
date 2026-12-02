@@ -725,6 +725,7 @@ mod tests {
             "systemd.unit.restart_guest_guard",
             "systemd.unit.restart_guest_members",
             "systemd.unit.read_replay",
+            "systemd.unit.read_guest_processes",
             "file.read_content",
             "http.probe.at",
             "http.probe.request",

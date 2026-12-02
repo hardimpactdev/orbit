@@ -514,6 +514,40 @@ fn guarded_guest_restart_requires_the_active_invocation_and_recovers_without_res
 }
 
 #[test]
+fn guest_process_facts_are_bound_to_the_same_active_invocation() {
+    fn systemctl(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        let stdout = if argv.iter().any(|arg| arg == "--property=ControlGroup") {
+            "/system.slice/test.service\n".to_owned()
+        } else if argv.iter().any(|arg| arg == "/usr/bin/cat") {
+            "nr_descendants 0\nnr_dying_descendants 0\n4\n5\n".to_owned()
+        } else if argv.ends_with(&strings(&["/usr/bin/ps", "ww", "-o", "pid=,ppid=,sid=,tty=,comm=", "-p", "4,5"])) {
+            if guest.invocation.get() == 2 {
+                guest.invocation.set(3);
+            }
+            "4 1 4 ? server\n5 4 5 pts/0 worker\n".to_owned()
+        } else if argv.iter().any(|arg| arg == "show") {
+            format!("LoadState=loaded\nActiveState=active\nInvocationID={:032x}\nMainPID=4\n", guest.invocation.get())
+        } else {
+            return Err("unexpected guest command".to_owned());
+        };
+        Ok(Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(systemctl);
+    let mut input = json!({"unit": "test.service", "processes": true, "budget_ms": 5000});
+    assert_eq!(crate::unit_read(&guest, &input).unwrap_err().code, "host.input_invalid");
+    input["at"] = at();
+    let result: Value = serde_json::from_str(&crate::unit_read(&guest, &input).expect("facts")).expect("JSON");
+    assert_eq!(result, json!({"invocation_id": format!("{:032x}", 1), "main_pid": 4, "processes": [
+        {"pid":4,"ppid":1,"sid":4,"tty":"?","comm":"server"},
+        {"pid":5,"ppid":4,"sid":5,"tty":"pts/0","comm":"worker"}
+    ]}));
+    guest.invocation.set(2);
+    assert_eq!(crate::unit_read(&guest, &input).unwrap_err().code, "unit.members_unreadable");
+}
+
+#[test]
 fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use crypto_box::SecretKey;

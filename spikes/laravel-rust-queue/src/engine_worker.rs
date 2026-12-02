@@ -70,6 +70,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "tool.release.r1",
         "cluster.router_set.r1",
         "conn.environment_renew.r1",
+        "conn.environment_restart.r1",
     ]
     .into_iter()
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())

@@ -139,7 +139,7 @@ pub(crate) struct Run {
     pub(crate) active: String,
     pub(crate) invocation: String,
     pub(crate) entered_us: u64,
-    main_pid: u64,
+    pub(crate) main_pid: u64,
 }
 
 /// Why a `systemctl` call gave no answer in time to count.
@@ -280,6 +280,12 @@ fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u6
         return Err(invalid("unit"));
     }
     Ok(Unit { system, name, deadline, at, local_guest: false, nested: None })
+}
+
+pub(crate) fn guest_processes(system: &impl System, name: &str, budget_ms: u64, at: &At) -> Result<String, Failure> {
+    let mut unit = unit(system, name, Names::Plain, budget_ms, Some(at))?;
+    unit.local_guest = true;
+    crate::guest_task::processes(&unit, at)
 }
 
 /// Restarts the unit once and reads back a new run: `active`, with an `InvocationID` other than the one before, or a later

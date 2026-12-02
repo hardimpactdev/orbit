@@ -111,6 +111,8 @@ With [signed renewal](/reference/gateway-engine#receipt-bound-tool-and-router-pl
 
 When a container Instance's presented machine name changes, `POST /api/v1/conn/instances/{instance}/t3-restart` and `POST /api/v1/conn/nodes/{node}/t3-restart` restart T3 cleanly once no active turn is running so the new machine label takes effect.
 
+A restart Operation holds the Instance lock while it checks that the container is running, the machine name is written and the service has no busy processes. On the signed executor path, Orbit binds the process check to that service invocation and requires a different active invocation before it checks the server's environment identity and label.
+
 ## Pairing and revocation
 
 Devices pair with non-container T3 servers by requesting a pairing link through `POST /api/v1/conn/environments/{environment}/pairings` (minted via the server's stored admin session) and revoke pairings via `POST /api/v1/conn/environments/{environment}/pairings/revoke` (passing `pairing_id` in the body for one pairing, and optional `node_id` to target another Node instead of the caller).

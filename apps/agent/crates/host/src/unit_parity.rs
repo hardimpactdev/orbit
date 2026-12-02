@@ -29,6 +29,8 @@ struct ReadInput {
     unit: String,
     /// How long each `systemctl show` may take.
     budget_ms: u64,
+    #[serde(default)]
+    processes: bool,
 }
 
 /// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
@@ -196,12 +198,19 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// one that leaves a property out, or with `at` an instance that is not running or whose state does not read, and
 /// `unit.missing` for a unit systemd has not loaded.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
+    if input.as_array().is_some_and(|fields| fields.len() > 2) {
+        return Err(invalid("unit read"));
+    }
     let (input, at) = crate::at::take(&without_replay(input)?)?;
     let input: ReadInput = parse(&input)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
         return Err(invalid("unit"));
+    }
+    if input.processes {
+        let at = at.as_ref().ok_or_else(|| invalid("processes requires a local guest"))?;
+        return crate::unit_once::guest_processes(system, &input.unit, input.budget_ms, at);
     }
     if let Some(at) = &at {
         let limit = Duration::from_millis(input.budget_ms);

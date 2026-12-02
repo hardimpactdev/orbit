@@ -1,6 +1,8 @@
 //! Executes an immutable, PHP-admitted graph of signed single-resource steps.
 use serde_json::{Value, json};
 
+use super::conn_tasks::environment_restart as restart;
+
 use crate::{
     activity_http::gateway_db,
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
@@ -79,6 +81,8 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 || steps
                     .iter()
                     .any(|step| step.status == "failed" && step.optional == 0);
+            let conn_restart = row.kind == restart::KIND;
+            let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
@@ -96,6 +100,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     && (!stop || step.first_order_expires_ms.is_some() || cleanup(step))
             });
             let next = match waiting {
+                _ if settled.is_some() => None,
                 Some(step)
                     if (!stop || cleanup(step))
                         && deadline
@@ -114,13 +119,22 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 }),
             };
             let work = if let Some(step) = next {
-                let spec = &plan["steps"][&step.name];
+                let mut spec = spec(step).clone();
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
                     || step.target != step.node_id.to_string()
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
+                }
+                if conn_restart && step.name == "restart" {
+                    let guard = restart::guard(&steps)
+                        .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
+                    if let Some(fields) = guard.as_object() {
+                        for (field, value) in fields {
+                            spec["input"][field] = value.clone();
+                        }
+                    }
                 }
                 if !receipt_bound::within_replay_window(
                     step.first_order_expires_ms,
@@ -145,7 +159,8 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     .await?;
                     Some((
                         step,
-                        spec.clone(),
+                        spec,
+                        conn_restart,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
@@ -154,15 +169,27 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     matches!(step.status.as_str(), "done" | "failed")
                         || spec(step)["only_before"].is_string()
                 });
-                if waiting.is_none() && (stop || completed) {
+                if waiting.is_none() && (stop || completed || settled.is_some()) {
                     let failed = steps.iter().find(|step| step.status == "failed");
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
                     state["engine"]["finished_ms"] = json!(now);
+                    if let Some(result) = &settled {
+                        state["engine"]["restart_result"] = result.clone();
+                        for step in steps.iter().filter(|step| step.status == "pending") {
+                            engine::step_update(
+                                &mut tx,
+                                step.id,
+                                "status='skipped', done_ms=?",
+                                vec![json!(now)],
+                            )
+                            .await?;
+                        }
+                    }
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" }
-                            else if row.cancel_requested_at.is_some() { "cancelled" } else if failed.is_some() { "failed" } else { "succeeded" },
+                            else if row.cancel_requested_at.is_some() { "cancelled" } else if failed.is_some() && settled.is_none() { "failed" } else { "succeeded" },
                         "timed_out": timed_out,
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
@@ -181,7 +208,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, fence)) = work else {
+        let Some((step, spec, conn_restart, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -191,52 +218,78 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            read(id, &step, &spec).await?;
+            if !read(id, &step, &spec, conn_restart).await? {
+                return Ok(());
+            }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value) -> laravel::Result<()> {
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
+    let schedule = if conn_restart && step.name == "label" {
+        "label-watchdog"
+    } else {
+        &step.name
+    };
     engine::schedule_deadline(
         id,
-        &step.name,
+        schedule,
         step.sends,
         step.resend_at_ms.unwrap_or_default(),
     )
     .await?;
-    let result = engine::request_read(
-        id,
-        step.node_id,
-        &step.name,
-        &step.action,
-        spec["input"].clone(),
-    )
-    .await;
-    let result = match result {
-        Ok(Some(line))
-            if line["status"] == "output"
-                && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
-        {
-            receipt_bound::Receipt::Done(String::new())
+    let result = if conn_restart {
+        restart::read(id, step, spec).await
+    } else {
+        let result = engine::request_read(
+            id,
+            step.node_id,
+            &step.name,
+            &step.action,
+            spec["input"].clone(),
+        )
+        .await;
+        match result {
+            Ok(Some(line))
+                if line["status"] == "output"
+                    && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
+            {
+                Some(receipt_bound::Receipt::Done(String::new()))
+            }
+            Ok(Some(_)) => Some(receipt_bound::Receipt::Failed {
+                code: "engine.evidence_mismatch".into(),
+            }),
+            _ => None,
         }
-        Ok(Some(_)) => receipt_bound::Receipt::Failed {
-            code: "engine.evidence_mismatch".into(),
-        },
-        _ => return Ok(()),
     };
-    let _writer = WRITER.lock().await;
-    let mut tx = gateway_db()?.begin().await?;
-    engine::claim(&mut tx, id).await?;
-    let current = engine::steps(&mut tx, id)
-        .await?
-        .into_iter()
-        .find(|current| {
-            current.id == step.id && current.status == "sent" && current.sends == step.sends
-        });
-    if let Some(current) = current {
-        receipt_bound::record(&mut tx, &current, result).await?;
+    let result_recorded = result.is_some();
+    let poll = conn_restart && step.name == "label" && result.is_none();
+    let poll_at = engine::now_ms() + 1_000;
+    {
+        let _writer = WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        engine::claim(&mut tx, id).await?;
+        let current = engine::steps(&mut tx, id)
+            .await?
+            .into_iter()
+            .find(|current| {
+                current.id == step.id && current.status == "sent" && current.sends == step.sends
+            });
+        if let Some(current) = current {
+            if let Some(result) = result {
+                receipt_bound::record(&mut tx, &current, result).await?;
+            } else if poll {
+                engine::step_update(&mut tx, current.id, "resend_at_ms=?", vec![json!(poll_at)])
+                    .await?;
+            }
+        }
+        tx.commit().await?;
     }
-    tx.commit().await
+    if poll {
+        // Keep the 10-second watchdog separate from the next normal poll.
+        engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
+    }
+    Ok(result_recorded)
 }
 
 pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
@@ -255,9 +308,9 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
             return Ok(());
         }
         let plan = plan(&row, &state)?;
-        let Some(step) = engine::steps(&mut tx, id)
-            .await?
-            .into_iter()
+        let steps = engine::steps(&mut tx, id).await?;
+        let Some(step) = steps
+            .iter()
             .find(|step| step.name == name && step.node_id == node && step.status == "sent")
         else {
             return Ok(());
@@ -266,10 +319,11 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
         if spec["action"] != step.action || !spec["expect"].is_null() {
             return Ok(());
         }
-        let Some(result) = mutation_result(&step, &line, &format!("{id}:{name}"), spec) else {
+        let Some(result) = mutation_result(step, &line, &format!("{id}:{name}"), spec, &steps)
+        else {
             return Ok(());
         };
-        receipt_bound::record(&mut tx, &step, result).await?;
+        receipt_bound::record(&mut tx, step, result).await?;
         tx.commit().await?;
     }
     advance(id, false).await
@@ -280,6 +334,7 @@ fn mutation_result(
     line: &Value,
     identity: &str,
     spec: &Value,
+    steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
     let output = spec["receipt_expect"].is_object();
     receipt_bound::result(
@@ -287,7 +342,15 @@ fn mutation_result(
         line,
         identity,
         if output { "output" } else { "applied" },
-        |stdout| evidence(&json!({"expect": spec["receipt_expect"]}), stdout),
+        |stdout| {
+            if spec["receipt_expect"]["restart_receipt"] == true {
+                restart::guard(steps).is_ok_and(|guard| {
+                    restart::restart_evidence(stdout, &guard["expect_invocation"])
+                })
+            } else {
+                evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
+            }
+        },
     )
 }
 
@@ -303,11 +366,12 @@ async fn apply_journal(
     if last.is_null() || journal["publication"] != *last {
         return Ok(());
     }
-    let Some(step) = steps.iter_mut().find(|step| {
+    let Some(index) = steps.iter().position(|step| {
         last["step"] == step.name && step.status == "sent" && step.first_order_expires_ms.is_some()
     }) else {
         return Ok(());
     };
+    let mut step = steps[index].clone();
     let spec = &plan["steps"][&step.name];
     let receipt = match journal["result"].as_str() {
         Some("absent") => {
@@ -318,21 +382,23 @@ async fn apply_journal(
             })
         }
         _ => mutation_result(
-            step,
+            &step,
             &journal["result"],
             &format!("{id}:{}", step.name),
             spec,
+            steps,
         ),
     };
     if let Some(receipt) = receipt {
-        step.status = match &receipt {
+        steps[index].status = match &receipt {
             receipt_bound::Receipt::Done(_) => "done",
-            receipt_bound::Receipt::Failed { .. } => "failed",
+            receipt_bound::Receipt::Failed { code } => {
+                steps[index].error_code = Some(code.clone());
+                "failed"
+            }
         }
         .into();
-        let mut stale = step.clone();
-        stale.status = "sent".into();
-        receipt_bound::record(tx, &stale, receipt).await?;
+        receipt_bound::record(tx, &step, receipt).await?;
     }
     Ok(())
 }

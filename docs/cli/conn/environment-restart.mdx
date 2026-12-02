@@ -3,7 +3,7 @@ title: "orbit conn:environment-restart"
 sidebarTitle: "conn:environment-restart"
 description: "Restart an idle container Instance's T3 server so that it shows its machine name. A busy, sleeping or current server is left alone."
 covers:
-  - apps/gateway/extensions/conn/src/Domain/{ConnEnvironmentRestart,ConnEnvironmentRestartDecision,ConnEnvironmentRestartProjection}.php
+  - apps/gateway/extensions/conn/src/Domain/{ConnEnvironmentRestart,ConnEnvironmentRestartDecision,ConnEnvironmentRestartPlan,ConnEnvironmentRestartProjection}.php
   - apps/gateway/extensions/conn/src/Actions/AdmitConnEnvironmentRestartAction.php
   - apps/gateway/extensions/conn/src/Http/Controllers/ConnEnvironmentRestartController.php
   - apps/cli/app/Commands/Conn/{RestartConnEnvironmentCommand,RestartNodeConnEnvironmentsCommand,RestartsConnEnvironments}.php
@@ -48,7 +48,7 @@ The command answers one of these:
 | `skipped` | `next_run`, `deadline` | Only the Node form: the call reached its restarts or its time. Run it again. |
 | `failed` | an error code | T3 did not come back after the restart, does not show the name, or the restart could not be admitted. |
 
-The Gateway answers with HTTP 200 and one answer per Instance. For a restart it admits one `conn.environment_restart` Operation and answers `restarting` with its `operation_id`. The CLI follows the Operation and prints `restarted`, `skipped` or `failed`. The Operation never retries; run the command again.
+The Gateway answers with HTTP 200 and one answer per Instance. For a restart it admits one `conn.environment_restart` Operation and answers `restarting` with its `operation_id`. The CLI follows the Operation and prints `restarted`, `skipped` or `failed`. The Operation can recover its original restart attempt and reports one outcome.
 
 Running the command again on a restarted Instance answers `current`.
 
@@ -60,9 +60,9 @@ The API is `POST /api/v1/conn/instances/{instance}/t3-restart`. The Conn extensi
 
 <div className="flow-at" data-chart="conn/environment-restart"></div>
 
-### Proposed executor path
+### Signed executor path
 
-On the Gateway engine, the T3 restart is one `instance` family primitive. The busy check stays in the Gateway. This design awaits implementation and runtime proof. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
+With the signed plan enabled, Orbit checks the process membership and requires the same active invocation at restart. It then waits for the admitted environment to answer with the new label. `conn.restart_unavailable` means the selected signed path is unavailable on the Gateway or the Instance's Node.
 
 <div className="flow-at" data-chart="conn/engine/environment-restart"></div>
 

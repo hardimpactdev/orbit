@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceHostIntent;
@@ -9,10 +10,12 @@ use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -158,6 +161,49 @@ it('admits one restart on the Instance lock with an intent that holds no session
                 'container' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]]])
         ->and(json_encode($operation->input))->not->toContain('gateway-session');
 });
+
+it('refuses the selected signed restart without an available worker', function (): void {
+    $clone = restartServer($this->default, 'clone', 3840);
+    Http::fake(restartT3(3840, 'old'));
+    config(['orbit.rust_receipt_plans' => [AdmitConnEnvironmentRestartAction::Kind], 'orbit.rust_engine_socket' => '']);
+
+    expect(restartOne($clone))->toMatchArray(['answer' => 'busy', 'reason' => 'conn.restart_unavailable', 'operation_id' => null])
+        ->and(Operation::query()->where('kind', AdmitConnEnvironmentRestartAction::Kind)->exists())->toBeFalse();
+});
+
+it('settles signed restart decisions through the stock result contract', function (string $status, array $report, ?string $failure): void {
+    $clone = restartServer($this->default, 'clone', 3840);
+    Http::fake(restartT3(3840, 'old'));
+    $operation = Operation::query()->findOrFail(restartOne($clone)['operation_id']);
+    $now = now()->getTimestampMs();
+    $state = ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+        'owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now + 10_000,
+        'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key],
+        'receipt_outcome' => ['status' => $status, 'failed_step' => $failure === null ? null : 'label'],
+        'restart_result' => $report,
+    ]];
+    $operation->forceFill(['status' => OperationStatus::Running, 'state' => $state])->save();
+    foreach (['restart' => 'systemd.unit.restart', 'label' => 'http.probe'] as $name => $action) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'action' => $action,
+            'node_id' => $operation->node_id, 'target' => (string) $operation->node_id, 'after' => [],
+            'status' => $name === 'label' && $failure !== null ? 'failed' : 'done', 'error_code' => $name === 'label' ? $failure : null,
+            'budget_ms' => 180_000, 'resend_ms' => 10_000, 'first_sent_ms' => $now + 1750, 'first_order_expires_ms' => $now + 6000]);
+    }
+
+    expect(RustReceiptPlan::owns($operation))->toBeTrue();
+    app(ConnEnvironmentRestartProjection::class)->applyReceipt($operation);
+    $expected = $failure !== null ? ['answer' => 'failed', 'error_code' => $failure]
+        : ($report ?: ['answer' => 'restarted', 'read_at' => $operation->input['intent']['read_at'],
+            'restart_at' => '2026-11-14T12:00:02.000Z', 'window_ms' => 1750]);
+    expect($operation->refresh()->result)->toBe($expected)
+        ->and($operation->status->value)->toBe($status)
+        ->and($operation->lock_key)->toBeNull();
+})->with([
+    'busy' => ['succeeded', ['answer' => 'busy', 'reason' => 'processes_unreadable'], null],
+    'skipped' => ['succeeded', ['answer' => 'skipped', 'reason' => 'frozen'], null],
+    'restarted' => ['succeeded', [], null],
+    'label mismatch' => ['failed', [], 'conn.t3_label_mismatch'],
+]);
 
 it('answers busy with the refusal when other work holds the Instance', function (): void {
     $clone = restartServer($this->default, 'clone', 3840);

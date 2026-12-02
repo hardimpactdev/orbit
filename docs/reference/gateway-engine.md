@@ -39,6 +39,10 @@ The `conn.environment_renew` plan binds the Instance's recorded server program, 
 | `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
 | `engine.order_not_run` | The executor journal proved the published order expired without running. |
 
+## Conn environment restart
+
+The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:
