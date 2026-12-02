@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:start
   %% kind: tasks.provision
@@ -14,6 +15,11 @@ sequenceDiagram
   Note over GW: Resolve copy admission
   %%> How:
   %%> - Replay the request kind, check the group and copy intent, and hand the key to the ordinary instance.create admission if eligible.
-  GW-->>CLI: Read the child Operation
+  alt Placement refused
+    GW-->>CLI: Return placement error
+    %%> - No tasks.provision or instance.create row. At #4488 a previously claimed group may release its keyed claim on this path.
+  else Eligible copy
+    GW-->>CLI: Read the child Operation
   %%> Result:
   %%> - The current accepted response owns an instance.create ID. The old provision projection is reserved for old persisted rows.
+  end

@@ -1,6 +1,12 @@
 # tasks.publish
 
-Draft for owner review on Beast 4225. [Numbered chart](publish.mmd) · chart blob `a7b4562af4c004425b09ba19637fa762bc41c376`.
+Phase 1 scope reviewed. [Numbered chart](publish.mmd) · chart blob `80e185f2116ed75d9c6b2f83299fb76d2ccc825f`.
+
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+The stock workflow exports through its copy phase, imports the bundle on the worker, checks the base and content, then pushes and handles the PR. The landed signed git.export.scan runs as the admitted copy user and binds the scan to the object-set digest. #4478 retains the opened directory for every Git command and source read. It returns verdict and count. The signed publication plan still needs a guest bundle export or equivalent digest-bound artifact handoff, scoped push and PR adapters, provider reconciliation and credential cleanup. git.bundle.ensure is Node-local.
 
 ## Scope and ownership
 
@@ -14,20 +20,19 @@ Comparison proposed and unrun.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+Stock files at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`.
 
-- `7c1fda783d4edd96cfd70dcd69194cc2237af17f` `docs/cli/task/publish.mmd`
+- `032c4f281476faca10a69642da90e2b7bafa3cf4` `docs/cli/task/publish.mmd`
 - `d334aae5a8fbaf6fc2da8ae5e8693973a44ce601` `apps/gateway/routes/api/tasks.php`
 - `5fbd7253f39c5da7799fed6247d715995010e704` `apps/gateway/app/Actions/Tasks/StartTaskPublishAction.php`
-- `4afab94ca04e8fa8b5cd4f7109bb263cace21454` `apps/gateway/app/Actions/Tasks/RunTaskPublishWhenDoneAction.php`
-- `b4236efa4d02d660d97b4b930f4d6490861d1137` `apps/gateway/app/Domain/Tasks/TaskPublishIntent.php`
+- `f981045ab774a410c0612d1d980c387842df8c36` `apps/gateway/app/Actions/Tasks/RunTaskPublishWhenDoneAction.php`
+- `c601085fad5103e20b07a28d91ab2b51978831fb` `apps/gateway/app/Domain/Tasks/TaskPublishIntent.php`
 - `fdcdf16e7ce6d2efef39cafffe2729d32a05c621` `apps/gateway/app/Domain/Tasks/TaskPublishProjection.php`
 - `be37df3974c94917e6199e9da0914ef1aceaa951` `apps/gateway/app/Domain/Tasks/TaskGitHubTokens.php`
-- `5ab156e2e16015701bf080f4f1280c4a248dff41` `swamp/workflows/workflow-operation-task-publish.yaml`
-- `7852d918cb4afc48fee0db85880242a7d93dbea6` `spikes/laravel-rust-queue/migration-handoff.md`
+- `ea4a31503217c54044271b0fec639e9a8aefe1b9` `swamp/workflows/workflow-operation-task-publish.yaml`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `985bed64ebbdf4af97f268264dcf3c0bfed5c40a` `docs/reference/executor.md`

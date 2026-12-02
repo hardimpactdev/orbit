@@ -1,6 +1,12 @@
 # tasks.check
 
-Draft for owner review on Beast 4225. [Numbered chart](check.mmd) · chart blob `715e40916a9eb610126c49c35baeb0bbe4cb0d77`.
+Phase 1 scope reviewed. [Numbered chart](check.mmd) · chart blob `d53670a6551f77120b9083588349e9c0968576cb`.
+
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+Keep the stock Swamp check and scheduled-result owner. The landed systemd unit controls cover lifecycle of an existing unit. The selected candidate still needs a bounded declared guest check launch, observation and stop contract tied to the exact invocation and output receipt, plus qualification of the signed Git snapshot. Keep check outcome and cancellation fences at the Gateway.
 
 ## Scope and ownership
 
@@ -14,11 +20,11 @@ Comparison proposed and unrun.
 
 ## Source pins
 
-All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
+Stock files at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`.
 
 - `9a970e24b0f624053e50bb96174b6727158f1ae6` `docs/cli/task/check.mmd`
 - `d334aae5a8fbaf6fc2da8ae5e8693973a44ce601` `apps/gateway/routes/api/tasks.php`
-- `dc5bcd198e5d84d491d46db60162e4a82a9f5b37` `apps/gateway/app/Http/Controllers/Api/TaskGroupsController.php`
+- `4b686556db55f1e26180a9e91cd2e3d0c9808c3c` `apps/gateway/app/Http/Controllers/Api/TaskGroupsController.php`
 - `e38ef81dd53e51c7d5970ef2636bc77019f16508` `apps/gateway/app/Actions/Tasks/StartTaskCheckAction.php`
 - `df05c3ccd2a71b0931b92eaf4842a9e18c247823` `apps/gateway/app/Actions/Tasks/CancelTaskCheckAction.php`
 - `10f26fbae7be03c862701a46ab0fe41743feeebf` `apps/gateway/app/Domain/Tasks/TaskCheckIntent.php`
@@ -28,8 +34,8 @@ All blobs are from `e41b21770bcdcebab1299b8476b61246484a48c5`.
 - `3214fd222f3fa68050272d79904ddf006a04e032` `swamp/workflows/workflow-task-check-ci.yaml`
 - `4a4c61877501d6cf5a1fefe07e83fd1854ed9da9` `swamp/workflows/workflow-task-instance-check.yaml`
 - `8a373e342e272c7895f205362898e1df7d48ac7d` `apps/gateway/app/Domain/Operations/OperationKinds.php`
-- `9fbc68c5c955a55b9c5aea57b334f8657096f29b` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
+- `2a6de7d441da131aa61c496b570336f4f55b2aad` `apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php`
 - `cdaa47f4e042cbf7e80b8454fba796fa8ddc1ae7` `apps/gateway/app/Actions/Operations/CancelOperationAction.php`
 - `9d32535286de9084b67c04cce33581f6d786d3fb` `apps/gateway/app/Jobs/Operations/ReconcileSwampOperations.php`
-- `fed982d1170bfa4b39663bcb2f366cb5b97f7022` `apps/gateway/app/Domain/Engine/Engine.php`
-- `7bfd251c789e61f37baa7a4a9f8b9ec67d790a9e` `docs/reference/executor.md`
+- `af554e903c087322d879ee1b62a1e46bc67bcb11` `apps/gateway/app/Domain/Engine/Engine.php`
+- `985bed64ebbdf4af97f268264dcf3c0bfed5c40a` `docs/reference/executor.md`

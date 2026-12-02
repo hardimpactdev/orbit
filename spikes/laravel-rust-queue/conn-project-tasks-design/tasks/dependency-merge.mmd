@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:dependency-merge
   %% kind: tasks.dependency_merge
@@ -17,7 +18,7 @@ sequenceDiagram
   %%> - POST /api/v1/tasks/{task}/dependency-merge with publish Operation, exact head and key.
   Note over GW: Fence published batch
   %%> Requirements:
-  %%> - Require the allowed maintenance group and exact successful publication, stable repository and configured dependency policy. Pin the group lock and immutable expected SHA.
+  %%> - Require the allowed maintenance group and exact successful publication, stable repository and configured dependency policy. Refuse copy-group and same-repository copy PR provenance. Pin the group lock and immutable expected SHA.
   GW-->>CLI: 202 · Operation
   %%> Returns:
   %%> - The loaded caller is the public controller. Later evidence still binds the exact admitted publish and head.

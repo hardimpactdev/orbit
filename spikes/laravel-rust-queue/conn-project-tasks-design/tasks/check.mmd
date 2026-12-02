@@ -1,5 +1,6 @@
 sequenceDiagram
   %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
   %% status: draft
   %% command: task:check
   %% kind: tasks.check
@@ -32,6 +33,7 @@ sequenceDiagram
   Note over GW: Project Task evidence
   %%> Result:
   %%> - Keep the check, candidate, Operation and subtask transitions in the same projection. Cancel requests settle the exact process before the group can be reused.
-  GH-->>GW: Report hosted CI later
-  %%> When:
-  %%> - Stock handoff can stay running after the initial receipt. Scheduled results must match check, commit, head, tree, repo, branch, check name, group, subtask and phase. A recorded cancel supersedes pending CI.
+  opt Stock handoff with hosted CI
+    GH-->>GW: Report hosted CI later
+    %%> - The scheduled result must match check, commit, head, tree, repo, branch, check name, group, subtask and phase. A recorded cancel supersedes pending CI.
+  end

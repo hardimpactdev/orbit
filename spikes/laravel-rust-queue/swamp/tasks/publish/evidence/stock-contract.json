@@ -1,0 +1,27 @@
+{
+  "assert_status": "succeeded",
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-publish-stock-contract",
+  "duration_ms": 51785,
+  "expected": {
+    "errors": 0,
+    "failures": 0,
+    "fixture_disposed": true,
+    "pest_exit": 0
+  },
+  "fixture_disposed": true,
+  "job": "baseline",
+  "observed": {
+    "assertions": 155,
+    "errors": 0,
+    "failures": 0,
+    "pest_exit": 0,
+    "skipped": 0,
+    "tests": 48
+  },
+  "run_id": "6f479e81-0be0-4325-913a-b81fe715ed42",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T13:36:39.401Z",
+  "workflow_id": "caf0bca6-325f-47a5-8b3f-e98aadcb6bd2"
+}

@@ -2,6 +2,12 @@
 
 Draft for personal parent review on Beast 4225. The [R2 chart](cancel-r2.mmd) is blob `f8af84785fa106b82273d881b551485c1efedcf6`. The [parent decision](../../tasks-cancel-r1-parent-review.md) is commit `0c493c06ed13c9860f1c0d5a72ef39a5e3d66c87`, review blob `3ed638e8b4ee8dca1d2dacd417f968f8699de472`. R1 remains at `0c24e227317a541100d74b6b8f3a2e1d47eaa445` with chart `91a4d3d64184b22e9977787c16ccb70e66033e7d` and brief `12e19ffa84d4e114b42e918f0f9e71c0dbf1f7e0`. The stock design reference is `e41b21770bcdcebab1299b8476b61246484a48c5`. This revision uses matched PHP `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a` and the existing [migration work order](../../migration-handoff.md).
 
+## Phase 1 stock review
+
+Stock baseline `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. Landed executor and NATS review through `f9f06d2cb1917ed750371897a5805e0af5b797fe`.
+
+The current stock control checks the ordinary workspace-free keyed POST and immediate settlement. The archived paired run passed at its original source pins. Its independent SQLite writer and notice relay need requalification against this source and the shared runtime before claiming current parity.
+
 ## Public admission and selection
 
 - Use the ordinary authenticated Gateway `POST /api/v1/tasks/{task}/cancel` with `Idempotency-Key`. PHP keeps access, route binding, request Activity, the request ID, key validation, and the stock fingerprint built from the normalized group target and canonical input. This route uses the default `bindCaller=false`. Preserve the caller independently for access, Activity and `triggered_by`. On a miss the form validates `discard` as stock does. Keep the public middleware replay and the intent’s outer replay. They can return before a group lock or a private call.
