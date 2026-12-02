@@ -12,4 +12,6 @@ Git 2.53.0 rejected a single `update-ref --stdin` transaction combining `symref-
 
 A prepared source verification on the files backend holds both the source's ref lock and `HEAD.lock`. Git's normal branch move updates the refs before its separate HEAD transaction. The vendored libgit2 transaction API can lock named refs directly, then commits them one at a time without a defined order. Its raw ref transaction would also need to preserve the branch configuration and reflog. The executor currently runs the guest's Git as the named guest account, so a library-based mutation needs an execution path with the same account and filesystem boundary.
 
+A disposable-repository check held an exclusive advisory lock at `.git/finalize.lock` and ran a separate ordinary `git commit`. The commit succeeded and moved the source ref. An advisory lock can serialize Finalize callers that acquire it. The rename also needs a Git ref guard that covers interactive writes to the checkout.
+
 The stock reservation test suite exercises the Gateway boundary and mocked executor receipts. The live workflow still needs a fixture driver. Its Rust leg also requires the bound Git mutation, the Finalize candidate, and shared worker registration.
