@@ -9,7 +9,7 @@ covers:
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
   - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
   - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
-  - spikes/laravel-rust-queue/swamp/process/upgrade/observe.py
+  - spikes/laravel-rust-queue/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
 
 # Processes and schedules
