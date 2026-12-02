@@ -1,7 +1,7 @@
 id: a28032b3-aad7-45dc-853d-eacd4914e00e
 name: conn-public-provider-pair
 version: 1
-description: Compare stock Swamp and Rust provider effects through the Conn Gateway HTTP kernel.
+description: Compare stock Swamp and Rust provider effects through the public Conn Gateway HTTP routes.
 inputs:
   type: object
   properties:

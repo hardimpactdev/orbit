@@ -12,8 +12,6 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
-use Illuminate\Contracts\Http\Kernel as HttpKernel;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
@@ -51,17 +49,16 @@ try {
     $environment->forceFill(['instance_id' => $instance->id])->save();
     $path = '/api/v1/conn/environments/'.$environment->environment_id;
     $observed = [];
-    $http = app(HttpKernel::class);
-    $call = static function (string $method, string $url, int $status, ?array $payload = null, ?string $key = null) use ($http): array {
-        $headers = ['REMOTE_ADDR' => '127.0.0.2', 'HTTP_ACCEPT' => 'application/json', 'CONTENT_TYPE' => 'application/json'];
+    $gateway = $argv[3];
+    $call = static function (string $method, string $url, int $status, ?array $payload = null, ?string $key = null) use ($gateway): array {
+        $client = Http::acceptJson()->withoutRedirecting()->connectTimeout(2)->timeout(12)
+            ->withOptions(['proxy' => '', 'curl' => [CURLOPT_INTERFACE => '127.0.0.2']]);
         if ($key !== null) {
-            $headers['HTTP_IDEMPOTENCY_KEY'] = $key;
+            $client->withHeader('Idempotency-Key', $key);
         }
-        $request = Request::create($url, $method, server: $headers, content: json_encode($payload ?? (object) []));
-        $response = $http->handle($request);
-        $http->terminate($request, $response);
-        $body = json_decode($response->getContent(), true);
-        check($response->getStatusCode() === $status, $url.' HTTP '.$response->getStatusCode().' '.($body['error']['code'] ?? ''));
+        $response = $client->send($method, $gateway.$url, $method === 'POST' ? ['json' => $payload ?? (object) []] : []);
+        $body = $response->json();
+        check($response->status() === $status, $url.' HTTP '.$response->status().' '.($body['error']['code'] ?? ''));
         return $body['data'];
     };
     $run = static function (string $kind, string $route, string $method = 'POST', ?array $payload = null) use ($call, $rust, &$observed): Operation {

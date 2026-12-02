@@ -244,8 +244,9 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
-        if (RustEngineWorker::owns($operation) && ($operation->state['engine']['start_pending'] ?? null) === true
-            && is_string($operation->state['engine']['local_plan'] ?? null)
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        if (RustEngineWorker::owns($operation) && ($engine['start_pending'] ?? null) === true
+            && is_string($engine['local_plan'] ?? null)
             && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
             try {
                 $this->bus->publishStart($operation->id);

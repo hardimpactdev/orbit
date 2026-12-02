@@ -772,10 +772,11 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         if (! isset($credential['content'])) {
             throw new LogicException('A Rust sync must stage its credential before it binds.');
         }
-        $digest = $bus->putContent((int) $operation->node_id, $credential['content']);
-        if (($operation->state['engine_credential']['sha256'] ?? null) !== $digest['sha256']) {
+        $admitted = ValidatedData::object($operation->state['engine_credential'] ?? null);
+        if (($admitted['sha256'] ?? null) !== hash('sha256', $credential['content'])) {
             throw new LogicException('The staged sync credential differs from admission.');
         }
+        $bus->putContent(ValidatedData::integer($operation->node_id), $credential['content']);
     }
 
     private static function credentialKey(Operation $operation): string

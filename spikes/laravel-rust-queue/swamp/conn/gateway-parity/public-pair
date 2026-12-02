@@ -84,9 +84,24 @@ for owner in stock rust; do
         php artisan queue:work gateway --queue=operation-starts --sleep=1 >"$leg/queue.log" 2>&1 &
     fi
     pids+=("$!")
+    gateway_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    gateway="http://127.0.0.1:$gateway_port"
+    if [[ $owner == stock ]]; then
+        ORBIT_SWAMP_RUN_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") ORBIT_SWAMP_READ_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") \
+            php -S "127.0.0.1:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+    else
+        php -S "127.0.0.1:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+    fi
+    pids+=("$!")
+    for ((attempt=0; attempt<100; attempt++)); do
+        curl -fsS "$gateway/up" >/dev/null 2>&1 && break
+        kill -0 "${pids[-1]}"
+        sleep .05
+    done
+    curl -fsS "$gateway/up" >/dev/null
     port=$(head -1 "$leg/port")
     [[ "$port" =~ ^[0-9]+$ ]]
-    php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" >"$leg/result.json"
+    php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" "$gateway" >"$leg/result.json"
     stop
 done
 python3 - "$fixture" <<'PYTHON'
