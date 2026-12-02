@@ -204,7 +204,8 @@ php -r '
 ' "$D/capability-status"
 phase=wrapper
 if [[ $FIXTURE_KIND == schedule.create ]]; then
-    php "$base/seed-native.php" 2>"$D/admit.log"
+    launch presence php "$base/seed-native.php" "$D/presence-ready"
+    timeout 10 bash -c 'until [[ -f $1 ]]; do sleep .1; done' _ "$D/presence-ready"
     phase=native-lifecycle
     if [[ $owner == php ]]; then launch poll-fires php "$base/poll-fires.php"; fi
     python3 "$base/scenario.py" "$base" "$D" "$owner"
