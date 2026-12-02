@@ -113,6 +113,7 @@ impl Run for Families {
             Action::IncusProfileRead => incus_read(order, orbit_executor_incus::profile_read),
             Action::IncusProjectEnsure => incus(order, orbit_executor_incus::project_ensure),
             Action::IncusProjectRead => incus_read(order, orbit_executor_incus::project_read),
+            Action::IncusSnapshotEnsure => incus(order, orbit_executor_incus::snapshot_ensure),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
