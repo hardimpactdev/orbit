@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "family": "tool",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:44:34Z",
+  "commit": "e7dcfe66343a3733d733faca3cc38f829682b203",
+  "blocking_findings": [
+    "Tool Release needs paired live interruption cleanup and recovery on both sides of link publication."
+  ],
+  "notes": "Code reviewed at 4c44d573d5; e7dcfe6634 records the resulting Release downgrade to implemented."
+}

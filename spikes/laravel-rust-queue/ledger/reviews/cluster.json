@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "family": "cluster",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:44:34Z",
+  "commit": "4c44d573d5a32c770df7dc4f4fcb512c51ea2574",
+  "blocking_findings": [
+    "Router Set verifies installed prerequisites even when stock APT would upgrade them after refreshing indexes.",
+    "Router Set live evidence predates material shared worker changes.",
+    "Router Unset admission, descriptor handoff, migration and notice recovery are limited to staged proof code or absent.",
+    "Focused Router Set admission, hold, replay and settlement tests are missing."
+  ],
+  "notes": "Cross-provider review requested changes. Re-run both live pairs after remediation."
+}
