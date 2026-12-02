@@ -11,6 +11,7 @@ use App\Domain\Settings\SettingValueProtection;
 use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
+use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -77,6 +78,7 @@ try {
             $node->roles()->create(['role' => $role, 'status' => 'active']);
         }
         $node->roles()->create(['role' => 'router', 'status' => 'active', 'cluster_id' => $cluster->id]);
+        app(CaddySiteCertificates::class)->record($node->id, 'analytics');
         $project = Project::query()->create(['name' => 'Analytics', 'slug' => 'analytics', 'type' => 'generic',
             'repository_url' => 'https://example.invalid/fixture.git', 'default_branch' => 'main', 'root' => 'public']);
         mkdir("$base/shop/public", 0755, recursive: true);

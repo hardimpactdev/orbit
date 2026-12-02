@@ -44,9 +44,9 @@ image=ghcr.io/plausible/community-edition:v3.2.1
 docker tag 127.0.0.1:5000/fixture/plausible:v3.2.1 "$image"
 for phase in createdb migrate; do
     if ! docker run --rm --network host --log-driver none --env-file plausible.env --entrypoint /entrypoint.sh "$image" db "$phase" 2>&1 \
-        | awk 'match($0, /DBConnection[.]ConnectionError|connection refused|timed out/) { print substr($0, RSTART, RLENGTH) }' >"$phase.log"; then
+        | awk 'match($0, /DBConnection[.]ConnectionError|connection refused|timed out/) { print substr($0, RSTART, RLENGTH) }' >"plausible-$phase.log"; then
         printf 'analytics stack: plausible-%s-failed\n' "$phase" >&2
-        cat "$phase.log" >&2
+        cat "plausible-$phase.log" >&2
         exit 1
     fi
 done

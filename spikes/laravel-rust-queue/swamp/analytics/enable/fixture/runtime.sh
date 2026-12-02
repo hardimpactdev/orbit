@@ -48,6 +48,7 @@ install -m 0644 "$ORBIT_HOME/ca/root.pem" /etc/orbit/agent/ca.pem
 install -m 0644 "$ORBIT_HOME/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
 update-ca-certificates >"$base/trust.log" 2>&1
 install -d -o root -g caddy -m 0750 /etc/caddy/orbit-cert-current
+install -m 0644 "$ORBIT_HOME/ca/root.pem" /etc/caddy/orbit-cert-current/root-ca.pem
 issue_fixture_leaf() {
     local host=$1 key=$2 cert=$3 serial=$4
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$host" \
