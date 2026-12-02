@@ -256,6 +256,19 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     } else {
         format!("?{raw_query}")
     };
+    if let Some(segment) = snapshot_segment(collection) {
+        let prefix = &collection[..collection.len() - segment.len()];
+        let destination = format!("{prefix}{}{query}", encode(&encode(name)));
+        if state.docs.contains_key(&destination) {
+            return (409, json!({"error": "snapshot exists"}), None);
+        }
+        let Some(mut found) = state.docs.remove(&canonical_target(target)) else {
+            return not_found();
+        };
+        found.body["name"] = json!(name);
+        state.docs.insert(destination, found);
+        return (200, Value::Null, None);
+    }
     // An instance snapshot is stored under the JSON name. The path key is that name encoded twice:
     // Incus unescapes the snapshot segment twice, and the encoded URL is not the snapshot's name.
     let encoded = if instance_snapshot_collection(collection) {

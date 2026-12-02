@@ -78,7 +78,7 @@ pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
-pub use snapshot::snapshot_ensure;
+pub use snapshot::{snapshot_ensure, snapshot_rename};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
 pub use volume_snapshot::volume_snapshot_ensure;
