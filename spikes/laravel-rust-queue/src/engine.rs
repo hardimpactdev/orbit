@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::route_engine::{self, Outputs, Step, StepOutput};
 use crate::schedule_enable;
+use crate::worker_known_hosts;
 
 use crate::activity_http::gateway_db;
 
@@ -173,7 +174,7 @@ async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
 }
 
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
-fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
+pub(crate) fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     use base64::Engine as _;
     let text = std::env::var("ORBIT_EXECUTOR_SIGNING_KEY").map_err(|_| fail("executor.signing_key_missing"))?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(fail)?;
@@ -189,6 +190,11 @@ fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
 struct OpRow {
     id: i64,
     kind: String,
+    operation_version: i64,
+    node_id: Option<i64>,
+    target_id: i64,
+    target_type: String,
+    lock_key: Option<String>,
     input: String,
     state: Option<String>,
     status: String,
@@ -219,7 +225,9 @@ struct StepRow {
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
-    tx.query("select id, kind, input, state, status, current_step, cancel_requested_at from operations where id = ?").bind(id).select_one_as::<OpRow>().await
+    tx.query("select id, kind, operation_version, node_id, target_id, target_type, lock_key,
+        input, state, status, current_step, cancel_requested_at from operations where id = ?")
+        .bind(id).select_one_as::<OpRow>().await
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
@@ -237,9 +245,25 @@ fn state_of(row: &OpRow) -> Value {
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
     let state = state_of(row);
-    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove" | schedule_enable::KIND) || route_engine::for_kind(&row.kind))
+    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove")
+        || receipt_bound(&row.kind) || route_engine::for_kind(&row.kind))
         && state["engine"]["owner"] == "rust"
         && state["swamp_run_id"] == format!("engine-{}", row.id)
+        && (row.kind != worker_known_hosts::KIND || state["engine"]["receipt_plan"] == worker_known_hosts::PLAN)
+}
+
+fn receipt_bound(kind: &str) -> bool {
+    matches!(kind, schedule_enable::KIND | worker_known_hosts::KIND)
+}
+
+fn known_hosts_input(row: &OpRow, state: &Value) -> laravel::Result<worker_known_hosts::Input> {
+    let input: worker_known_hosts::Input = serde_json::from_str(&row.input).map_err(fail)?;
+    if row.operation_version != 1 || row.target_type != "node"
+        || !input.matches(row.node_id, row.target_id, &state["engine"]["deadline_ms"])
+    {
+        return Err(fail("engine.owner_mismatch"));
+    }
+    Ok(input)
 }
 
 /// OperationStore::change: the fields, and the next sequence.
@@ -389,7 +413,7 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
         if !ready && !overdue {
             continue;
         }
-        if row.kind == schedule_enable::KIND {
+        if receipt_bound(&row.kind) {
             if row.cancel_requested_at.is_some() && step.first_order_expires_ms.is_none() {
                 continue;
             }
@@ -460,7 +484,24 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             return finish(id).await;
         }
         let now = now_ms();
-        let receipt_bound = row.kind == schedule_enable::KIND;
+        let receipt_bound = receipt_bound(&row.kind);
+        let bound_steps = steps(&mut tx, id).await?;
+        let mut within_scope = true;
+        if row.kind == worker_known_hosts::KIND {
+            let input = known_hosts_input(&row, &state)?;
+            let [write, read] = bound_steps.as_slice() else { return Err(fail("engine.plan_invalid")) };
+            if row.lock_key.as_deref() != Some(input.hold().as_str())
+                || write.name != worker_known_hosts::WRITE || !input.matches_step(&write.spec()?)
+                || read.name != worker_known_hosts::VERIFY || !input.matches_step(&read.spec()?)
+            {
+                return Err(fail("engine.plan_invalid"));
+            }
+            within_scope = now + EXPIRES_AFTER_MS as i64 <= input.deadline();
+            if !within_scope && row.cancel_requested_at.is_none() {
+                expire_known_hosts(&mut tx, write, read, now).await?;
+            }
+            state["engine"]["start_pending"] = json!(false);
+        }
         if row.status == "queued" {
             // The durable plan and run ID already exist. Record when the worker actually begins,
             // takes responsibility for dispatch, and starts the bound engine plan, as PHP does.
@@ -469,15 +510,15 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             state["engine"]["started_ms"] = json!(now);
             change(&mut tx, id, false, "state = ?", vec![state.clone()]).await?;
         }
-        for step in steps(&mut tx, id).await? {
-            if receipt_bound && step.action == schedule_enable::RETIRED && matches!(step.status.as_str(), "pending" | "sent") {
+        for step in bound_steps {
+            if row.kind == schedule_enable::KIND && step.action == schedule_enable::RETIRED && matches!(step.status.as_str(), "pending" | "sent") {
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'schedule.apply_failed'", vec![json!(now)]).await?;
             } else if !receipt_bound && step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'engine.step_budget_exceeded'", vec![json!(now)]).await?;
             }
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
-        if !failed && (row.cancel_requested_at.is_none() || receipt_bound) {
+        if !failed && within_scope && (row.cancel_requested_at.is_none() || receipt_bound) {
             sends = reserve_ready_steps(&mut tx, &row, deadline, now).await?;
         }
         let all = steps(&mut tx, id).await?;
@@ -486,7 +527,8 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         } else if all.iter().all(|s| s.status == "done") {
             Some("succeeded")
         } else if row.cancel_requested_at.is_some()
-            && !(receipt_bound && all.iter().any(|s| s.status == "sent" && s.first_order_expires_ms.is_some())) {
+            && !(receipt_bound && all.iter().any(|s| s.status == "sent" && s.first_order_expires_ms.is_some()
+                && (row.kind != worker_known_hosts::KIND || s.name == worker_known_hosts::WRITE))) {
             Some("cancelled")
         } else {
             None
@@ -512,10 +554,26 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
+// A claimed mutation can outlive admission. Only a never-published mutation or the read after a settled
+// write can time out locally. A receipt can still settle the write after its publication window closes.
+async fn expire_known_hosts(tx: &mut laravel::db::AnyTransaction<'_>, write: &StepRow, read: &StepRow, now: i64) -> laravel::Result<()> {
+    let step = if write.status == "done" {
+        read
+    } else if write.first_order_expires_ms.is_none() {
+        write
+    } else {
+        return Ok(());
+    };
+    if matches!(step.status.as_str(), "pending" | "sent") {
+        step_update(tx, step.id, "status='failed', done_ms=?, error_code='operation.timed_out'", vec![json!(now)]).await?;
+    }
+    Ok(())
+}
+
 /// Engine::send: the deadline first, then the signed order. An order that cannot be made fails its step; a publish that
 /// fails returns it to pending and fails the event, which comes back.
 async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
-    let (input, outputs, kind) = {
+    let (input, outputs, kind, known_hosts) = {
         let mut tx = gateway_db()?.begin().await?;
         let row = operation(&mut tx, id).await?.ok_or_else(|| fail("engine.operation_missing"))?;
         let outputs = if route_engine::for_kind(&row.kind) {
@@ -523,14 +581,20 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
         } else {
             Default::default()
         };
+        let known_hosts = (row.kind == worker_known_hosts::KIND)
+            .then(|| known_hosts_input(&row, &state_of(&row))).transpose()?;
         tx.commit().await?;
-        (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind)
+        (serde_json::from_str::<Value>(&row.input).map_err(fail)?, outputs, row.kind, known_hosts)
     };
     let mut invalid = false;
     for Dispatch { step, route_input } in sends {
         let step = &step;
         if kind == schedule_enable::KIND {
-            invalid |= send_fenced(id, step, &input).await?;
+            invalid |= send_fenced(id, step, FencedPlan::Schedule(&input)).await?;
+            continue;
+        }
+        if let Some(plan) = &known_hosts {
+            invalid |= send_fenced(id, step, FencedPlan::KnownHosts(plan)).await?;
             continue;
         }
         if let Some(plan) = route_engine::plan(&kind, &input).filter(|_| step.node_id == 0) {
@@ -596,10 +660,41 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
 }
 
 /// A durable deadline can reissue an uncertain publish with the same step identity.
-async fn send_fenced(id: i64, step: &StepRow, input: &Value) -> laravel::Result<bool> {
+enum FencedPlan<'a> {
+    Schedule(&'a Value),
+    KnownHosts(&'a worker_known_hosts::Input),
+}
+
+impl FencedPlan<'_> {
+    fn order_input(&self, step: &Step) -> laravel::Result<Value> {
+        match self {
+            Self::Schedule(input) => schedule_enable::order_input(step, input),
+            Self::KnownHosts(input) => input.order_input(step),
+        }
+    }
+
+    fn permits(&self, expires: i64) -> bool {
+        match self {
+            Self::Schedule(input) => schedule_enable::future_at(input, expires),
+            Self::KnownHosts(input) => expires <= input.deadline(),
+        }
+    }
+
+    fn hold(&self) -> String {
+        match self {
+            Self::Schedule(input) => schedule_enable::fence(input["id"].as_str().unwrap_or_default()),
+            Self::KnownHosts(input) => input.hold(),
+        }
+    }
+}
+
+async fn send_fenced(id: i64, step: &StepRow, plan: FencedPlan<'_>) -> laravel::Result<bool> {
     let spec = step.spec()?;
-    let order = schedule_enable::order_input(&spec, input);
-    if order.is_err() || !schedule_enable::future_at(input, now_ms() + EXPIRES_AFTER_MS as i64) {
+    let order = plan.order_input(&spec);
+    if matches!(&plan, FencedPlan::KnownHosts(_)) && !plan.permits(now_ms() + EXPIRES_AFTER_MS as i64) {
+        return Ok(true); // Advance settles only the steps whose result can safely retire.
+    }
+    if order.is_err() || !plan.permits(now_ms() + EXPIRES_AFTER_MS as i64) {
         let _writer = WRITER.lock().await;
         let updated = gateway_db()?.query("update operation_engine_steps
             set status=case when first_order_expires_ms is null then 'failed' else status end,
@@ -611,15 +706,25 @@ async fn send_fenced(id: i64, step: &StepRow, input: &Value) -> laravel::Result<
     }
     schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
     ensure_node(step.node_id).await?;
-    let (wire, nonce, expires) = sign(id, step, order?)?;
+    let mut order = order?;
+    let key = signing_key()?;
+    if let FencedPlan::KnownHosts(input) = &plan {
+        if worker_known_hosts::sha256(key.verifying_key().as_bytes()) != input.signer() {
+            return Err(fail("engine.signer_mismatch"));
+        }
+        if step.name == worker_known_hosts::WRITE {
+            put_content(step.node_id, &mut order).await?;
+        }
+    }
+    let (wire, nonce, expires) = sign_with_key(id, step, order, &key)?;
     {
         let _writer = WRITER.lock().await;
         let mut tx = gateway_db()?.begin().await?;
         claim(&mut tx, id).await?;
         let expires = expires as i64;
-        let lock = schedule_enable::fence(input["id"].as_str().unwrap_or_default());
+        let lock = plan.hold();
         if now_ms() >= expires || !within_replay_window(step.first_order_expires_ms, expires)
-            || !schedule_enable::future_at(input, expires)
+            || !plan.permits(expires)
         {
             return Ok(false);
         }
@@ -713,6 +818,12 @@ fn rule_input(input: &Value) -> laravel::Result<RuleInput> {
 
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
 fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
+    sign_with_key(id, step, input, &signing_key()?)
+}
+
+fn sign_with_key(id: i64, step: &StepRow, input: impl serde::Serialize, key: &ed25519_dalek::SigningKey)
+    -> laravel::Result<(String, String, u64)>
+{
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).map_err(fail)?;
     let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
@@ -726,7 +837,7 @@ fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Resul
         power_check: PowerCheck::Default,
         input,
     };
-    let wire = payload.sign(&signing_key()?).map_err(fail)?;
+    let wire = payload.sign(key).map_err(fail)?;
     Ok((wire, payload.nonce.to_string(), expires_ms))
 }
 
@@ -786,9 +897,22 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
                 return Ok(());
             }
         }
-        if row.kind == schedule_enable::KIND {
-            if step.first_order_expires_ms.is_none() || step.action != schedule_enable::ACTION
-                || !record_fenced_output(&mut tx, &step, &line, &operation_step).await?
+        if receipt_bound(&row.kind) {
+            let input;
+            let plan = if row.kind == worker_known_hosts::KIND {
+                input = known_hosts_input(&row, &state_of(&row))?;
+                if !input.matches_step(&step.spec()?) {
+                    return Ok(());
+                }
+                Some(&input)
+            } else {
+                if step.action != schedule_enable::ACTION {
+                    return Ok(());
+                }
+                None
+            };
+            if step.first_order_expires_ms.is_none()
+                || !record_fenced_output(&mut tx, &step, &line, &operation_step, plan).await?
             {
                 return Ok(());
             }
@@ -802,14 +926,18 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
 }
 
 /// Only a matched terminal result can settle a published receipt-bound step.
-async fn record_fenced_output(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: &Line, operation: &str) -> laravel::Result<bool> {
+async fn record_fenced_output(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: &Line, operation: &str,
+    known_hosts: Option<&worker_known_hosts::Input>,
+) -> laravel::Result<bool> {
     let reply = match line {
         Line::Ran(ran) => &ran.reply,
         Line::Refused(refused) if refused.reason == "replayed_nonce" => {
             let Some(Some(first)) = &refused.first else { return Ok(false) };
             &first.reply
         }
-        Line::Unrun(unrun) if unrun.operation.as_ref().is_some_and(|id| id.as_str() == operation)
+        // An unrun attempt does not settle a previously published file write. Only a
+        // journal result can discharge that hold, including a stored result returned on replay.
+        Line::Unrun(unrun) if known_hosts.is_none() && unrun.operation.as_ref().is_some_and(|id| id.as_str() == operation)
             && unrun.action.is_some_and(|act| act.to_string() == step.action)
             && unrun.target.as_ref().is_some_and(|id| id.to_string() == step.target) => {
             return record_fenced_failure(tx, step, &unrun.code).await;
@@ -819,20 +947,22 @@ async fn record_fenced_output(tx: &mut laravel::db::AnyTransaction<'_>, step: &S
     if reply.operation.as_str() != operation || reply.action.to_string() != step.action || reply.target.to_string() != step.target {
         return Ok(false);
     }
-    match &reply.outcome {
-        Outcome::Output { stdout } if schedule_enable::evidence(stdout) => {
-            if matches!(step.status.as_str(), "done" | "failed") {
-                step_update(tx, step.id, "late = late + 1", vec![]).await?;
-            } else {
-                step_update(tx, step.id, "status='done', done_ms=?, output=?", vec![json!(now_ms()), json!(stdout)]).await?;
-            }
-            Ok(true)
-        }
-        Outcome::Failed { code, .. } => record_fenced_failure(tx, step, code).await,
+    let output = match &reply.outcome {
+        Outcome::Output { stdout } if known_hosts.map_or_else(|| schedule_enable::evidence(stdout),
+            |plan| step.name == worker_known_hosts::VERIFY && plan.evidence(stdout)) => stdout.clone(),
+        Outcome::Applied { changes } if known_hosts.is_some() && step.name == worker_known_hosts::WRITE => changes.to_string(),
+        Outcome::Failed { code, .. } => return record_fenced_failure(tx, step, code).await,
+        _ if known_hosts.is_some() && step.name == worker_known_hosts::WRITE => return Ok(false),
         Outcome::Output { .. } | Outcome::Done | Outcome::Applied { .. } =>
-            record_fenced_failure(tx, step, "engine.receipt_invalid").await,
-        _ => Ok(false),
+            return record_fenced_failure(tx, step, "engine.receipt_invalid").await,
+        _ => return Ok(false),
+    };
+    if matches!(step.status.as_str(), "done" | "failed") {
+        step_update(tx, step.id, "late = late + 1", vec![]).await?;
+    } else {
+        step_update(tx, step.id, "status='done', done_ms=?, output=?", vec![json!(now_ms()), json!(output)]).await?;
     }
+    Ok(true)
 }
 
 async fn record_fenced_failure(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, code: &str) -> laravel::Result<bool> {
@@ -924,6 +1054,9 @@ async fn finish(id: i64) -> laravel::Result<()> {
         terminal(&mut tx, &row, "failed", Some(code), Some(step), &json!({"error_code":code,"failed_step":step}), Some(times)).await?;
     } else if row.cancel_requested_at.is_some() && all.iter().any(|step| step.status != "done") {
         terminal(&mut tx, &row, "cancelled", Some("operation.cancelled"), None, &json!([]), Some(times)).await?;
+    } else if row.kind == worker_known_hosts::KIND {
+        let result = known_hosts_input(&row, &state)?.result();
+        terminal(&mut tx, &row, "succeeded", None, None, &result, Some(times)).await?;
     } else if route_engine::for_kind(&row.kind) {
         let input: Value = serde_json::from_str(&row.input).map_err(fail)?;
         let route = input["route_id"].as_i64().ok_or_else(|| fail("route.target_missing"))?;
@@ -1250,7 +1383,8 @@ mod tests {
 
     #[test]
     fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
-        let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
+        let mut row = OpRow { id: 8, kind: "firewall.allow".into(), operation_version: 1, node_id: Some(2),
+            target_id: 2, target_type: "node".into(), lock_key: None, input: "{}".into(), state: None,
             status: "running".into(), current_step: None, cancel_requested_at: None };
         assert!(!owns(&row));
         row.state = Some(json!({"swamp_run_id": "engine-8", "engine":{"started_ms":1}}).to_string());
@@ -1286,7 +1420,8 @@ mod tests {
                     sends, budget_ms, resend_ms, output) values (8, ?, 2, ?, '2', ?, ?, ?, 30000, 10000, ?)")
                     .bind(name).bind(action).bind(after.to_string()).bind(status).bind(sends).bind(output).statement().await?;
             }
-            let op = OpRow { id: 8, kind: "route.update".into(), input: json!({"route_update":{"plan":{"retire_nodes":[2]}}}).to_string(),
+            let op = OpRow { id: 8, kind: "route.update".into(), operation_version: 1, node_id: Some(2),
+                target_id: 2, target_type: "route".into(), lock_key: None, input: json!({"route_update":{"plan":{"retire_nodes":[2]}}}).to_string(),
                 state: None, status: "running".into(), current_step: None, cancel_requested_at: None };
             let dispatches = reserve_ready_steps(&mut tx, &op, false, 1_000).await?;
             let rows = steps(&mut tx, op.id).await?;

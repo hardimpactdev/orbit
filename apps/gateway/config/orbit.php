@@ -33,6 +33,11 @@ return [
     // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_schedule_enable_socket' => env('ORBIT_RUST_SCHEDULE_ENABLE_SOCKET', ''),
+    'rust_worker_known_hosts' => [
+        'pin_node_id' => (int) env('ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE', 0),
+        'caller_node_id' => (int) env('ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE', 0),
+        'scope_file' => env('ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE', ''),
+    ],
     'rust_metrics_exporter_preference' => (bool) env('ORBIT_RUST_METRICS_EXPORTER_PREFERENCE', false),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),
     'ssh_mux_directory' => env('ORBIT_GATEWAY_SSH_MUX'),

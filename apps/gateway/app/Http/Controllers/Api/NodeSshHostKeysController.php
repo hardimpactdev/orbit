@@ -18,8 +18,10 @@ final class NodeSshHostKeysController extends Controller
     #[RequiresNodeAccess(ServingNode::Target)]
     public function store(RecordNodeSshHostKeyRequest $request, Node $node, RecordNodeSshHostKeyAction $action): JsonResponse
     {
+        $caller = $request->user();
+
         return response()->json([
-            'data' => NodeData::fromModel($action->execute($node, $request->observedHost(), $request->hostKey()))->toArray(),
+            'data' => NodeData::fromModel($action->execute($node, $request->observedHost(), $request->hostKey(), $caller instanceof Node ? $caller : null))->toArray(),
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ]);
     }

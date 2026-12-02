@@ -63,7 +63,7 @@ final class NodesServiceProvider extends ServiceProvider
         });
         Node::updated(static function (Node $node): void {
             if ($node->wasChanged(['wireguard_ip', 'ssh_host_key_type', 'ssh_host_key', 'ssh_host_fingerprint'])) {
-                app(WorkerKnownHostsPublisher::class)->publish();
+                app(WorkerKnownHostsPublisher::class)->publish($node);
             }
         });
         if ($this->app->runningInConsole()) {

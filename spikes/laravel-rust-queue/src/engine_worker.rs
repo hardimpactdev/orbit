@@ -15,6 +15,9 @@ pub async fn local_plans() -> Result<Json<Value>, StatusCode> {
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({
         "plans": [crate::local_operation::METRICS_EXPORTER],
+        "receipt_plans": [crate::worker_known_hosts::PLAN],
+        "signer_sha256": super::engine::signing_key().ok().map(|key|
+            crate::worker_known_hosts::sha256(key.verifying_key().as_bytes())),
         "store": {"device": store.dev(), "inode": store.ino()},
     })))
 }

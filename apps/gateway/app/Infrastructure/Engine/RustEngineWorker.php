@@ -8,6 +8,7 @@ use App\Domain\Engine\RustLocalOperation;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
@@ -27,26 +28,50 @@ final readonly class RustEngineWorker
 
     public function supportsLocalPlan(string $plan): bool
     {
+        $reply = $this->matchingWorker();
+
+        return is_array($plans = $reply?->json('plans')) && in_array($plan, $plans, true);
+    }
+
+    public function supportsReceiptPlan(string $plan, string $signerSha256): bool
+    {
+        $reply = $this->matchingWorker();
+        if (! is_array($plans = $reply?->json('receipt_plans')) || ! in_array($plan, $plans, true)
+            || $reply?->json('signer_sha256') !== $signerSha256) {
+            return false;
+        }
+
+        foreach (config()->array('orbit.executor.public_keys') as $key) {
+            $bytes = is_string($key) ? base64_decode($key, strict: true) : false;
+            if ($bytes !== false && strlen($bytes) === 32 && hash('sha256', $bytes) === $signerSha256) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function matchingWorker(): ?Response
+    {
         $socket = config()->string('orbit.rust_engine_socket');
         $connection = DB::connection();
         $path = $connection->getDatabaseName();
         if ($socket === '' || $connection->getDriverName() !== 'sqlite' || ! is_file($path)
             || ! Schema::hasTable('rust_firewall_notices')) {
-            return false;
+            return null;
         }
         clearstatcache(true, $path);
         $store = stat($path);
         if ($store === false) {
-            return false;
+            return null;
         }
         try {
             $reply = $this->client($socket)->timeout(1)->get('http://127.0.0.1/engine/local-plans');
         } catch (ConnectionException) {
-            return false;
+            return null;
         }
 
-        return $reply->ok() && $reply->json('store.device') === $store['dev'] && $reply->json('store.inode') === $store['ino']
-            && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
+        return $reply->ok() && $reply->json('store.device') === $store['dev'] && $reply->json('store.inode') === $store['ino'] ? $reply : null;
     }
 
     /** @param array<string, mixed> $payload */

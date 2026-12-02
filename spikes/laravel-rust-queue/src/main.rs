@@ -36,6 +36,7 @@ mod route_destroy;
 mod route_ingress;
 mod route_update;
 mod schedule_enable;
+mod worker_known_hosts;
 mod route_engine;
 mod sanitizer;
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -22,6 +23,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
+use LogicException;
 use RuntimeException;
 use Throwable;
 
@@ -58,17 +60,41 @@ final readonly class Engine
         $specs = $definition->steps($operation);
         DB::transaction(function () use ($operation, $specs, $bind): void {
             $bind?->__invoke();
-            foreach ($specs as $spec) {
-                OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
-                    'node_id' => $spec->node, 'action' => $spec->action, 'target' => $spec->target, 'after' => $spec->after,
-                    'budget_ms' => $spec->budgetMs, 'resend_ms' => $spec->resendMs, 'on_failure' => $spec->onFailure, 'optional' => $spec->optional,
-                    'success' => $spec->success,
-                ]);
-            }
+            $this->recordSteps($operation, $specs);
             $state = $operation->refresh()->state ?? [];
             $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null];
             $this->operations->change($operation, ['state' => $state]);
         });
+        $this->publishStart($operation);
+    }
+
+    /** @param list<StepSpec> $specs */
+    public function bindRustReceiptPlan(Operation $operation, string $plan, array $specs, int $deadlineMs): void
+    {
+        if (DB::transactionLevel() === 0 || ! self::receiptBound($operation->kind)
+            || $operation->lock_key !== self::fenceKey($operation) || $specs === []) {
+            throw new LogicException('A Rust receipt plan requires steps and its hold inside the admission transaction.');
+        }
+        $this->recordSteps($operation, $specs);
+        $operation->forceFill(['state' => [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id),
+            'engine' => ['owner' => 'rust', 'receipt_plan' => $plan, 'deadline_ms' => $deadlineMs, 'start_pending' => true]]])->save();
+        DB::afterCommit(fn () => $this->publishStart($operation));
+    }
+
+    /** @param list<StepSpec> $specs */
+    private function recordSteps(Operation $operation, array $specs): void
+    {
+        foreach ($specs as $spec) {
+            OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
+                'node_id' => $spec->node, 'action' => $spec->action, 'target' => $spec->target, 'after' => $spec->after,
+                'budget_ms' => $spec->budgetMs, 'resend_ms' => $spec->resendMs, 'on_failure' => $spec->onFailure, 'optional' => $spec->optional,
+                'success' => $spec->success,
+            ]);
+        }
+    }
+
+    private function publishStart(Operation $operation): void
+    {
         try {
             $this->bus->publishStart($operation->id);
         } catch (Throwable $exception) {
@@ -299,7 +325,7 @@ final readonly class Engine
 
     public static function receiptBound(string $kind): bool
     {
-        return (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
+        return $kind === RustWorkerKnownHosts::Kind || (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
     }
 
     /**
@@ -312,6 +338,7 @@ final readonly class Engine
             TaskSyncEngineFlow::Kind => OperationStore::lockKey('instance', ValidatedData::integer(ValidatedData::object($operation->input)['instance_id'] ?? 0)),
             // A Schedule's UUID, so the owner's other Schedules stay free (EngineTargetFence).
             ScheduleEnableEngineFlow::Kind => EngineTargetFence::scheduleKey(ValidatedData::string(ValidatedData::object($operation->input)['id'] ?? null)),
+            RustWorkerKnownHosts::Kind => RustWorkerKnownHosts::hold($operation->target_id),
             default => OperationStore::lockKey($operation->target_type, $operation->target_id),
         };
     }
