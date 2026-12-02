@@ -114,6 +114,7 @@ final readonly class ExecutorOrderSigner
         'postgres.row.update',
         'proof.noop',
         'resolved.link.ensure',
+        'resolved.query.read',
         'sleep',
         'ssh.authorized_key.ensure',
         'symlink.digest.read',
@@ -134,6 +135,7 @@ final readonly class ExecutorOrderSigner
         'wireguard.key.read',
         'wireguard.link.read',
         'wireguard.peers.ensure',
+        'wireguard.dns_hook.ensure',
         'wireguard.peers.read',
     ];
 
