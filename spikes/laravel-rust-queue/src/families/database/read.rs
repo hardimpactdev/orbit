@@ -23,7 +23,7 @@ use crate::{
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.get("/v1/database-connections/{slug}/tables", tables);
+        route.get("/v1/database-connections/{database_connection}/tables", tables);
     });
 }
 

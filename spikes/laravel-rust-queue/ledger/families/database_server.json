@@ -54,6 +54,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:11:17.342Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
         }
       ]
     },
@@ -111,6 +121,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:03:30.463Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
         }
       ]
     },
@@ -164,11 +184,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:08:18.543Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public validation or absent-target status and code matched stock PHP, and the missing-socket control proved dispatch to the Rust ingress.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:17:26Z"
+  "updated_at": "2026-12-02T14:26:18Z"
 }

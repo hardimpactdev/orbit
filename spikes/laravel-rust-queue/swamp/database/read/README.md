@@ -55,3 +55,25 @@ result is HTTP 409 `database.executor_unavailable` while the database executor
 contracts are missing. The same candidate also replays the exact PHP-created
 Operation for the stock key and returns HTTP 409 for conflicting input. Cleanup
 still runs after a failed candidate assertion.
+
+## Public ingress rejection proof
+
+Install `public-ingress.yaml` in a disposable Swamp repository on
+`nested-gateway` and provide its sibling `public-ingress.py` as `helper`.
+Use a fresh absent `db-public-<16 hex digits>` slug. The proof makes no
+fixture writes.
+
+Run three isolated PHP listeners from the Gateway's `public/index.php`
+with stock settings, with all three `ORBIT_RUST_DATABASE*_SOCKET` settings
+pointed to the private Rust listener, and with the same settings pointed to
+an absent socket. Pass their URLs as `stock`, `candidate`, and
+`missing_socket`. Bind the PHP listeners to the nested Gateway WireGuard
+address so the stock access middleware can resolve the fixture peer. Remove
+the listeners, socket, and disposable repository after the run.
+
+All ten absent-target or invalid-input requests must return the same public
+status and code on stock and routed PHP. The missing-socket control proves
+that five requests passed PHP route binding and reached the family
+middleware. Four requests were rejected by PHP model binding; the import
+route has no family middleware in the shared runtime at `a7b1c4cf1e`.
+The proof covers rejection only.

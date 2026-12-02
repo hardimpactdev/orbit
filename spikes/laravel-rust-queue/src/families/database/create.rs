@@ -77,7 +77,9 @@ async fn create(
             return Ok(problem(StatusCode::CONFLICT, "database.server_in_use",
                 "Database removal is unfinished on this server."));
         }
-        let database = slug.replace('-', "_");
+        let database = managed_name(&slug.replace('-', "_"), 64, true);
+        let database = managed_name(&database, 63, false);
+        let owner = managed_name(&database, 32, false);
         if system_database(&database) {
             return Ok(system_database_error());
         }
@@ -93,17 +95,15 @@ async fn create(
             .bind(target.id).bind(&database).bind(&database).bind(&database).scalar::<i64>().await?.is_some() {
             return Ok(name_conflict(server, &database));
         }
-        if reserved_role(&database) {
+        if reserved_role(&owner) {
             return Ok(problem(StatusCode::UNPROCESSABLE_ENTITY, "database.user_reserved",
-                &format!("User [{database}] is the server's admin login or a system role. Orbit never makes or changes it.")));
+                &format!("User [{owner}] is the server's admin login or a system role. Orbit never makes or changes it.")));
         }
-        // Short names use the database name verbatim. Longer names are refused at the
-        // executor gate without generating a role or reserving any names.
-        if database.len() <= 32 && tx.query("select c.id from database_connections c
+        if tx.query("select c.id from database_connections c
                 where c.database_server_id=? and (c.username=? or exists
                     (select 1 from database_users u where u.database_connection_id=c.id and u.username=?)) limit 1")
-            .bind(target.id).bind(&database).bind(&database).scalar::<i64>().await?.is_some() {
-            return Ok(name_conflict(server, &database));
+            .bind(target.id).bind(&owner).bind(&owner).scalar::<i64>().await?.is_some() {
+            return Ok(name_conflict(server, &owner));
         }
         drop(tx);
         Ok(executor_unavailable(target.node_id, &[Action::DockerContainerRead, Action::PostgresRoleEnsure,
@@ -222,6 +222,61 @@ pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>
         return Err(UNKNOWN);
     }
     Ok(fields)
+}
+
+// Match PHP MysqlNames for the database and owner collision checks.
+fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
+    let extra = if escape_grant { name.bytes().filter(|&b| b == b'_').count() } else { 0 };
+    if name.len() + extra <= max {
+        return name.to_owned();
+    }
+    let digest = hex::encode(sha1(name.as_bytes()));
+    let mut prefix = max - 9;
+    if escape_grant {
+        while prefix + 10 + name.as_bytes()[..prefix].iter().filter(|&&b| b == b'_').count() > max {
+            prefix -= 1;
+        }
+    }
+    format!("{}_{}", &name[..prefix], &digest[..8])
+}
+
+fn sha1(message:&[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut data = message.to_vec();
+    let bits = (message.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bits.to_be_bytes());
+    for block in data.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (chunk, v) in out.chunks_mut(4).zip(h) {
+        chunk.copy_from_slice(&v.to_be_bytes());
+    }
+    out
 }
 
 pub(super) fn valid_slug(value: &str) -> bool {
@@ -368,6 +423,14 @@ mod tests {
         assert!(valid_key("db:retry-1.0_test"));
         assert!(!valid_key("split key"));
         assert!(!valid_key(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn managed_names_match_php_for_hashed_owners_and_escaped_grants() {
+        assert_eq!(managed_name(&"a".repeat(40), 32, false), "aaaaaaaaaaaaaaaaaaaaaaa_a5655941");
+        let escaped = format!("{}a", "a_".repeat(31));
+        assert_eq!(managed_name(&escaped, 64, true), format!("{}_0687b1f4", "a_".repeat(18)));
+        assert_eq!(managed_name("short_name", 32, false), "short_name");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use super::read::{Candidate, handle, outside_scope, validation};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.patch("/v1/database-connections/{slug}", update);
+        route.patch("/v1/database-connections/{database_connection}", update);
     });
 }
 

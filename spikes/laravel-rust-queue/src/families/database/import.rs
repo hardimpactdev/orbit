@@ -53,12 +53,23 @@ async fn import(
             return Ok(invalid("file", "The file must be a non-empty string of at most 1024 characters."));
         };
         if !target.sql_driver() || target.server_status.as_deref() != Some("active")
-            || target.has_password == 0
             || !target.username.as_deref().is_some_and(valid_identifier)
             || !target.database.as_deref().is_some_and(valid_identifier)
             || !target.process_image.as_deref().is_some_and(valid_image)
             || !target.process_name.as_deref().is_some_and(valid_process_name) {
             return Ok(unsupported());
+        }
+        let ciphertext = tx.query("select password from database_connections where id=? and password is not null")
+            .bind(target.id).scalar::<String>().await?;
+        let Some(ciphertext) = ciphertext.filter(|value| !value.is_empty()) else {
+            return Ok(unsupported());
+        };
+        // Propagate no decryption details or plaintext into an error, intent or log.
+        match laravel::crypt::decrypt_string(&ciphertext) {
+            Ok(password) if password.is_empty() => return Ok(unsupported()),
+            Ok(_) => {}
+            Err(_) => return Ok(problem(StatusCode::INTERNAL_SERVER_ERROR,
+                "database.credentials_unavailable", "The Gateway could not decrypt the database credentials.")),
         }
         if !valid_path(file) {
             return Ok(problem(StatusCode::UNPROCESSABLE_ENTITY, "database.import_path_invalid",

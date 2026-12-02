@@ -22,7 +22,7 @@ const KIND: &str = "database_user.create";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/database-connections/{slug}/users", admit);
+        route.post("/v1/database-connections/{database_connection}/users", admit);
     });
 }
 

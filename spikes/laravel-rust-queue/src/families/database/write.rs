@@ -18,7 +18,7 @@ use super::read::{Candidate, handle, outside_scope, validation};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/database-connections/{slug}/query", write);
+        route.post("/v1/database-connections/{database_connection}/query", write);
     });
 }
 

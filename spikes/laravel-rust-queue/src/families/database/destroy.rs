@@ -135,7 +135,6 @@ pub(super) struct Connection {
     pub process_runtime: Option<String>,
     pub process_image: Option<String>,
     pub process_name: Option<String>,
-    pub has_password: i64,
     owner_instance_id: Option<i64>,
     test_database: Option<String>,
     test_processes: Option<i64>,
@@ -170,7 +169,6 @@ pub(super) async fn connection(
         s.id as server_id,s.node_id,s.driver as server_driver,s.status as server_status,
         p.runtime as process_runtime,p.name as process_name,
         case when json_valid(p.runtime_config) then json_extract(p.runtime_config,'$.image') end as process_image,
-        case when c.password is not null and length(c.password)>0 then 1 else 0 end as has_password,
         exists (select 1 from database_connection_targets t where t.database_connection_id=c.id) as attached
         from database_connections c left join database_servers s on s.id=c.database_server_id
         left join processes p on p.id=s.process_id where c.slug=?")
