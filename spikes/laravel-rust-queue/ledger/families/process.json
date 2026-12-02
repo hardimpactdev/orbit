@@ -77,9 +77,7 @@
       ]
     },
     "process.install_instance_definitions": {
-      "blockers": [
-        "Live paired PHP and Rust proof of the native registration member is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -101,8 +99,19 @@
         "uses_orbit_nats": true
       },
       "kind": "process.install_instance_definitions",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-registration-member",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/install_instance_definitions/evidence/nested-gateway-live-pair.json",
+          "notes": "The ordinary host registration owned one native run on each leg. Both passed keyed replay, indexed member completion and systemd state and byte comparison. The Rust member used seven signed steps and both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "600f2c50-503a-486c-8948-ef14dfd70ff0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:56:58.364Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/install_instance_definitions/proof.yaml"
+        }
+      ]
     },
     "process.restart": {
       "blockers": [],

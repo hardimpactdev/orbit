@@ -6,6 +6,7 @@ set -E
 phase=environment
 trap 'printf "%s:%s\n" "$phase" "$LINENO" >"$D/control-failure"' ERR
 source "$D/env.sh"
+export HOME=/home/orbit
 cd "$base/releases/$owner/apps/gateway"
 mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,private}
 export APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
@@ -49,6 +50,11 @@ if [[ $owner == rust ]]; then
 fi
 {
     phase=swamp-tls
+    export XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
+    while IFS= read -r prefix; do
+        install -d -m 0700 "/tmp/swamp-ssh/${prefix}2-1"
+    done < <(sed -nE 's/.*behaviorName: .*"(process-[a-z-]+-)" \+.*/\1/p' \
+        "$base/stock/workflows/workflow-operation-process-create.yaml" | sort -u)
     export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1

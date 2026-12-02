@@ -64,10 +64,11 @@ run = state["swamp_run_id"]
 UUID(run)
 assert fence is None and (instance, first_setup, process, desired, pending) == ("active", 0, "active", "running", 0)
 assert len(hash_value) == 64
-assert any(
-    step["name"] == "Create, start Processes-0" and step["status"] == "succeeded"
-    for step in state["native_progress"]["steps"]
-)
+indexed = subprocess.check_output(
+    [fx, "in", name, "--", "php", str(base / "indexed.php"),
+     str(base / "releases" / owner / "apps/gateway"), str(directory), run], text=True,
+).strip()
+assert indexed == "succeeded", indexed
 if owner == "rust":
     engine = state["engine"]
     assert engine["owner"] == "rust" and engine["receipt_plan"]["native_run"] == run
@@ -102,7 +103,7 @@ assert "/bin/sleep" in content and "infinity" in content
 summary = {
     "owner": owner, "operation": operation_id, "native_run": run,
     "admission_ms": round((accepted - started) * 1000), "settle_ms": round((time.monotonic() - accepted) * 1000),
-    "step_count": len(steps),
+    "step_count": len(steps), "indexed_step": indexed,
     "parity": {"result": data["result"], "instance_status": instance, "process_status": process,
                "desired": desired, "boot": observed["UnitFileState"], "unit": content, "activation_hash": hash_value},
 }
