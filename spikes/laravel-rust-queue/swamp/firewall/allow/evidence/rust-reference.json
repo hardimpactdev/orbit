@@ -1,0 +1,26 @@
+{
+  "base_commit": "60521dce4d2306d4e8a8024178920c0570a33b73",
+  "case_id": "allow-http",
+  "completed_at": "2026-12-02T13:56:48.732Z",
+  "duration_ms": 29165,
+  "fixture_cleanup_remaining_processes": 0,
+  "jobs": [
+    {
+      "name": "fixture-up",
+      "status": "succeeded"
+    },
+    {
+      "name": "allow-http",
+      "status": "succeeded"
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded"
+    }
+  ],
+  "operation": "firewall.allow",
+  "php_vs_rust_parity": false,
+  "run_id": "e0679fa6-a688-4823-9ca5-1683cac500e6",
+  "verdict": "passed",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/workflows/workflow-fw-proof-reference.yaml"
+}
