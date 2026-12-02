@@ -11,6 +11,8 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Tasks\NativeTaskExecutionLock;
+use App\Infrastructure\Tasks\RustTaskCancel;
 use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
@@ -27,12 +29,12 @@ final readonly class TaskCancelIntent
     }
 
     /** `$discard`: the caller lets the destroy of a task copy take work that origin lacks, or a copy that cannot be read. */
-    public function start(Task $group, string $caller, ?string $request, bool $discard = false): Operation
+    public function start(Task $group, string $caller, ?string $request, bool $discard = false, ?string $publicPeer = null): Operation
     {
-        return $this->admit($group, $caller, $request, 'tasks.cancel', $discard);
+        return $this->admit($group, $caller, $request, 'tasks.cancel', $discard, $publicPeer);
     }
 
-    private function admit(Task $group, string $caller, ?string $request, string $kind, bool $discard = false): Operation
+    private function admit(Task $group, string $caller, ?string $request, string $kind, bool $discard = false, ?string $publicPeer = null): Operation
     {
         app(RequireTasksExtensionAction::class)->execute();
         if (($replay = $this->keys->replay($kind)) !== null) {
@@ -43,7 +45,7 @@ final readonly class TaskCancelIntent
         $workspace = $kind === 'tasks.cancel' ? TaskInstanceWorkspace::forGroup($group) : null;
         $copy = $workspace === null ? null : ['instance' => $workspace->instance, 'read' => app(TaskEnd::class)->workspace($group, $workspace->instance)];
 
-        return $this->execution->synchronized($group->id, function () use ($group, $caller, $request, $kind, $copy, $discard): Operation {
+        return $this->execution->synchronized($group->id, function () use ($group, $caller, $request, $kind, $copy, $discard, $publicPeer): Operation {
             if (($replay = $this->keys->replay($kind)) !== null) {
                 return $replay;
             }
@@ -62,6 +64,10 @@ final readonly class TaskCancelIntent
             // comes first.
             if ($kind === 'tasks.cancel') {
                 self::eligible($group->refresh(), $kind);
+                if ($copy === null && $request !== null && $publicPeer !== null && $this->execution instanceof NativeTaskExecutionLock
+                    && ($operation = app(RustTaskCancel::class)->record($group, $caller, $request, $publicPeer, $this->execution)) !== null) {
+                    return $operation;
+                }
                 $this->review->assertOnOrigin($group);
                 if ($copy !== null) {
                     TaskEnd::assertFree($copy['instance']);

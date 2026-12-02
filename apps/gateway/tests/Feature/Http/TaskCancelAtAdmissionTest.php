@@ -13,6 +13,7 @@ use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Testing\TestResponse;
 use Tests\Support\SwampNodeFixture;
 
@@ -104,4 +105,23 @@ it('accepts the empty JSON object the SDK sends for a cancel without discard', f
         'HTTP_IDEMPOTENCY_KEY' => 'cancel-empty-object'], content: '{}')
         ->assertStatus(202)->assertJsonPath('data.status', 'succeeded');
     expect($this->group->refresh()->status)->toBe(TaskGroupStatus::Cancelled);
+});
+
+it('qualifies the ordinary group only while the stock save has no assistance or question writes', function (): void {
+    $sql = file_get_contents(resource_path('tasks/cancel-qualification.sql'));
+    $qualified = fn (): int => (int) DB::scalar($sql, [$this->group->id, $this->group->project_id]);
+    expect($qualified())->toBe(1);
+
+    DB::table('tasks')->where('id', $this->group->id)->update(['assistance_question' => 'Stale direction']);
+    expect($qualified())->toBe(0);
+    DB::table('tasks')->where('id', $this->group->id)->update(['assistance_question' => null, 'assistance_reason' => 'History']);
+    expect($qualified())->toBe(1);
+
+    $terminal = Task::query()->create(['parent_id' => $this->group->id, 'position' => 2, 'title' => 'Prior work',
+        'brief' => 'Brief', 'status' => TaskStatus::Completed]);
+    $question = DB::table('task_questions')->insertGetId(['task_id' => $this->group->id, 'subtask_id' => $terminal->id,
+        'attempt' => 1, 'asked_by' => 'operator', 'question' => 'Earlier question', 'status' => 'escalated', 'asked_at' => now()]);
+    expect($qualified())->toBe(0);
+    DB::table('task_questions')->where('id', $question)->update(['status' => 'answered']);
+    expect($qualified())->toBe(1);
 });

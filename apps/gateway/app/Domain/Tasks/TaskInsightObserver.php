@@ -35,6 +35,12 @@ final readonly class TaskInsightObserver implements ShouldHandleEventsAfterCommi
             ? $this->changed($model) : null);
     }
 
+    /** A committed group save from the shared SQLite writer reaches the same recorder. */
+    public function recordGroup(int $groupId): void
+    {
+        $this->guarded(fn () => $this->recorder->record($groupId));
+    }
+
     private function changed(Model $model): void
     {
         $groupId = match (true) {

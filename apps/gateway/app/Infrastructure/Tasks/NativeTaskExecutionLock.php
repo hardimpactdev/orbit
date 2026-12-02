@@ -12,10 +12,24 @@ use RuntimeException;
 /** A non-expiring, process-owned Gateway lock. A crash releases it, but never removes the lock file. */
 final class NativeTaskExecutionLock implements TaskExecutionLock
 {
-    /** @var array<int, true> */
+    /** @var array<int, array{handle: resource, shared: bool}> */
     private array $held = [];
 
     public function __construct(private readonly string $directory, private readonly float $waitSeconds = 5.0) {}
+
+    /**
+     * The receiver gets this open file description, including its flock, via SCM_RIGHTS.
+     * Once shared, only the last close may release the lock.
+     *
+     * @return resource
+     */
+    public function share(int $groupId)
+    {
+        $held = $this->held[$groupId] ?? throw new RuntimeException('There is no held task execution lock to share.');
+        $this->held[$groupId]['shared'] = true;
+
+        return $held['handle'];
+    }
 
     public function synchronized(int $groupId, Closure $operation, bool $wait = true): mixed
     {
@@ -41,12 +55,15 @@ final class NativeTaskExecutionLock implements TaskExecutionLock
                 }
                 usleep(10_000);
             }
-            $this->held[$groupId] = true;
+            $this->held[$groupId] = ['handle' => $handle, 'shared' => false];
 
             return $operation();
         } finally {
+            $shared = $this->held[$groupId]['shared'] ?? false;
             unset($this->held[$groupId]);
-            flock($handle, LOCK_UN);
+            if (! $shared) {
+                flock($handle, LOCK_UN);
+            }
             fclose($handle);
         }
     }
