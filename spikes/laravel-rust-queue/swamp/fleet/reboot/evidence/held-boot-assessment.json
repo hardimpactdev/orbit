@@ -1,0 +1,61 @@
+{
+  "scenario_id": "held-boot-assessment",
+  "baseline": "aeabf1f6fab41708528bfc749e18be53910ad9dc",
+  "workflow": "held-fleet-reboot",
+  "started_at": "2026-12-02T21:30:38Z",
+  "finished_at": "2026-12-02T21:34:18Z",
+  "pair_wall_seconds": 220,
+  "scope": "Explicit public PHP request for two held ordinary Linux Incus Nodes in each private offline fixture.",
+  "expected_rows_in_order": [
+    {
+      "node_id": 2,
+      "outcome": "deferred",
+      "reason": "operator_hold",
+      "reboot_hold": true,
+      "due_since": "2026-12-01T04:05:06Z"
+    },
+    {
+      "node_id": 3,
+      "outcome": "not_due",
+      "reboot_hold": true
+    }
+  ],
+  "asserted": {
+    "check": [
+      "assert-before",
+      "assert-request",
+      "assert-terminal",
+      "assert-observe"
+    ],
+    "cleanup": [
+      "assert-empty"
+    ],
+    "outer_teardown_under_flock": true
+  },
+  "runs": [
+    {
+      "owner": "php",
+      "proof_run_id": "c3b8302c-21a3-4296-a747-38cbf393ddca",
+      "operation_id": 1,
+      "product_run_id": "36c28d58-6cf0-4403-8bab-0b20e732a744",
+      "ordered_results_match": true,
+      "due_since_utc": "2026-12-01T04:05:06Z",
+      "identities_unchanged": true,
+      "mutating_orders": 0,
+      "signed_reads_per_node": 0,
+      "leftovers": 0
+    },
+    {
+      "owner": "rust",
+      "proof_run_id": "6ff1b867-66f6-47e7-b2f6-255da9990c3c",
+      "operation_id": 1,
+      "product_run_id": "engine-1",
+      "ordered_results_match": true,
+      "due_since_utc": "2026-12-01T04:05:06Z",
+      "identities_unchanged": true,
+      "mutating_orders": 0,
+      "signed_reads_per_node": 5,
+      "leftovers": 0
+    }
+  ]
+}

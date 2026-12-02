@@ -4,6 +4,7 @@ mod node_steps;
 pub(crate) mod peer_dns;
 mod power;
 mod power_bus;
+pub(crate) mod reboot;
 mod register;
 mod run_steps;
 mod unregister;
@@ -23,6 +24,7 @@ pub(crate) fn register(routing: &mut Routing) {
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     peer_dns::HANDLER,
+    reboot::HANDLER,
     power::ENGINE_HANDLER,
     wake::ENGINE_HANDLER,
     run_steps::HANDLER,

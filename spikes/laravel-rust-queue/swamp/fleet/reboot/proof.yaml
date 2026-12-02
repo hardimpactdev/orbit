@@ -1,12 +1,13 @@
 id: f5eb854e-0b51-4953-99e3-50a879a63037
-name: stock-fleet-reboot
+name: held-fleet-reboot
 version: 1
-description: Stock PHP proof scaffold for held-boot-assessment.
+description: Assess a due and an absent reboot marker on two held ordinary Linux Nodes.
 inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
-  required: [fixture]
+    driver: {type: string, pattern: '^/home/orbit/mf-[a-f0-9]{24}/driver$'}
+  required: [fixture, driver]
   additionalProperties: false
 jobs:
 - name: setup
@@ -16,9 +17,9 @@ jobs:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
       behaviorName: '${{ "stock-fleet-reboot-create-" + inputs.fixture }}'
       inputs:
-        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}', DRIVER: '${{ inputs.driver }}'}
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" create'
+        run: '"$DRIVER" "$FIXTURE" create'
 - name: check
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
@@ -29,7 +30,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" before'
+        run: '"$DRIVER" "$FIXTURE" before'
   - name: assert-before
     dependsOn: [{step: before, condition: *ok}]
     task:
@@ -47,7 +48,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" request'
+        run: '"$DRIVER" "$FIXTURE" request'
   - name: assert-request
     dependsOn: [{step: request, condition: *ok}]
     task:
@@ -65,7 +66,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" terminal'
+        run: '"$DRIVER" "$FIXTURE" terminal'
   - name: assert-terminal
     dependsOn: [{step: terminal, condition: *ok}]
     task:
@@ -84,7 +85,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" observe'
+        run: '"$DRIVER" "$FIXTURE" observe'
   - name: assert-observe
     dependsOn: [{step: observe, condition: *ok}]
     task:
@@ -106,7 +107,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-reboot "$FIXTURE" cleanup'
+        run: '"$DRIVER" "$FIXTURE" cleanup'
   - name: assert-empty
     dependsOn: [{step: cleanup, condition: *ok}]
     task:
