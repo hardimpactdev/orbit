@@ -1,0 +1,125 @@
+{
+  "case_id": "cluster-router-unset-no-residue",
+  "parity": true,
+  "php": {
+    "assert_step": "durable-result",
+    "case_id": "cluster-router-unset-stock-php",
+    "cleanup_assert_step": "zero leftovers",
+    "elapsed_seconds": 19,
+    "fixture_leftovers": 0,
+    "gateway_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+    "job": "router-unset",
+    "observed": {
+      "activity_count": 2,
+      "close_only_rollback_verified": false,
+      "executor_receipts": 0,
+      "finished_at": "2026-12-02 14:18:33",
+      "http_statuses": [
+        202,
+        202
+      ],
+      "input_sha256": "fea45318a811f7825ec76f14442cb5808a16f9f506d821cdc1cc1aa59109d555",
+      "network_configuration_unchanged": true,
+      "notices": [
+        [
+          "operation.created",
+          "orbit",
+          "queued",
+          1
+        ],
+        [
+          "operation.updated",
+          "operation.1",
+          "succeeded",
+          2
+        ],
+        [
+          "operation.updated",
+          "orbit",
+          "succeeded",
+          2
+        ]
+      ],
+      "operation_id": 1,
+      "owner": "php",
+      "payload_replayed": true,
+      "preserved_router_assignment": 5,
+      "private_wireguard": true,
+      "product_http_or_queue_calls": 0,
+      "public_sha256": "1c6cbc5fc28072a87b2455fbf44c355dd04084591c25b41efef723b637140df9",
+      "removed_router_assignment": 4,
+      "result": {
+        "cleanup_complete": true,
+        "ready": true,
+        "selected": true
+      },
+      "started_at": "2026-12-02 14:18:33",
+      "status": "succeeded",
+      "write_nodes": [
+        1
+      ]
+    },
+    "run_id": "2b72a9bb-1a22-419a-82eb-68b3f6f95418"
+  },
+  "rust": {
+    "assert_step": "durable-result",
+    "case_id": "cluster-router-unset-rust",
+    "cleanup_assert_step": "zero leftovers",
+    "elapsed_seconds": 15,
+    "fixture_leftovers": 0,
+    "gateway_source": "80cf3908b7cbe8d8672f5c378a5fcc79103e41d1",
+    "job": "router-unset",
+    "observed": {
+      "activity_count": 2,
+      "close_only_rollback_verified": true,
+      "executor_receipts": 0,
+      "finished_at": "2026-12-02 14:19:16",
+      "http_statuses": [
+        202,
+        202
+      ],
+      "input_sha256": "fea45318a811f7825ec76f14442cb5808a16f9f506d821cdc1cc1aa59109d555",
+      "network_configuration_unchanged": true,
+      "notices": [
+        [
+          "operation.created",
+          "orbit",
+          "queued",
+          1
+        ],
+        [
+          "operation.updated",
+          "operation.1",
+          "succeeded",
+          2
+        ],
+        [
+          "operation.updated",
+          "orbit",
+          "succeeded",
+          2
+        ]
+      ],
+      "operation_id": 1,
+      "owner": "rust",
+      "payload_replayed": true,
+      "preserved_router_assignment": 5,
+      "private_wireguard": true,
+      "product_http_or_queue_calls": 0,
+      "public_sha256": "1c6cbc5fc28072a87b2455fbf44c355dd04084591c25b41efef723b637140df9",
+      "removed_router_assignment": 4,
+      "result": {
+        "cleanup_complete": true,
+        "ready": true,
+        "selected": true
+      },
+      "started_at": "2026-12-02 14:19:16",
+      "status": "succeeded",
+      "write_nodes": [
+        1
+      ]
+    },
+    "run_id": "a030a1b0-fe5a-40a2-b371-342f3be81083",
+    "writer_sha256": "5206e2fe2b2a367ec8ad01f4714c491657eb6dd418b82039598027a9688016b9"
+  }
+}

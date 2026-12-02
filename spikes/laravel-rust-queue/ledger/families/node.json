@@ -77,7 +77,8 @@
     },
     "node.base_inventory": {
       "blockers": [
-        "Authenticated fixed-collector transport on the existing SSH identity holder is open. Disposable Swamp authorization and services fixture are outstanding."
+        "The approved authenticated fixed-collector transport on the existing SSH identity holder is open.",
+        "The SSH fixture preflight passed. The stock Gateway admission, native Swamp vault lifecycle, and Doctor projection still need a disposable Operation fixture."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -94,17 +95,17 @@
         "commit": null,
         "missing_primitives": [],
         "rust_modules": [],
-        "status": "not_started",
+        "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "node.base_inventory",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "base-inventory-services-bounded-observation",
           "evidence_path": null,
-          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "notes": "Stock collector ran once over pinned OpenSSH in a disposable guest PID, mount and network namespace. See spikes/laravel-rust-queue/swamp/node/base_inventory/evidence/ssh-preflight.json. The Gateway Operation and live PHP/Rust pair remain pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
@@ -543,5 +544,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:14:56.400Z"
+  "updated_at": "2026-12-02T14:19:58Z"
 }

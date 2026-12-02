@@ -53,7 +53,8 @@
     },
     "cluster.router_unset": {
       "blockers": [
-        "Port the archived writer to the migration runtime and reprove it from a persistent Swamp workflow"
+        "Production PHP selection and idle notice recovery are outside the staged Gateway proof.",
+        "Independent managed-host observations in this live fixture cover the private network configuration."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -67,15 +68,19 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": null,
+        "commit": "d2424ef5716760ee1cbdd5112f5d27ad2d3f671e",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/cluster_router_unset.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/writer.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "cluster.router_unset",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "cluster-router-unset-no-residue",
@@ -96,11 +101,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:45:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/proof.yaml"
+        },
+        {
+          "case_id": "cluster-router-unset-no-residue",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/evidence/paired.json",
+          "notes": "Live paired ordinary HTTP over private WireGuard. Stock run 2b72a9bb-1a22-419a-82eb-68b3f6f95418. Both legs matched the Operation input, response, exact deletion, two Activity rows and three notices. The Rust leg verified close-only rollback on disconnect. The record-only slice uses zero signed machine orders and receipts.",
+          "php_vs_rust_parity": true,
+          "run_id": "a030a1b0-fe5a-40a2-b371-342f3be81083",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:19:58Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:08:15Z"
+  "updated_at": "2026-12-02T14:19:58Z"
 }
