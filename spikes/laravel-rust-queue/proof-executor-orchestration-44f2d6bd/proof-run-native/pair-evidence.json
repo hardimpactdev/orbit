@@ -135,5 +135,180 @@
       "processes_with_owned_working_directory": []
     },
     "candidate_code_unchanged_after_pair": true
+  },
+  "corrected_pair": {
+    "status": "succeeded",
+    "case": "trusted-equal-base-no-work",
+    "workflow_id": "c9443205-c103-43d0-be78-538cc76d427c",
+    "harness_commit": "3bf8b36b5de06f02804f1c475ddd1fa72da07864",
+    "harness_run_py_blob": "9a8bf34b9aa6f134d4af51a10a6387e1d391e190",
+    "harness_run_py_sha256": "084ef1eb84192a64883f19344cac620db7becf64a4b86d5807e74067bca5ccf9",
+    "build_source": "3172ae8297763976352de0e0a3a0a7eae17f9769",
+    "elf_sha256": "554d04b95c24fa6099e75412b1bfca69c5e8897307d755724257381c6d0f622b",
+    "runner_released_utc": "2026-12-02T10:19:33Z",
+    "cleanup_independent": {
+      "runtime_directories": 0,
+      "processes_with_owned_working_directory": []
+    },
+    "runs": [
+      {
+        "owner": "stock",
+        "run_id": "a7f072d2-daaa-4e5d-b234-c68ecdecff53",
+        "status": "succeeded",
+        "started_at": "2026-12-02T10:18:45.188Z",
+        "finished_at": "2026-12-02T10:18:50.831Z",
+        "native_duration_ms": 5643,
+        "exercise_result": {
+          "id": "28cc17b9-8d34-4a87-ae9e-643277267708",
+          "version": 2
+        },
+        "assertion": {
+          "qualified_step": "a7f072d2-daaa-4e5d-b234-c68ecdecff53:case/verify",
+          "name": "verify",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T10:18:50.826Z",
+          "completedAt": "2026-12-02T10:18:50.828Z",
+          "duration": 2,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.exercise.outputs.stdout.contains(\"trusted-equal-base-no-work passed\") && steps.exercise.outputs.stdout.contains(\"cleanup=verified\")",
+            "message": "One queued parent, a keyed replay, validated GitHub reads, exact skip result, and verified private fixture cleanup.",
+            "severity": "high"
+          }
+        },
+        "provider_call_count": 8,
+        "private_evaluator_call_count": 0,
+        "observed": {
+          "admissions_http_202": 2,
+          "admitted_ms": 383.706,
+          "calls": {
+            "branch": 1,
+            "commit": 1,
+            "compare": 1,
+            "install": 1,
+            "mint": 1,
+            "processed": 1,
+            "processing": 1,
+            "proof_tree": 1,
+            "root": 1,
+            "swamp_tree": 1
+          },
+          "capacity_queries": 0,
+          "children": 0,
+          "cleanup": "verified",
+          "executor_orders": 0,
+          "observed_ms": 2846.944,
+          "operation": 1,
+          "owner": "stock",
+          "product_swamp": 0,
+          "provider_order": [
+            "processing",
+            "install",
+            "mint",
+            "commit",
+            "branch",
+            "compare",
+            "root",
+            "swamp_tree",
+            "proof_tree",
+            "processed"
+          ],
+          "replay_same_id": true,
+          "result": {
+            "cases": [],
+            "commit": "808203f471ce523538cec4fb9152077584bd4225",
+            "outcome": "nothing_to_prove",
+            "reason": "proof.nothing_to_prove",
+            "receipt_url": null,
+            "uncovered": []
+          },
+          "source": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4"
+        },
+        "raw_workflow_path": "/srv/inner-pool/orbit-4225-proof-run-44f2d6bd.aKr6mtwv/native-corrected-3bf8b36b5d/stock-native.json",
+        "raw_workflow_sha256": "f2b1e686d880a201ba146793af719ded0a206e52d8c0fa9c2c1d6ee301fd3a19",
+        "raw_exercise_path": "/srv/inner-pool/orbit-4225-proof-run-44f2d6bd.aKr6mtwv/native-corrected-3bf8b36b5d/stock-native-exercise.v2.json",
+        "raw_exercise_sha256": "221c2247dfccf3e84d517ba22bf34d29fd05658d6abec0fa2b7cc6e8bb703891"
+      },
+      {
+        "owner": "rust",
+        "run_id": "509630c1-a0d3-4eab-ac05-d819b5440a32",
+        "status": "succeeded",
+        "started_at": "2026-12-02T10:18:51.391Z",
+        "finished_at": "2026-12-02T10:18:57.101Z",
+        "native_duration_ms": 5710,
+        "exercise_result": {
+          "id": "93a47008-e403-4b02-bffa-da0df3664ac3",
+          "version": 2
+        },
+        "assertion": {
+          "qualified_step": "509630c1-a0d3-4eab-ac05-d819b5440a32:case/verify",
+          "name": "verify",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T10:18:57.096Z",
+          "completedAt": "2026-12-02T10:18:57.099Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.exercise.outputs.stdout.contains(\"trusted-equal-base-no-work passed\") && steps.exercise.outputs.stdout.contains(\"cleanup=verified\")",
+            "message": "One queued parent, a keyed replay, validated GitHub reads, exact skip result, and verified private fixture cleanup.",
+            "severity": "high"
+          }
+        },
+        "provider_call_count": 8,
+        "private_evaluator_call_count": 1,
+        "observed": {
+          "admissions_http_202": 2,
+          "admitted_ms": 468.602,
+          "calls": {
+            "branch": 1,
+            "commit": 1,
+            "compare": 1,
+            "evaluator": 1,
+            "install": 1,
+            "mint": 1,
+            "processed": 1,
+            "processing": 1,
+            "proof_tree": 1,
+            "root": 1,
+            "swamp_tree": 1
+          },
+          "capacity_queries": 0,
+          "children": 0,
+          "cleanup": "verified",
+          "executor_orders": 0,
+          "observed_ms": 2870.392,
+          "operation": 1,
+          "owner": "rust",
+          "product_swamp": 0,
+          "provider_order": [
+            "processing",
+            "install",
+            "mint",
+            "commit",
+            "branch",
+            "compare",
+            "root",
+            "swamp_tree",
+            "proof_tree",
+            "evaluator",
+            "processed"
+          ],
+          "replay_same_id": true,
+          "result": {
+            "cases": [],
+            "commit": "808203f471ce523538cec4fb9152077584bd4225",
+            "outcome": "nothing_to_prove",
+            "reason": "proof.nothing_to_prove",
+            "receipt_url": null,
+            "uncovered": []
+          },
+          "source": "3172ae8297763976352de0e0a3a0a7eae17f9769"
+        },
+        "raw_workflow_path": "/srv/inner-pool/orbit-4225-proof-run-44f2d6bd.aKr6mtwv/native-corrected-3bf8b36b5d/rust-native.json",
+        "raw_workflow_sha256": "1f7bf41f23e73a09c7a3fb402dea50ffb4a676007aa30ce1fc99fe9e92a541ce",
+        "raw_exercise_path": "/srv/inner-pool/orbit-4225-proof-run-44f2d6bd.aKr6mtwv/native-corrected-3bf8b36b5d/rust-native-exercise.v2.json",
+        "raw_exercise_sha256": "63827bfb64050a0774a640f5f528849fb62630ead55e7771bb679b722177051f"
+      }
+    ]
   }
 }
