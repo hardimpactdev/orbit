@@ -228,8 +228,8 @@
     },
     "instance.destroy": {
       "blockers": [
-        "Isolated stock fixture driver pending.",
-        "Rust worker and disposable clone fixture driver are outstanding."
+        "Register the handler and advertise its plan in the tracked Rust worker.",
+        "Finish the paired proof against the isolated non-default development clone and private Route."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -243,15 +243,17 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "11e34c4059",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/instance_destroy.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.destroy",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "force-destroy-development-clone",
@@ -519,8 +521,8 @@
     },
     "instance.php_index": {
       "blockers": [
-        "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery.",
-        "Isolated stock fixture driver pending."
+        "Complete the scoped Phpactor build action registration and guarded seed promotion/recovery.",
+        "Implement the Gateway orchestration and run the paired stock and Rust proof on a disposable fixture."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -534,17 +536,17 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "0a162fe497",
         "missing_primitives": [
-          "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, and guarded seed promotion/recovery. Guarded Incus snapshot rename is available."
+          "Register the scoped guest Phpactor index build action and complete guarded seed promotion/recovery."
         ],
         "rust_modules": [],
-        "status": "blocked",
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "instance.php_index",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "php-index-retakes-same-commit-seed",
@@ -1145,5 +1147,5 @@
   },
   "owner_instance": "mig-instance-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:06:37Z"
+  "updated_at": "2026-12-02T22:08:46Z"
 }
