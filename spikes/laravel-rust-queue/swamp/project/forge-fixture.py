@@ -213,7 +213,9 @@ def main():
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(args.cert, args.key)
             server.tls = context
-        args.ready.write_text(str(server.server_port), encoding="ascii")
+        ready = args.ready.with_suffix(".tmp")
+        ready.write_text(str(server.server_port), encoding="ascii")
+        ready.replace(args.ready)
         server.serve_forever()
 
 
