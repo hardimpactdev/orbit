@@ -3,10 +3,7 @@
   "family": "metrics",
   "operations": {
     "metrics.credentials_reset": {
-      "blockers": [
-        "Advertise the exact metrics.credentials_reset local plan on the private Rust worker socket before ordinary Gateway admission can bind it.",
-        "Complete the Rust leg against the disposable Grafana fixture and record paired parity. The stock PHP leg passed with protected generation promotion and zero leftovers."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -23,12 +20,12 @@
           "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_reset.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/metrics_credentials_worker.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "metrics.credentials_reset",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "metrics-credentials-reset-paired-preflight",
@@ -58,6 +55,16 @@
           "run_id": "6bdafd12-5999-4276-8bfe-a24301412923",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:44:26Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/paired.yaml"
+        },
+        {
+          "case_id": "rotate-grafana-admin-once-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateway owners promoted the protected generation and confirmed that only the new administrator credential worked. Keyed replay, role fence release and cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "967fac11-d74e-40f0-b261-3f38d755ce3d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:39:52Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/credentials_reset/paired.yaml"
         }
       ]

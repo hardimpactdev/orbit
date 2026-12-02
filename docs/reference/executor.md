@@ -151,7 +151,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
+| `docker.volume.read` | One named Docker volume and its ordered ownership labels | Built. [Its contract](#dockervolumeread) | Retained-volume observation of `metrics.disable` |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
@@ -419,6 +421,8 @@ Any other field or value refuses `firewall.input_invalid` before any read or wri
 
 An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and `position` on the exact form. An older executor refuses `position` as a field it does not know, and refuses `deny` and a CIDR as a rule it does not write.
 
+An executor that reports `ufw.ensure_rule_untagged_input` also accepts an empty `comment` on the exact form for an inbound TCP allow from a single IPv4 address to `any`. Supply `route: false` and omit interfaces and position. The primitive refuses a tagged rule with the same traffic as `firewall.rule_foreign`.
+
 The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
 
 `ufw status numbered` lists every IPv4 rule, then every IPv6 rule. An application profile that expands to several protocol and port tuples is one number, the way ufw's `get_rules_count` counts stored tuples. A position names that number, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
@@ -482,6 +486,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 | `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
+| `ufw.ensure_rule_untagged_input` | `ufw.ensure_rule` | An exact inbound TCP allow with an empty comment |
 
 ### The host family
 
@@ -609,7 +614,9 @@ These actions take signed orders targeted to the Node itself and require the hos
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner.
+The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner.
+
+Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
 Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
 
@@ -2900,6 +2907,12 @@ The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to 
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. It holds no Orbit name or path: the only fixed path is the Docker default socket. The order sends the repository and the digest. It reads the image, pulls or removes only a difference, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 
+#### docker.promtool.validate
+
+`docker.promtool.validate` takes the disposable container `name`, a local digest-pinned `image`, the absolute `path` of one regular configuration file, and `timeout_seconds`. It also accepts `socket`. The time budget must exceed five seconds to leave time for cleanup. The executor runs the image's fixed `/bin/promtool check config` command with the configuration mounted read-only and networking disabled.
+
+A nonzero validator exit returns `docker.promtool_invalid_config`. The executor removes the disposable container and its anonymous volumes before returning the result. A repeat can reclaim a container labeled for the same operation reference. A name owned by another operation returns `docker.promtool_name_in_use`.
+
 #### docker.volume.ensure
 
 `docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver or command.
@@ -2920,6 +2933,10 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. 
 `RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+
+#### docker.volume.read
+
+`docker.volume.read` takes `name`, the expected `labels`, `timeout_seconds` and optional `socket`, with the same input checks as `docker.volume.ensure`. Docker HTTP 404 returns JSON `null`. A successful match returns `{name, labels}` with only the ordered labels. A different name or a label mismatch returns the same error as `docker.volume.ensure`. The action sends only an inspect request.
 
 #### Features of the docker family
 

@@ -1,0 +1,53 @@
+{
+  "scenario": "rotate-grafana-admin-once",
+  "run_id": "967fac11-d74e-40f0-b261-3f38d755ce3d",
+  "verified_at": "2026-12-02T21:39:52Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "rust_gateway_commit": "f5badbd4a5369180099285c735ccd0b065ce1a10",
+  "runner": "nested-gateway private Swamp and Grafana",
+  "verdict": "passed",
+  "php_vs_rust_parity": true,
+  "observed": {
+    "stock-php": {
+      "owner": "stock-php",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "reset": true
+      },
+      "run_id": "615628e8-7254-4315-824b-b098555ac3c8",
+      "protected_generation_promoted": true,
+      "old_login": 401,
+      "new_admin_login": 200,
+      "same_receipt": true,
+      "fence_released": true,
+      "host_engine_steps": 0,
+      "grafana_version": "12.1.1",
+      "terminal_ms": 6961
+    },
+    "rust": {
+      "owner": "rust",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "reset": true
+      },
+      "run_id": "engine-1",
+      "protected_generation_promoted": true,
+      "old_login": 401,
+      "new_admin_login": 200,
+      "same_receipt": true,
+      "fence_released": true,
+      "host_engine_steps": 0,
+      "grafana_version": "12.1.1",
+      "terminal_ms": 1465
+    }
+  },
+  "assertions": {
+    "rotate-and-observe": "succeeded",
+    "verify-observations": "succeeded",
+    "remove-fixtures": "succeeded",
+    "zero-leftovers": "succeeded"
+  },
+  "leftovers": 0
+}
