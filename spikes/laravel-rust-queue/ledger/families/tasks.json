@@ -4,7 +4,8 @@
   "operations": {
     "tasks.cancel": {
       "blockers": [
-        "Archived ordinary PHP/Rust evidence verified at its recorded pins. Current candidate runtime and paired run remain pending."
+        "Current candidate is missing the PHP lock-transfer hook, shared qualification SQL, effect relay schema and private listener boot integration.",
+        "The current shared runtime lacks the notice snapshot helper and private socket binding visibility expected by the archived writer."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -49,6 +50,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T10:00:11Z",
           "workflow_path": "spikes/laravel-rust-queue/conn-project-tasks-design/tasks/cancel-r2-native/workflow.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-current-native-pair",
+          "evidence_path": null,
+          "notes": "Fresh stock and candidate trees with explicit source and executable pins. Paired execution awaits restoration of the cancel writer integration.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/pair.yaml"
+        },
+        {
+          "case_id": "tasks-cancel-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "4116efdd-9941-416d-a023-70c9e5ff488f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:37.489Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/proof.yaml"
         }
       ]
     },
@@ -203,6 +224,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:38:10.096Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-maintenance-finish-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "31f750f5-2d77-4b92-827b-f5be4dca2a55",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:56.189Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/maintenance_finish/proof.yaml"
         }
       ]
     },
@@ -283,7 +314,9 @@
       ]
     },
     "tasks.provision": {
-      "blockers": [],
+      "blockers": [
+        "Approved scope retains PHP request admission and delegates successful creation to instance.create. There is no independent Tasks writer to register."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -314,6 +347,16 @@
           "run_id": "536167ac-a4c5-4ed7-a595-3306825682ad",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:35:04.162Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
+        },
+        {
+          "case_id": "tasks-provision-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/provision/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "555b1749-70b9-4e21-9549-2dea2979f72a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:52:47.914Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/provision/proof.yaml"
         }
       ]
@@ -360,6 +403,7 @@
     },
     "tasks.sync": {
       "blockers": [
+        "Merged runtime does not bind or project Rust-owned sync runs. The archived transition modules need shared engine and PHP admission integration.",
         "Live signed stock and paired proof require a reserved disposable app-dev copy and trusted HTTPS fixture origin."
       ],
       "chart": {
@@ -396,11 +440,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:48.252Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
+        },
+        {
+          "case_id": "tasks-sync-phase2-stock-rerun",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/sync/evidence/phase2-stock-contract.json",
+          "notes": "Fresh stock execution on nested-gateway. The stock contract and fixture cleanup assertion passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "b5368309-ee0c-4836-9d5c-f7d5f1b6adb4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:55:39.774Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/sync/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:38:17Z"
+  "updated_at": "2026-12-02T13:56:10Z"
 }
