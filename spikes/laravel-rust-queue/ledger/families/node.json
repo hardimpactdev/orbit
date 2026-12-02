@@ -342,7 +342,8 @@
     },
     "node.update": {
       "blockers": [
-        "Cross-owner Gateway hold for Node settings, lifecycle and the exact apps root is unresolved."
+        "The merged base has no receipt-bound dispatcher registration for this family plan. PHP admission and terminal integration are pending.",
+        "The shared nested fleet has an active app-dev agent. No equivalent isolated app-dev pair or PHP/Rust cross-owner settings, lifecycle and exact-root hold was qualified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -356,20 +357,34 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "b4e821cb5626993c439a8a6d54ea5bad335da245",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/update.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "node.update",
-      "stage": "approved",
-      "swamp_proofs": []
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "node-update-explicit-apps-root",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/update/evidence/qualification.json",
+          "notes": "Validated and launched the paired workflow with a fail-closed qualification probe. No product leg ran. Teardown asserted zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "44344c42-0457-4446-8bd7-b68f50293f82",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T14:05:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/update/proof.yaml"
+        }
+      ]
     },
     "node.worker_known_hosts": {
       "blockers": [
-        "Disposable co-role workers and fixture-local product Swamp authorization are required for native comparison. Historical candidate exists; ADR 0275 migration and native parity are pending."
+        "The merged base has no receipt-bound dispatcher registration for this family plan. PHP admission and terminal integration are pending.",
+        "The shared nested Gateway has active Swamp workers under orbit. No equivalent isolated co-role worker pair with fixture-local product Swamp authorization was qualified."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -383,15 +398,17 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "b4e821cb5626993c439a8a6d54ea5bad335da245",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/worker_known_hosts.rs"
+        ],
+        "status": "blocked",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "node.worker_known_hosts",
-      "stage": "approved",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "worker-known-hosts-first-pin-stable-worker",
@@ -402,11 +419,21 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/proof.yaml"
+        },
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/evidence/qualification.json",
+          "notes": "Validated and launched the paired workflow with a fail-closed qualification probe. No product leg ran. Teardown asserted zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "a925966b-a36d-4cb2-bd83-756f1669c98f",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T14:05:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/worker_known_hosts/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:46:43.009Z"
+  "updated_at": "2026-12-02T14:05:19Z"
 }
