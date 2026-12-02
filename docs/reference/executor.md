@@ -1165,6 +1165,8 @@ Both are read back. The file's bytes, uid, gid and mode must all be the ones wri
 
 **`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. `incus query` first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
 
+With `systemd.unit.ensure_activity_at`, a strict guest order can omit `enabled` and set `state` to `running` or `stopped`. The executor changes only the unit's activity and checks that its boot policy stayed the same.
+
 Each read must answer `NeedDaemonReload` as `yes` or `no`; a missing or other value fails the read's code. When the first read answers `yes`, `systemctl daemon-reload` runs once inside the instance and counts one change, and the read after it is taken as found. A reload that fails is `unit.apply_failed`. The final read must answer `no`, else `unit.state_mismatch`. The rest is the strict form's.
 
 **`systemd.unit.restart` with a nested `at`** (feature `systemd.unit.restart_at_nested`): `at: {"instance": {"project", "name"}, "socket_root", "socket"}` names an instance of an inner Incus, such as the one a nested-fleet copy runs. The project and name follow the rules of [Inside an instance](#inside-an-instance). `socket_root` and `socket` are absolute in their one spelling, with no `.` or `..` component and the same bounds as above.
