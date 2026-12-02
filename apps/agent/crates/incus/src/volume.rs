@@ -120,10 +120,11 @@ fn absent(input: &Input, path: &str) -> Result<u32, Failure> {
 }
 
 /// Refuses a project whose custom volumes Incus keeps in `default` (`features.storage.volumes` off), so every read and write
-/// acts in the project the order names and never silently in another.
-fn owns_storage(client: &Client, project: &str) -> Result<(), Failure> {
+/// acts in the project the order names and never silently in another. The name is percent-encoded once, so a caller that
+/// admits a `#` or a `:` still addresses that project.
+pub(crate) fn owns_storage(client: &Client, project: &str) -> Result<(), Failure> {
     let (found, _) = client
-        .get(&format!("/1.0/projects/{project}"))?
+        .get(&format!("/1.0/projects/{}", encode(project)))?
         .ok_or_else(|| Failure::new("incus.project_missing", project.to_owned()))?;
     if found["config"]["features.storage.volumes"] == "true" {
         Ok(())

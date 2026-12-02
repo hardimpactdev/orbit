@@ -21,11 +21,11 @@ The Gateway broadcasts an event whenever a record changes so clients such as the
 
 The Gateway also publishes committed `orbit` record envelopes on `orbit.events.<type>`. The EVENTS stream retains up to one hour. Reverb keeps delivering during a bus outage. Conn profile updates stay on the private Reverb channel `conn-profile.<event_key>` with the payload `{profile_id, version}`.
 
-Set `ORBIT_NATS_WS_CERT` and `ORBIT_NATS_WS_KEY` to certificate and key files readable by the NATS service. The certificate must cover the Gateway WireGuard IP and chain to the Orbit root CA. The TLS listener uses that address and `ORBIT_NATS_WS_PORT` (default 4223). The Gateway and managed target realtime discovery responses include `relay_url` when configured.
+Set `ORBIT_NATS_WS_CERT` and `ORBIT_NATS_WS_KEY` to certificate and key files readable by the NATS service. The certificate must cover the Gateway WireGuard IP and chain to the Orbit root CA. The TLS listener uses that address and `ORBIT_NATS_WS_PORT` (default 4223). The Gateway and managed target realtime discovery responses include `nats_url` when configured. They repeat it as `relay_url`, which `conn-server 0.6.6` reads, until no Node runs `conn-server 0.6.6`.
 
 With Conn enabled, an active peer connects over WSS for EVENTS. Enabling WSS selects a separate callout issuer so the broker rejects responses from older Gateway code. Each connection gets an independent pull consumer and private inbox. A managed target supplies the CONNECT username `conn-target:<environment_id>:<generation>` and its service credential as the password. Targets receive `{environment_id, generation, revision, edge_ids}` on `orbit.conn.target.<env_digest>.<generation>.revoked` for up to ten minutes. The subject uses the 64 lowercase hexadecimal digits of SHA-256 over the UTF-8 environment ID. The payload retains the original ID.
 
-The Rust relay client uses the server and connection IDs from NATS INFO to name its consumer. Its requests use private inboxes under `_INBOX.<consumer>`. The Gateway opens the consumer from the authorized service subject, sets the exact filter and expires it after 60 idle seconds. Reverb receives each notice first. After a relay failure the publisher waits 30 seconds before its next attempt. The managed target's sent timestamp records Reverb acceptance.
+The `orbit-nats` client uses the server and connection IDs from NATS INFO to name its consumer. It opens it on `nats.open.<stream>.<consumer>.<scope>` and pulls on `nats.MSG.NEXT.<stream>.<consumer>`; `nats.INFO.<stream>.<consumer>` reads its state. Its requests use private inboxes under `_INBOX.<consumer>`. The Gateway also answers the same subjects under `relay.` for `conn-server 0.6.6`. The Gateway opens the consumer from the authorized service subject, sets the exact filter and expires it after 60 idle seconds. Reverb receives each notice first. After a failed JetStream publish the publisher waits 30 seconds before its next attempt. The managed target's sent timestamp records Reverb acceptance.
 
 ## Transport
 
@@ -220,11 +220,11 @@ On `private-operation.{id}`, output changes throttle to once per second while st
 
 Conn profile updates bypass the standard envelope and never publish on `orbit`:
 
-| Event | Channel | Fires when | Payload |
+| Event | Channel / NATS subject | Fires when | Payload |
 | --- | --- | --- | --- |
-| `conn.profile.updated` | `private-conn-profile.{key}` | A Conn profile write commits | `{ profile_id, version }` |
+| `conn.profile.updated` | `private-conn-profile.{key}` / `orbit.conn.profile.{key}.updated` (`PROFILE_NOTICES`) | A Conn profile write commits | `{ profile_id, version }` |
 
-Only `POST /api/v1/conn/broadcasting/auth` authorizes `private-conn-profile.{key}` for the bound Node ([Profile events](/reference/conn#profile-events)).
+Only `POST /api/v1/conn/broadcasting/auth` (Reverb) or the NATS auth callout as `conn-profile:{key}` (capped to the key's remaining 15-minute lifetime) authorizes profile update delivery for the bound Node ([Profile events](/reference/conn#profile-events)).
 
 ### Tasks
 

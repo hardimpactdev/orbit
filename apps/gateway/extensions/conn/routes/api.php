@@ -76,6 +76,12 @@ Route::middleware([
         Route::patch('profiles/{profile}/settings', [ConnProfilesController::class, 'patchSettings'])
             ->whereNumber('profile')
             ->name('conn:profile:settings:patch');
+        Route::put('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'upsertPanel'])
+            ->whereNumber('profile')
+            ->name('conn:profile:panel:upsert');
+        Route::delete('profiles/{profile}/panels/{panel_id}', [ConnProfilesController::class, 'deletePanel'])
+            ->whereNumber('profile')
+            ->name('conn:profile:panel:delete');
         Route::get('projects/{project}/branches', [ConnProjectBranchesController::class, 'index'])->whereNumber('project')->name('conn:project:branches');
         Route::get('projects', [ConnProjectsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:project:list');
         Route::get('projects/{project}/instances/check', [ConnProjectsController::class, 'checkInstanceName'])

@@ -17,6 +17,8 @@ Creating task group...
 │
 ├  Status              backlog
 │
+├  Task mode           automatic
+│
 ├  Preview             no
 │
 ├  Last activity       —

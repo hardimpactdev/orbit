@@ -27,7 +27,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
-use Tests\Support\RelayTestClient;
+use Tests\Support\NatsTestClient;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -255,8 +255,8 @@ it('stamps a record event at its commit, not at the delayed send after the respo
     Event::assertDispatched(RecordBroadcast::class, static fn (RecordBroadcast $event): bool => $event->at === '2026-11-18T12:00:00+00:00');
 });
 
-it('delivers the committed orbit envelope to both transports through a relay outage', function (bool $unreachable): void {
-    $client = RelayTestClient::install();
+it('delivers the committed orbit envelope to both transports through a JetStream outage', function (bool $unreachable): void {
+    $client = NatsTestClient::install();
     $client->unreachable = $unreachable;
     Event::fake([RecordBroadcast::class]);
     DB::transaction(function () use ($client): void {
@@ -273,7 +273,7 @@ it('delivers the committed orbit envelope to both transports through a relay out
 })->with([false, true]);
 
 it('keeps rollback and private operation events off the record stream', function (): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     Event::fake([RecordBroadcast::class]);
     DB::beginTransaction();
     app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 4, []);
@@ -284,7 +284,7 @@ it('keeps rollback and private operation events off the record stream', function
 });
 
 it('delivers to the Reverb event dispatcher before attempting JetStream', function (): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     $client->unreachable = true;
     $seen = null;
     Event::listen(RecordBroadcast::class, function () use ($client, &$seen): void {

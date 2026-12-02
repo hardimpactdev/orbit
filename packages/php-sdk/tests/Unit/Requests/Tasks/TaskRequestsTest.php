@@ -928,13 +928,65 @@ it('maps inline todo_readiness on backlog task groups and omits it when null', f
         'issues' => [
             ['code' => 'tasks.brief_invalid', 'message' => 'Group brief is missing required section: Problem.'],
         ],
+        'warnings' => [
+            ['code' => 'brief.vague_outcome', 'message' => 'Expected outcome contains open-ended hedging.'],
+        ],
+    ];
+    $olderGatewayReadiness = [
+        'ready' => true,
+        'issues' => [],
     ];
     $backlog = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => $readiness], 'request-id');
+    $olderBacklog = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => $olderGatewayReadiness], 'request-id');
     $todo = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'todo_readiness' => null], 'request-id');
 
     expect($backlog->todoReadiness?->ready)->toBeFalse()
         ->and($backlog->todoReadiness?->issues)->toBe($readiness['issues'])
+        ->and($backlog->todoReadiness?->warnings)->toBe($readiness['warnings'])
         ->and($backlog->toArray()['todo_readiness'])->toBe($readiness)
+        ->and($olderBacklog->todoReadiness?->ready)->toBeTrue()
+        ->and($olderBacklog->todoReadiness?->warnings)->toBe([])
+        ->and($olderBacklog->toArray()['todo_readiness'])->toBe(['ready' => true, 'issues' => [], 'warnings' => []])
         ->and($todo->todoReadiness)->toBeNull()
         ->and($todo->toArray())->not->toHaveKey('todo_readiness');
+});
+
+it('sends task mode on create and update requests and maps mode on task group responses', function (): void {
+    $createRequest = new CreateTaskRequest(
+        projectId: 7,
+        title: 'Add export',
+        brief: 'Export task data.',
+        mode: 'manual',
+    );
+    $updateRequest = new UpdateTaskRequest(
+        groupId: 42,
+        mode: 'automatic',
+    );
+
+    expect(json_decode($createRequest->body()->all(), true, 512, JSON_THROW_ON_ERROR))
+        ->toMatchArray(['project_id' => 7, 'title' => 'Add export', 'brief' => 'Export task data.', 'mode' => 'manual'])
+        ->and(json_decode($updateRequest->body()->all(), true, 512, JSON_THROW_ON_ERROR))
+        ->toBe(['mode' => 'automatic']);
+
+    $manual = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'manual'], 'request-id');
+    $automatic = TaskGroupResponse::fromGatewayData([...task_mode_fixture_data('task-show/default'), 'mode' => 'automatic'], 'request-id');
+    $omittedData = task_mode_fixture_data('task-show/default');
+    unset($omittedData['mode']);
+    $omitted = TaskGroupResponse::fromGatewayData($omittedData, 'request-id');
+
+    expect($manual->mode)->toBe('manual')
+        ->and($manual->toArray()['mode'])->toBe('manual')
+        ->and($automatic->mode)->toBe('automatic')
+        ->and($automatic->toArray()['mode'])->toBe('automatic')
+        ->and($omitted->mode)->toBe('manual')
+        ->and($omitted->toArray()['mode'])->toBe('manual');
+
+    // Positional constructor compatibility: lastActivityAt stays at its existing position before mode.
+    $positional = new TaskGroupResponse(
+        1, 2, 'orbit', 'ORB', 'Title', 'Brief', 'todo', null, null, null, null, null, null, null,
+        false, null, null, null, null, null, null, null, null, null, null, 0, 0, [], 'req-1',
+        null, null, false, null, 'external', false, 'manual', '2026-12-01T00:00:00Z',
+    );
+    expect($positional->lastActivityAt)->toBe('2026-12-01T00:00:00Z')
+        ->and($positional->mode)->toBe('manual');
 });

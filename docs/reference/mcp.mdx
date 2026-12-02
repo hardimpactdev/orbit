@@ -90,7 +90,7 @@ For clients configured via JSON that prefer the compact search endpoint:
 
 ## Keep the catalogue current
 
-`bin/build-api` runs `bin/docs-openapi` and `bin/mcp-tools` to regenerate `docs/openapi.json` and `apps/gateway/resources/mcp/tools.json` (preserving `oneOf`/`anyOf` input variants, `x-orbit-extension`, `x-orbit-bodyless`, `x-orbit-destructive`, and empty object schemas `{}`).
+`bin/build-api` runs `bin/docs-openapi` and `bin/mcp-tools` to regenerate `docs/openapi.json` and `apps/gateway/resources/mcp/tools.json` (preserving `oneOf`/`anyOf` input variants, `x-orbit-extension`, `x-orbit-bodyless`, `x-orbit-destructive`, and empty object schemas `{}`). Set `ORBIT_REUSE_OPENAPI=1` when `docs/openapi.json` was already built in the same run to skip regenerating it while still running `bin/mcp-tools`.
 
 ```bash
 bin/build-api

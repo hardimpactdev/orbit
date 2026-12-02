@@ -1,5 +1,5 @@
 {
-    "default": "0.6.6",
+    "default": "0.7.0",
     "releases": {
         "0.5.1": {
             "linux_x64": {
@@ -173,6 +173,19 @@
             "macos_arm64": {
                 "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.6.6/conn-server-0.6.6-macos-arm64.zip",
                 "sha256": "af6846d72879b1096c705e78acb40a2be8ef975fb98b904201019d6e04f6575f",
+                "bundle_id": "com.nckrtl.conn-server",
+                "team_id": "9SVJ4SYB9B"
+            },
+            "release_canary": true
+        },
+        "0.7.0": {
+            "linux_x64": {
+                "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.0/conn-server-0.7.0-linux-x64.tar.gz",
+                "sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781"
+            },
+            "macos_arm64": {
+                "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.0/conn-server-0.7.0-macos-arm64.zip",
+                "sha256": "e5145ee6cb1a328ae945bb1f1725177dd704ae6404aec9b565ddad0f6b5aee1f",
                 "bundle_id": "com.nckrtl.conn-server",
                 "team_id": "9SVJ4SYB9B"
             },

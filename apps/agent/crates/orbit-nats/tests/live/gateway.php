@@ -13,11 +13,12 @@ use Illuminate\Support\Facades\Artisan;
 use Orbit\Extensions\Conn\Actions\Managed\EnrolConnManagedTargetAction;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
-$gateway = dirname(__DIR__, 5).'/gateway';
+// ORBIT_GATEWAY_ROOT boots another checkout, such as the previous release's, to write its configuration.
+$gateway = getenv('ORBIT_GATEWAY_ROOT') ?: dirname(__DIR__, 5).'/gateway';
 require $gateway.'/vendor/autoload.php';
 $app = require $gateway.'/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
-$dir = getenv('RELAY_TEST_DIR');
+$dir = getenv('NATS_TEST_DIR');
 
 if ($argv[1] === 'prepare') {
     Artisan::call('migrate', ['--force' => true]);
@@ -38,12 +39,14 @@ config(['orbit.engine.nats.seed' => file_get_contents("$dir/seed")]);
 $bus = app(EngineBus::class);
 switch ($argv[1]) {
     case 'prepare':
-        file_put_contents("$dir/server.conf", str_replace('/var/lib/nats', "$dir/store", GatewayBus::config()));
+    case 'config':
+        // Every configuration shares one JetStream store, as a restart on the Gateway host does.
+        file_put_contents("$dir/".($argv[2] ?? 'candidate.conf'), str_replace('/var/lib/nats', "$dir/store", GatewayBus::config()));
         break;
     case 'publish':
         // Normal client requests use these same inboxes. Any reply crossing back into a
         // storage account would be retained by that account's independent witness stream.
-        foreach ([EngineBus::connect(), EngineBus::connect(relay: true)] as $connection) {
+        foreach ([EngineBus::connect(), EngineBus::connect(realtime: true)] as $connection) {
             $connection->api('STREAM.CREATE.INBOX_WITNESS', ['name' => 'INBOX_WITNESS', 'subjects' => ['_INBOX.*._INBOX.>']]);
         }
         $bus->publishEvent(RecordEventType::NodeUpdated, 7, '2026-01-01T00:00:00Z', []);
@@ -54,7 +57,7 @@ switch ($argv[1]) {
     case 'audit':
         $accounts = [
             [EngineBus::connect(), ['ENGINE' => 0, 'INBOX_WITNESS' => 0, 'KV_CONTENT' => 0, 'KV_NODES' => 0, 'ORDERS' => 0, 'RECEIPTS' => 0]],
-            [EngineBus::connect(relay: true), ['EVENTS' => 1, 'INBOX_WITNESS' => 0, 'TARGET_NOTICES' => 3]],
+            [EngineBus::connect(realtime: true), ['EVENTS' => 1, 'INBOX_WITNESS' => 0, 'TARGET_NOTICES' => 3]],
         ];
         foreach ($accounts as [$connection, $expected]) {
             $observed = [];
