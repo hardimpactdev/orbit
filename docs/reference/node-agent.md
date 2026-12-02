@@ -102,6 +102,8 @@ Check a Node's report for the action or feature you need. Look for `file.downloa
 
 The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
 
+Check for `phpactor.index.ensure` to build an index under a non-root account in a local guest. The `file.read.guest_entries` feature lists a single guest directory or returns a symlink target for the named path. See [executor action contracts](/reference/executor#primitives).
+
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs
