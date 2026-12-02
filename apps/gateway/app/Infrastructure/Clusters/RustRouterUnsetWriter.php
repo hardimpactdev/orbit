@@ -2,25 +2,35 @@
 
 declare(strict_types=1);
 
+namespace App\Infrastructure\Clusters;
+
 use App\Domain\Broadcasting\RecordEventBroadcaster;
-use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Clusters\ClusterState;
+use App\Domain\Clusters\ClusterRouterOperationLock;
+use App\Domain\Nodes\RoleName;
+use App\Domain\Shared\LifecycleStatus;
+use App\Infrastructure\Engine\RustRouterUnsetNotices;
+use App\Models\Cluster;
+use App\Models\NodeRole;
+use App\Models\Route;
+use Closure;
+use PDO;
 use App\Domain\Firewall\RouterLanIngressPolicy;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationPrivateBindings;
 use App\Domain\Operations\NodeWorkAdmission;
-use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Routes\NativeRoutePublicationArtifacts;
 use App\Domain\Shared\ResourceOperationException;
-use App\Infrastructure\Clusters\NativeClusterRouterOperationLock;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
-/** R2 handoff for the isolated Swamp fixture. */
-final class RouterUnsetCandidate
+/** Hands the Cluster lock and record-only admission to the local SQLite writer. */
+final readonly class RustRouterUnsetWriter
 {
     private const string Kind = 'cluster.router_unset';
 
@@ -42,15 +52,46 @@ final class RouterUnsetCandidate
         return json_decode($response, true, flags: JSON_THROW_ON_ERROR);
     }
 
-    public static function run(NativeClusterRouterOperationLock $lock, int $cluster, ?string $requestId, Closure $capture): Operation
+    /** @param Closure(): array{int, array<string, mixed>} $capture */
+    public function select(ClusterRouterOperationLock $lock, int $clusterId, ?string $requestId, Closure $capture): ?Operation
+    {
+        $socket = config()->string('orbit.rust_cluster_router_unset_socket');
+        $identity = app(OperationIdempotency::class);
+        if ($socket === '' || ! function_exists('socket_sendmsg') || ! $lock instanceof NativeClusterRouterOperationLock
+            || $identity->kind !== self::Kind || $identity->key === null || $identity->fingerprint === null
+            || $identity->parent(self::Kind) !== null || ! is_string($requestId)
+            || DB::connection()->getDriverName() !== 'sqlite' || DB::transactionLevel() !== 0) {
+            return null;
+        }
+        $cluster = Cluster::query()->findOrFail($clusterId);
+        if ($cluster->state !== ClusterState::Inactive || $cluster->tld !== null
+            || Route::query()->where('cluster_id', $clusterId)->exists()) {
+            return null;
+        }
+        $assignments = NodeRole::query()->where('cluster_id', $clusterId)->where('role', RoleName::Router)->get();
+        if ($assignments->count() !== 1) {
+            return null;
+        }
+        $assignment = $assignments->first();
+        if ($assignment->status !== LifecycleStatus::Active || $assignment->failed_step !== null || $assignment->error_code !== null
+            || ! Node::query()->whereKey($assignment->node_id)->where('cluster_id', $clusterId)->where('status', LifecycleStatus::Active)->exists()) {
+            return null;
+        }
+
+        return $this->run($lock, $clusterId, $assignment->id, $requestId, $socket, $capture);
+    }
+
+    /** @param Closure(): array{int, array<string, mixed>} $capture */
+    private function run(NativeClusterRouterOperationLock $lock, int $cluster, int $assignment, string $requestId, string $socketPath, Closure $capture): ?Operation
     {
         $db = DB::connection();
         $pdo = $db->getPdo();
-        $path = getenv('DB_DATABASE');
-        $store = stat($path);
+        $path = $db->getDatabaseName();
+        clearstatcache(true, $path);
+        $store = is_file($path) ? stat($path) : false;
         $main = array_values(array_filter($pdo->query('PRAGMA database_list')->fetchAll(PDO::FETCH_ASSOC),
             static fn (array $file): bool => $file['name'] === 'main'));
-        self::require($cluster === 1 && $db->transactionLevel() === 0 && ! $pdo->inTransaction()
+        self::require($store !== false && ! $pdo->inTransaction()
             && realpath($path) === $path && ($main[0]['file'] ?? null) === $path
             && $pdo->query('PRAGMA journal_mode')->fetchColumn() === 'wal'
             && $pdo->query('PRAGMA foreign_keys')->fetchColumn() === 1);
@@ -70,17 +111,17 @@ final class RouterUnsetCandidate
         self::require($fdVerified);
         $identity = app(OperationIdempotency::class);
         self::require($identity->kind === self::Kind && is_string($identity->key) && is_string($identity->fingerprint));
-        $stream = stream_socket_client('unix://'.getenv('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET'), timeout: 1);
+        $stream = @stream_socket_client('unix://'.$socketPath, timeout: 1);
         self::require(is_resource($stream));
         try {
             stream_set_timeout($stream, 14);
             $socket = socket_import_stream($stream);
             self::require(socket_sendmsg($socket, [
                 'iov' => ['L'],
-                'control' => [['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$lock->shareForRouterUnsetProof($cluster)]]],
+                'control' => [['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$lock->share($cluster)]]],
             ], MSG_NOSIGNAL) === 1);
             $prepared = self::exchange($stream, [
-                'cluster_id' => $cluster, 'assignment_id' => 4, 'request_id' => $requestId,
+                'cluster_id' => $cluster, 'assignment_id' => $assignment, 'request_id' => $requestId,
                 'key' => $identity->key, 'fingerprint' => $identity->fingerprint,
                 'store' => ['device' => (string) $store['dev'], 'inode' => (string) $store['ino']],
             ]);
@@ -91,7 +132,7 @@ final class RouterUnsetCandidate
                 $pdo->exec('BEGIN DEFERRED');
                 try {
                     [$root, $input] = $capture();
-                    $apply = self::admit($root, $input);
+                    $apply = self::admit($root, $input, $assignment);
                 } finally {
                     $pdo->exec('ROLLBACK');
                 }
@@ -100,6 +141,11 @@ final class RouterUnsetCandidate
                 throw $failure;
             } finally {
                 $pdo->exec('PRAGMA query_only=OFF');
+            }
+            if ($apply === null) {
+                self::require(self::exchange($stream, ['abort' => true]) === ['outcome' => 'declined']);
+
+                return null;
             }
             $reply = self::exchange($stream, $apply);
             if (($reply['outcome'] ?? null) === 'version_deprecated') {
@@ -110,8 +156,7 @@ final class RouterUnsetCandidate
             }
             self::require(in_array($reply['outcome'] ?? null, ['created', 'replay'], true) && is_int($reply['id'] ?? null));
             if ($reply['outcome'] === 'created') {
-                self::relay($reply['id']);
-                file_put_contents(getenv('UNSET_EVIDENCE').'/rust-owner', "1\n", LOCK_EX | FILE_APPEND);
+                app(RecordEventBroadcaster::class)->afterCommit(static fn () => app(RustRouterUnsetNotices::class)->relay($reply['id']));
             }
 
             return Operation::query()->useWritePdo()->findOrFail($reply['id']);
@@ -120,64 +165,48 @@ final class RouterUnsetCandidate
         }
     }
 
-    /** Claim the committed snapshots before scheduling stock delivery. The caller still holds the Cluster flock. */
-    private static function relay(int $operation): void
-    {
-        $notices = DB::transaction(static function () use ($operation): array {
-            $batch = DB::table('rust_cluster_router_unset_notices')->where('operation_id', $operation)->first();
-            self::require($batch !== null);
-            $ids = [$batch->created_notice_id, $batch->updated_notice_id];
-            $outbox = DB::table('rust_firewall_notices')->whereIn('id', $ids);
-            $notices = (clone $outbox)->orderBy('id')->get()->all();
-            self::require(count($notices) === 2);
-            $outbox->delete();
-            DB::table('rust_cluster_router_unset_notices')->where('operation_id', $operation)->delete();
-
-            return $notices;
-        });
-        $broadcaster = app(RecordEventBroadcaster::class);
-        foreach ($notices as $notice) {
-            $type = RecordEventType::from($notice->type);
-            $data = json_decode($notice->notice, true, flags: JSON_THROW_ON_ERROR);
-            if ($type === RecordEventType::OperationUpdated) {
-                $broadcaster->broadcast($type, $operation, $data, OperationBroadcaster::channel($operation));
-            }
-            $broadcaster->broadcast($type, $operation, $data);
-        }
-    }
-
-    private static function admit(int $root, array $input): array
+    private static function admit(int $root, array $input, int $assignment): ?array
     {
         $direct = app(DirectOperation::class);
         $direct->writer(self::Kind);
         $version = OperationVersions::admit(self::Kind);
         $definition = $direct->definition(self::Kind, $version);
-        self::require($version === 1 && $definition !== null && $direct->childVersions(self::Kind, $version) === []
+        if (! ($version === 1 && $definition !== null && $direct->childVersions(self::Kind, $version) === []
             && app(NodeWorkAdmission::class)->check(self::Kind, $root, $input) === []
             && app(RouterLanIngressPolicy::class)->eligibleSources(Node::query()->findOrFail($root)) === []
-            && $input['assignment_ids'] === [4] && $input['cluster_router_plan']['check_nodes'] === []
-            && $input['certificates'] === [] && $input['cluster_router']['old_nodes'][0]['firewall']['rules'] === []);
+            && $input['assignment_ids'] === [$assignment] && $input['cluster_router_plan']['check_nodes'] === []
+            && $input['certificates'] === [] && $input['cluster_router']['old_nodes'][0]['firewall']['rules'] === [])) {
+            return null;
+        }
         $fields = array_values(array_unique([...array_keys($definition['private_material'] ?? []), ...array_keys($definition['secret_outputs'] ?? [])]));
         app(DirectOperationPrivateBindings::class)->assertAdmission($input, $fields, $root);
         foreach ($input['renders'] as $render) {
-            self::require($render['before'] === $render['prepared'] && $render['prepared'] === $render['caddy']
-                && json_encode($render['dns'], JSON_THROW_ON_ERROR) === json_encode($render['dns_before'], JSON_THROW_ON_ERROR));
+            if (! ($render['before'] === $render['prepared'] && $render['prepared'] === $render['caddy']
+                && json_encode($render['dns'], JSON_THROW_ON_ERROR) === json_encode($render['dns_before'], JSON_THROW_ON_ERROR))) {
+                return null;
+            }
         }
         foreach (['forward', 'restore'] as $direction) {
             $stage = $input['route_mutations'][$direction];
             foreach (['prepare_certificates', 'certificates', 'cleanup', 'routes', 'url_writes'] as $key) {
-                self::require($stage[$key] === []);
+                if ($stage[$key] !== []) {
+                    return null;
+                }
             }
             foreach ($stage['publications'] as $entry) {
                 $decoded = NativeRoutePublicationArtifacts::resolve($input['route_mutations']['artifacts'], $entry);
                 $before = json_encode($decoded['before'], JSON_THROW_ON_ERROR);
                 foreach (['prepared', 'withdrawn', 'after'] as $state) {
-                    self::require(json_encode($decoded[$state], JSON_THROW_ON_ERROR) === $before);
+                    if (json_encode($decoded[$state], JSON_THROW_ON_ERROR) !== $before) {
+                        return null;
+                    }
                 }
             }
             foreach (['lan', 'retire_lan'] as $key) {
                 foreach ($stage[$key] as $entry) {
-                    self::require($entry['rules'] === []);
+                    if ($entry['rules'] !== []) {
+                        return null;
+                    }
                 }
             }
         }

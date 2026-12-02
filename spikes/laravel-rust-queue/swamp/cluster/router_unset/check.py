@@ -48,7 +48,6 @@ writes = [json.loads(line)["sql"] for line in (directory / "php-writes.jsonl").r
 owner = os.environ["UNSET_OWNER"]
 assert sum(sql.startswith('delete from "node_roles"') for sql in writes) == (owner == "php")
 if owner == "rust":
-    assert (directory / "rust-owner").read_text() == "1\n"
     assert (directory / "reservation-checked").read_text() == "1\n"
     assert not any(sql.startswith('insert into "operations"') for sql in writes)
 assert read("clear")["meta"]["request_id"] != read("replay")["meta"]["request_id"]

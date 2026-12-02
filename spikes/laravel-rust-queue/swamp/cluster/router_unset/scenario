@@ -60,20 +60,8 @@ owner=php
 if [[ -x "$base/writer" ]]; then
     stage=writer
     owner=rust
-    python3 "$base/stage-candidate.py" "$UNSET_GATEWAY"
     mkdir -m 700 "$ORBIT_HOME/writer"
     export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$ORBIT_HOME/writer/owner.sock"
-    python3 - "$DB_DATABASE" <<'PYSQL'
-import sqlite3
-import sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("""CREATE TABLE rust_cluster_router_unset_notices (
-        operation_id INTEGER PRIMARY KEY REFERENCES operations(id),
-        cluster_id INTEGER NOT NULL REFERENCES clusters(id),
-        created_notice_id INTEGER NOT NULL,
-        updated_notice_id INTEGER NOT NULL
-    )""")
-PYSQL
     "$base/writer" &
     writer_pid=$!
     for attempt in {1..30}; do

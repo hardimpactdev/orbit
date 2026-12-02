@@ -29,6 +29,10 @@ final readonly class RustFirewallNotices
             $query->selectRaw('1')->from('rust_task_cancel_effects')
                 ->whereColumn('created_notice_id', 'rust_firewall_notices.id')
                 ->orWhereColumn('updated_notice_id', 'rust_firewall_notices.id');
+        })->whereNotExists(static function ($query): void {
+            $query->selectRaw('1')->from('rust_cluster_router_unset_notices')
+                ->whereColumn('created_notice_id', 'rust_firewall_notices.id')
+                ->orWhereColumn('updated_notice_id', 'rust_firewall_notices.id');
         })->orderBy('id')->limit(16)->get() as $row) {
             if (DB::table('rust_firewall_notices')->where('id', $row->id)->delete() !== 0) {
                 $this->deliver((string) $row->type, (string) $row->notice, (string) $row->created_at, (bool) $row->fleet);

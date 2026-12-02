@@ -9,7 +9,7 @@ private() {
         SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
 }
 for utilization in "$(df --output=pcent / | tail -1)" "$(guest df --output=pcent / | tail -1)"; do
-    (( ${utilization%%%} < 80 ))
+    (( ${utilization%%%} < 75 ))
 done
 base=$(private mktemp -d /home/orbit/router-unset.XXXXXXXX)
 cleanup() {
@@ -31,9 +31,9 @@ if [[ -n ${WRITER:-} ]]; then
     guest sh -c 'cat > "$1"' _ "$base/writer" <"$WRITER"
 fi
 if [[ -n ${WRITER:-} ]]; then
-    source=$(git rev-parse "${CANDIDATE_REF:-80cf3908b7}^{commit}")
+    source=$(git rev-parse "${CANDIDATE_REF:-HEAD}^{commit}")
 else
-    source=$(git rev-parse "${STOCK_REF:-origin/main}^{commit}")
+    source=$(git rev-parse "${STOCK_REF:-HEAD}^{commit}")
 fi
 stock=/home/orbit/orbit/apps/gateway
 git show "$source:apps/gateway/composer.lock" | guest cmp - "$stock/composer.lock"
@@ -41,7 +41,7 @@ private mkdir "$base/source"
 git -C "$(git rev-parse --show-toplevel)" archive "$source" apps/gateway packages/php-sdk | private tar -xf - -C "$base/source"
 guest cp -a --reflink=auto "$stock/vendor" "$base/source/apps/gateway/vendor"
 guest chown -R orbit:orbit "$base/source/apps/gateway/vendor"
-tar -cf - proof.yaml scenario observe.php snapshot.py check.py candidate.php stage-candidate.py reservation.py | private tar -xf - -C "$base"
+tar -cf - proof.yaml scenario observe.php snapshot.py check.py reservation.py | private tar -xf - -C "$base"
 private bash -s -- "$base" "$source" <<'BASH'
 set -euo pipefail
 umask 077
@@ -60,7 +60,7 @@ if ! swamp workflow run cluster-router-unset-stock-php --repo-dir repo --input "
         awk '/^[a-z0-9_-]+$/ {print "Scenario failed during " $0}' failure-stage >&2
     fi
     if [[ -f scenario.stderr ]]; then
-        grep -Eo 'private Cluster Router writer: [a-zA-Z _]+|AssertionError|candidate.php", line [0-9]+' scenario.stderr >&2 || true
+        grep -Eo 'private Cluster Router writer: [a-zA-Z _]+|AssertionError|RustRouterUnsetWriter.php", line [0-9]+' scenario.stderr >&2 || true
     fi
     exit 1
 fi
