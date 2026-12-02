@@ -12,6 +12,9 @@ use App\Domain\Projects\ProjectType;
 use App\Domain\Routes\RouteReplacementStep;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Routes\RouteWebRootCommands;
+use App\Domain\Shared\ResourceOperationException;
+use App\Http\Requests\Routes\UpdateRouteRequest;
+use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -188,3 +191,49 @@ it('persists main\'s public code for each failed step, a guard conflict included
     'the admin read-back' => ['withdraw-3-check', 'http.probe_unmet', 'route.withdraw_failed'],
     'a sibling Route changed the lasting Caddyfile' => ['withdraw-3-caddy', 'owned_revision_conflict', 'route.withdraw_failed'],
 ]);
+
+it('keeps an existing Swamp chain with PHP when the Rust selector is enabled', function (): void {
+    [$old] = updateAdmissionRoutes();
+    updateAdmissionOperation(updateAdmissionIntent())->update([
+        'status' => OperationStatus::Failed, 'state' => ['swamp_run_id' => 'previous-native-run'],
+    ]);
+    $request = new UpdateRouteRequest;
+    $request->setValidator(app('validator')->make(['domain' => 'new.orbit'], ['domain' => ['string']]));
+
+    expect(app(RustRouteUpdatePlan::class)->capture($request, $old->id))->toBeNull();
+    RustRouteUpdatePlan::assertPhpOwner($old);
+});
+
+it('resumes the Rust cutover with the stored signature and refuses ambiguous later publication', function (): void {
+    [$old, $replacement] = updateAdmissionRoutes();
+    $old->update(['status' => 'retiring']);
+    $replacement->update(['status' => 'active']);
+    $intent = updateAdmissionIntent();
+    $intent['plan']['r3'] = ['prior_sha256' => str_repeat('a', 64), 'resume' => false];
+    $operation = updateAdmissionOperation($intent, ['domain' => 'new.orbit', 'execution_secrets' => []]);
+    $operation->update(['status' => OperationStatus::Failed, 'state' => ['engine' => ['owner' => 'rust']]]);
+    $pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+    foreach ([
+        ['site-3-caddy', 'config.apply', 3, 1, 'done', null, '1'],
+        ['sign-0', 'certificate.sign', 0, 0, 'done', null, $pem],
+        ['cutover', 'route.cutover', 0, 0, 'done', null, 'cutover'],
+        ['final-3-caddy', 'config.apply', 3, 1, 'failed', 'config.load_failed', null],
+    ] as [$name, $action, $node, $sends, $status, $error, $output]) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'action' => $action,
+            'node_id' => $node, 'target' => (string) $node, 'after' => [], 'sends' => $sends, 'status' => $status,
+            'error_code' => $error, 'output' => $output, 'budget_ms' => 1000, 'resend_ms' => 500]);
+    }
+    $request = new UpdateRouteRequest;
+    $request->setValidator(app('validator')->make(['domain' => 'new.orbit'], ['domain' => ['string']]));
+    $capture = app(RustRouteUpdatePlan::class);
+    $resumed = $capture->capture($request, $old->id);
+    expect($resumed['retry_of'])->toBe($operation->id)
+        ->and($resumed['plan']['route_update']['plan']['r3'])->toMatchArray([
+            'resume' => true, 'site_promoted' => true, 'final_promoted' => true, 'signatures' => [$pem],
+        ]);
+    expect(fn () => RustRouteUpdatePlan::assertPhpOwner($old))
+        ->toThrow(ResourceOperationException::class);
+
+    OperationEngineStep::query()->where('name', 'final-3-caddy')->update(['error_code' => 'engine.step_budget_exceeded']);
+    expect(fn () => $capture->capture($request, $old->id))->toThrow(ResourceOperationException::class);
+});

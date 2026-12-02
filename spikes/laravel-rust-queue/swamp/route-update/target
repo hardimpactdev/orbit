@@ -21,6 +21,8 @@ for dir in run tmp etc/orbit etc/caddy var/lib/orbit var/lib/caddy home/orbit et
     mount -t tmpfs -o mode=0755 ru-target "$M/$dir"
 done
 mkdir -p "$M/etc/orbit/executor" "$M/var/lib/orbit/executor" "$M/srv/ru-app/public"
+release=$(dirname "$(realpath "$0")")/../r3-agent
+if [[ -f $release ]]; then SPIKE_AGENT_BIN=$release; fi
 install -m755 "$SPIKE_AGENT_BIN" "$M/usr/local/bin/orbit-agent"
 install -m644 "$D/keys/gateway.pub" "$M/etc/orbit/executor/gateway.pub"
 printf 'host\nroute\n' >"$M/etc/orbit/executor/enabled"

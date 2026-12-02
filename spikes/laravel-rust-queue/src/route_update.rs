@@ -1,6 +1,9 @@
 //! An ordinary, private hostname replacement. The publication and withdrawal have
 //! distinct guards, checks and Caddy reloads, even when their initial reads match.
-use crate::route_engine::{Outputs, Step};
+use crate::{
+    route_caddy::{self, Replace},
+    route_engine::{Outputs, Step},
+};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,6 +82,39 @@ pub(crate) async fn reserve(
         select ?,instance_id,position,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP from route_targets where route_id=?")
         .bind(replacement).bind(source).statement().await?;
     Ok(replacement)
+}
+
+/// The PHP capture is read-only. Recheck its latest attempt and Route links in
+/// the writer transaction so concurrent retries cannot bind the same evidence.
+pub(crate) async fn lock_retry(
+    tx: &mut AnyTransaction<'_>,
+    plan: &Value,
+    source: i64,
+    node: i64,
+    previous: i64,
+    stamp: &str,
+) -> laravel::Result<Option<i64>> {
+    let intent = &plan["route_update"];
+    let replacement = id(intent, "result_route_id")?;
+    let resume = intent["plan"]["r3"]["resume"] == true;
+    let matched = tx.query(
+        "select r.id from routes r join routes c on c.id=r.replaced_by_route_id
+         join operations o on o.id=?
+         where r.id=? and r.node_id=? and r.updated_at=? and c.id=? and c.replaces_route_id=r.id
+         and c.domain=? and o.kind='route.update' and o.target_type='route' and o.target_id=r.id
+         and o.status='failed' and json_extract(o.state,'$.engine.owner')='rust'
+         and json_extract(o.input,'$.route_update.result_route_id')=c.id
+         and o.id=(select max(a.id) from operations a where a.kind='route.update' and a.target_type='route'
+                   and a.target_id=r.id and json_extract(a.input,'$.route_update.result_route_id')=c.id)
+         and ((? and r.status='retiring' and c.status='active')
+              or (not ? and r.status='active' and c.status in ('pending','failed')))"
+    ).bind(previous).bind(source).bind(node).bind(stamp).bind(replacement)
+        .bind(string(plan, "domain")?).bind(resume).bind(resume).scalar::<i64>().await?;
+    if matched.is_some() && !resume {
+        tx.query("update routes set status='pending', failed_step=null, error_code=null, updated_at=CURRENT_TIMESTAMP where id=?")
+            .bind(replacement).update().await?;
+    }
+    Ok(matched)
 }
 
 /// Caller holds the transaction that acknowledges the local step. Both links
@@ -286,11 +322,17 @@ fn phase_steps(
     prefix: &str,
     after: Vec<String>,
     steps: &mut Vec<Step>,
+    staged: bool,
 ) -> laravel::Result<Vec<String>> {
     let mut after = after;
     let mut push = |part: String, action: &str, budget| {
         let name = format!("{prefix}-{node}-{part}");
-        steps.push(step(name.clone(), node, action, &after, budget, 15_000));
+        let resend = if staged && part == "caddy" {
+            195_000
+        } else {
+            15_000
+        };
+        steps.push(step(name.clone(), node, action, &after, budget, resend));
         after = vec![name];
     };
     for (i, _) in array(phase, "links")?.iter().enumerate() {
@@ -317,10 +359,49 @@ fn phase_steps(
     if array(phase, "trust")?.contains(&json!(node)) {
         push("trust".into(), "ca.trust.ensure", 120_000);
     }
-    push("read-caddy".into(), "file.read", 30_000);
-    push("unlink-caddy".into(), "file.ensure", 30_000);
-    push("caddy".into(), "config.apply", 180_000);
+    if !staged || prefix == "final" {
+        push("read-caddy".into(), "file.read", 30_000);
+    }
+    if !staged {
+        push("unlink-caddy".into(), "file.ensure", 30_000);
+    }
+    push(
+        "caddy".into(),
+        "config.apply",
+        if staged { 210_000 } else { 180_000 },
+    );
     Ok(after)
+}
+
+pub(crate) fn staged_publication(input: &str, step: &str) -> bool {
+    step.ends_with("-caddy")
+        && serde_json::from_str::<Value>(input)
+            .is_ok_and(|plan| plan["route_update"]["plan"]["r3"].is_object())
+}
+
+pub(crate) fn build_r3(plan: &Value) -> laravel::Result<Vec<Step>> {
+    let state = &plan["r3"];
+    let prior = string(state, "prior_sha256")?;
+    if prior.len() != 64
+        || !prior
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || state["resume"].as_bool().is_none()
+    {
+        return Err(refused("route.plan_invalid"));
+    }
+    if state["resume"] == true {
+        let signatures = array(state, "signatures")?;
+        if signatures.len() != array(plan, "leaves")?.len()
+            || signatures.iter().any(|pem| {
+                !pem.as_str()
+                    .is_some_and(|pem| pem.starts_with("-----BEGIN CERTIFICATE-----"))
+            })
+        {
+            return Err(refused("route.signed_certificate_missing"));
+        }
+    }
+    build(plan)
 }
 
 pub(crate) fn build(plan: &Value) -> laravel::Result<Vec<Step>> {
@@ -399,80 +480,130 @@ pub(crate) fn build(plan: &Value) -> laravel::Result<Vec<Step>> {
         60_000,
         60_000,
     )];
+    let staged = plan["r3"].is_object();
+    let resume = staged && plan["r3"]["resume"] == true;
     let reads = preflight(plan, node)?;
-    let checks = reads
+    let retain = reads
+        .iter()
+        .filter(|s| s.node_id == 0 && s.name.starts_with("lasting-"))
+        .flat_map(|s| std::iter::once(s.name.clone()).chain(s.after.iter().cloned()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let reads = reads
+        .into_iter()
+        .filter(|s| !resume || retain.contains(&s.name))
+        .collect::<Vec<_>>();
+    let mut checks = reads
         .iter()
         .filter(|s| s.node_id == 0)
         .map(|s| s.name.clone())
         .collect::<Vec<_>>();
     steps.extend(reads);
-    let mut signs = vec![];
-    for (i, leaf) in array(plan, "leaves")?.iter().enumerate() {
-        if id(leaf, "node_id")? != node {
-            return Err(refused("route.plan_unsupported"));
-        }
-        leaf_paths(leaf)?;
-        let csr = format!("csr-{i}");
-        let sign = format!("sign-{i}");
+    if staged {
+        checks.push("current".into());
+    }
+    if staged && !resume {
+        let read = format!("site-{node}-read-caddy");
+        let guard = format!("site-{node}-guard-caddy");
         steps.push(step(
-            csr.clone(),
+            read.clone(),
             node,
-            "tls.ensure_csr",
-            &checks,
-            60_000,
+            "file.read",
+            &["current".into()],
+            30_000,
             15_000,
         ));
         steps.push(step(
-            sign.clone(),
+            guard.clone(),
             0,
-            "certificate.sign",
-            &[csr],
+            "route.caddy_guard",
+            &[read],
+            30_000,
+            30_000,
+        ));
+        checks.push(guard);
+    }
+    let final_after = if resume {
+        checks
+    } else {
+        let mut signs = vec![];
+        for (i, leaf) in array(plan, "leaves")?.iter().enumerate() {
+            if id(leaf, "node_id")? != node {
+                return Err(refused("route.plan_unsupported"));
+            }
+            leaf_paths(leaf)?;
+            let csr = format!("csr-{i}");
+            let sign = format!("sign-{i}");
+            steps.push(step(
+                csr.clone(),
+                node,
+                "tls.ensure_csr",
+                &checks,
+                60_000,
+                15_000,
+            ));
+            steps.push(step(
+                sign.clone(),
+                0,
+                "certificate.sign",
+                &[csr],
+                30_000,
+                60_000,
+            ));
+            signs.push(sign);
+        }
+        if signs.is_empty() || array(plan, "probes")?.is_empty() {
+            return Err(refused("route.plan_invalid"));
+        }
+        let published = phase_steps(&plan["publish"], node, "site", signs, &mut steps, staged)?;
+        let mut probes = vec![];
+        for (i, probe) in array(plan, "probes")?.iter().enumerate() {
+            if id(probe, "node_id")? != node {
+                return Err(refused("route.plan_unsupported"));
+            }
+            let name = format!("probe-{i}");
+            steps.push(step(
+                name.clone(),
+                0,
+                "route.probe",
+                &published,
+                60_000,
+                60_000,
+            ));
+            probes.push(name);
+        }
+        steps.push(step(
+            "cutover".into(),
+            0,
+            "route.cutover",
+            &probes,
             30_000,
             60_000,
         ));
-        signs.push(sign);
-    }
-    if signs.is_empty() || array(plan, "probes")?.is_empty() {
-        return Err(refused("route.plan_invalid"));
-    }
-    let published = phase_steps(&plan["publish"], node, "site", signs, &mut steps)?;
-    let mut probes = vec![];
-    for (i, probe) in array(plan, "probes")?.iter().enumerate() {
-        if id(probe, "node_id")? != node {
-            return Err(refused("route.plan_unsupported"));
-        }
-        let name = format!("probe-{i}");
-        steps.push(step(
-            name.clone(),
-            0,
-            "route.probe",
-            &published,
-            60_000,
-            60_000,
-        ));
-        probes.push(name);
-    }
-    steps.push(step(
-        "cutover".into(),
-        0,
-        "route.cutover",
-        &probes,
-        30_000,
-        60_000,
-    ));
+        vec!["cutover".into()]
+    };
     let mut after = phase_steps(
         &plan["retire"],
         node,
         "final",
-        vec!["cutover".into()],
+        final_after,
         &mut steps,
+        staged,
     )?;
     let mut withdraw = |part: String, action: &str, budget| {
         let name = format!("withdraw-{node}-{part}");
-        steps.push(step(name.clone(), node, action, &after, budget, 15_000));
+        let resend = if staged && part == "caddy" {
+            195_000
+        } else {
+            15_000
+        };
+        steps.push(step(name.clone(), node, action, &after, budget, resend));
         after = vec![name];
     };
-    withdraw("caddy".into(), "config.apply", 180_000);
+    withdraw(
+        "caddy".into(),
+        "config.apply",
+        if staged { 210_000 } else { 180_000 },
+    );
     for i in 0..cleanup(plan, node)?.len() {
         withdraw(format!("leaf-{i}"), "file.ensure", 60_000);
         withdraw(format!("copy-{i}"), "file.ensure", 60_000);
@@ -663,12 +794,16 @@ fn leaf_install(
     i: usize,
     account: &(String, String, String),
     outputs: &Outputs,
+    previous_signatures: &Value,
 ) -> laravel::Result<Value> {
     let (scope, directory, target) = leaf_paths(leaf)?;
     let (user, group, home) = account;
     let copy = format!("{}/.orbit/certificates/{scope}", home.trim_end_matches('/'));
     let cert = || -> laravel::Result<&str> {
-        let pem = output(outputs, &format!("sign-{i}"))?;
+        let pem = match previous_signatures.get(i).and_then(Value::as_str) {
+            Some(pem) => pem,
+            None => output(outputs, &format!("sign-{i}"))?,
+        };
         let begin = "-----BEGIN CERTIFICATE-----";
         let rest = pem
             .strip_prefix(begin)
@@ -821,6 +956,45 @@ pub(crate) fn current(plan: &Value, fresh: &Value, old_domain: &str) -> laravel:
     Ok(json!({"old_domain":old_domain}).to_string())
 }
 
+fn publication_revision(
+    plan: &Value,
+    phase: &str,
+    node: i64,
+    outputs: &Outputs,
+) -> laravel::Result<Value> {
+    let observed = read_output(outputs, &format!("{phase}-{node}-read-caddy"))?;
+    let revision = observed["sha256"]
+        .as_str()
+        .ok_or_else(|| refused("route.publication_stale"))?;
+    let (prior, desired, promoted) = if phase == "site" {
+        (
+            string(&plan["r3"], "prior_sha256")?.to_owned(),
+            digest(string(&plan["publish"]["caddy"][0], "content")?),
+            plan["r3"]["site_promoted"] == true,
+        )
+    } else {
+        if plan["r3"]["resume"] != true && !outputs.contains_key(&format!("site-{node}-caddy")) {
+            return Err(refused("route.publication_stale"));
+        }
+        (
+            digest(string(&plan["publish"]["caddy"][0], "content")?),
+            digest(string(&plan["retire"]["caddy"][0], "content")?),
+            plan["r3"]["final_promoted"] == true,
+        )
+    };
+    if observed["state"] != "present"
+        || observed["type"] != "file"
+        || !(revision == prior || promoted && revision == desired)
+    {
+        return Err(refused("route.publication_stale"));
+    }
+    Ok(observed)
+}
+
+pub(crate) fn guard_preflight(plan: &Value, outputs: &Outputs) -> laravel::Result<String> {
+    publication_revision(plan, "site", one_node(plan)?, outputs).map(|_| "current".into())
+}
+
 pub(crate) fn input(
     plan: &Value,
     step: &Step,
@@ -852,6 +1026,21 @@ pub(crate) fn input(
     let content = || string(&phase["caddy"][0], "content");
     let (kind, idx) = part.split_once('-').unwrap_or((part, ""));
     let index = || parsed_index(idx);
+    if plan["r3"].is_object() {
+        match (prefix, part) {
+            ("site" | "final", "read-caddy") => return Ok(Some(route_caddy::read_input())),
+            ("site" | "final" | "withdraw", "caddy") => {
+                let observed = if prefix == "withdraw" {
+                    json!({"state":"present","type":"file","sha256":digest(content()?)})
+                } else {
+                    publication_revision(plan, prefix, node, outputs)?
+                };
+                return route_caddy::publish_input(content()?, &observed, Replace::IfDifferent)
+                    .map(Some);
+            }
+            _ => {}
+        }
+    }
     let value = if prefix == "withdraw" {
         match kind {
             "caddy" => caddy(content()?, Some(digest(content()?))),
@@ -951,6 +1140,7 @@ pub(crate) fn input(
                 index()?,
                 &account(0)?,
                 outputs,
+                &plan["r3"]["signatures"],
             )?,
             _ => return Err(refused("route.step_unknown")),
         }
@@ -1011,8 +1201,10 @@ pub(crate) async fn failure(
         _ => return Err(refused("route.step_unknown")),
     };
     if retired {
-        tx.query("update routes set replaces_route_id=null, replacement_step=null, updated_at=CURRENT_TIMESTAMP
-            where id=? and status='active'").bind(replacement).update().await?;
+        if !intent["plan"]["r3"].is_object() {
+            tx.query("update routes set replaces_route_id=null, replacement_step=null, updated_at=CURRENT_TIMESTAMP
+                where id=? and status='active'").bind(replacement).update().await?;
+        }
         tx.query("update routes set failed_step=?, error_code=?, updated_at=CURRENT_TIMESTAMP where id=?")
             .bind(label).bind(code).bind(source).update().await?;
     } else {

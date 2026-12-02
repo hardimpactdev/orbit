@@ -14,6 +14,15 @@ if ($operation->kind !== 'route.update' || ! App\Infrastructure\Engine\RustEngin
     exit(2);
 }
 try {
+    $intent = $operation->input['route_update'];
+    $revision = $intent['plan']['r3'] ?? null;
+    if (is_array($revision) && $revision['resume'] === false) {
+        $node = App\Models\Node::query()->findOrFail($operation->node_id);
+        $before = app(App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer::class)->render($node);
+        if (! $before->buildable() || hash('sha256', $before->content) !== $revision['prior_sha256']) {
+            exit(1);
+        }
+    }
     echo App\Domain\Routes\RouteUpdateEngineFlow::assertCurrent($operation), "\n";
 } catch (App\Domain\Engine\EngineStepRefusal $error) {
     exit(1);

@@ -341,3 +341,46 @@ fn refuses_nonordinary_or_malformed_plans_before_binding() {
         assert!(build(&invalid).is_err(), "{path}");
     }
 }
+
+#[test]
+fn staged_publication_requires_phase_owned_regular_revisions() {
+    let (mut plan, _, mut outputs) = reference();
+    let prior = "a".repeat(64);
+    let prepared = digest(plan["publish"]["caddy"][0]["content"].as_str().unwrap());
+    let lasting = digest(plan["retire"]["caddy"][0]["content"].as_str().unwrap());
+    plan["r3"] = json!({"prior_sha256":prior,"resume":false});
+    let graph = build_r3(&plan).unwrap();
+    assert!(find(&graph, "csr-0").after.contains(&"site-2-guard-caddy".into()));
+    assert!(graph.iter().all(|step| !step.name.ends_with("-unlink-caddy")));
+    fn completed(value: Value) -> StepOutput {
+        StepOutput { output: Some(value.to_string()), done_ms: Some(1) }
+    }
+    let initial = "site-2-read-caddy".to_owned();
+    outputs.insert(initial.clone(), completed(json!({"state":"present","type":"symlink","link_sha256":prior})));
+    assert!(guard_preflight(&plan, &outputs).is_err());
+    outputs.insert(initial, completed(json!({"state":"present","type":"file","sha256":prior})));
+    guard_preflight(&plan, &outputs).unwrap();
+    let final_read = "final-2-read-caddy".to_owned();
+    outputs.insert(final_read.clone(), completed(json!({"state":"present","type":"file","sha256":prepared})));
+    assert!(input(&plan, find(&graph, "final-2-caddy"), &outputs).is_err());
+    outputs.insert("site-2-caddy".into(), completed(json!(1)));
+    assert_eq!(
+        input(&plan, find(&graph, "final-2-caddy"), &outputs).unwrap().unwrap()["caddy_publication"]["guard"]["sha256"],
+        prepared
+    );
+    outputs.insert(final_read, completed(json!({"state":"present","type":"file","sha256":lasting})));
+    assert!(input(&plan, find(&graph, "final-2-caddy"), &outputs).is_err());
+
+    let signatures = plan["leaves"].as_array().unwrap().iter()
+        .map(|_| "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n")
+        .collect::<Vec<_>>();
+    plan["r3"]["resume"] = json!(true);
+    plan["r3"]["signatures"] = json!(signatures);
+    plan["r3"]["final_promoted"] = json!(true);
+    let retry = build_r3(&plan).unwrap();
+    assert!(retry.iter().all(|step| step.name != "cutover" && !step.name.starts_with("csr-")));
+    assert_eq!(
+        input(&plan, find(&retry, "final-2-caddy"), &outputs).unwrap().unwrap()["caddy_publication"]["guard"]["sha256"],
+        lasting
+    );
+}

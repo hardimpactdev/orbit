@@ -54,6 +54,16 @@ else
 fi
 php artisan migrate --force --no-interaction
 php artisan config:cache
+if [[ -f "$B/r3-agent" ]]; then
+    php -r '
+        require "vendor/autoload.php";
+        $app = require "bootstrap/app.php";
+        $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+        $revision = app(App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer::class)->render(App\Models\Node::query()->findOrFail(2));
+        if (! $revision->buildable() || ! str_contains($revision->content, "old.ru.test") || str_contains($revision->content, "new.ru.test")) { exit(1); }
+        echo $revision->content;
+    ' >"$D/catalog-prior.caddy"
+fi
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
 launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
 launch subscriber php artisan orbit:engine-consume

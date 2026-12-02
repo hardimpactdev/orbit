@@ -47,6 +47,16 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
+        if ($family === 'route' && $route->named('route:update')) {
+            return app(HandleOperationIdempotency::class)->handle($request,
+                fn (Request $request): Response => $this->forward($request, $next, $family, $socket, $route));
+        }
+
+        return $this->forward($request, $next, $family, $socket, $route);
+    }
+
+    private function forward(Request $request, Closure $next, string $family, string $socket, Route $route): Response
+    {
         // Use the matched route, never an address or a forwarding header supplied by the caller.
         $path = $route->uri();
         foreach ($route->parameterNames() as $name) {
@@ -67,6 +77,9 @@ final readonly class RouteRustFamily
                 'route:target:set' => app(RustRouteTargetPlan::class)->capture(app(SetRouteTargetRequest::class), $target),
                 default => app(RustRouteCreatePlan::class)->capture(app(StoreRouteRequest::class)),
             };
+            if ($plan === null) {
+                return $next($request);
+            }
             $body = json_encode($plan, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         } else {
             $query = $request->server->getString('QUERY_STRING');
@@ -100,6 +113,11 @@ final readonly class RouteRustFamily
             $request->attributes->set('orbit.error_code', $code);
 
             return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
+        }
+
+        if ($family === 'route' && $route->named('route:update') && ! isset($plan['retry_of'])
+            && $upstream->status() === 409 && $upstream->json('error.code') === 'route.executor_unavailable') {
+            return $next($request);
         }
 
         if ($upstream->failed()) {

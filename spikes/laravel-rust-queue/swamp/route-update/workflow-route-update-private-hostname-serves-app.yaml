@@ -32,6 +32,15 @@ jobs:
           A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
           sha256sum "$A/orbit-agent" "$A/nats-server" /home/orbit/fw-proof/worker-routing/rust-gateway "$(command -v php)" "$(command -v caddy)" "$(command -v swamp)"
           if test "$OWNER" = rust; then sha256sum "$B/rust-gateway"; fi
+          if test -f "$B/r3-agent"; then
+            test "$OWNER" = rust
+            cat "$B/release.sha256"
+            sha256sum "$B/r3-agent"
+            "$B/fx" target "$N" -- sha256sum /usr/local/bin/orbit-agent
+            "$B/fx" target "$N" -- install -o root -g caddy -m 0640 /dev/stdin /etc/caddy/Caddyfile <"$D/catalog-prior.caddy"
+            "$B/fx" target "$N" -- /usr/sbin/runuser -u caddy -- /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            "$B/fx" target "$N" -- systemctl reload caddy.service
+          fi
 - name: change
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
@@ -130,7 +139,15 @@ jobs:
       behaviorName: '${{ "ru-orders-" + inputs.fixture }}'
       inputs:
         env: *env
-        run: 'D=$("$B/fx" path "$N"); "$B/fx" in "$N" -- "$B/observe" "$D" orders'
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/observe" "$D" orders
+          if test -f "$B/r3-agent"; then
+            "$B/fx" target "$N" -- sha256sum /etc/caddy/Caddyfile >"$D/last.sha256"
+            "$B/fx" target "$N" -- stat -c '%F %U %G %a' /etc/caddy/Caddyfile >"$D/last.metadata"
+            "$B/fx" in "$N" -- python3 "$B/verify-r3.py" "$D"
+          fi
   - name: ownership
     dependsOn: [{step: replacement, condition: *ok}]
     task:

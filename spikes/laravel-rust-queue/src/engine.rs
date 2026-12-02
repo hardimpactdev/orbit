@@ -716,6 +716,19 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
             {
                 return Ok(());
             }
+            if row.kind == "route.update"
+                && step.action == "config.apply"
+                && step.status == "sent"
+                && crate::route_update::staged_publication(&row.input, &step.name)
+                && verified.is_some_and(|reply| !matches!(reply.outcome,
+                    Outcome::Applied { .. } | Outcome::Failed { .. } | Outcome::Partial { .. }))
+            {
+                step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'engine.receipt_invalid'",
+                    vec![json!(now_ms())]).await?;
+                tx.commit().await?;
+                drop(_writer);
+                return advance(id, false).await;
+            }
         }
         if row.kind == route_caddy::KIND && name == route_caddy::POST_CHECK
             && step.status == "sent"

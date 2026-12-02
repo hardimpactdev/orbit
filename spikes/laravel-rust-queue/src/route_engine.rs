@@ -591,6 +591,9 @@ async fn local_update(
             .ok_or_else(|| invalid("route.target_missing"))?;
         return crate::route_update::current(plan, plan, &old_domain).map(Some);
     }
+    if step.action == "route.caddy_guard" {
+        return crate::route_update::guard_preflight(plan, outputs).map(Some);
+    }
     if let Some(i) = step.name.strip_prefix("sign-") {
         let i: usize = i
             .parse()
