@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Projects;
 
 use App\Domain\GitHub\GitHubRepository;
+use App\Domain\Tasks\TaskRustMaintenance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Arr;
@@ -26,7 +27,8 @@ final readonly class ProjectRustObservation
         $project = ValidatedData::object($operation->input['project']);
         $repository = GitHubRepository::fromOrigin(ValidatedData::string($project['repository']));
         $readings = [];
-        foreach (array_map(ValidatedData::object(...), Arr::array($result, 'observations', [])) as $observation) {
+        $observations = array_map(ValidatedData::object(...), Arr::array($result, 'observations', []));
+        foreach ($observations as $observation) {
             $url = $observation['url'] ?? null;
             $state = $observation['state'] ?? null;
             $head = $observation['head'] ?? null;
@@ -45,8 +47,13 @@ final readonly class ProjectRustObservation
             return false;
         }
 
+        $plans = TaskRustMaintenance::plans($operation, $observations);
+        if ($plans === null) {
+            return false;
+        }
+
         return app(ProjectRustSettlement::class)->completed($operation, $data, 'project_observe', [
-            'project' => $project, 'readings' => array_values($readings), 'findings' => $findings,
+            'project' => $project, 'readings' => array_values($readings), 'findings' => $findings, 'maintenance_finishes' => $plans,
         ]);
     }
 

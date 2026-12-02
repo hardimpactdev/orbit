@@ -6,6 +6,7 @@ mod environment_renew;
 pub(crate) mod environment_restart;
 pub(crate) mod project;
 mod tasks_sync;
+mod tasks_maintenance_finish;
 pub(crate) mod tasks_pull_request;
 mod tasks_sync_plan;
 
