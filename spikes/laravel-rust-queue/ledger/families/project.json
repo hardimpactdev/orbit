@@ -126,9 +126,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
           "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
           "php_vs_rust_parity": true,
-          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
-          "verified_at": "2026-12-02T18:48:40.122Z",
+          "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
@@ -238,9 +238,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
           "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
           "php_vs_rust_parity": true,
-          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
-          "verified_at": "2026-12-02T18:48:40.122Z",
+          "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]
@@ -261,7 +261,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "ddd2a26b56",
+        "commit": "4510badcb4",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -350,9 +350,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
           "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
           "php_vs_rust_parity": true,
-          "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+          "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
-          "verified_at": "2026-12-02T18:48:40.122Z",
+          "verified_at": "2026-12-02T18:59:26.476Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/forge-pair.yaml"
         }
       ]

@@ -46,9 +46,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/evidence/wave6-guest-pair.json",
           "notes": "Paired real guest issuance, sealed receipt replay, authentication and revocation. Full Gateway parity remains open.",
           "php_vs_rust_parity": false,
-          "run_id": "8fb07256-8aae-439c-b4cc-a055bceae674",
+          "run_id": "23fbf885-2522-4399-8217-58ab83ea77a6",
           "verdict": "passed",
-          "verified_at": "2026-12-02T18:50:31.662Z",
+          "verified_at": "2026-12-02T18:56:36.384Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/conn/environment_renew/guest-pair.yaml"
         }
       ]

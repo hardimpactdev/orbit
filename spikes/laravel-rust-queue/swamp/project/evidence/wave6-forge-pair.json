@@ -1,12 +1,12 @@
 {
   "scenario_id": "project-forge-pair",
-  "run_id": "d6206953-7889-46e0-becf-2dbeab2d4c00",
+  "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
   "job": "compare",
   "assert_step": "verify-parity-and-cleanup",
   "assert_step_status": "succeeded",
-  "verified_at": "2026-12-02T18:48:40.122Z",
-  "duration_ms": 18114,
-  "source_tree": "5899586f080fa80c4941dfbf62a4033b47fe2b79",
+  "verified_at": "2026-12-02T18:59:26.476Z",
+  "duration_ms": 11718,
+  "source_tree": "878abd0f317f83feb8dbc812cd87f6c286ec4a4f",
   "php_vs_rust_parity": true,
   "expected_and_observed": {
     "detect": [
