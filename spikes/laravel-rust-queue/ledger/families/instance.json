@@ -324,7 +324,7 @@
     },
     "instance.finalize": {
       "blockers": [
-        "Implement a Git mutation that verifies the expected source branch and commit while publishing the rename. Git 2.53 rejects a combined source deletion and conditional HEAD update on both files and reftable backends.",
+        "Implement a guarded rename that binds HEAD and the expected source commit while preserving the branch config and reflog. Git 2.53 rejects a combined source deletion and conditional HEAD update; libgit2's ref transaction publishes each ref independently without guaranteed ordering.",
         "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
       ],
       "chart": {
@@ -531,8 +531,8 @@
     },
     "instance.php_index": {
       "blockers": [
-        "Complete the scoped Phpactor build action registration and guarded seed promotion/recovery.",
-        "Implement the Gateway orchestration and run the matching Rust proof on a disposable fixture."
+        "Connect the registered Phpactor build, guest reads, guarded snapshot deletion, and activity-only unit actions to a durable Gateway worker with receipt replay and unit resumption.",
+        "Preserve stock seed preparation, workspace cleanliness, and manifest and historical snapshot handling. Run the paired live proof after worker settlement is wired."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -546,9 +546,9 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "0a162fe497",
+        "commit": "90c161f9fc",
         "missing_primitives": [
-          "Register the scoped guest Phpactor index build action and complete guarded seed promotion/recovery."
+          "Verify the remaining stock seed preparation and manifest requirements against the executor catalogue."
         ],
         "rust_modules": [],
         "status": "in_progress",
