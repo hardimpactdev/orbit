@@ -1,0 +1,78 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Fleet;
+
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Models\Operation;
+
+final readonly class RustFleetRollout
+{
+    private const string Path = '/usr/local/bin/orbit-agent';
+
+    private const string Unit = 'orbit-agent.service';
+
+    private const int MaxBytes = 268_435_456;
+
+    private const array Actions = ['file.read', 'file.download.ensure', 'systemd.unit.read', 'systemd.unit.executable.read', 'systemd.unit.restart'];
+
+    public function __construct(private RustReceiptPlan $worker) {}
+
+    /** @param list<array<string,mixed>> $nodes
+     * @return array<string,array<string,mixed>>|null
+     */
+    public function plan(array $nodes): ?array
+    {
+        if (count($nodes) !== 2) {
+            return null;
+        }
+        // Only enroll Nodes whose executor is independently installed and survives an observer restart.
+        $qualified = config()->array('orbit.rust_observer_rollout_nodes');
+        $steps = [];
+        foreach ($nodes as $node) {
+            $id = $node['node_id'];
+            $asset = $node['agent'];
+            $url = $asset['url'];
+            if (! in_array((string) $id, $qualified, true) || $node['skip_reason'] !== 'cli_not_required'
+                || ! is_string($asset['sha256']) || preg_match('/\A[0-9a-f]{64}\z/D', $asset['sha256']) !== 1
+                || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $url) !== 1
+                || ! $this->worker->available('fleet.rollout', $id, self::Actions, ['file.download.ensure_expected_digest'], revision: 2)) {
+                return null;
+            }
+            $file = ['path' => self::Path];
+            $unit = ['unit' => self::Unit, 'budget_ms' => 3_000];
+            $live = [...$unit, 'max_bytes' => self::MaxBytes];
+            $metadata = ['type' => 'file', 'sha256' => $asset['sha256'], 'uid' => 0, 'gid' => 0, 'mode' => '0755'];
+            $member = [
+                'disk-before' => ['action' => 'file.read', 'input' => $file, 'expect' => ['state' => 'present', 'type' => 'file'], 'capture' => true],
+                'download' => ['action' => 'file.download.ensure', 'input' => [...$file, 'url' => $url,
+                    'redirect_hosts' => parse_url($url, PHP_URL_HOST) === 'github.com' ? ['release-assets.githubusercontent.com'] : [],
+                    'sha256' => $asset['sha256'], 'max_bytes' => self::MaxBytes, 'budget_ms' => 90_000,
+                    'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0755']],
+                    'fleet_rollout' => true, 'receipt_expect' => ['sha256' => $asset['sha256'], 'uid' => 0, 'gid' => 0, 'mode' => 0755]],
+                'policy' => ['action' => 'systemd.unit.read', 'input' => $unit,
+                    'expect' => ['load_state' => 'loaded'],
+                    'expect_one_of' => ['unit_file_state' => ['enabled', 'disabled']], 'capture' => true],
+                'live-before' => ['action' => 'systemd.unit.executable.read', 'input' => $live,
+                    'expect' => ['active_state' => 'active'], 'capture' => true, 'optional' => true],
+                'restart' => ['action' => 'systemd.unit.restart', 'input' => [...$unit, 'parity' => true,
+                    'call_ms' => 90_000, 'polls' => 6, 'poll_ms' => 500], 'fleet_rollout' => true, 'receipt_expect' => ['verified_restart' => true]],
+                'disk-after' => ['action' => 'file.read', 'input' => $file, 'expect' => $metadata],
+                'live-after' => ['action' => 'systemd.unit.executable.read', 'input' => $live,
+                    'expect' => ['active_state' => 'active', 'sha256' => $asset['sha256']], 'capture' => true],
+            ];
+            foreach ($member as $phase => $step) {
+                $steps[$id.'-'.$phase] = [...$step, 'node' => $id];
+            }
+        }
+
+        return $steps;
+    }
+
+    /** @param array<string,array<string,mixed>> $steps */
+    public function bind(Operation $operation, array $steps): void
+    {
+        $this->worker->bind($operation, $steps);
+    }
+}

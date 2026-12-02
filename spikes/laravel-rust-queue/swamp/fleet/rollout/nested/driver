@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $1 =~ ^mf-[a-f0-9]{24}$ && $base == "/home/orbit/$1" ]]
+phase=$2
+source "$base/driver.env"
+[[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
+printf '%s\n' "$phase" >"$base/phase"
+exec 3>&1
+exec >"$base/$phase.log" 2>&1
+api() {
+    curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
+}
+observe() {
+    for octet in 2 3; do
+        ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" sudo -n bash -s <<'OBSERVE'
+set -eu
+binary=/usr/local/bin/orbit-agent
+unit=orbit-agent.service
+systemctl is-active --quiet "$unit"
+pid=$(systemctl show -p MainPID --value "$unit")
+sha256sum "$binary" "/proc/$pid/exe" | cut -d' ' -f1 | paste -sd' ' -
+stat -c '%u:%g:%a' "$binary"
+systemctl show -p InvocationID --value "$unit"
+systemctl show -p InvocationID --value orbit-executor.service
+wc -l </run/fleet-observer-starts
+for path in /usr/local/bin/orbit /usr/bin/orbit /etc/orbit/cli /home/orbit/.orbit /root/.orbit; do
+    test ! -e "$path" && test ! -L "$path"
+done
+test -z "$(ip route show default)"
+OBSERVE
+    done
+}
+cd "$base/source/apps/gateway"
+case "$phase" in
+create) test -e "$base/ready" ;;
+before)
+    observe >"$base/before"
+    php "$base/seed.php" plan "$base" >"$base/plan.json"
+    python3 - "$base" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rows = (base / "before").read_text().splitlines()
+digest = json.loads((base / "delivery.json").read_text())["artifacts"]["linux-x86_64"]["sha256"]
+assert len(rows) == 10
+for i in [0, 5]:
+    disk, live = rows[i].split()
+    assert disk == live and re.fullmatch(r"[a-f0-9]{64}", disk)
+    assert rows[i+1] == "0:0:755" and rows[i+4] == "1"
+    assert all(re.fullmatch(r"[a-f0-9]{32}", row) for row in rows[i+2:i+4])
+assert rows[0] != f"{digest} {digest}" and rows[5] == f"{digest} {digest}"
+plan = json.loads((base / "plan.json").read_text())
+assert plan["status"] == "ready" and plan["targets"] == [2, 3]
+PYTHON
+    printf '%s\n' eligible_observer_only_plan stale_then_current >&3
+    ;;
+request)
+    status=$(api /api/v1/fleet/rollout -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: $1" \
+        --data '{"node_ids":[3,2]}' -o "$base/accepted.json" -w '%{http_code}')
+    [[ $status == 202 ]]
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kind"]=="fleet.rollout" and type(d["id"]) is int; print(d["id"])' "$base/accepted.json" >"$base/operation"
+    printf '%s\n' http_202 one_rollout_operation >&3
+    ;;
+terminal)
+    id=$(<"$base/operation")
+    deadline=$((SECONDS + 400))
+    while (( SECONDS < deadline )); do
+        if [[ $(cat "$base/owner") == stock-php ]]; then
+            timeout 15 php "$base/seed.php" reconcile "$base" >>"$base/reconcile.log" 2>&1
+        fi
+        api "/api/v1/operations/$id" >"$base/terminal.json"
+        status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
+        [[ $status == succeeded ]] && break
+        [[ $status == queued || $status == running || $status == waiting ]] || exit 1
+        sleep 2
+    done
+    [[ ${status:-} == succeeded ]]
+    php "$base/seed.php" inspect "$base" >"$base/operation-audit.json"
+    python3 - "$base" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rows = json.loads((base / "terminal.json").read_text())["data"]["result"]["nodes"]
+audit = json.loads((base / "operation-audit.json").read_text())
+assert [(row["node_id"], row["outcome"]) for row in rows] == [(2, "converged"), (3, "unchanged")]
+assert [entry["id"] for entry in audit["intent"]] == [2, 3]
+for result, intent in zip(rows, audit["intent"], strict=True):
+    assert result["ok"] and result["step"] == "verify" and result["error_code"] is None
+    assert result["cli_version"] is None and result["agent_version"] == intent["agent_version"]
+    assert intent["skip_reason"] == "cli_not_required" and intent["cli_release"] is None and intent["profile"] == ""
+assert audit["owner"] == ("rust" if (base / "owner").read_text().strip() == "rust" else "php")
+if audit["owner"] == "rust":
+    steps = {step["name"]: step for step in audit["steps"]}
+    assert steps["2-live-after"]["done_ms"] <= steps["3-disk-before"]["first_sent_ms"]
+    orders = [(step["node_id"], step["action"], step["status"]) for step in steps.values()
+              if step["first_order_expires_ms"] is not None]
+    assert orders == [(2, "file.download.ensure", "done"), (2, "systemd.unit.restart", "done"),
+                      (3, "file.download.ensure", "done")]
+    assert steps["3-restart"]["status"] == "skipped"
+else:
+    assert not audit["steps"]
+PYTHON
+    printf '%s\n' succeeded ordered_delivery_results >&3
+    ;;
+observe)
+    observe >"$base/after"
+    python3 - "$base" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+before = (base / "before").read_text().splitlines()
+after = (base / "after").read_text().splitlines()
+digest = json.loads((base / "delivery.json").read_text())["artifacts"]["linux-x86_64"]["sha256"]
+assert len(before) == len(after) == 10
+assert after[0] == after[5] == f"{digest} {digest}"
+assert after[1] == after[6] == "0:0:755"
+assert after[2] != before[2] and after[4] == "2"
+assert before[5:] == after[5:]
+assert after[3] == before[3]
+PYTHON
+    printf '%s\n' disk_and_live_digests_match changed_restarted_once current_invocation_unchanged no_cli_or_converge >&3
+    ;;
+cleanup)
+    touch "$base/cleanup-requested"
+    deadline=$((SECONDS + 100))
+    while (( SECONDS < deadline )) && [[ ! -e $base/hosts-removed ]]; do sleep 1; done
+    test -e "$base/hosts-removed"
+    echo leftovers=0 >&3
+    ;;
+*) exit 2 ;;
+esac
