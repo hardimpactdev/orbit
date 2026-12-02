@@ -36,10 +36,16 @@ final readonly class RustAptToolSettlement
                 $tools[] = ['id' => $id, 'status' => $installed ? 'installed' : 'failed', 'installed_version' => $after['coordinate']];
                 $changed += (int) ($apply?->output === '1');
             }
+            if ($timedOut) {
+                $this->converge->late($operation, 'failed', ['tools' => $tools], []);
+                $this->direct->project($operation, [...$data, 'error_code' => 'operation.timed_out'],
+                    ['error_code' => 'operation.timed_out']);
+
+                return;
+            }
             $complete = count($tools) === count($members);
             $this->converge->apply($operation, [...$data,
-                'status' => $timedOut ? 'interrupted' : ($complete && $data['status'] !== 'cancelled' ? 'succeeded' : $data['status']),
-                'error_code' => $timedOut ? 'operation.timed_out' : null,
+                'status' => $complete && $data['status'] !== 'cancelled' ? 'succeeded' : $data['status'],
                 'result' => ['succeeded' => $complete, 'cleanup_complete' => $complete, 'changed' => $changed, 'tools' => $tools],
             ]);
 
