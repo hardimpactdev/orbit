@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\RoleName;
@@ -65,7 +64,7 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
     it('atomically upserts, updates in place, and deletes panels while publishing profile events and redacting activity', function (): void {
         // Issue profile event key for desktop.
         panel_api_call($this->desktop, 'GET', 'me')->assertOk();
-        Event::fake([NamedBroadcast::class]);
+        $client = NatsTestClient::install();
 
         // 1. Upsert first panel (without id in body; defaults from path).
         $first = panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
@@ -80,7 +79,8 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
             ->and($first->json('data.settings.panels.items.0.id'))->toBe('orbit')
             ->and($first->json('data.settings.panels.items.0.name'))->toBe('Orbit');
 
-        Event::assertDispatched(NamedBroadcast::class, 1);
+        $profilePublishes = array_filter(array_keys($client->requests), static fn (string $subject): bool => str_starts_with($subject, 'orbit.conn.profile.'));
+        expect($profilePublishes)->toHaveCount(1);
 
         // 2. Append second panel.
         $second = panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/logs", [
@@ -176,12 +176,11 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
         Carbon::setTestNow();
     });
 
-    it('includes nats_url in GET /api/v1/conn/realtime when GatewayBus websocket is configured', function (): void {
-        // Without NATS ws configured, nats_url is omitted.
+    it('returns nats_url in GET /api/v1/conn/realtime without Reverb fields', function (): void {
+        // Without NATS ws configured, nats_url is null and no Reverb fields are returned.
         config(['orbit.engine.nats.seed' => '', 'orbit.engine.nats.ws_cert' => '', 'orbit.engine.nats.ws_key' => '']);
         $without = panel_api_call($this->desktop, 'GET', 'realtime')->assertOk()->json('data');
-        expect($without)->toHaveKeys(['url', 'key'])
-            ->and($without)->not->toHaveKey('nats_url');
+        expect($without)->toBe(['nats_url' => null]);
 
         // With NATS ws configured and a Gateway node, nats_url is present.
         $gateway = panel_api_node('gateway', '10.44.0.1');
@@ -194,25 +193,7 @@ describe('ConnProfile atomic panel API and NATS profile auth', function (): void
         ]);
 
         $with = panel_api_call($this->desktop, 'GET', 'realtime')->assertOk()->json('data');
-        expect($with['nats_url'])->toBe('wss://10.44.0.1:4223');
-    });
-
-    it('rechecks binding currency before NATS publish if Reverb delivery rotates the key', function (): void {
-        panel_api_call($this->desktop, 'GET', 'me')->assertOk();
-        $binding = ConnProfileBinding::query()->where('node_id', $this->desktop->id)->firstOrFail();
-        $client = NatsTestClient::install();
-
-        Event::listen(NamedBroadcast::class, static function () use ($binding): void {
-            app(ConnProfileEvents::class)->replace($binding->fresh());
-        });
-
-        panel_api_call($this->beast, 'PUT', "profiles/{$this->profile->id}/panels/orbit", [
-            'name' => 'Orbit',
-            'url' => 'https://orbit-panel.orbit',
-        ])->assertOk();
-
-        $profilePublishes = array_filter(array_keys($client->requests), static fn (string $subject): bool => str_starts_with($subject, 'orbit.conn.profile.'));
-        expect($profilePublishes)->toBe([]);
+        expect($with)->toBe(['nats_url' => 'wss://10.44.0.1:4223']);
     });
 
     it('isolates realtime publish cooldown per stream and redacts live profile event key from warning logs', function (): void {

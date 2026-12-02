@@ -51,10 +51,9 @@ Route::middleware([
             Route::post('launches/{operation_id}/cancel', [ConnLaunchesController::class, 'cancel'])->whereNumber('operation_id')->name('conn:launch:cancel');
             Route::post('launches/{operation_id}/retry', [ConnLaunchesController::class, 'retry'])->whereNumber('operation_id')->name('conn:launch:retry');
         });
-        // Profile events (/reference/conn#profile-events): discovery and the auth of the caller's own profile channel only.
+        // Profile events (/reference/conn#profile-events): NATS WebSocket discovery for Conn profile notices.
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('realtime', [ConnRealtimeController::class, 'show'])->name('conn:realtime:show');
-            Route::post('broadcasting/auth', [ConnRealtimeController::class, 'authenticate'])->name('conn:realtime:auth');
         });
         Route::put('me/profile', [ConnNodesController::class, 'bindProfile'])->name('conn:me:profile');
         Route::middleware(RequireConnPush::class)->group(function (): void {

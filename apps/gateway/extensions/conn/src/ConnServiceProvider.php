@@ -24,8 +24,6 @@ use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Models\AgentThread;
 use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Scheduling\Schedule;
-use Illuminate\Foundation\Http\Middleware\TrimStrings;
-use Illuminate\Http\Request;
 use Orbit\Extensions\Conn\Actions\RecordConnThreadUsageAction;
 use Orbit\Extensions\Conn\Console\AdvanceConnOwedWorkCommand;
 use Orbit\Extensions\Conn\Console\EnrolConnManagedTargetCommand;
@@ -119,8 +117,6 @@ final class ConnServiceProvider extends ExtensionServiceProvider
                 app(RecordConnThreadUsageAction::class)->applyStoredToAgentThread($thread);
             }
         });
-        // The profile channel auth compares the exact name it was sent (/reference/conn#profile-events), so it is not trimmed.
-        TrimStrings::skipWhen(static fn (Request $request): bool => $request->is('api/v1/conn/broadcasting/auth'));
         $this->commands([
             RenewConnEnvironmentsCommand::class,
             AdvanceConnOwedWorkCommand::class,

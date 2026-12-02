@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Domain;
 
-use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Engine\NodeBusAccess;
@@ -23,8 +22,8 @@ use Orbit\Extensions\Conn\Models\ConnProfileBinding;
 use Throwable;
 
 /**
- * Tells the Nodes bound to a profile its committed document version over Reverb
- * ([Profile events](/reference/conn#profile-events)). Each binding has a random key that names its private channel. The
+ * Tells the Nodes bound to a profile its committed document version over NATS `PROFILE_NOTICES`
+ * ([Profile events](/reference/conn#profile-events)). Each binding has a random key that names its profile channel. The
  * key is the binding's generation: every bind, edge removal, serving Node removal and observed lapse replaces it, and it
  * ends 15 minutes after it was issued. A write captures the keys of its audience under the profile lock and, after the
  * outermost commit, sends only to a key that is still current.
@@ -164,18 +163,6 @@ final readonly class ConnProfileEvents implements NatsProfileAuthenticator
             foreach ($audience as $captured) {
                 // A notice never fails the committed write, nor the notices of the other recipients.
                 try {
-                    if ($this->canDeliver($captured['id'], $captured['key'], $profileId)) {
-                        $this->broadcaster->deliver(
-                            new NamedBroadcast('conn-profile.'.$captured['key'], self::Event, ['profile_id' => $profileId, 'version' => $version]),
-                            ['type' => self::Event, 'id' => $profileId],
-                        );
-                    }
-                } catch (Throwable $exception) {
-                    Log::warning('conn.profile_event_failed', ['profile_id' => $profileId, 'binding_id' => $captured['id'], 'transport' => 'reverb', 'exception' => $exception->getMessage()]);
-                }
-
-                try {
-                    // Recheck after Reverb delivery in case a delay allowed key rotation or access revocation.
                     if ($this->canDeliver($captured['id'], $captured['key'], $profileId)) {
                         $this->bus->publishProfileUpdated($captured['key'], $profileId, $version);
                     }
