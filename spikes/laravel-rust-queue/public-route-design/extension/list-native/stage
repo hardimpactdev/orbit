@@ -62,5 +62,5 @@ PY
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     swamp repo init repo --tool none --no-vault --json
-    cp tools/workflow.yaml repo/workflows/extension-list-r3-pair.yaml
+    cp tools/workflow.yaml repo/workflows/workflow-extension-list-r3-pair.yaml
 ' bash "$base" "$approval" "$chart" "$php" "$rust" "$implementation" "$matched" "$binary_sha"
