@@ -32,7 +32,7 @@ final readonly class RustInstanceAdmission
 
     public static function select(Request $request, Route $route): void
     {
-        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister')) {
+        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register')) {
             return;
         }
         if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan('instance.complete.r5')) {
@@ -138,6 +138,30 @@ final readonly class RustInstanceAdmission
         $operation = app(StartOperationAction::class)->execute('instance.unregister', 'instance', $instance->id, $instance->node_id,
             $input, $caller, $requestId, start: false);
         $this->bind($operation, ['instance_plan' => 'instance.unregister.host']);
+
+        return $operation;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function register(Instance $instance, array $input, ?string $requestId): ?Operation
+    {
+        if (! self::selected('instance:register') || ($input['protect_environment'] ?? null) !== true
+            || ($input['run_setup'] ?? null) !== false || ($input['setup'] ?? null) !== null
+            || ($input['members'] ?? null) !== [] || ($input['route_id'] ?? null) !== null
+            || ! is_string($input['application'] ?? null)
+            || preg_match('#^/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$#D', $input['application']) !== 1
+            || array_intersect(['.', '..'], explode('/', $input['application'])) !== []) {
+            return null;
+        }
+        $bus = app(EngineBus::class);
+        if (! in_array('file.ensure_metadata', $bus->nodeFeatures($instance->node_id), true)
+            || ! in_array('file.ensure', $bus->nodeActions($instance->node_id), true)
+            || ! in_array('file.ensure', $bus->nodeTargetActions($instance->node_id), true)) {
+            return null;
+        }
+        $operation = app(StartOperationAction::class)->execute('instance.register', 'instance', $instance->id, $instance->node_id,
+            $input, 'operator', $requestId, start: false);
+        $this->bind($operation, ['instance_plan' => 'instance.register.protect_environment']);
 
         return $operation;
     }
