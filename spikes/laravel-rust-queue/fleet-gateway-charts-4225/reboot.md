@@ -18,11 +18,11 @@ Use distinct signed reads only. Stock file.read can check marker presence only w
 
 Reviewed PHP, workflow and executor contracts at `f9f06d2cb1917ed750371897a5805e0af5b797fe`. ADR 0275 assigns signed orders, receipts, nonces and subject builders to `orbit-nats`. Stock PHP retains its wire-compatible engine bus and each selected root retains its bound owner through terminal settlement.
 
-Use `machine.boot.read` for the boot ID and `machine.kernel.read` for the running release. Existing `file.read` lacks marker mtime and `systemd.unit.read` addresses one unit, so due-marker mtime and a bounded failed-unit list remain prerequisites. #4473 fences a reboot by stable step reference across renewed deliveries; the approved held assessment issues no reboot or drain. Stop later reads on timeout/cancel and preserve stock unknown versus recorded halt reporting.
+Use `machine.boot.read` for the boot ID and `machine.kernel.read` for the running release. Use `file.stat` for authoritative marker absence and UTC mtime, and `systemd.unit.failed_list` for a bounded set of failed units. #4473 fences a reboot by stable step reference across renewed deliveries; the approved held assessment issues no reboot or drain. Stop later reads on timeout/cancel and preserve stock unknown versus recorded halt reporting.
 
 ## Planned comparison · held-boot-assessment
 
-Use equivalent disposable enrolled ordinary Linux fixtures with explicit administrative holds. Verify one known-present marker and one absent marker, initial boot IDs, kernel and unit invocation IDs. Make one explicit manual POST per owner with the same logical order, then poll both Operations. Assert deferred/operator_hold and not_due rows, marker-derived due time, public order, unchanged boot/unit identities and no drain/reboot orders. Compare native stock observations with candidate signed receipts. Always restore or remove case-owned state and independently confirm cleanup. Fixture and typed read capabilities pending. Planned and unrun.
+Use equivalent disposable enrolled ordinary Linux fixtures with explicit administrative holds. Verify one known-present marker and one absent marker, initial boot IDs, kernel and unit invocation IDs. Make one explicit manual POST per owner with the same logical order, then poll both Operations. Assert deferred/operator_hold and not_due rows, marker-derived due time, public order, unchanged boot/unit identities and no drain/reboot orders. Compare native stock observations with candidate signed receipts. Always restore or remove case-owned state and independently confirm cleanup. The worker, public admission, and fixture driver remain pending. The live comparison is unrun.
 
 ## Source pin
 
