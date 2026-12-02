@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:04:59Z",
+  "updated_at": "2026-12-02T16:10:29Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,10 +8,10 @@
     "implemented_operations": 36,
     "proven_operations": 21,
     "passed_swamp_baselines": 66,
-    "active_instances": 1,
-    "running_subagents": 1,
-    "in_progress_families_count": 1,
-    "in_progress_operations_count": 32
+    "active_instances": 2,
+    "running_subagents": 4,
+    "in_progress_families_count": 6,
+    "in_progress_operations_count": 43
   },
   "instances": [
     {
@@ -47,24 +47,67 @@
       "name": "mig-database",
       "instance_id": 4254,
       "branch": "migration/database",
-      "head_sha": "4d0604ba7d",
+      "head_sha": "3c3736f718",
       "env_id": "d7130e52-434e-4969-9afa-db2788c66ac6",
       "thread_id": "orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
       "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
-      "status": "idle",
-      "coordinator_run_status": "queued",
-      "root_disk_pct": "34%",
+      "status": "running",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "35%",
       "inner_pool_pct": "62%",
       "owned_families": [
         "database",
         "database_server",
         "database_user"
       ],
-      "active_families": [],
-      "active_operations": [],
-      "running_subagents": [],
+      "active_families": [
+        "database",
+        "database_server",
+        "database_user"
+      ],
+      "active_operations": [
+        "database.destroy",
+        "database.read",
+        "database.update",
+        "database.write",
+        "database_server.create",
+        "database_server.destroy",
+        "database_server.close",
+        "database_user.create"
+      ],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:279a2fdb-c7a2-4fe4-a2f7-5a07d6068ad0:delegate-task:1bba234d-4819-4f7e-a1a3-7ef19d2fc0a5",
+          "title": "Wave 4 database destroy, read, write, and update",
+          "status": "running",
+          "families": [
+            "database"
+          ],
+          "operations": [
+            "database.destroy",
+            "database.read",
+            "database.update",
+            "database.write"
+          ]
+        },
+        {
+          "id": "node:delegated-task:command:mcp:279a2fdb-c7a2-4fe4-a2f7-5a07d6068ad0:delegate-task:d193a943-e1c0-447f-a6f5-0b16456a1e79",
+          "title": "Wave 4 database create, import, server and user adapters",
+          "status": "running",
+          "families": [
+            "database_server",
+            "database_user"
+          ],
+          "operations": [
+            "database_server.create",
+            "database_server.destroy",
+            "database_server.close",
+            "database_user.create"
+          ]
+        }
+      ],
       "completed_subagents_count": 9,
-      "summary": "The integrated task check requires a Gateway engine documentation update for the PHP receipt fence. I\u2019ll use the writing-documentation skill to update the owning section, then rerun the checks."
+      "summary": " sets and verified that locked Cargo metadata resolves for both workspaces.  The working tree is clean, and `database_server.destroy` remains `proven`. Disk usage is 35% on `/` and 62% on `/srv/inner-pool`. The other nine operations await their Wave 4 results."
     },
     {
       "name": "mig-node-tool",
@@ -93,13 +136,13 @@
       "name": "mig-conn-tasks",
       "instance_id": 4256,
       "branch": "migration/conn-tasks",
-      "head_sha": "7923c556df",
+      "head_sha": "60793c2f36",
       "env_id": "01029dfc-7403-41a9-a0bd-b9fcb851a92a",
       "thread_id": "orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "42%",
+      "root_disk_pct": "46%",
       "inner_pool_pct": "56%",
       "owned_families": [
         "conn",
@@ -109,32 +152,77 @@
         "executor"
       ],
       "active_families": [
-        "project"
+        "conn",
+        "tasks",
+        "proof"
       ],
       "active_operations": [
-        "project.detect",
-        "project.observe",
-        "project.pr_merge",
-        "project.routine"
+        "conn.environment_renew",
+        "conn.environment_restart",
+        "conn.gateway_sessions_revoke",
+        "conn.launch",
+        "conn.launch_dispatch",
+        "conn.launch_inspect",
+        "conn.pairing_create",
+        "conn.pairing_revoke",
+        "conn.session_hold",
+        "tasks.cancel",
+        "tasks.check",
+        "tasks.copy_turn",
+        "tasks.dependency_merge",
+        "tasks.maintenance_finish",
+        "tasks.pr_merge",
+        "tasks.pr_ready",
+        "tasks.provision",
+        "tasks.publish",
+        "tasks.sync",
+        "proof.command",
+        "proof.verify"
       ],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:b1fe5c00-11e3-45cc-97c7-d259468c4518:delegate-task:66a961c2-dd90-43b5-be84-e7c760a853cd",
-          "title": "Wave 4 A \u00b7 Project PHP bridges",
+          "id": "node:delegated-task:command:mcp:b1fe5c00-11e3-45cc-97c7-d259468c4518:delegate-task:dccbff4f-0638-46bc-b562-7c6cb05c9d43",
+          "title": "Resume Wave 4 guest host primitives",
+          "status": "running",
+          "families": [],
+          "operations": []
+        },
+        {
+          "id": "node:delegated-task:command:mcp:b1fe5c00-11e3-45cc-97c7-d259468c4518:delegate-task:4438fecd-377a-4bb7-9c7e-1f716f5eeaa6",
+          "title": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
           "status": "running",
           "families": [
-            "project"
+            "conn",
+            "tasks",
+            "proof"
           ],
           "operations": [
-            "project.detect",
-            "project.observe",
-            "project.pr_merge",
-            "project.routine"
+            "conn.environment_renew",
+            "conn.environment_restart",
+            "conn.gateway_sessions_revoke",
+            "conn.launch",
+            "conn.launch_dispatch",
+            "conn.launch_inspect",
+            "conn.pairing_create",
+            "conn.pairing_revoke",
+            "conn.session_hold",
+            "tasks.cancel",
+            "tasks.check",
+            "tasks.copy_turn",
+            "tasks.dependency_merge",
+            "tasks.maintenance_finish",
+            "tasks.pr_merge",
+            "tasks.pr_ready",
+            "tasks.provision",
+            "tasks.publish",
+            "tasks.sync",
+            "proof.command",
+            "proof.verify"
           ]
         }
       ],
-      "completed_subagents_count": 19,
-      "summary": "irs, and Conn still needs the stock provider leg and public parity. The slice\u2019s docs-impact check still flags six mapped pages.  Disk usage is **42%** on `/` and **56%** on `/srv/inner-pool`. The `f2c7ffddce` merge remains queued until the Project slice lands."
+      "completed_subagents_count": 20,
+      "summary": "4 follow-through \u00b7 Tasks and Conn paired proofs](conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/thread:delegated-task:command:mcp:b1fe5c00-11e3-45cc-97c7-d259468c4518:delegate-task:4438fecd-377a-4bb7-9c7e-1f716f5eeaa6) will use the merged Gateway plumbing."
     },
     {
       "name": "mig-instance-fleet",
@@ -161,13 +249,53 @@
     }
   ],
   "in_progress_families": {
-    "project": {
+    "conn": {
       "instance": "mig-conn-tasks",
       "branch": "migration/conn-tasks",
       "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 4 A \u00b7 Project PHP bridges",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
       "status": "running",
-      "updated_at": "2026-12-02T16:04:59Z"
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "database": {
+      "instance": "mig-database",
+      "branch": "migration/database",
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database destroy, read, write, and update",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "database_server": {
+      "instance": "mig-database",
+      "branch": "migration/database",
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "database_user": {
+      "instance": "mig-database",
+      "branch": "migration/database",
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "proof": {
+      "instance": "mig-conn-tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks": {
+      "instance": "mig-conn-tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     }
   },
   "in_progress_operations": {
@@ -185,33 +313,86 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "conn.environment_renew": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "conn.environment_restart": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
     "conn.gateway_sessions_revoke": {
       "instance": "mig-conn-tasks",
       "family": "conn",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "conn.launch": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "conn.launch_dispatch": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "conn.launch_inspect": {
+      "instance": "mig-conn-tasks",
+      "family": "conn",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "conn.pairing_create": {
       "instance": "mig-conn-tasks",
       "family": "conn",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "conn.pairing_revoke": {
       "instance": "mig-conn-tasks",
       "family": "conn",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "conn.session_hold": {
       "instance": "mig-conn-tasks",
       "family": "conn",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database.create": {
       "instance": "mig-database",
@@ -224,8 +405,10 @@
       "instance": "mig-database",
       "family": "database",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database destroy, read, write, and update",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database.import": {
       "instance": "mig-database",
@@ -238,43 +421,64 @@
       "instance": "mig-database",
       "family": "database",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database destroy, read, write, and update",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database.update": {
       "instance": "mig-database",
       "family": "database",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database destroy, read, write, and update",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database.write": {
       "instance": "mig-database",
       "family": "database",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database destroy, read, write, and update",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database_server.close": {
       "instance": "mig-database",
       "family": "database_server",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database_server.create": {
       "instance": "mig-database",
       "family": "database_server",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "database_server.destroy": {
+      "instance": "mig-database",
+      "family": "database_server",
+      "branch": "migration/database",
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "database_user.create": {
       "instance": "mig-database",
       "family": "database_user",
       "branch": "migration/database",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/d7130e52-434e-4969-9afa-db2788c66ac6/orch-d51eedf9-c261-4748-8f14-95ddfb6ffd4e",
+      "activity": "Wave 4 database create, import, server and user adapters",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "executor.power_proof": {
       "instance": "mig-conn-tasks",
@@ -332,62 +536,113 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "project.detect": {
-      "instance": "mig-conn-tasks",
-      "family": "project",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 4 A \u00b7 Project PHP bridges",
-      "status": "running",
-      "updated_at": "2026-12-02T16:04:59Z"
-    },
-    "project.observe": {
-      "instance": "mig-conn-tasks",
-      "family": "project",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 4 A \u00b7 Project PHP bridges",
-      "status": "running",
-      "updated_at": "2026-12-02T16:04:59Z"
-    },
-    "project.pr_merge": {
-      "instance": "mig-conn-tasks",
-      "family": "project",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 4 A \u00b7 Project PHP bridges",
-      "status": "running",
-      "updated_at": "2026-12-02T16:04:59Z"
-    },
-    "project.routine": {
-      "instance": "mig-conn-tasks",
-      "family": "project",
-      "branch": "migration/conn-tasks",
-      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
-      "activity": "Wave 4 A \u00b7 Project PHP bridges",
-      "status": "running",
-      "updated_at": "2026-12-02T16:04:59Z"
-    },
     "proof.command": {
       "instance": "mig-conn-tasks",
       "family": "proof",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "proof.verify": {
       "instance": "mig-conn-tasks",
       "family": "proof",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.cancel": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.check": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.copy_turn": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.dependency_merge": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.maintenance_finish": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.pr_merge": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.pr_ready": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.provision": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
+    },
+    "tasks.publish": {
+      "instance": "mig-conn-tasks",
+      "family": "tasks",
+      "branch": "migration/conn-tasks",
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "tasks.sync": {
       "instance": "mig-conn-tasks",
       "family": "tasks",
       "branch": "migration/conn-tasks",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/01029dfc-7403-41a9-a0bd-b9fcb851a92a/orch-5122a42f-ed4d-4ebe-862f-0be6349605f7",
+      "activity": "Wave 4 follow-through \u00b7 Tasks and Conn paired proofs",
+      "status": "running",
+      "updated_at": "2026-12-02T16:10:29Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops",
