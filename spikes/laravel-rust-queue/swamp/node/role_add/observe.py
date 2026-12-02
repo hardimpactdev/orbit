@@ -13,22 +13,34 @@ def require(condition, label):
         raise RuntimeError(label)
 
 
-def observe():
+def observe(expected_events=None):
     raw = subprocess.check_output(["php", str(bundle / "fixture.php"), "observe", case])
     state = json.loads(raw)
     if case != "role_converge":
-        log = Path("storage/logs/laravel.log")
-        entries = [] if not log.exists() else re.findall(
-            r"Broadcasting \[node.updated\] on channels \[private-orbit\] with payload:\s*(\{.*?\n\})",
-            log.read_text(), re.DOTALL,
-        )
-        events = [json.loads(entry) for entry in entries]
         node_id = state["target"]["id"]
-        events = [event for event in events if event["id"] == node_id]
         if "jetstream_events" in state:
             stream = [event for event in state.pop("jetstream_events") if event["id"] == node_id]
-            require(stream == events, "JetStream and Gateway broadcaster envelopes match")
-            state["jetstream_verified"] = True
+            wire = Path.home() / "reverb.jsonl"
+            limit = time.monotonic() + 5
+            while True:
+                events = [] if not wire.exists() else [
+                    event for line in wire.read_text().splitlines()
+                    if (event := json.loads(line))["id"] == node_id
+                ]
+                if stream == events and (expected_events is None or len(events) == expected_events):
+                    break
+                require(time.monotonic() < limit, "JetStream and Reverb notice envelopes or counts differ")
+                time.sleep(0.05)
+                refreshed = subprocess.check_output(["php", str(bundle / "fixture.php"), "observe", case])
+                stream = [event for event in json.loads(refreshed)["jetstream_events"] if event["id"] == node_id]
+            state["live_notices_verified"] = True
+        else:
+            log = Path("storage/logs/laravel.log")
+            entries = [] if not log.exists() else re.findall(
+                r"Broadcasting \[node.updated\] on channels \[private-orbit\] with payload:\s*(\{.*?\n\})",
+                log.read_text(), re.DOTALL,
+            )
+            events = [event for entry in entries if (event := json.loads(entry))["id"] == node_id]
         state["node_events"] = [event["data"] for event in events]
     return state
 
@@ -70,7 +82,8 @@ def exercise(method, path, body, expected_target, expected_result):
     elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
     require(status == 202, f"admission HTTP {status}, error {payload.get('error', {}).get('code')}")
     receipt = payload["data"]
-    after = observe()
+    expected_events = len(before.get("node_events", [])) + 1
+    after = observe(expected_events)
     operation = after["operations"][-1]
     require(len(after["operations"]) == len(before["operations"]) + 1, "one new Operation")
     require(operation["kind"] == receipt["kind"] == "node." + case, "Operation kind")
@@ -97,7 +110,9 @@ def exercise(method, path, body, expected_target, expected_result):
 
     replay_status, replay = request(method, path, body, key)
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
-    require(observe() == after, "replay preserved persisted state")
+    if after.get("live_notices_verified"):
+        time.sleep(0.3)
+    require(observe(expected_events) == after, "replay preserved persisted state")
     changed = ({**body, "purge_data": True} if method == "DELETE"
                else {**body, "clients": ["grok"]})
     refusal(method, path, changed, 409, "operation.idempotency_conflict", key)
@@ -109,7 +124,7 @@ def exercise(method, path, body, expected_target, expected_result):
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
         "engine_steps": after["engine_steps"],
-        **({"jetstream_verified": True} if after.get("jetstream_verified") else {}),
+        **({"live_notices_verified": True} if after.get("live_notices_verified") else {}),
         **({"node_updated": event_payload} if event_payload is not None else {}),
     }
 

@@ -18,7 +18,7 @@ def step(job_name, step_name):
     return item
 
 
-case, source, *candidate = sys.argv[1:]
+case, source, live, *candidate = sys.argv[1:]
 run = json.loads(Path("run.json").read_text())
 if not run["jobs"]:
     raise RuntimeError(f"Swamp returned zero jobs ({run.get('status')})")
@@ -34,12 +34,16 @@ if run["status"] != "succeeded" or effects["effects_verified"] is not True or cl
 if candidate and effects.get("parity") is not True:
     raise RuntimeError("Swamp did not record PHP/Rust parity")
 
+if live == "true" and not all(entry.get("live_notices_verified") is True for entry in effects["effects"]):
+    raise RuntimeError("Swamp did not verify both live notice transports")
+
 print(json.dumps({
-    "case_id": f"node-{case.replace('_', '-')}-" + ("pair" if candidate else "stock-php"),
+    "case_id": f"node-{case.replace('_', '-')}-" + ("pair-live-notices" if live == "true" else "pair" if candidate else "stock-php"),
     "operation": f"node.{case}",
     "source_commit": source,
     "php_owner": "stock",
-    **({"rust_source_commit": candidate[0], "php_vs_rust_parity": True} if candidate else {}),
+    **({"rust_source_commit": candidate[0], "rust_sha256": candidate[1],
+        "php_vs_rust_parity": True} if candidate else {}),
     "instance": "mig-node-tool",
     "runner": "nested-gateway",
     "workflow_id": str(uuid.UUID(run["workflowId"])),

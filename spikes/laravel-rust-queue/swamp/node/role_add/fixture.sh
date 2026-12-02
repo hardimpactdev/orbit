@@ -56,6 +56,10 @@ case "$action" in
         }
         export PROOF_OWNER="$owner"
         if [[ -x "$bundle/nats-server" ]]; then
+            php "$bundle/fixture.php" seed-reverb "$case_name" >"$fixture/reverb.env"
+            set -a
+            source "$fixture/reverb.env"
+            set +a
             export ORBIT_NATS_SEED
             ORBIT_NATS_SEED=$(php "$bundle/fixture.php" seed-bus "$case_name")
             php "$bundle/fixture.php" bus-config "$case_name" >"$fixture/nats.conf"
@@ -65,8 +69,33 @@ case "$action" in
                 sleep 0.1
             done
             php "$bundle/fixture.php" bus-setup "$case_name" >"$fixture/bus.log" 2>&1
-        fi
-        if [[ "$case_name" != role_converge ]]; then
+            mkdir -p "$ORBIT_HOME/ca" "$fixture/reverb/cache" "$fixture/reverb/storage/logs"
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+                -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' \
+                -keyout "$fixture/reverb/key.pem" -out "$ORBIT_HOME/ca/root.pem" >"$fixture/tls.log" 2>&1
+            cat >"$fixture/reverb/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://reverb.orbit {
+    bind 127.0.0.1
+    tls $ORBIT_HOME/ca/root.pem $fixture/reverb/key.pem
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+            caddy run --config "$fixture/reverb/Caddyfile" >"$fixture/caddy.log" 2>&1 &
+            (
+                cd "$bundle/reverb"
+                export APP_CONFIG_CACHE="$fixture/reverb/cache/config.php"
+                export APP_PACKAGES_CACHE="$fixture/reverb/cache/packages.php"
+                export APP_SERVICES_CACHE="$fixture/reverb/cache/services.php"
+                export LARAVEL_STORAGE_PATH="$fixture/reverb/storage"
+                export CACHE_STORE=array
+                exec php artisan reverb:start --host=127.0.0.1 --port=18080
+            ) >"$fixture/reverb.log" 2>&1 &
+        elif [[ "$case_name" != role_converge ]]; then
             sed -i "s/'default' => 'null'/'default' => 'log'/" config/broadcasting.php
         fi
         if [[ "$owner" == php ]]; then
@@ -88,6 +117,30 @@ case "$action" in
             fi
             sleep 0.1
         done
+        if [[ -x "$bundle/nats-server" ]]; then
+            auth_port=18431
+            if [[ "$owner" == rust ]]; then
+                auth_port=18432
+                php -S 127.0.0.1:"$auth_port" -t public public/index.php >"$fixture/auth.log" 2>&1 &
+            fi
+            for ((attempt=0; attempt<50; attempt++)); do
+                if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:"$auth_port"/up 2>/dev/null &&
+                    curl -sS --max-time 1 --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.1 \
+                        -o /dev/null https://reverb.orbit/up 2>/dev/null &&
+                    (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null; then
+                    break
+                fi
+                sleep 0.1
+            done
+            php "$bundle/subscribe.php" "$fixture" "$auth_port" >"$fixture/subscriber.log" 2>&1 &
+            subscriber=$!
+            for ((attempt=0; attempt<70; attempt++)); do
+                [[ ! -f "$fixture/subscribed" ]] || break
+                kill -0 "$subscriber" 2>/dev/null || break
+                sleep 0.1
+            done
+            [[ -f "$fixture/subscribed" ]] || { echo 'RuntimeError: private Reverb subscription failed' >&2; exit 1; }
+        fi
         python3 "$bundle/observe.py" "$case_name" "$bundle"
         ;;
     *) exit 2 ;;

@@ -12,6 +12,12 @@ use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\WebSocketApp;
+use App\Models\WebSocketRuntime;
+use App\Domain\WebSocket\WebSocketAppIssuer;
+use App\Domain\WebSocket\WebSocketRegistry;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
+use Illuminate\Support\Str;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 
@@ -27,6 +33,22 @@ if ($action === 'seed-bus') {
         'status' => 'active',
     ]);
     echo NatsCredentials::newSeed();
+    exit;
+}
+if ($action === 'seed-reverb') {
+    $caller = Node::query()->where('name', 'caller')->sole();
+    $caller->roles()->create(['role' => 'websocket', 'status' => 'active']);
+    (new WebSocketDnsTarget)->markServing($caller->id);
+    $issued = (new WebSocketAppIssuer)->issue(WebSocketApp::GatewayName);
+    WebSocketRuntime::create([
+        'id' => (string) Str::uuid(), 'node_id' => $caller->id, 'slot' => 'default',
+        'registry_token' => Str::random(64), 'required' => true, 'boot_id' => (string) Str::uuid(),
+        'epoch' => (new WebSocketRegistry)->version()['epoch'], 'applied_revision' => 1,
+        'state' => 'serving', 'reported_at' => now(),
+    ]);
+    echo 'REVERB_APP_ID=', escapeshellarg($issued->app_id), PHP_EOL;
+    echo 'REVERB_APP_KEY=', escapeshellarg($issued->key), PHP_EOL;
+    echo 'REVERB_APP_SECRET=', escapeshellarg($issued->secret), PHP_EOL;
     exit;
 }
 if ($action === 'bus-config') {
@@ -101,7 +123,7 @@ if (GatewayBus::enabled()) {
 
 echo json_encode([
     ...($events === null ? [] : ['jetstream_events' => $events]),
-    'target'  => $observe('target'),
+    'target' => $observe('target'),
     'neighbor' => $observe('neighbor'),
     'operations' => Operation::query()->orderBy('id')->get()->map(static fn (Operation $operation): array => [
         'id' => $operation->id,

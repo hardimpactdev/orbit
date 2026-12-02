@@ -8,6 +8,7 @@ mode=${2:-baseline}
 case "$mode" in
     baseline) workflow_file=proof.yaml; suffix=php-baseline ;;
     pair) workflow_file=pair.yaml; suffix=pair ;;
+    live) workflow_file=pair.yaml; suffix=pair ;;
     *) exit 2 ;;
 esac
 export PATH="/home/agent/.cargo/bin:$PATH"
@@ -35,16 +36,29 @@ trap 'exit 143' TERM
 nested "umask 077; mkdir '$repo/source' '$repo/bundle'"
 git archive "$pin" apps/gateway packages/php-sdk swamp |
     nested "umask 077; tar -xf - -C '$repo/source'"
-tar -cf - -C "$here" fixture.sh fixture.php observe.py evidence.py compare.py |
+tar -cf - -C "$here" fixture.sh fixture.php observe.py evidence.py compare.py subscribe.php |
     nested "umask 077; tar -xf - -C '$repo/bundle'"
 nested "umask 077; cat > '$repo/proof.yaml'" < "$here/../$op/$workflow_file"
-if [[ -n ${SPIKE_NATS_BIN:-} ]]; then
-    [[ "$mode" == pair && "$op" != role_converge ]]
+live=false
+if [[ "$mode" == live ]]; then
+    : "${SPIKE_NATS_BIN:?Path to the pinned nats-server is required for live notices}"
+    [[ "$op" != role_converge ]]
+    live=true
     [[ $("$SPIKE_NATS_BIN" --version) == "nats-server: v2.15.2" ]]
     nested "umask 077; cat > '$repo/bundle/nats-server'; chmod 700 '$repo/bundle/nats-server'" < "$SPIKE_NATS_BIN"
+    nested "set -eu
+        src=\$(readlink -f /opt/orbit/websocket)
+        dst='$repo/bundle/reverb'
+        mkdir -p "\$dst/bootstrap/cache"
+        for path in vendor artisan app config composer.lock routes; do
+            cp -a --reflink=auto "\$src/\$path" "\$dst/"
+        done
+        cp "\$src/bootstrap/app.php" "\$dst/bootstrap/"
+        echo '<?php return [];' > "\$dst/bootstrap/providers.php"
+        cp "\$dst/vendor/laravel/reverb/config/reverb.php" "\$dst/config/reverb.php""
 fi
 candidate_commit=
-if [[ "$mode" == pair ]]; then
+if [[ "$mode" != baseline ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)
     [[ -z $(git -C "$spike" status --porcelain -- src/families/node_tool) ]]
     candidate_commit=$(git -C "$spike" rev-parse HEAD)
@@ -63,6 +77,7 @@ if [[ "$mode" == pair ]]; then
         }
     fi
     nested "umask 077; cat > '$repo/bundle/candidate'; chmod 700 '$repo/bundle/candidate'" <&"$candidate_fd"
+    candidate_sha=$(sha256sum "/proc/$$/fd/$candidate_fd" | cut -d' ' -f1)
     exec {candidate_fd}<&-
 fi
 evidence=$(nested "set -eu
@@ -83,7 +98,7 @@ evidence=$(nested "set -eu
     mv proof.yaml \"\$workflow\"
     swamp workflow validate \"\$name\" --json > validation.json 2>&1 || { echo 'Swamp validation failed' >&2; exit 1; }
     timeout --kill-after=5 220 swamp workflow run \"\$name\" --input runner='$repo/bundle/fixture.sh' --json > run.json 2> run.err || true
-    python3 bundle/evidence.py '$op' '$pin' $candidate_commit")
+    python3 bundle/evidence.py '$op' '$pin' '$live' ${candidate_commit:+$candidate_commit $candidate_sha}")
 retire_repo
 trap - EXIT
 printf '%s\n' "$evidence"
