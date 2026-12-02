@@ -13,6 +13,7 @@ use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -34,7 +35,9 @@ final readonly class RustInstanceAdmission
         if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister')) {
             return false;
         }
-        $request->attributes->set(self::Selected, $route->getName());
+        if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan('instance.complete.r5')) {
+            $request->attributes->set(self::Selected, $route->getName());
+        }
 
         return true;
     }

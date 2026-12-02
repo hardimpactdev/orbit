@@ -1,4 +1,4 @@
-mod complete;
+pub(crate) mod complete;
 mod power;
 mod power_bus;
 mod node_steps;

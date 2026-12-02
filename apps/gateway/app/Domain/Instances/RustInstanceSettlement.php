@@ -26,11 +26,7 @@ final readonly class RustInstanceSettlement
     public function apply(int $id, string $kind): void
     {
         if ($kind === 'instance.env_import') {
-            $projection = app(NativeInstanceEnvironmentImportProjection::class);
-            if (! method_exists($projection, 'applyEngine')) {
-                throw new RuntimeException('engine.instance_outcome_invalid');
-            }
-            $projection->applyEngine($id);
+            app()->call(NativeInstanceEnvironmentImportProjection::class.'@applyEngine', ['id' => $id]);
 
             return;
         }

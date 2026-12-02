@@ -66,7 +66,7 @@ final readonly class RouteRustFamily
         }
 
         if ($family === 'route' && $route->named('route:target:set')) {
-            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $route, $family, $socket));
+            return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket));
         }
 
         if ($family === 'schedule') {
