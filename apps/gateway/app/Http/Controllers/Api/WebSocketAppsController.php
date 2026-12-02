@@ -6,6 +6,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Actions\WebSocket\ChangeWebSocketRegistryAction;
 use App\Actions\WebSocket\ReadWebSocketApplyStatusAction;
+use App\Actions\WebSocket\StartRustWebSocketSyncAction;
 use App\Actions\WebSocket\StartWebSocketOperationAction;
 use App\Data\Operations\OperationData;
 use App\Data\WebSocket\WebSocketAppData;
@@ -65,8 +66,13 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.sync', bindCaller: true)]
-    public function sync(WebSocketChangeRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
+    public function sync(WebSocketChangeRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketSyncAction $rust): JsonResponse
     {
+        $socket = config()->string('orbit.rust_websocket_sync_socket');
+        if ($socket !== '') {
+            return $this->accepted($request, $rust->execute($request, $this->actor($request)->id, $socket));
+        }
+
         return $this->change($request, $action, $operations, 'sync', null);
     }
 
@@ -83,7 +89,13 @@ final class WebSocketAppsController extends Controller
             return $operations->execute($registry);
         });
 
-        return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => $this->meta($request)], 202);
+        return $this->accepted($request, OperationData::fromModel($operation)->toArray());
+    }
+
+    /** @param array<string, mixed> $data */
+    private function accepted(Request $request, array $data): JsonResponse
+    {
+        return response()->json(['data' => $data, 'meta' => $this->meta($request)], 202);
     }
 
     private function actor(Request $request): Node
