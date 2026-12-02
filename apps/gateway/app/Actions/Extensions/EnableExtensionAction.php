@@ -7,6 +7,8 @@ namespace App\Actions\Extensions;
 use App\Domain\Extensions\ExtensionRegistry;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Extensions\RustExtensionWrite;
+use Illuminate\Http\Request;
 
 /**
  * Runs one extension's enable hook after its dependencies, then turns its switch on. The switch is written only after
@@ -14,9 +16,13 @@ use App\Domain\Shared\ResourceOperationException;
  */
 final readonly class EnableExtensionAction
 {
-    public function __construct(private ExtensionRegistry $registry, private ExtensionStore $store) {}
+    public function __construct(
+        private ExtensionRegistry $registry,
+        private ExtensionStore $store,
+        private RustExtensionWrite $writer,
+    ) {}
 
-    public function handle(string $name): void
+    public function handle(string $name, ?Request $request = null): void
     {
         $extension = $this->registry->find($name);
         foreach ($extension->dependencies() as $dependency) {
@@ -31,6 +37,8 @@ final readonly class EnableExtensionAction
         }
 
         $extension->enable();
-        $this->store->set($name, true);
+        if ($request === null || ! $this->writer->write($request, $name, true)) {
+            $this->store->set($name, true);
+        }
     }
 }

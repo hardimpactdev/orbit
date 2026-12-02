@@ -29,7 +29,7 @@ final class ExtensionsController extends Controller
     public function enable(Request $request, string $extension, ExtensionRegistry $registry, EnableExtensionAction $enable): JsonResponse
     {
         $this->validateExtension($extension, $registry);
-        $enable->handle($extension);
+        $enable->handle($extension, $request);
 
         return response()->json(['data' => ['name' => $extension, 'enabled' => true], 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
     }
@@ -37,7 +37,7 @@ final class ExtensionsController extends Controller
     public function disable(Request $request, string $extension, ExtensionRegistry $registry, DisableExtensionAction $disable): JsonResponse
     {
         $this->validateExtension($extension, $registry);
-        $disable->handle($extension);
+        $disable->handle($extension, $request);
 
         return response()->json(['data' => ['name' => $extension, 'enabled' => false], 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
     }

@@ -5,8 +5,7 @@ use std::{
     fs, io,
     net::SocketAddr,
     os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+        fs::PermissionsExt,
     },
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -24,27 +23,17 @@ use laravel::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::firewall_ingress::PhpIngress;
+use crate::{
+    firewall_ingress::PhpIngress,
+    gateway_sqlite_file::{StoreIdentity, has_open_descriptor, matches_open_main},
+};
 
 const PROVIDERS: [&str; 5] = ["tasks", "ai-router", "documents", "vault", "conn"];
 static TRACED_SELECTS: AtomicU64 = AtomicU64::new(0);
 const SELECT: &str = "SELECT key, value, is_secret FROM settings
     WHERE scope_type = ? AND scope_id = ? AND key IN (?, ?, ?, ?, ?)";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StoreIdentity {
-    device: u64,
-    inode: u64,
-}
-
 impl StoreIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-
     fn from_query(query: &ListQuery) -> Option<Self> {
         fn decimal(value: &Option<String>) -> Option<u64> {
             let value = value.as_deref()?;
@@ -87,7 +76,7 @@ impl Reader {
         let mut connection = laravel::db::connection_for::<Sqlite>("gateway")?
             .acquire()
             .await?;
-        if !matches_open_main(&mut connection, path).await? || !has_open_descriptor(path, store)? {
+        if !matches_open_main(&mut connection, path, true).await? || !has_open_descriptor(path, store)? {
             return Err(unqualified().into());
         }
         if StoreIdentity::from_metadata(&fs::metadata(path)?) != store {
@@ -189,31 +178,6 @@ fn unqualified() -> io::Error {
     io::Error::other("Extension List requires the release-qualified Gateway SQLite file")
 }
 
-async fn matches_open_main(
-    connection: &mut PoolConnection<Sqlite>,
-    path: &Path,
-) -> laravel::Result<bool> {
-    let mut sqlite = connection.lock_handle().await?;
-    let db = sqlite.as_raw_handle().as_ptr();
-    let mut moved: std::ffi::c_int = 0;
-    // The SQLx handle guard excludes its worker. SQLite owns the returned path until the
-    // connection closes. HAS_MOVED checks the Unix VFS's opened file against that path.
-    let matched = unsafe {
-        let filename = libsqlite3_sys::sqlite3_db_filename(db, c"main".as_ptr());
-        !filename.is_null()
-            && CStr::from_ptr(filename).to_bytes() == path.as_os_str().as_bytes()
-            && libsqlite3_sys::sqlite3_db_readonly(db, c"main".as_ptr()) == 1
-            && libsqlite3_sys::sqlite3_file_control(
-                db,
-                c"main".as_ptr(),
-                libsqlite3_sys::SQLITE_FCNTL_HAS_MOVED,
-                (&raw mut moved).cast(),
-            ) == libsqlite3_sys::SQLITE_OK
-            && moved == 0
-    };
-    Ok(matched)
-}
-
 async fn install_select_trace(connection: &mut PoolConnection<Sqlite>) -> laravel::Result<()> {
     let mut sqlite = connection.lock_handle().await?;
     // The callback uses process-lifetime state and SQLite supplies the statement text.
@@ -245,19 +209,6 @@ unsafe extern "C" fn count_select(
         TRACED_SELECTS.fetch_add(1, Ordering::Relaxed);
     }
     0
-}
-
-fn has_open_descriptor(path: &Path, store: StoreIdentity) -> io::Result<bool> {
-    for entry in fs::read_dir("/proc/self/fd")? {
-        let descriptor = entry?.path();
-        if fs::read_link(&descriptor).is_ok_and(|opened| opened == path)
-            && fs::metadata(&descriptor)
-                .is_ok_and(|metadata| StoreIdentity::from_metadata(&metadata) == store)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[derive(Deserialize)]

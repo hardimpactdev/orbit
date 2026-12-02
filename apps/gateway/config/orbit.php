@@ -35,6 +35,9 @@ return [
     // Extension List selects only a release-qualified regular SQLite file (device:inode).
     'rust_extension_read_socket' => env('ORBIT_RUST_EXTENSION_READ_SOCKET', ''),
     'rust_extension_read_store' => env('ORBIT_RUST_EXTENSION_READ_STORE', ''),
+    'rust_extension_enable_socket' => env('ORBIT_RUST_EXTENSION_ENABLE_SOCKET', ''),
+    'rust_extension_disable_socket' => env('ORBIT_RUST_EXTENSION_DISABLE_SOCKET', ''),
+    'rust_extension_write_store' => env('ORBIT_RUST_EXTENSION_WRITE_STORE', ''),
     // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'recipe_snapshot_cache' => env('ORBIT_RECIPE_SNAPSHOT_CACHE'),

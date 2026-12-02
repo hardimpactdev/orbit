@@ -21,6 +21,9 @@ mod doctor_role;
 mod engine;
 mod engine_worker;
 mod extension_read;
+mod extension_write;
+mod gateway_sqlite_file;
+mod gateway_sqlite_write;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
@@ -433,7 +436,8 @@ fn main() -> ExitCode {
     let doctor_socket = std::env::var_os("SPIKE_DOCTOR_ROLE_SOCKET");
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
-    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
+    if serving && [activity_socket.is_some(), firewall_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -444,6 +448,9 @@ fn main() -> ExitCode {
     let extension_boot = extension_socket.clone().filter(|_| serving);
     let private_extension = extension_boot.is_some();
     let extension_store = std::path::PathBuf::from(&gateway_db);
+    let write_boot = write_socket.clone().filter(|_| serving);
+    let private_write = write_boot.is_some();
+    let write_store = extension_store.clone();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -454,6 +461,11 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
+            } else if private_write {
+                use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+                DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
+                    .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal).busy_timeout(std::time::Duration::from_secs(5)))
             } else {
                 DatabaseConnection::new(format!("sqlite://{gateway_db}"))
             };
@@ -486,10 +498,20 @@ fn main() -> ExitCode {
                     async move { extension_read::Reader::open(&store, &socket).await }
                 });
             }
+            if let Some(socket) = write_boot {
+                services.singleton(move |_| {
+                    let store = write_store.clone();
+                    let socket = socket.clone();
+                    async move { gateway_sqlite_write::Writer::open(&store, &socket).await }
+                });
+            }
         })
         .booted(move |app| async move {
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
+            }
+            if private_write {
+                app.resolve::<gateway_sqlite_write::Writer>().await?;
             }
             Ok::<(), laravel::Error>(())
         })
@@ -516,6 +538,13 @@ fn main() -> ExitCode {
             if private_extension {
                 routing.api(|route| {
                     route.get("/v1/extensions", extension_read::from_gateway);
+                });
+                return;
+            }
+            if private_write {
+                routing.api(|route| {
+                    route.post("/v1/private/extensions/documents/enable", extension_write::enable_from_gateway);
+                    route.post("/v1/private/extensions/documents/disable", extension_write::disable_from_gateway);
                 });
                 return;
             }
@@ -567,7 +596,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()
