@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: node:converge
+  %% kind: node.converge
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: node:converge NODE<br/>--base
+  %%> Input:
+  %%> - The CLI and MCP call the numeric POST under active peer and target grant. Gateway Artisan and automatic release converge use the same domain coordinator with their separate scopes.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Require a supported managed Linux Node, manual base only, no full flag or failed agent pin, all captured mutation phases matching their authoritative saved digest, no role/Tool/network effects, and valid CLI pin and approved link read contract.
+  GW->>EN: Bind Node and phase plan
+  %%> How:
+  %%> - Preserve node:<id>, exact scope, pinned intent, held full-scope digests, request identity and worker. Select using pure plan before admission writes, digest invalidation, bridge reservation or private execution copies.
+  GW-->>CLI: 202 Accepted<br/>Operation summary
+  %%> Result:
+  %%> - Preserve ordinary receipt and keyed replay. A prior owner remains bound.
+  EN->>N: Read supported platform<br/>ORDERS · OS evidence
+  %%> How:
+  %%> - One typed read must match pinned Ubuntu release and x86_64. Gateway validates the admitted agent and CLI pins and private verifier shape locally.
+  Note over EN: Apply phase skip rules
+  %%> How:
+  %%> - Reproduce the exact Swamp digest inputs and unchanged phase labels. Selected path needs no agent/software/roles/Tools/network edits. Scope stays bound through evidence collection.
+  EN->>N: Verify agent and CLI<br/>ORDERS · four reads
+  %%> Why:
+  %%> - Independently read agent binary digest and active unit, plus CLI link and the approved resolved binary digest. Resolve within the admitted managed directory, then check the link binding; both agent checks can run independently.
+  N-->>EN: Deliver read evidence
+  %%> Result:
+  %%> - Selected path uses five signed read requests and five read replies, zero mutation orders and receipts. Independently validate the exact observed CLI and agent pins.
+  Note over EN: Report bounded phases
+  %%> Result:
+  %%> - Use the existing result model, retain valid held digests on this successful scoped run and clear the fence after projection. A failed check is a failed Operation despite unchanged mutation phases.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Read the ordinary authorized outcome, phase rows and safe error.
