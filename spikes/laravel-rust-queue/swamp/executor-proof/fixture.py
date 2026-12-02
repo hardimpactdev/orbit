@@ -82,7 +82,13 @@ def qualify(lease, leg):
     if pin != (STOCK if leg == "php" else lease["candidate"]):
         raise RuntimeError("The Gateway release does not match the selected source pin.")
     if leg == "rust":
-        binary = guest(lease, "gateway", "sha256sum", lease["binary"]).decode().split()[0]
+        unit = lease["worker_unit"]
+        if not re.fullmatch(r"[a-zA-Z0-9_.@-]+[.]service", unit):
+            raise RuntimeError("The lease must identify the private worker unit.")
+        pid = guest(lease, "gateway", "systemctl", "show", unit, "-p", "MainPID", "--value").decode().strip()
+        if not re.fullmatch(r"[1-9][0-9]*", pid):
+            raise RuntimeError("The private worker must already be running.")
+        binary = guest(lease, "gateway", "sha256sum", f"/proc/{pid}/exe").decode().split()[0]
         if binary != lease["binary_sha256"]:
             raise RuntimeError("The sidecar does not match the released ELF.")
     else:
@@ -90,6 +96,9 @@ def qualify(lease, leg):
 
     guest(lease, "target", "systemctl", "is-active", "orbit-agent.service", "orbit-executor.service")
     guest(lease, "target", "test", "-S", "/run/orbit-executor.sock")
+    enabled = guest(lease, "target", "cat", "/etc/orbit/executor/enabled").decode().splitlines()
+    if "proof" not in (line.split("#", 1)[0].strip() for line in enabled):
+        raise RuntimeError("The enrolled executor must already allow the proof action.")
     facts = gateway_probe(lease, leg, "qualify")
     pinned_node = guest(lease, "target", "cat", "/etc/orbit/executor/node").decode().strip()
     pinned_keys = guest(lease, "target", "cat", "/etc/orbit/executor/gateway.pub").split()
