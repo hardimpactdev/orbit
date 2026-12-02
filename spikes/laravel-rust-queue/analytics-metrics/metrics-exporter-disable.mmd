@@ -38,7 +38,7 @@ sequenceDiagram
   end
   G-->>C: 202 with Operation
   %%> How:
-  %%> - Candidate is already terminal. Follow an open stock Operation.
+  %%> - Candidate is already terminal. Human follows an open stock Operation. JSON makes one final Operation GET in either leg.
   opt Stock Operation still open
   C->>G: Follow the Operation
   %%> How:
