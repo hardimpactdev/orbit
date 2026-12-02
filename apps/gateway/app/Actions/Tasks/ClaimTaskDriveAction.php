@@ -94,16 +94,6 @@ final readonly class ClaimTaskDriveAction
             }
 
             $candidate = $waiting->first();
-            if (! $candidate instanceof Task) {
-                return [
-                    'claimed' => false,
-                    'replayed' => false,
-                    'status' => 'empty',
-                    'node_id' => $node->id,
-                    'reason' => 'No waiting automatic tasks.',
-                    'task' => null,
-                ];
-            }
             $candidate->fill([
                 'status' => TaskGroupStatus::Running,
                 'started_at' => $candidate->started_at ?? now(),

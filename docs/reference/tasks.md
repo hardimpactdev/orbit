@@ -34,7 +34,7 @@ A single-step task can omit child subtasks and attach deliverables directly to t
 
 ### Task group modes
 
-All task groups run in `external` orchestration and declare a driving `mode` of `automatic` or `manual` ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)): new tasks default to `automatic`, migrated existing tasks and proof tasks stay `manual`, and `mode` is switchable at any time without locking agent settings. Each Node caps tasks in motion across both modes (`beast: 12`, default `1`) under one Node-wide admission lock shared by `POST /api/v1/tasks/drive/claim` (`Idempotency-Key: drive:TASK`), manual `task:start` (which returns retryable `409 tasks.node_full` when full), and warm proofs. When a `todo` task already owns a healthy task copy and a subtask resumes, the parent task promotes to `running` so it stays visible in-progress.
+All task groups run in `external` orchestration and declare a driving `mode` of `automatic` or `manual` ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)): new tasks default to `automatic`, migrated existing tasks and proof tasks stay `manual`, and `mode` is switchable at any time without locking agent settings. Each Node caps tasks in motion across both modes (`beast: 12`, default `1`) under one admission lock per Node, shared by `POST /api/v1/tasks/drive/claim` (`Idempotency-Key: drive:TASK`), manual `task:start` (which returns retryable `409 tasks.node_full` when full), and warm proofs. When a `todo` task already owns a healthy task copy and a subtask resumes, the parent task promotes to `running` so it stays visible in-progress.
 
 ### External orchestration
 
