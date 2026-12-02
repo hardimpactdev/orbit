@@ -1,0 +1,125 @@
+{
+  "branch": "migration/conn-tasks",
+  "family": "conn",
+  "operations": {
+    "conn.launch": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7982699965245c14be6ac5884be6149fd583abfb",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch.mmd",
+        "revision": "R1",
+        "scope_notes": "Existing active Instance with application completion resolved. Preserve profile and target authorization, graph pins, and publication-only retry. Keep create, wake, application retries, and cleanup on PHP.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.launch",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-conn-launch",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch/evidence/stock-php.json",
+          "notes": "Encrypted intent, keyed replay, profile rebinding and current target access. Stock PHP contract fixture with synthetic external boundaries.",
+          "php_vs_rust_parity": false,
+          "run_id": "4559c25f-bc74-4ca8-bf70-5d65fb65dd4f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:34:32.639Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch/proof.yaml"
+        }
+      ]
+    },
+    "conn.launch_dispatch": {
+      "blockers": [
+        "Typed Conn send and authoritative readback with guest-equivalent authority"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "cbc2edf639b893e8a4f46d169669957679319435",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch-dispatch.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch-dispatch.mmd",
+        "revision": "R1",
+        "scope_notes": "Frozen first-message attempt, exact-incarnation read-only reconciliation, late cancel refusal, and private-copy retirement before recovery or publication.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed Conn send and authoritative readback with guest-equivalent authority"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.launch_dispatch",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-conn-launch-dispatch",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch_dispatch/evidence/stock-php.json",
+          "notes": "Late cancel refusal and retry bound to the exact frozen private dispatch. The broader stock ambiguous-handoff scenario stops during fixture setup because its guest address is outside the configured Instance bridge.",
+          "php_vs_rust_parity": false,
+          "run_id": "99dd0477-b8f4-4e74-bf44-8d81f9dfc190",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:35:43.964Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch_dispatch/proof.yaml"
+        }
+      ]
+    },
+    "conn.launch_inspect": {
+      "blockers": [
+        "Typed Conn preparation with guest-equivalent authority"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:37:58Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "8e64bddfe5182592436861d9ddb1cefa8a7d5695",
+        "brief_path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch-inspect.md",
+        "path": "spikes/laravel-rust-queue/conn-project-tasks-design/conn/launch-inspect.mmd",
+        "revision": "R1",
+        "scope_notes": "Exact parent, attempt, and Instance. Preserve the guest incarnation witness and leave project and thread data unchanged. Require a settled receipt for the registered environment before dispatch.",
+        "status": "approved"
+      },
+      "family": "conn",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Typed Conn preparation with guest-equivalent authority"
+        ],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "conn.launch_inspect",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "stock-conn-launch-inspect",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/conn/launch_inspect/evidence/stock-php.json",
+          "notes": "The parent pins the inspect child version and can admit that version after it closes for new work. The stock failed-inspection scenario stops during fixture setup because its guest address is outside the configured Instance bridge.",
+          "php_vs_rust_parity": false,
+          "run_id": "dd374b5e-6f19-4f2a-8d56-4ffd9dd4b09c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:37:39.663Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/conn/launch_inspect/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-conn-tasks",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T13:38:56Z"
+}
