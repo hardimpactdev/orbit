@@ -205,7 +205,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
                 'external_id' => $result['t3_thread_id'],
                 'external_id_admission' => $sameExternalId
                     && in_array($record->external_id_admission, [TaskTurn::Admitted, TaskTurn::Confirmed], true) ? TaskTurn::Confirmed : TaskTurn::Overwritten,
-                ...($sameExternalId ? [] : ['usage_revision' => null, 'usage_root_thread_id' => null]),
+                ...($sameExternalId ? [] : ThreadUsage::emptyColumns()),
             ]);
             // The extensions record the copy's new thread under the title the turn gave it (docs/reference/extensions.md#plug-in-points).
             $instance = Instance::query()->find(ValidatedData::integer($operation->input['instance_id']));

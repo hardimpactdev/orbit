@@ -8,6 +8,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Tasks\AgentThreadState;
 use App\Domain\Tasks\TaskBroadcastObserver;
 use App\Domain\Tasks\TaskInsightObserver;
+use App\Domain\Tasks\ThreadUsage;
 use Illuminate\Database\Eloquent\Attributes\ObservedBy;
 use Illuminate\Database\Eloquent\Attributes\Scope;
 use Illuminate\Database\Eloquent\Builder;
@@ -81,6 +82,24 @@ final class AgentThread extends Model
     /** @var list<string> */
     #[\Override]
     protected $fillable = ['task_group_id', 'task_id', 'node_id', 'driver', 'runtime_key', 'external_id', 'external_id_admission', 'role', 'model', 'effort', 'provider_instance', 'questions', 'state', 'observation_version', 'observed_at', 'archived_at', 'archive_command_id', 'archive_attempts', 'archive_retry_at', 'observation_error', 'error', 'tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls', 'peak_context_tokens', 'cost_usd', 'usage_revision', 'usage_root_thread_id', 'cache_creation_tokens', 'reasoning_tokens', 'tool_uses', 'duration_ms', 'by_model', 'lines_added', 'lines_deleted', 't3_input_tokens', 't3_cached_input_tokens', 't3_output_tokens', 't3_model_calls', 't3_peak_context_tokens', 't3_counted_total_processed_tokens', 't3_observed_total_processed_tokens', 't3_event_sequence', 't3_metrics_partial', 't3_metrics_initialized', 't3_metrics_collected_at', 't3_metrics_final_at', 't3_metrics_retry_at', 't3_metrics_attempts', 't3_metrics_activity_version', 't3_metrics_observed_activity_version'];
+
+    #[\Override]
+    protected static function booted(): void
+    {
+        // Projected usage and its revision belong to one (node_id, external_id) identity: relinking clears stale metrics.
+        self::updating(static function (self $thread): void {
+            if (! $thread->isDirty(['external_id', 'node_id'])) {
+                return;
+            }
+            $toClear = array_filter(ThreadUsage::emptyColumns(), static fn (mixed $v, string $col): bool => ! $thread->isDirty($col), ARRAY_FILTER_USE_BOTH);
+            if ($toClear !== []) {
+                self::withoutEvents(static fn () => self::query()->whereKey($thread->getKey())->update($toClear));
+                foreach ($toClear as $column => $value) {
+                    $thread->setAttribute($column, $value);
+                }
+            }
+        });
+    }
 
     /** An admitted unfinished turn is active even while its last observation says done. */
     public function activityState(): ?AgentThreadState

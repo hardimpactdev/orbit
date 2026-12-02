@@ -108,8 +108,11 @@ final readonly class ThreadUsage
         }
         $models = null;
         foreach ($members as $member) {
-            foreach ($member['by_model'] ?? [] as $model => $entry) {
-                $models[$model] = self::addModel($models[$model] ?? null, $entry);
+            if ($member['by_model'] !== null) {
+                $models ??= [];
+                foreach ($member['by_model'] as $model => $entry) {
+                    $models[$model] = self::addModel($models[$model] ?? null, $entry);
+                }
             }
         }
 
@@ -203,6 +206,63 @@ final readonly class ThreadUsage
         });
     }
 
+    /**
+     * All projected usage columns on `agent_threads` cleared to null when a thread's identity changes or its Conn family empties.
+     *
+     * @return array<string, null>
+     */
+    public static function emptyColumns(): array
+    {
+        return [
+            'tokens' => null,
+            'input_tokens' => null,
+            'cached_input_tokens' => null,
+            'cache_creation_tokens' => null,
+            'output_tokens' => null,
+            'reasoning_tokens' => null,
+            'model_calls' => null,
+            'peak_context_tokens' => null,
+            'tool_uses' => null,
+            'duration_ms' => null,
+            'cost_usd' => null,
+            'by_model' => null,
+            'usage_revision' => null,
+            'usage_root_thread_id' => null,
+        ];
+    }
+
+    /** Clears Conn-projected usage columns on an agent thread when its family becomes empty, leaving legacy rows untouched. */
+    public static function clear(int $threadId): void
+    {
+        DB::transaction(static function () use ($threadId): void {
+            $thread = AgentThread::query()->lockForUpdate()->find($threadId);
+            if ($thread instanceof AgentThread && $thread->usage_revision !== null) {
+                $thread->update(self::emptyColumns());
+            }
+        });
+    }
+
+    /**
+     * Normalizes `by_model` for JSON serialization so empty objects `{}` and numeric model names stay JSON objects, never `[]`.
+     *
+     * @param  array<string, mixed>  $usage
+     * @return array<string, mixed>
+     */
+    public static function forJson(array $usage): array
+    {
+        if (! array_key_exists('by_model', $usage) || ! is_array($usage['by_model'])) {
+            return $usage;
+        }
+        $byModel = new \stdClass;
+        foreach ($usage['by_model'] as $model => $entry) {
+            $key = (string) $model;
+            $byModel->{$key} = is_array($entry) && $entry === [] ? new \stdClass : (is_array($entry) ? (object) $entry : $entry);
+        }
+        $usage['by_model'] = $byModel;
+
+        return $usage;
+    }
+
     /** @phpstan-assert-if-true int<0, max> $count */
     private static function isCount(mixed $count): bool
     {
@@ -229,22 +289,22 @@ final readonly class ThreadUsage
         }
         $known = [];
         foreach ($models as $model => $entry) {
-            if (! is_string($model) || $model === '' || ! is_array($entry)) {
+            if ((string) $model === '' || ! is_array($entry)) {
                 return false;
             }
-            $known[$model] = [];
+            $known[(string) $model] = [];
             foreach (self::ModelCounts as $key) {
                 $count = $entry[$key] ?? null;
                 if ($count !== null && ! self::isCount($count)) {
                     return false;
                 }
-                $known[$model][$key] = $count;
+                $known[(string) $model][$key] = $count;
             }
             $cost = self::cost($entry['cost_usd'] ?? null);
             if ($cost === false) {
                 return false;
             }
-            $known[$model]['cost_usd'] = $cost;
+            $known[(string) $model]['cost_usd'] = $cost;
         }
 
         return $known;
@@ -260,8 +320,8 @@ final readonly class ThreadUsage
         if ($sum === null) {
             return $entry;
         }
-        $sumCostUnknown = $sum['cost_usd'] === null && (($sum['tokens'] ?? 0) > 0);
-        $entryCostUnknown = $entry['cost_usd'] === null && (($entry['tokens'] ?? 0) > 0);
+        $sumCostUnknown = $sum['cost_usd'] === null && self::hasModelUsage($sum);
+        $entryCostUnknown = $entry['cost_usd'] === null && self::hasModelUsage($entry);
         if ($sumCostUnknown || $entryCostUnknown || ($sum['cost_usd'] === null && $entry['cost_usd'] === null)) {
             $cost = null;
         } else {
@@ -277,5 +337,17 @@ final readonly class ThreadUsage
         $sum['cost_usd'] = $cost;
 
         return $sum;
+    }
+
+    /** @param  ModelUsage  $entry */
+    private static function hasModelUsage(array $entry): bool
+    {
+        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens'] as $key) {
+            if (($entry[$key] ?? 0) > 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

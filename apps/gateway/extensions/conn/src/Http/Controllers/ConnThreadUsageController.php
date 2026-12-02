@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Http\Controllers;
 
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\ThreadUsage;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
@@ -27,9 +28,9 @@ final class ConnThreadUsageController extends Controller
         RecordConnThreadUsageAction $action): JsonResponse
     {
         $access->assert(self::caller($request), $environment);
-        ['usage' => $usage, 'created' => $created] = $action->record($environment, $threadId, $request->body());
+        ['usage' => $usage, 'created' => $created, 'family' => $family] = $action->record($environment, $threadId, $request->body());
 
-        return self::respond($request, $usage, $action->family($environment, $usage->root_thread_id), $created ? 201 : 200);
+        return self::respond($request, $usage, $family, $created ? 201 : 200);
     }
 
     #[RequiresNodeAccess(ServingNode::Collection)]
@@ -68,9 +69,9 @@ final class ConnThreadUsageController extends Controller
                 'driver' => $usage->driver,
                 'provider_instance_id' => $usage->provider_instance_id,
                 'model' => $usage->model,
-                'usage' => $usage->usage,
+                'usage' => ThreadUsage::forJson($usage->usage),
                 'recorded_at' => $usage->updated_at->toIso8601String(),
-                'family' => $family,
+                'family' => [...$family, 'usage' => ThreadUsage::forJson($family['usage'])],
             ],
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ], $status);

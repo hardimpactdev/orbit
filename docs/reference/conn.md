@@ -189,11 +189,11 @@ The Gateway stores the snapshot as sent in `conn_thread_usages`, one row per env
 
 The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost is null when a member with tokens sent no cost.
 
-Every push recomputes the family total from the stored rows, one recompute per root at a time. It then updates the task agent threads on the environment's Node:
+Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
 
-- The agent thread whose external ID is the root takes the family total.
+- The agent thread of the root takes the family total. A former root whose own row names another root takes its own row.
 - The agent thread of a child takes only its own row.
-- An agent thread keeps the highest revision it took.
+- Within an unchanged family, an agent thread keeps the highest revision it took; a membership move can legitimately lower a former root's family sum.
 
 So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
 

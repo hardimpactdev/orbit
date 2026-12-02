@@ -226,8 +226,9 @@ it('rolls back the snapshot and root agent update atomically if a child agent wr
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
     usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
 
-    AgentThread::updating(static function (AgentThread $thread) use ($child): void {
-        if ($thread->id === $child->id) {
+    $fail = true;
+    AgentThread::updating(static function (AgentThread $thread) use ($child, &$fail): void {
+        if ($fail && $thread->id === $child->id) {
             throw new RuntimeException('Simulated child write failure');
         }
     });
@@ -236,7 +237,7 @@ it('rolls back the snapshot and root agent update atomically if a child agent wr
         usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 2, ['tokens' => 2000, 'input_tokens' => 1800, 'output_tokens' => 200]))
             ->assertStatus(500);
     } finally {
-        AgentThread::flushEventListeners();
+        $fail = false;
     }
 
     expect(ConnThreadUsage::query()->where('thread_id', 'child')->value('revision'))->toBe(1)
@@ -259,4 +260,73 @@ it('keeps unrevisioned copy-turn results from displacing versioned families, gua
     // TaskGroupMetricsRefresher counts matched children once (2200, not 3300).
     $refreshed = app(TaskGroupMetricsRefresher::class)->refresh($this->group->fresh());
     expect($refreshed->tokens)->toBe(2200);
+});
+
+it('clears an emptied root on child move, honors a former root\'s child membership, and preserves newer copy snapshots in an unchanged family', function (): void {
+    $rootA = usageAgent($this->group, $this->beast, 'root-a');
+    $rootB = usageAgent($this->group, $this->beast, 'root-b');
+
+    // Only child arrives before root-a, then moves to root-b: root-a is emptied and cleared.
+    usageCall($this->phone, 'POST', 'only-child', usageBody('only-child', 'root-a', 1))->assertCreated();
+    expect(usageMetrics($rootA)['tokens'])->toBe(1100);
+    usageCall($this->phone, 'POST', 'only-child', usageBody('only-child', 'root-b', 2))->assertOk();
+    expect(usageMetrics($rootA)['tokens'])->toBeNull()
+        ->and(usageMetrics($rootA)['usage_revision'])->toBeNull()
+        ->and(usageMetrics($rootB)['tokens'])->toBe(1100);
+
+    // Former root becomes a child of root-b while an older descendant still names it as root.
+    $formerRoot = usageAgent($this->group, $this->beast, 'former-root');
+    usageCall($this->phone, 'POST', 'descendant', usageBody('descendant', 'former-root', 1, ['tokens' => 600, 'input_tokens' => 500, 'cached_input_tokens' => 0, 'output_tokens' => 100]))->assertCreated();
+    usageCall($this->phone, 'POST', 'former-root', usageBody('former-root', 'root-b', 2))->assertCreated();
+    expect(usageMetrics($formerRoot))->toMatchArray(['tokens' => 1100, 'usage_revision' => 2, 'usage_root_thread_id' => 'root-b']);
+    $formerRoot->delete();
+    $lateFormerRoot = usageAgent($this->group, $this->beast, 'former-root', 'reviewer');
+    expect(usageMetrics($lateFormerRoot))->toMatchArray(['tokens' => 1100, 'usage_revision' => 2, 'usage_root_thread_id' => 'root-b']);
+
+    // Within an unchanged family, an older Conn push does not undo a newer copy snapshot.
+    $rootC = usageAgent($this->group, $this->beast, 'root-c');
+    $rootC->update(['tokens' => 5500, 'usage_revision' => 5, 'usage_root_thread_id' => null]);
+    usageCall($this->phone, 'POST', 'root-c', usageBody('root-c', 'root-c', 2))->assertCreated();
+    expect(usageMetrics($rootC))->toMatchArray(['tokens' => 5500, 'usage_revision' => 5]);
+});
+
+it('clears projected metrics on relink, respects the conn extension switch, keeps partial model cost unknown, and enforces wire-schema model maps', function (): void {
+    usageCall($this->phone, 'POST', 'new-root', usageBody('new-root', 'new-root', 1))->assertCreated();
+
+    // Direct relink clears old metrics and revision 8 so new-root's revision 1 applies.
+    $agent = usageAgent($this->group, $this->beast, 'old-root');
+    $agent->update(['tokens' => 8800, 'cost_usd' => 4.0, 'duration_ms' => 8000, 'tool_uses' => 17, 'usage_revision' => 8]);
+    $agent->update(['external_id' => 'new-root']);
+    expect(usageMetrics($agent))->toMatchArray(['tokens' => 1100, 'cost_usd' => 0.5, 'duration_ms' => 5000, 'tool_uses' => 4, 'usage_revision' => 1]);
+
+    // Relinking to an unknown thread clears all old metrics instead of carrying them over.
+    $agent->update(['external_id' => 'untracked-root']);
+    expect(usageMetrics($agent)['tokens'])->toBeNull()
+        ->and(usageMetrics($agent)['cost_usd'])->toBeNull()
+        ->and(usageMetrics($agent)['duration_ms'])->toBeNull()
+        ->and(usageMetrics($agent)['tool_uses'])->toBeNull();
+
+    // Disabling Conn disables late-link projection.
+    app(ExtensionStore::class)->set('conn', false);
+    $disabled = usageAgent($this->group, $this->beast, 'new-root');
+    expect(usageMetrics($disabled)['tokens'])->toBeNull();
+    app(ExtensionStore::class)->set('conn', true);
+
+    // Partial model usage (input+output without tokens or cost) keeps model cost unknown (null).
+    usageCall($this->phone, 'POST', 'partial-root', usageBody('partial-root', 'partial-root', 1, [
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 1000, 'output_tokens' => 100, 'cost_usd' => 0.5]],
+    ]))->assertCreated();
+    usageCall($this->phone, 'POST', 'partial-child', usageBody('partial-child', 'partial-root', 1, [
+        'cost_usd' => null,
+        'by_model' => ['claude-opus-5-5' => ['input_tokens' => 1000, 'output_tokens' => 100]],
+    ]))->assertCreated()->assertJsonPath('data.family.usage.by_model.claude-opus-5-5.cost_usd', null);
+
+    // Wire-schema model maps: {} stays {}, numeric string keys "123" work, lists and unknown fields 422.
+    $emptyMap = usageCall($this->phone, 'POST', 'empty-map', usageBody('empty-map', 'empty-map', 1, ['by_model' => new stdClass]))->assertCreated();
+    expect($emptyMap->getContent())->toContain('"by_model":{}');
+    $emptyEntry = usageCall($this->phone, 'POST', 'empty-entry', usageBody('empty-entry', 'empty-entry', 1, ['by_model' => ['123' => new stdClass]]))->assertCreated();
+    expect($emptyEntry->getContent())->toContain('"by_model":{"123":{}}');
+    usageCall($this->phone, 'POST', 'bad-list', usageBody('bad-list', 'bad-list', 1, ['by_model' => []]))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'bad-entry', usageBody('bad-entry', 'bad-entry', 1, ['by_model' => ['m' => [1, 2]]]))->assertStatus(422);
+    usageCall($this->phone, 'POST', 'bad-field', usageBody('bad-field', 'bad-field', 1, ['by_model' => ['m' => ['extra' => 1]]]))->assertStatus(422);
 });

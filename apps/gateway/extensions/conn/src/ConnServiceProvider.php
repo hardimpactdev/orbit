@@ -109,6 +109,9 @@ final class ConnServiceProvider extends ExtensionServiceProvider
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
         // Late-linking an agent thread to a Conn thread applies any already-stored Conn usage without waiting for another push.
         AgentThread::saved(static function (AgentThread $thread): void {
+            if (! app(ExtensionStore::class)->enabled('conn')) {
+                return;
+            }
             if (($thread->wasRecentlyCreated || $thread->wasChanged(['external_id', 'node_id']))
                 && $thread->node_id !== null
                 && $thread->external_id !== ''

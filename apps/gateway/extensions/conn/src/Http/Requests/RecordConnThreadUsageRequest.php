@@ -60,12 +60,25 @@ final class RecordConnThreadUsageRequest extends FormRequest
                 $validator->errors()->add('parent_thread_id', 'A child thread names its parent.');
             }
             $byModel = $this->input('usage.by_model');
-            if (is_array($byModel)) {
-                foreach ($byModel as $model => $entry) {
-                    if (! is_string($model) || $model === '' || ! is_array($entry)) {
-                        $validator->errors()->add('usage.by_model', 'Each by_model entry must be keyed by model name.');
+            if ($byModel !== null) {
+                $raw = json_decode($this->getContent(), false);
+                $rawByModel = is_object($raw) && is_object($raw->usage ?? null) && property_exists($raw->usage, 'by_model') ? $raw->usage->by_model : null;
+                if (! $rawByModel instanceof \stdClass) {
+                    $validator->errors()->add('usage.by_model', 'The by_model field must be a JSON object keyed by model name.');
+
+                    return;
+                }
+                $allowed = array_flip([...ThreadUsage::ModelCounts, 'cost_usd']);
+                foreach (get_object_vars($rawByModel) as $model => $rawEntry) {
+                    if ($model === '' || ! $rawEntry instanceof \stdClass) {
+                        $validator->errors()->add('usage.by_model', 'Each by_model entry must be a JSON object keyed by model name.');
 
                         break;
+                    }
+                    $entry = get_object_vars($rawEntry);
+                    $unknown = array_keys(array_diff_key($entry, $allowed));
+                    if ($unknown !== []) {
+                        $validator->errors()->add("usage.by_model.{$model}", 'Unexpected by_model field(s): '.implode(', ', $unknown).'.');
                     }
                     foreach (ThreadUsage::ModelCounts as $key) {
                         $count = $entry[$key] ?? null;
