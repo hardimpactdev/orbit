@@ -8,6 +8,8 @@ case "$proof" in
     update) scenario=node-update-explicit-apps-root ;;
     base_inventory) scenario=base-inventory-services-bounded-observation ;;
     ssh_access_converge) scenario=ssh-access-preserves-operator-line ;;
+    agent_rekey) scenario=agent-rekey-fresh-attempt ;;
+    converge) scenario=node-converge-base-digests-unchanged ;;
     *) exit 2 ;;
 esac
 proof_dir="$here/../../$proof"
@@ -48,6 +50,18 @@ printf '%s\n' "$proof" >"$stage/proof"
 if [[ $proof == update ]]; then
     cp "$proof_dir/nested/observe.py" "$stage/"
 fi
+if [[ $proof == converge ]]; then
+    cli=${6:?CLI asset orbit-0.11115.0-linux-x86_64}
+    cli_digest=$(sha256sum <"$cli" | cut -d' ' -f1)
+    [[ $cli_digest == 073cc91bfab67a1c0973836f769f52b5170ae920507e65d2132d1dfac895e367 ]]
+    cp "$cli" "$stage/cli"
+    cp "$proof_dir/nested/digests.php" "$stage/"
+    cp "$proof_dir/nested/setup.sh" "$stage/converge-setup.sh"
+    cat >"$stage/cli-manifest.json" <<JSON
+{"number":11115,"checksums_url":"https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11115.0/SHA256SUMS","assets":[{"platform":"linux-x86_64","url":"https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11115.0/orbit-0.11115.0-linux-x86_64","sha256":"$cli_digest"}]}
+JSON
+    git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | tar -xf - -C "$stage"
+fi
 if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
     cp "$here/../../ssh-operation-fixture/"{observe.py,setup.sh} "$stage/"
     git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | tar -xf - -C "$stage"
@@ -56,7 +70,11 @@ spike="$root/spikes/laravel-rust-queue"
 cp "$spike/swamp/fixture/tls-front.php" "$stage/"
 sed -e 's/10\.231\.0\.1/127.0.0.1/' -e 's/orbit\.node\.2\.orders/orbit.node.1.orders/' \
     "$spike/swamp/process-restart/delivery.php" >"$stage/delivery.php"
-if [[ $proof == update ]]; then
+if [[ $proof == agent_rekey || $proof == converge ]]; then
+    cp "$proof_dir/nested/observe.py" "$stage/"
+    cp "$here/../../agent_rekey/nested/target.sh" "$stage/"
+fi
+if [[ $proof == update || $proof == agent_rekey || $proof == converge ]]; then
     python3 - "$stage/delivery.php" <<'PYTHON'
 import sys
 from pathlib import Path
@@ -64,10 +82,32 @@ from pathlib import Path
 path = Path(sys.argv[1])
 source = path.read_text().replace(r"\r\nPING", r"\r\nSUB orbit.node.1.reads 4\r\nPING")
 source = source.replace("if ($entry['sid'] === 3)", "if (in_array($entry['sid'], [3, 4], true))")
+if (path.parent / "proof").read_text().strip() in {"agent_rekey", "converge"}:
+    source = source.replace(r"\r\nPING", r"\r\nSUB _INBOX.> 5\r\nPING")
+    source = source.replace("            } else {\n                $entry['ack']", """                unset($entry['body']['input']);
+                if ($entry['sid'] === 4) {
+                    $entry['reply'] = $parts[3];
+                }
+            } elseif ($entry['sid'] === 5) {
+                $reply = json_decode($body, true);
+                if (! is_array($reply) || ! isset($reply['action'], $reply['operation'], $reply['target'], $reply['status'])
+                    || ! in_array($reply['action'], ['platform.read', 'file.read', 'systemd.unit.read', 'file.private.match', 'symlink.digest.read'], true)) {
+                    break;
+                }
+                $entry['body'] = array_intersect_key($reply, array_flip(['action', 'operation', 'target', 'status']));
+                $stdout = json_decode($reply['stdout'] ?? '', true);
+                if (is_array($stdout)) {
+                    $entry['body']['output'] = array_intersect_key($stdout,
+                        array_flip(['id', 'version_id', 'architecture', 'sha256', 'active_state', 'listing', 'target', 'matches']));
+                }
+            } else {
+                $entry['ack']""")
 path.write_text(source)
 PYTHON
 fi
-git show "$base_commit:swamp/workflows/workflow-operation-node-${proof//_/-}.yaml" >"$stage/workflow.yaml"
+workflow="operation-node-${proof//_/-}"
+if [[ $proof == converge ]]; then workflow=operation-node-converge-direct; fi
+git show "$base_commit:swamp/workflows/workflow-$workflow.yaml" >"$stage/workflow.yaml"
 git show "$base_commit:swamp/config/serve-grants.json" >"$stage/serve-grants.json"
 git show "$base_commit:swamp/config/gateway-workflow-grants.json" >"$stage/gateway-workflow-grants.json"
 mkdir "$stage/config"
@@ -101,6 +141,9 @@ PYTHON
 remote mkdir "$base/bundle" "$base/bundle/source"
 tar -C "$stage" -cf - . | remote tar -xf - -C "$base/bundle"
 git archive "$base_commit" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/source"
+if [[ $proof == converge ]]; then
+    git archive "$base_commit" spikes/laravel-rust-queue/swamp/node/converge/phase-digests.ts | remote tar -xf - -C "$base/bundle/source"
+fi
 remote bash -ec '
     cd "$1/bundle/source/apps/gateway"
     cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock

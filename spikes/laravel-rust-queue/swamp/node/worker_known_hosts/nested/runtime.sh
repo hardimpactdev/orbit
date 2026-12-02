@@ -42,6 +42,22 @@ https://swamp.orbit {
     }
 }
 CADDY
+if [[ -f $base/target.sh ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=NodeProofCA \
+        -addext 'basicConstraints=critical,CA:TRUE' -out "$base/agent-ca.pem" -keyout "$base/agent-ca.key" >"$base/agent-tls.log" 2>&1
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.orbit \
+        -addext 'subjectAltName=DNS:gateway.orbit' -out "$base/agent-gateway.csr" -keyout "$base/agent-gateway.key" >>"$base/agent-tls.log" 2>&1
+    openssl x509 -req -in "$base/agent-gateway.csr" -CA "$base/agent-ca.pem" -CAkey "$base/agent-ca.key" \
+        -days 1 -copy_extensions copy -out "$base/agent-gateway.pem" >>"$base/agent-tls.log" 2>&1
+    cat >>"$base/Caddyfile" <<CADDY
+https://gateway.orbit {
+    bind 127.0.0.1
+    tls $base/agent-gateway.pem $base/agent-gateway.key
+    reverse_proxy 127.0.0.2:18431
+}
+CADDY
+    sudo -n install -m 0644 "$base/agent-ca.pem" /etc/orbit/agent/ca.pem
+fi
 XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
 php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
 cd "$base/source/apps/gateway"
@@ -75,6 +91,9 @@ php "$base/bus.php" configuration "$base" >"$base/bus-configuration.log" 2>&1
 "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
 proof=$(<"$base/proof")
+if [[ -f $base/converge-setup.sh ]]; then
+    source "$base/converge-setup.sh"
+fi
 if [[ $owner == rust ]]; then
     if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
         export ORBIT_RUST_NODE_SSH_CONTROL_NODE=1
@@ -84,7 +103,13 @@ if [[ $owner == rust ]]; then
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
-    if [[ $proof == update ]]; then
+    if [[ $proof == agent_rekey || $proof == converge ]]; then
+        export ORBIT_RUST_RECEIPT_PLANS="node.$proof"
+        if [[ $proof == agent_rekey ]]; then
+            export ORBIT_NODE_AGENT_REKEY_RECIPIENTS
+            ORBIT_NODE_AGENT_REKEY_RECIPIENTS=$(cat "$base/recipient.json")
+        fi
+    elif [[ $proof == update ]]; then
         export ORBIT_RUST_RECEIPT_PLANS=node.update
     elif [[ $proof == worker_known_hosts ]]; then
         export ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE=2 ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE=1
@@ -94,6 +119,11 @@ fi
 php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
 export CONSUMER_LOG="$base/consumer.log"
 timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+if [[ -f $base/target.sh ]]; then
+    for name in node enabled restore-threads gateway.pub nats.json; do
+        sudo -n install -m 0600 "$base/executor/$name" "/etc/orbit/executor/$name"
+    done
+fi
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
 sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
 php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
@@ -107,4 +137,7 @@ for i in {1..15}; do
     if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:18443/up; then break; fi
     sleep 1
 done
+if [[ -f $base/target.sh ]]; then
+    sudo -n systemctl start orbit-agent.service
+fi
 python3 "$base/observe.py" "$base" "$owner"

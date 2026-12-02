@@ -102,7 +102,10 @@ fn sealed_file_checks_recipient_expected_revision_and_match_only_output() {
     let failed = sealed_file_ensure(&system, &invalid).expect_err("damaged box");
     assert_eq!(failed.code, "file.sealed_failed");
     assert_eq!(system.read("/private"), b"new revision");
+    let observer = fs::File::open(system.root()).expect("observer directory");
+    observer.try_lock().expect("observer singleton");
     assert_eq!(sealed_file_ensure(&system, &input).expect("guarded"), 1);
+    drop(observer);
 
     std::os::unix::fs::symlink("private", system.path("/link")).expect("link");
     assert!(private_file_match(&system, &json!({"path": "/link", "sha256": digest})).is_err());

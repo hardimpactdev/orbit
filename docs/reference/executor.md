@@ -616,7 +616,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | Action | Signed input | Result and checks |
 | --- | --- | --- |
 | `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
-| `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
+| `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential. An already matching file returns zero changes. |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |

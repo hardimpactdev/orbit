@@ -12,7 +12,13 @@ cd "$base/repo"
 swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
 proof=$(<"$base/proof")
 cp "$base/workflow.yaml" "workflows/workflow-operation-node-${proof//_/-}.yaml"
-if [[ $proof == update && $owner == stock-php ]]; then
+if [[ $proof == converge ]]; then
+    mv workflows/workflow-operation-node-converge.yaml workflows/workflow-operation-node-converge-direct.yaml
+fi
+if [[ ( $proof == agent_rekey || $proof == converge ) && $owner == stock-php ]]; then
+    swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+fi
+if [[ ( $proof == update || $proof == agent_rekey || $proof == converge ) && $owner == stock-php ]]; then
     mkdir -p "$SWAMP_HOME"
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     export DENO_DIR="$SWAMP_HOME/deno-cache"
@@ -20,7 +26,7 @@ if [[ $proof == update && $owner == stock-php ]]; then
     swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
     swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
 fi
-if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
+if [[ $proof == base_inventory || $proof == ssh_access_converge || $proof == converge ]]; then
     mkdir -p "$SWAMP_HOME" .swamp
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     sed -i '/^trustedCollectives:/d' .swamp.yaml
@@ -29,6 +35,15 @@ if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
         swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
         if [[ $proof == ssh_access_converge ]]; then
             swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+        fi
+    fi
+    if [[ $proof == converge ]]; then
+        DENO_DIR="$SWAMP_HOME/deno-cache" timeout 45 deno bundle --platform deno --no-lock \
+            "$base/product/extensions/behaviors/operations/ansible-input/write.ts" \
+            --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1
+        rm "$base/ansible-input.bundle.js"
+        if [[ $owner == stock-php ]]; then
+            cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
         fi
     fi
     if [[ $proof == base_inventory && $owner == stock-php ]]; then
@@ -53,7 +68,13 @@ for name in serve-driver user-run user-read worker-access; do
 done
 swamp worker token create firstpin-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 export SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token"
-timeout --kill-after=5 185 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
+seconds=185
+launcher=(sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child)
+if [[ -f $base/target.sh ]]; then
+    seconds=245
+    launcher=(sudo -n bash "$base/target.sh" launch "$base")
+fi
+timeout --kill-after=5 "$seconds" "${launcher[@]}" bash -s "$base" "$owner" <<'INNER'
 set -eu
 base=$1
 owner=$2
@@ -96,6 +117,9 @@ authorized_keys=$base/id.pub
 if [[ -f $base/setup.sh ]]; then
     source "$base/setup.sh"
 fi
+if [[ -f $base/target.sh ]]; then
+    source "$base/target.sh" setup
+fi
 cat >"$base/sshd.conf" <<SSHD
 ListenAddress $ssh_host
 Port 22
@@ -121,7 +145,14 @@ if [[ $(<"$base/proof") == update ]]; then
         -o ConnectTimeout=2 -i /etc/orbit/swamp-role-worker/ssh-identity orbit@127.0.0.1 \
         /usr/bin/sudo -n /usr/bin/true >"$base/ssh-preflight.log" 2>&1
 fi
+if [[ -f $base/target.sh ]]; then
+    exec bash "$base/target.sh" systemd "$base" "$owner"
+fi
 exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" DENO_DIR="$base/swamp/deno-cache" PATH="$PATH" bash "$base/runtime.sh" "$base" "$owner"
 INNER
+
+if [[ -f $base/target.sh ]]; then
+    cat "$base/result.json"
+fi

@@ -11,6 +11,10 @@ if ($argv[1] === 'reconcile') {
     $app->call([new App\Jobs\Operations\ReconcileSwampOperations(), 'handle']);
     exit;
 }
+if ($argv[1] === 'compare-agent-verifier') {
+    $expected = hash('sha256', stream_get_contents(STDIN));
+    exit(hash_equals(Node::findOrFail(1)->agent_secret_hash ?? '', $expected) ? 0 : 1);
+}
 $create = static fn ($name, $ip) => Node::withoutEvents(static fn () => Node::query()->create([
     'name' => $name, 'wireguard_ip' => $ip, 'status' => 'active', 'platform' => 'linux',
     'architecture' => 'x86_64', 'public_ssh_host' => $ip, 'user' => 'orbit',
@@ -26,7 +30,7 @@ if ($update) {
     $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps'], 'instance_host' => true]])->saveQuietly();
 }
 $proof = trim(file_get_contents($argv[2].'/proof'));
-$pin = explode(' ', trim(file_get_contents($argv[2].($update || $proof === 'ssh_access_converge' ? '/host.pub' : '/worker-host.pub'))));
+$pin = explode(' ', trim(file_get_contents($argv[2].($update || in_array($proof, ['ssh_access_converge', 'agent_rekey', 'converge'], true) ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([
     'ssh_host_key_type' => $pin[0],
     'ssh_host_key' => $pin[1],
@@ -45,4 +49,13 @@ if ($proof === 'base_inventory') {
         'agent_secret_hash' => hash_file('sha256', $argv[2].'/fact-token'),
     ]));
     $worker->accessibleNodes()->attach($services);
+}
+
+if (in_array($proof, ['agent_rekey', 'converge'], true)) {
+    $worker->forceFill(['agent_secret_hash' => hash_file('sha256', $argv[2].'/old-secret')])->saveQuietly();
+}
+
+if ($proof === 'converge') {
+    // CI runners carry the managed CLI pin even when convergence selects only the base.
+    $worker->roles()->create(['role' => 'ci-runner', 'status' => 'active']);
 }

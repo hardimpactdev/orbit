@@ -259,7 +259,7 @@ The observer connects directly to the Gateway's WireGuard IP (`https://gateway.o
 2. Connects to Reverb on port 443 with `TCP_NODELAY`, authenticates both channels via `POST /api/v1/agent/broadcasting/auth`, and publishes its initial snapshot.
 3. Forwards server `executor-order` events on `presence-node.{id}` verbatim to `/run/orbit-executor.sock` and returns each reply line as `client-executor-result`.
 
-All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`.
+All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`. The executor locks the existing secret file during a guarded rekey, so the observer can keep running until the new credential is ready for its restart.
 
 ## Agent secret
 

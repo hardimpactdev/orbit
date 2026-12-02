@@ -15,7 +15,7 @@ case "$action" in
         for item in launch.sh runtime.sh seed.php bus.php scope.py observe.py delivery.php tls-front.php workflow.yaml agent-manifest.json agent nats worker proof; do
             ln -s "$bundle/$item" "$base/$item"
         done
-        for item in setup.sh swamp; do
+        for item in setup.sh swamp target.sh cli cli-manifest.json digests.php converge-setup.sh; do
             if [[ $item == swamp && -d $bundle/swamp ]]; then
                 ln -s "$bundle/swamp" "$base/product"
             elif [[ -e $bundle/$item ]]; then
@@ -43,6 +43,7 @@ for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
     except PermissionError:
         continue
     indicators = sorted(set(re.findall(
+        r"orbit-agent: (?:refusing to start outside orbit-agent.service|No such file or directory|I/O error|Failed to connect to socket|[^\n]*org.freedesktop.systemd1[^\n]*)|"
         r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied(?: \(publickey\))?|Connection refused|"
         r"Host key verification failed|Authentication refused|Bad owner or permissions|sudo: a password is required|Accepted publickey|extension_not_found|Failed to download|no matching worker|no ready worker|"
         r"Document cleanup state is unavailable|engine[.][a-z_]+|node[.]base_inventory_[a-z_]+|Authorization Violation|"
@@ -51,10 +52,14 @@ for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
     )))
     if indicators:
         diagnostics[path.name] = indicators
-if (base / "setup.sh").exists() and (base / "gateway.sqlite").is_file():
+if ((base / "setup.sh").exists() or (base / "target.sh").exists()) and (base / "gateway.sqlite").is_file():
     try:
         with sqlite3.connect(base / "gateway.sqlite") as db:
             rows = db.execute("select status,error_code,failed_step from operations").fetchall()
+            if (base / "target.sh").exists():
+                diagnostics["steps"] = db.execute(
+                    "select name,status,error_code from operation_engine_steps"
+                ).fetchall()
         diagnostics["operations"] = [
             [item if item is None or re.fullmatch(r"[a-zA-Z0-9._ -]{1,100}", item) else "redacted"
              for item in row] for row in rows
@@ -82,6 +87,8 @@ elif (base / "proof").read_text().strip() in {"base_inventory", "ssh_access_conv
               "replay_same_operation", "observations", "signed_orders", "signed_receipts", "terminal_ms")
     if (base / "proof").read_text().strip() == "base_inventory":
         fields += ("verifier_retired_at_terminal",)
+elif (base / "proof").read_text().strip() in {"agent_rekey", "converge"}:
+    fields = tuple(verdict)
 else:
     fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",
           "replay_same_operation", "snapshot_matches", "worker_file_matches", "fresh_pinned_login",
