@@ -1,0 +1,58 @@
+id: 4e5a16b9-96f4-4aeb-97cf-648645733978
+name: analytics-update-paired-preflight
+version: 1
+description: Check the stock registration and candidate module before provisioning paired fixtures.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^analytics-update-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: preflight
+  steps:
+  - name: stock-and-candidate
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: migration-owner-preflight
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        run: |-
+          set -eu
+          base="/home/orbit/$FIXTURE"
+          mkdir -m 700 "$base/leg-state"
+          php -r '$spec = require $argv[1]; exit(isset($spec[$argv[2]]) ? 0 : 1);' "$base/stock.php" 'analytics.update'
+          echo stock_registered
+          if grep -Fq 'mod analytics_update;' "$base/core_ops.rs"; then
+            echo candidate_module_registered
+          fi
+  - name: both-owners-present
+    dependsOn: [{step: stock-and-candidate, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["stock-and-candidate"].outputs.stdout.contains("stock_registered") && steps["stock-and-candidate"].outputs.stdout.contains("candidate_module_registered")
+      message: The operation needs a registered Rust module before running the paired fixture.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - job: preflight
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-leg-state
+    task:
+      <<: *command
+      behaviorName: migration-owner-cleanup
+      inputs:
+        env: *fixture
+        run: |-
+          set -eu
+          path="/home/orbit/$FIXTURE/leg-state"
+          rm -rf -- "$path"
+          test ! -e "$path"
+          echo leftovers=0
+  - name: no-leg-state
+    dependsOn: [{step: remove-leg-state, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-leg-state"].outputs.stdout.trim() == "leftovers=0"
+      message: The preflight must remove its disposable leg state.
+      severity: high

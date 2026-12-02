@@ -28,9 +28,82 @@
       "kind": "analytics.disable",
       "stage": "blocked",
       "swamp_proofs": []
+    },
+    "analytics.enable": {
+      "blockers": [
+        "Shared Caddy publication hold across PHP and Rust Analytics and Route writers.",
+        "Authenticated Plausible and private TLS readback on the admitted Router."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:55:47Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "5471dcae4a3957231de3e8182de5a9288c1ee9da",
+        "brief_path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable-review.md",
+        "path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable.mmd",
+        "scope_notes": "Existing matching Plausible site, default private tracking host, one stable Router, no Ingress, goals, prior tracking placements or DNS delta. The prerequisites are required before Rust admission.",
+        "status": "approved"
+      },
+      "family": "analytics",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "analytics.enable",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "analytics-enable-paired-preflight",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/preflight.json",
+          "notes": "Registration preflight only. The PHP registration was present, the candidate module was absent, and both cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "ee1e7842-ee2e-41ef-b39e-9696aab1633f",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T13:54:26.568Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/proof.yaml"
+        }
+      ]
+    },
+    "analytics.update": {
+      "blockers": [
+        "Shared Process and Analytics fence through terminal projection."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:55:47Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7efdf9989c0b370a65ef8835202a2f06c40ccedb",
+        "brief_path": "spikes/laravel-rust-queue/analytics-metrics/analytics-update-review.md",
+        "path": "spikes/laravel-rust-queue/analytics-metrics/analytics-update.mmd",
+        "scope_notes": "Already-applied desired spec on the admitted running managed container. Version replacement and rollback are excluded. The prerequisites are required before Rust admission.",
+        "status": "approved"
+      },
+      "family": "analytics",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "analytics.update",
+      "stage": "blocked",
+      "swamp_proofs": [
+        {
+          "case_id": "analytics-update-paired-preflight",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/update/evidence/preflight.json",
+          "notes": "Registration preflight only. The PHP registration was present, the candidate module was absent, and both cleanup checks passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "1e8d74ee-1638-425e-9b69-e25d71c28e46",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T13:54:35.842Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/update/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T13:59:33Z"
 }

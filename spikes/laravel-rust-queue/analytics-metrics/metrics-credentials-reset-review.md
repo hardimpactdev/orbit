@@ -11,3 +11,5 @@
 **Proposed ordinary comparison `rotate-grafana-admin-once`.** On matched admitted disposable active Metrics Nodes with no pending rotation and verified Gateway reachability, exercise the ordinary API once per owner, poll, check reset=true, old login refused, new login accepted, and pending cleaned without printing secrets. Clock and record actual requests only in the future proof.
 
 **Primitive sources.** Reviewed spike executor `78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9`. Latest executor change on the locally available `origin/main` is `5b44117593c279affd024bc13f31e55b94954a9a`. The call counts describe source and proposed contracts. Swamp runs the future paired proof.
+
+**Main re-review (f9f06d2cb1917ed750371897a5805e0af5b797fe).** Stock requires HTTP 200 on the final pending login after a successful or skipped password step. The candidate confirms the admin identity and resolves ambiguous PUT delivery with a fresh pending-login observation. A Node row lock during admission or projection does not fence the intervening Grafana write against other credential and role writers.
