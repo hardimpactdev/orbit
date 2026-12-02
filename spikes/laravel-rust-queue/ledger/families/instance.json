@@ -49,7 +49,8 @@
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
         "R5 requires prepared clone and correlated zero-order, zero-receipt and zero-product-Swamp observations. Candidate requires the R5 Gateway binding.",
         "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement.",
-        "R5 requires zero-step recovery and timeout hooks."
+        "R5 requires zero-step recovery and timeout hooks.",
+        "R5 public admission and worker compatibility are wired. Live parity requires a retained clone from a real ended seeded create with live T3 and no Fleet debt."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -266,9 +267,7 @@
       ]
     },
     "instance.env_import": {
-      "blockers": [
-        "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -281,17 +280,17 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity."
+        "commit": "05cc35cc40",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/env_import.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.env_import",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "host-env-import-adopts-owned-file",
@@ -301,6 +300,16 @@
           "run_id": "2b85684a-7c36-42a9-a27f-461de54ce2c7",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
+        },
+        {
+          "case_id": "host-env-import-adopts-owned-file-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/env_import/evidence/wave3-paired-rust.json",
+          "notes": "Approved host checkout scope. Public PHP admission bound Rust ownership, two signed reads completed, and same-key replay passed. PHP run 39f298dd-47dc-4410-a666-aaff608386f0. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "d07eff04-0ba2-4b52-a96f-1f0aef867574",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
         }
       ]
@@ -528,7 +537,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery."
+          "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, and guarded seed promotion/recovery. Guarded Incus snapshot rename is available."
         ],
         "rust_modules": [],
         "status": "blocked",
@@ -688,8 +697,7 @@
     },
     "instance.run_steps": {
       "blockers": [
-        "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists.",
-        "Empty setup production owner selection and durable start publication and recovery remain open. The nonempty fixture driver is pending."
+        "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -703,19 +711,19 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "23bc73bfef",
+        "commit": "e4ba123d3b",
         "missing_primitives": [
           "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
         ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/run_steps.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "instance.run_steps",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "project-setup-stops-at-first-failure",
@@ -735,6 +743,16 @@
           "run_id": "7fd829cf-7b99-4135-8d38-0425244396a9",
           "verdict": "passed",
           "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof-empty.yaml"
+        },
+        {
+          "case_id": "empty-project-setup-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/evidence/rust-empty-public.json",
+          "notes": "Empty Project setup only. Public admission bound Rust ownership and the real JetStream worker relay settled the no-op. PHP run d725ea83-a975-40c9-9f28-a60cadf064ac. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "34b72886-a36a-475a-b0fc-ed4e8a065793",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof-empty.yaml"
         }
       ]
@@ -824,9 +842,7 @@
       ]
     },
     "instance.sleep": {
-      "blockers": [
-        "Paired proof needs PHP admission to bind Rust ownership and the pending step, forward the authenticated NATS message ID, and supply checked journal observations."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
         "approved_by": "delegated-parent",
@@ -839,18 +855,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "bc9e23872a",
+        "commit": "e4ba123d3b",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/instance_fleet/sleep.rs",
-          "spikes/laravel-rust-queue/src/families/instance_fleet/sleep_bus.rs"
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power_bus.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.sleep",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-sleep-php-signed-routed",
@@ -871,6 +887,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T01:31:56.176Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance-sleep/proof.yaml"
+        },
+        {
+          "case_id": "instance-sleep-php-signed-routed-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/sleep/evidence/rust-public-pair.json",
+          "notes": "Manual routed signed Sleep. NATS message ID matched the nonce and executor journal. PHP run b3b8fe81-c72c-474c-9b15-1cfc1fca1b53. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "27bb376b-a634-47dd-b99b-0db809fca38e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sleep/proof.yaml"
         }
       ]
     },
@@ -1000,9 +1026,7 @@
       ]
     },
     "instance.unregister": {
-      "blockers": [
-        "PHP admission must bind Rust ownership and checked outcome projection must complete before delivery acknowledgement."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -1015,17 +1039,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "c01c7d3a33",
+        "commit": "e4ba123d3b",
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/instance_fleet/unregister.rs"
+          "spikes/laravel-rust-queue/src/families/instance_fleet/unregister.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/node_steps.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.unregister",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-unregister-stock",
@@ -1036,12 +1061,22 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:44:29Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof.yaml"
+        },
+        {
+          "case_id": "instance-unregister-rust-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/unregister/evidence/rust-public-pair.json",
+          "notes": "Route-, Process- and Schedule-free host checkout. Three signed file removals and verified absence. PHP run 84f869ee-322d-4822-b837-3397afe12bcc. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "26a0e99d-e70c-4b52-b63f-eeaf68db60f4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/unregister/proof-rust.yaml"
         }
       ]
     },
     "instance.wake": {
       "blockers": [
-        "Rust-owned PHP boot handoff, journal reconciliation, and callback delivery require a recoverable runtime design."
+        "Stopped native boot lacks live PHP/Rust parity evidence."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -1055,15 +1090,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "e4ba123d3b",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power.rs",
+          "spikes/laravel-rust-queue/src/families/instance_fleet/power_bus.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.wake",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-wake-php-frozen-web",
@@ -1074,11 +1112,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:43:41Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/wake/proof.yaml"
+        },
+        {
+          "case_id": "instance-wake-php-frozen-web-public-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/wake/evidence/rust-public-pair.json",
+          "notes": "Direct frozen-web Wake only. Same guest init, HTTPS route, and follow-up delivery. Stopped native boot remains unproven. PHP run c81f17f7-e40c-4b8a-82ea-3eda21829b7c. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "00bfdb8b-7833-4c99-9b94-232c8b48963c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/wake/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T16:33:09Z"
+  "updated_at": "2026-12-02T17:01:35Z"
 }
