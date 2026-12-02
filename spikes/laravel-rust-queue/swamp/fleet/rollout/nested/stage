@@ -203,7 +203,7 @@ UNIT
         incus exec "$name" -- mkdir -p /run/sshd
         incus exec "$name" -- systemd-run --quiet --unit=proof-sshd /usr/sbin/sshd -D -e -f /dev/null \
             -h /etc/ssh/ssh_host_ed25519_key -o "ListenAddress=192.0.2.$octet" -o 'AuthorizedKeysFile=/etc/ssh/authorized-orbit' \
-            -o 'AllowUsers=orbit' -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no
+            -o 'AllowUsers=orbit' -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o 'Subsystem=sftp internal-sftp'
         for attempt in {1..10}; do
             if incus exec "$name" -- systemctl is-active --quiet proof-sshd.service; then break; fi
             sleep 1
