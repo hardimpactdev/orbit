@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+trap 'rm -f "$D"/{gateway,peer}.wg' EXIT
+ip link set lo up
+unshare --net sleep infinity &
+peer=$!
+for _ in {1..100}; do
+    [[ $(readlink "/proc/$peer/ns/net") == "$(readlink /proc/self/ns/net)" ]] || break
+    sleep .05
+done
+other() { nsenter -t "$peer" --net -- "$@"; }
+other ip link set lo up
+ip link add underlay type veth peer name underlay-peer netns "$peer"
+ip addr add 172.30.0.1/30 dev underlay
+ip link set underlay up
+other ip addr add 172.30.0.2/30 dev underlay-peer
+other ip link set underlay-peer up
+wg genkey > "$D/gateway.wg"
+wg genkey > "$D/peer.wg"
+ip link add orbit-test type wireguard
+other ip link add orbit-test type wireguard
+wg set orbit-test listen-port 51820 private-key "$D/gateway.wg" \
+    peer "$(wg pubkey < "$D/peer.wg")" allowed-ips 10.232.0.2/32 endpoint 172.30.0.2:51820
+other wg set orbit-test listen-port 51820 private-key "$D/peer.wg" \
+    peer "$(wg pubkey < "$D/gateway.wg")" allowed-ips 10.232.0.1/32 endpoint 172.30.0.1:51820
+ip addr add 10.232.0.1/30 dev orbit-test
+other ip addr add 10.232.0.2/30 dev orbit-test
+ip link set orbit-test up
+other ip link set orbit-test up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+other sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+printf '127.0.0.1 localhost\n10.232.0.1 gateway.orbit\n10.232.0.2 reverb.orbit\n' >"$D/hosts"
+chmod 644 "$D/hosts"
+mount --bind "$D/hosts" /etc/hosts
+# The production scheduler initializes its Documents permit under this private runtime parent.
+install -d -o orbit -g orbit -m 0755 "$D/run-orbit"
+mount --bind "$D/run-orbit" /run/orbit
+rm "$D"/{gateway,peer}.wg
+printf '%s\n' "$peer" >"$D/peer.pid"
+chmod 644 "$D/peer.pid"
+touch "$D/network-ready"
+wait "$peer"
