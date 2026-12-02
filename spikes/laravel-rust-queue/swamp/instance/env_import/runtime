@@ -145,8 +145,7 @@ services)
     echo readiness >"$base/stage"
     for ((i=0;i<45;i++)); do
         kill -0 "$worker"
-        if grep -q 'Enrolled' "$base/worker.log"; then
-            api --fail http://127.0.0.1:18431/up >/dev/null
+        if grep -q 'Enrolled' "$base/worker.log" && api --fail http://127.0.0.1:18431/up >/dev/null 2>"$base/http-ready.err"; then
             echo ready >"$base/stage"
             touch "$base/ready"
             wait -n

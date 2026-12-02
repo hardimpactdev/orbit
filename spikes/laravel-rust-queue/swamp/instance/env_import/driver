@@ -88,7 +88,8 @@ if sys.argv[1] == "diagnostic":
                 r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed",
                 read(name), re.IGNORECASE)))
             for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
-                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err")
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err",
+                         "http-ready.err", "php.log", "engine.log", "consumer.log", "nats.log")
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
