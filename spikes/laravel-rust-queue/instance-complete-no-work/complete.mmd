@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% Optimized R3 for the regular seeded no-work completion. R2 retains the broader branch review.
+  %% Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Existing docs/cli/instance/complete.mmd blob 32a8b019f157c7cc21a9a2c0b81bc39ce37166a4.
+  %% status: draft
+  %% command: instance:complete
+  %% kind: instance.complete
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane DB icon=server pill=records tone=amber
+  participant CL as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>PHP ingress and projection
+  participant EN as Rust worker<br/>zero-step completion
+  participant DB as Gateway state<br/>SQLite · durable bus
+  CL->>GW: Complete the prepared clone<br/>regular public POST
+  %%> 1. Authenticate the active WireGuard peer and enforce the owning-Node grant on the numeric Instance binding. Preserve the request ID, idempotency fingerprint and exact replay. Conn retry and create/finalize handover are separate scopes.
+  Note over GW: Recheck under the Instance lock
+  %%> 2. Require the ordinary non-default app-dev clone with existing clone runtime, source_resolved with starting commit, and a registered environment. Require its ended create with captured container input and result.services=seed. Exclude an owned Task copy, a Conn launch or nested fleet, and any Route for this selected case. Capture current development definitions as stock does inside this same PHP transaction.
+  Note over GW: Check the entire zero-step plan
+  %%> 3. Require empty captured Process units, no database, server database or server Valkey, no route_create and no inline fleet start. Reuse InstanceCompleteEngineFlow::nothingLeft. Check the Rust worker, supported version, SQLite pending-start handoff and retained PHP projection before choosing the owner. Off-scope work keeps its stock owner. No candidate effects have been dispatched.
+  GW->>DB: Commit Operation and pending start<br/>Instance fence · immutable Rust owner
+  %%> 4. In the admission transaction bind the selected version, input and instance:id hold with the engine owner. Store a pending zero-step start on that Operation. Do not bind a native workflow start. Roll back capture and admission together on refusal.
+  GW-->>CL: 202 Accepted<br/>completion Operation and request ID
+  %%> 5. The public envelope and polling route stay the same. A repeated request joins the same Operation, and the published start can overlap the response.
+  GW->>EN: Deliver durable start<br/>stored operation ID · private consumer
+  %%> 6. The PHP publisher scans only pending Rust-owned zero-step starts, publishes a stable identity on the common engine bus, and retries an uncertain publish under the same ID. The PHP consumer forwards after storage and acknowledges only after the Rust worker commits its local execution result. This send is a bus start with zero Node orders.
+  EN->>DB: Record zero-step outcome<br/>owner · plan · bound Operation
+  %%> 7. Make one fenced transition under the admitted ID and version. Cancellation wins before the outcome is recorded. Record the engine end and succeeded/ready with the bound Instance ID, or cancelled/ready=false. Empty step storage is expected and cannot by itself authorize a different path. Redelivery reads the same result.
+  Note over GW,DB: Project the recorded outcome once
+  %%> 8. Retain the stock terminal projection with the synthetic engine run identity. Under the Instance and Operation locks, prove ready and matching Instance ID, then set active and clear first-setup and prior error fields. Cancellation preserves the prepared clone for retry. Removal wins over late projection. Release the hold through the terminal write. Replay or retry a rolled-back projection against the same recorded Rust outcome.
+  CL->>GW: Read the terminal records<br/>Operation and Instance
+  %%> 9. Verify the completion links its ended create and the Instance is active. The paired proof also observes the same running checkout mark and T3 session independently. Zero executor orders and receipts on both legs. No Route, Process installer, Fleet or database work is admitted here.
