@@ -15,6 +15,7 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Cluster;
 use App\Models\DatabaseConnection;
+use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -265,5 +266,15 @@ it('routes only fresh Valkey on the approved Node to the server creation worker'
 
     $this->postJson($route, [...$body, 'tag' => null])->assertUnprocessable();
     $this->postJson($route, [...$body, 'driver' => 'unknown'])->assertUnprocessable();
+    $this->postJson($route, [...$body, 'driver' => 'pgsql'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+    $this->postJson($route, [...$body, 'tag' => '8.1.3'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+
+    DatabaseServer::query()->create([
+        ...$body, 'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
+    ]);
+    $this->postJson($route, $body)->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
     Http::assertSentCount(1);
 });
