@@ -1,14 +1,9 @@
 # php-index-retakes-same-commit-seed
 
-Phase 1 scaffold for `instance.php_index`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+Run `./run-stock` to exercise stock `php artisan instances:php-index` in an isolated Gateway and Swamp repo on `nested-gateway`. The launcher holds `/run/lock/mig-instance-fleet-proof.lock` through setup, the workflow, and cleanup, and requires disk usage under 75%. Each run uses a unique `p1-<16 lowercase hex>` fixture, private Gateway database, and disposable SSH identity.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+The fixture gives `nested-app-dev` a fresh marked Incus guest in the ordinary `orbit-instances` project. The guest has a tiny synthetic PHP checkout, a running fixture unit, read-only runtime mounts, and a seed at the current commit. The stock Ansible workflow connects through the fixture SSH endpoint, restricted to the nested Gateway address.
 
-- **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
-- **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. Run php artisan instances:php-index <id> and poll the printed Operation ID. Resolve a known symbol from the refreshed non-nested seed, verify unchanged HEAD, refs and checkout bytes, resumed units, an agent-owned recorded stamp, and absence of the pending stamp.
-- **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
+The proof polls the Operation printed by Artisan and checks the stock terminal status and seed record. It independently checks unchanged Git HEAD, refs, tracked and untracked bytes, a fresh invocation of the restarted unit, a replaced same-name seed, and an agent-owned fingerprint with no pending stamp. It boots a copy of the promoted seed and resolves the fixture symbol from Phpactor's cached index.
 
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
-
-The executor exposes `incus.snapshot.rename` for one snapshot identified by its creation timestamp. This covers promotion of a staged instance snapshot on a non-nested default without dependent disks. The Rust operation still needs a bounded Phpactor build as the guest agent and an atomic pending-fingerprint promotion by that account. The proof driver remains pending.
+The launcher stops the fixture processes, removes the marked guest and snapshot copy, and verifies that their storage volumes, SSH endpoint, relay, and private Gateway data are gone. Evidence records only identities, checks, timings, and cleanup status.

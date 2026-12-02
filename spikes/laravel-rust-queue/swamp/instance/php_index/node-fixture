@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+trap 'printf "Index fixture failed at line %s\n" "$LINENO" >&2' ERR
+phase=${1:?}
+fixture=${2:?}
+[[ $EUID == 0 && $(hostname -s) == nested-app-dev && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+base=/var/lib/php-index-$fixture
+id=$((1600000000 + 16#${fixture:3:7}))
+name=instance-$id
+pool=orbit-instances
+marker=user.orbit.php-index-proof
+unit="$fixture-php-index-ssh.service"
+inc() { incus --force-local --project "$pool" "$@"; }
+owned() { [[ $(inc config get "$1" "$marker") == "$fixture" ]]; }
+guest() { inc exec "$name" -- "$@"; }
+index_tool() {
+    inc exec --cwd /srv/workspace "$1" -- runuser -u agent -- /usr/bin/env -i HOME=/home/agent USER=agent LOGNAME=agent \
+      PATH=/opt/orbit-runtime/current/php/8.5/bin:/opt/orbit-runtime/current/bin:/usr/sbin:/usr/bin:/sbin:/bin "${@:2}"
+}
+checkout() {
+    guest sh -ec 'cd /srv/workspace; runuser -u agent -- git rev-parse HEAD; runuser -u agent -- git show-ref; sha256sum artisan ProofSymbol.php local-only.txt'
+}
+lookup_symbol() {
+    local query
+    query=$(index_tool "$1" /opt/orbit-runtime/current/bin/phpactor index:query ProofSymbol --working-dir=/srv/workspace --no-interaction --no-ansi)
+    grep -Eq '^Path:[[:space:]]*(file://)?(/srv/workspace/)?ProofSymbol\.php$' <<<"$query"
+}
+seed_time() {
+    incus --force-local query "/1.0/instances/$name/snapshots/$1?project=$pool" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["created_at"])'
+}
+case $phase in
+prepare)
+    port=${3:?}
+    [[ $port =~ ^[0-9]{5}$ && ! -e $base/ready ]]
+    ! inc list -f csv -c n | grep -Fxq "$name"
+    inc init orbit-instance "$name" --no-profiles --storage "$pool" -c security.idmap.isolated=true -c boot.autostart=false -c "$marker=$fixture" >&2
+    owned "$name"
+    for folder in orbit-runtime orbit-agent; do
+      inc config device add "$name" "$folder" disk "source=/opt/$folder" "path=/opt/$folder" readonly=true >&2
+    done
+    inc start "$name" >&2
+    for _ in {1..120}; do
+      if guest test -S /run/systemd/private; then break; fi
+      sleep .25
+    done
+    guest test -S /run/systemd/private
+    guest sh -ec '
+      id agent >/dev/null
+      install -d -o agent -g www-data -m 0775 /srv/workspace
+      cd /srv/workspace
+      runuser -u agent -- git init -q -b main
+      printf "<?php\n" >artisan
+      printf "<?php\nclass ProofSymbol {}\n" >ProofSymbol.php
+      chown agent:www-data artisan ProofSymbol.php
+      runuser -u agent -- git add artisan ProofSymbol.php
+      runuser -u agent -- git -c user.name=Proof -c user.email=proof@example.invalid commit -qm fixture
+      printf "untouched\n" >local-only.txt
+      chown agent:www-data local-only.txt
+      printf "[Service]\nType=simple\nExecStart=/usr/bin/sleep infinity\n" >/etc/systemd/system/orbit-frankenphp.service
+      systemctl daemon-reload
+      systemctl start orbit-frankenphp.service
+    '
+    checkout >"$base/checkout-before"
+    head -n1 "$base/checkout-before" >"$base/seed-commit"
+    guest systemctl show -p InvocationID --value orbit-frankenphp.service >"$base/unit-before"
+    commit=$(cat "$base/seed-commit")
+    inc snapshot create "$name" "seed-$commit" >&2
+    seed_time "seed-$commit" >"$base/seed-before"
+    ssh-keygen -q -t ed25519 -N '' -f "$base/host"
+    cat >"$base/sshd.conf" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $base/host
+AuthorizedKeysFile $base/authorized_keys
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root@10.45.0.1
+DisableForwarding yes
+LogLevel ERROR
+CONFIG
+    /usr/sbin/sshd -t -f "$base/sshd.conf"
+    systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=25min /usr/sbin/sshd -D -f "$base/sshd.conf"
+    touch "$base/ready"
+    ;;
+observe)
+    owned "$name"
+    commit=$(cat "$base/seed-commit")
+    checkout | cmp - "$base/checkout-before"
+    guest systemctl is-active --quiet orbit-frankenphp.service
+    [[ $(guest systemctl show -p InvocationID --value orbit-frankenphp.service) != "$(cat "$base/unit-before")" ]]
+    guest runuser -u agent -- test -f /home/agent/.cache/orbit-php-index.json
+    [[ $(guest stat -c %U /home/agent/.cache/orbit-php-index.json) == agent ]]
+    guest test ! -e /home/agent/.cache/orbit-php-index.pending.json
+    [[ $(inc snapshot list "$name" --format csv -c n) == "seed-$commit" ]]
+    [[ $(seed_time "seed-$commit") != "$(cat "$base/seed-before")" ]]
+    if ! lookup_symbol "$name"; then
+      printf '%s\n' 'Index query did not resolve the live fixture symbol' >&2
+      exit 1
+    fi
+    # The cache is independently read from the promoted seed in an isolated copy at the same guest path.
+    copy="$name-index-proof"
+    ! inc list -f csv -c n | grep -Fxq "$copy"
+    inc copy "$name/seed-$commit" "$copy" --no-profiles --storage "$pool" -c "$marker=$fixture" >&2
+    owned "$copy"
+    # Stock clone preparation normalizes a restricted project's copy before its first boot.
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$base" "$pool" "$name" "$copy" <<'PY'
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+base, pool, source, copy = sys.argv[1:]
+path = Path(base) / "instance_clone.py"
+script = ast.parse(path.read_text())
+imports = [item for item in script.body if isinstance(item, (ast.Import, ast.ImportFrom))]
+helper, = [item for item in script.body if isinstance(item, ast.FunctionDef) and item.name == "unshift_clone_rootfs"]
+namespace = {}
+exec(compile(ast.Module(body=[*imports, helper], type_ignores=[]), str(path), "exec"), namespace)
+
+def run(argv):
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True, timeout=30)
+
+state = json.loads(run(["incus", "query", f"/1.0/instances/{copy}?project={pool}"]).stdout)
+namespace["unshift_clone_rootfs"]({"name": copy, "project": pool, "root_disk_pool": pool, "clone": {"source": source}}, state, run)
+PY
+    inc file pull "$copy/home/agent/.cache/orbit-php-index.pending.json" - >/dev/null
+    inc start "$copy" >&2
+    if ! lookup_symbol "$copy"; then
+      printf '%s\n' 'Index query did not resolve the seed fixture symbol' >&2
+      exit 1
+    fi
+    printf '%s\n' verified
+    ;;
+cleanup)
+    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    for guest_name in "$name-index-proof" "$name"; do
+      if inc list -f csv -c n | grep -Fxq "$guest_name"; then
+        owned "$guest_name"
+        inc delete "$guest_name" --force >&2
+      fi
+      ! inc list -f csv -c n | grep -Fxq "$guest_name"
+      ! inc storage volume list "$pool" -f csv -c n | grep -Eq "^$guest_name(/|$)"
+    done
+    test "$(systemctl show -p MainPID --value "$unit")" = 0
+    ;;
+*) exit 2 ;;
+esac

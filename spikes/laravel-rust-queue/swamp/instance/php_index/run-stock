@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+export MIG_FIXTURE_CASE=php_index
+export MIG_FIXTURE_OWNER=php
+exec "$here/../env_import/run-stock"

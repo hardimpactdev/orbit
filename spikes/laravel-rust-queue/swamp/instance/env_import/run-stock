@@ -8,6 +8,7 @@ case "$case_name:$owner" in
     env_import:php|env_import:rust) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
     run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
     sync_environment:php|sync_environment:rust) workflow=php-stock-sync-environment; proof="$here/../sync_environment/proof.yaml" ;;
+    php_index:php) workflow=php-stock-php-index; proof="$here/../php_index/proof.yaml" ;;
     *) exit 2 ;;
 esac
 revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
@@ -36,10 +37,14 @@ cleanup() {
         fi
         test "$(systemctl show -p MainPID --value "$1")" = 0
         test ! -d "/sys/fs/cgroup/system.slice/$1"
-        rm -rf -- "$2"
-        test ! -e "$2"
-    ' _ "$unit" "$base"; then
+    ' _ "$unit"; then
         printf 'Teardown verification failed for %s\n' "$fixture" >&2
+        status=1
+    fi
+    if [[ $case_name != php_index ]] || "$here/../php_index/transport" cleanup "$fixture" "$base"; then
+        remote sh -ec 'rm -rf -- "$1"; test ! -e "$1"' _ "$base" || status=1
+    else
+        printf 'Node teardown verification failed for %s\n' "$fixture" >&2
         status=1
     fi
     if [[ -n $relay ]]; then
@@ -68,6 +73,8 @@ if [[ $case_name == run_steps ]]; then
     orbit tee "$base/setup-fixture.php" <"$here/../run_steps/fixture.php" >/dev/null
 elif [[ $case_name == sync_environment ]]; then
     orbit tee "$base/sync-fixture.php" <"$here/../sync_environment/fixture.php" >/dev/null
+elif [[ $case_name == php_index ]]; then
+    orbit tee "$base/index-fixture.php" <"$here/../php_index/fixture.php" >/dev/null
 fi
 if [[ $owner == rust ]]; then
     orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
@@ -89,6 +96,10 @@ orbit bash -euo pipefail -c '
 ' _ "$base" "$workflow" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
 orbit mkdir "$base/source"
 git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml     swamp/workflows/workflow-operation-instance-env-import.yaml     swamp/workflows/workflow-operation-instance-setup-direct.yaml     swamp/workflows/workflow-operation-instance-environment.yaml     swamp/extensions/behaviors/operations/instance-env-import | orbit tar -xf - -C "$base/source"
+if [[ $case_name == php_index ]]; then
+    git archive "$revision" swamp |
+        orbit tar -xf - -C "$base/source"
+fi
 orbit bash -euo pipefail -c '
     base=$1; revision=$2; case_name=$3
     cd /home/orbit/orbit
@@ -116,13 +127,18 @@ orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
     orbit "$base/driver" "$case_name" diagnostic "$fixture"
     exit 1
 }
+if [[ $case_name == php_index ]]; then
+    "$here/../php_index/transport" prepare "$fixture" "$base" "$revision"
+fi
 status=0
+workflow_limit=12m
+if [[ $case_name == php_index ]]; then workflow_limit=18m; fi
 orbit bash -ec '
     cd "$1/repo"
     export SWAMP_HOME="$1/swamp-home" SWAMP_CONFIG_DIR="$1/swamp-config" DENO_DIR="$1/deno"
     export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
-    swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout 12m --json >../run.json 2>../run.err
-' _ "$base" "$fixture" "$workflow" || status=$?
+    swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout "$4" --json >../run.json 2>../run.err
+' _ "$base" "$fixture" "$workflow" "$workflow_limit" || status=$?
 orbit "$base/driver" "$case_name" diagnostic "$fixture"
 (( status == 0 )) || exit "$status"
 summary=$(orbit "$base/driver" "$case_name" evidence "$fixture")
