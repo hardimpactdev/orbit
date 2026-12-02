@@ -1,7 +1,7 @@
 id: 047eb86e-cbd3-429b-8033-5423c5a75f02
 name: project-selector-pair
 version: 1
-description: Compare stock Swamp behavior captures and check Rust SQLite settlement using disposable inputs.
+description: Compare stock Detect and Routine captures and check the four Project Rust SQLite settlement paths.
 inputs:
   type: object
   properties:
@@ -70,5 +70,5 @@ jobs:
         task:
           type: assert
           expr: 'steps["compare-stock-and-rust"].outputs.stdout.contains("detect_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("routine_capture_matches=yes") && steps["compare-stock-and-rust"].outputs.stdout.contains("rust_settlement=passed") && steps["compare-stock-and-rust"].outputs.stdout.contains("fixture_disposed=yes")'
-          message: Detect and Routine captures matched stock, Rust SQLite settlement passed, and the temporary fixture was removed.
+          message: Detect and Routine captures matched stock. Rust settlement passed for all four Project kinds, and cleanup removed the fixture.
           severity: high
