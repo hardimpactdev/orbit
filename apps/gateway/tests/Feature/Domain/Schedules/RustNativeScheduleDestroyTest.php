@@ -12,6 +12,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Schedule;
+use App\Support\ValidatedData;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -65,8 +66,9 @@ it('fences retirement against cached due slots while an admitted fire retains it
             'steps' => ['start' => ['input' => ['stdin' => ['ciphertext' => ['blob' => ['base64' => 'fixture']]]]]]],
     ]]])->save();
     $destroyed = $runtime->destroy($schedule, $node, null);
+    $retirement = ValidatedData::object($destroyed->state['schedule_retirement'] ?? []);
     expect($destroyed->result)->toBe(['ready' => true])
-        ->and($destroyed->state['schedule_retirement']['last_fire_operation'] ?? null)->toBe($fire->id)
+        ->and($retirement['last_fire_operation'] ?? null)->toBe($fire->id)
         ->and(Schedule::query()->whereKey($schedule->id)->exists())->toBeFalse()
         ->and(DB::table('schedule_native_material')->where('schedule_id', $schedule->id)->exists())->toBeFalse();
 
@@ -78,9 +80,9 @@ it('fences retirement against cached due slots while an admitted fire retains it
     app(RustScheduleDue::class)->dispatch();
     expect(DB::table('schedule_native_fires')->where('schedule_id', $schedule->id)->count())->toBe(1);
 
-    $state = $fire->state;
-    $state['engine']['finished_ms'] = 2000;
-    $state['engine']['receipt_outcome'] = ['status' => 'succeeded', 'published' => true];
+    $state = $fire->state ?? [];
+    $state['engine'] = [...ValidatedData::object($state['engine'] ?? []), 'finished_ms' => 2000,
+        'receipt_outcome' => ['status' => 'succeeded', 'published' => true]];
     $fire->forceFill(['state' => $state])->save();
     OperationEngineStep::query()->create([
         'operation_id' => $fire->id, 'name' => 'observe', 'node_id' => $node->id, 'action' => 'systemd.transient.exec.read',
