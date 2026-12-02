@@ -1,0 +1,82 @@
+id: db78cf94-c9c4-5f38-aeca-25a11a3fcbe2
+name: instance-finalize-stock
+version: 1
+description: Conn reservation default rename at the same commit, with live label reload and ordinary completion handover.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "finalize-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step finalize prepare'
+  - name: submit
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "finalize-submit-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step finalize submit'
+  - name: observe
+    dependsOn: [{step: submit, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "finalize-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step finalize observe'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"reservation_links_operation":true') &&
+        steps.observe.outputs.stdout.contains('"same_guest":true') &&
+        steps.observe.outputs.stdout.contains('"same_commit":true') &&
+        steps.observe.outputs.stdout.contains('"final_branch":true') &&
+        steps.observe.outputs.stdout.contains('"guest_name_files_match":true') &&
+        steps.observe.outputs.stdout.contains('"label_live_reloaded":true') &&
+        steps.observe.outputs.stdout.contains('"original_session_live":true') &&
+        steps.observe.outputs.stdout.contains('"completion_ready":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "finalize-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step finalize cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: Assert absence of all run-owned resources.
+      severity: high

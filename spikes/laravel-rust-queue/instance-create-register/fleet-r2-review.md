@@ -1,5 +1,13 @@
 # Instance Fleet R2 for a composed background wait
 
+## Phase 1 review at #4490
+
+Delegated design approval for composed background readiness child of a real nested clone; PHP Start recovery remains in scope as a dependency. Stock PHP and the landed executor contracts were reviewed at `f9f06d2cb1`. Earlier pins below describe the previous review. Require capability reports from the target Node for machine work. Use `orbit_nats::machine` and `orbit_nats::subjects` for the Rust transport contract under [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md). Keep the existing PHP notice path where stock uses it.
+
+None for selected readiness calls. Per-send receipt header forwarding and PHP settlement binding are Gateway gaps. Independent lifecycle needs a separate Start binding.
+
+Fleet stock readiness can use the catalogue calls at the pinned source once the selected Node reports them. Preserve Nats-Msg-Id correlation through PHP without adding a nonce to the receipt body.
+
 Beast 4225. R1 remains commit `1541e24c1551774bb1cf35403cf78de3819ce905`, chart `b44a03d1b3ea4e34ec88c4b78700c3cd4f085b35` and brief `d42d71aa3c6b665da00766906498fef03b8ae2c4`. Stock PHP and the Existing chart use `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. R2 is a draft for the parent's individual release review. [R2 chart](fleet-r2.mmd) · [Existing chart](../../../docs/cli/instance/fleet.mmd) · [Create entry](../../../docs/cli/instance/create.mdx)
 
 ## One handover writer

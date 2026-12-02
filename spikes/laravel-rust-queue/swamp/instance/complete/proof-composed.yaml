@@ -1,0 +1,82 @@
+id: 5ff73b4b-1ecd-5659-9b50-82ae5ff2189d
+name: instance-complete-composed-stock
+version: 1
+description: Real create handover with one running Process and no Route, storage or fleet work. Stock uses Swamp for this case.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-composed-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step complete-composed prepare'
+  - name: submit
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-composed-submit-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step complete-composed submit'
+  - name: observe
+    dependsOn: [{step: submit, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-composed-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step complete-composed observe'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"create_handover":true') &&
+        steps.observe.outputs.stdout.contains('"stock_swamp_selected":true') &&
+        steps.observe.outputs.stdout.contains('"ready":true') &&
+        steps.observe.outputs.stdout.contains('"instance_active":true') &&
+        steps.observe.outputs.stdout.contains('"first_setup_cleared":true') &&
+        steps.observe.outputs.stdout.contains('"captured_member_projected":true') &&
+        steps.observe.outputs.stdout.contains('"unit_matches_and_runs":true') &&
+        steps.observe.outputs.stdout.contains('"original_t3_live":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-composed-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/var/tmp/mig-instance-fleet/"$FIXTURE"/step complete-composed cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: Assert absence of all run-owned resources.
+      severity: high

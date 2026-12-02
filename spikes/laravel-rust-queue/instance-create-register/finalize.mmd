@@ -1,5 +1,6 @@
 sequenceDiagram
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: conn:reservation:finalize
   %% kind: instance.finalize
   %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in finalize-review.md.
@@ -13,6 +14,7 @@ sequenceDiagram
   participant EN as Rust Gateway<br/>handler and worker
   participant N as app-dev Node<br/>executor
   DEV->>GW: Finalize the reservation<br/>name · Idempotency-Key
+  %%> ADR 0275 owns the Rust machine wire types, subjects and signatures through orbit-nats. PHP retains its wire-compatible EngineBus.
   %%> 1. The reserving device submits its final name through the Conn reservation endpoint. Its draft clone is already running with a successful create and deferred completion.
   GW->>EN: Forward authorized submit<br/>device and profile
   %%> 2. PHP authenticates the peer and resolves the caller-owned reservation under its current profile. Keep the 404 for another owner. Replay an existing caller-bound key before selecting work for a new submission.
@@ -24,7 +26,7 @@ sequenceDiagram
   GW-->>DEV: 202 Accepted<br/>instance.finalize
   %%> 5. Return the committed Operation. Conn can read the reservation and follow its finalize Operation.
   GW->>EN: Deliver durable start<br/>bound worker
-  %%> 6. The subscriber routes the committed start to Rust. Rust owns dispatch, deadline and resumption. Each host arrow uses signed NATS ORDERS and an Operation/step/Node/order-correlated RECEIPTS result.
+  %%> 6. The subscriber routes the committed start to Rust. The landed guest line editor qualifies only a unique existing hosts key; require stock first-match/prepend behavior for the full selected plan. Rust owns dispatch, deadline and resumption. Each host arrow uses signed NATS ORDERS and an Operation/step/Node/order-correlated RECEIPTS result.
   opt Branch selection
   EN->>N: Fetch the selected branch<br/>git.fetch · Node mirror
   %%> 7. Fetch the existing branch or the new branch's base with the bound read credential. Carry its SHA to a guest import/checkout. A default rename issues no remote fetch.

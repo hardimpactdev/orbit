@@ -1,5 +1,13 @@
 # instance.unregister — forget a host checkout and keep its files
 
+## Phase 1 review at #4490
+
+Delegated design approval for route-, member- and Schedule-free host checkout with three seeded hibernation files. Stock PHP and the landed executor contracts were reviewed at `f9f06d2cb1`. Earlier pins below describe the previous review. Require capability reports from the target Node for machine work. Use `orbit_nats::machine` and `orbit_nats::subjects` for the Rust transport contract under [ADR 0275](../../../docs/decisions/0275-share-nats-types-and-events-in-orbit-nats.md). Keep the existing PHP notice path where stock uses it.
+
+None for the selected slice. Wider scope needs complete missing-unit state, unmatched Route topologies and Schedule integration.
+
+#4451 and #4463 cover host reload and a scoped reset. The selected case needs only file.ensure absent and file.read for absence. A full missing-unit tuple is still required for the wider Process case.
+
 Schedule dependency clarification for parent review. The previously cleared draft remains at `135565f1e0e643481975bc62f3002d5a7e5676c6`, chart `a0ffff20af61f0fe69219876a72569daff10ca80`, brief `84622bf8424ee6c64ce8eedd7cd367fa4e741ebc`.
 
 The empty-body API is `POST /api/v1/instances/{instance}/unregister`, also MCP `instance-unregister`. The real CLI confirms removal. PHP applies active peer and owning-Node authorization. Refuse container/release, non-app-dev placement and an owned server database before changes. Reuse destroy’s **admit** after preparing the unregister snapshot, not its public execute path that checks source publication or cancels an active create. Preserve removal kind on retry. Stock removes native Schedule triggers *before* recording intent, rechecks sync and held Process fences inside the transaction, records a removal/member inventory and marks the Instance removing. The call to StartOperationAction passes no explicit Instance lock key. The removal record and Route-serving holds coordinate it. [Admission](../../../apps/gateway/app/Actions/Instances/StartInstanceUnregisterAction.php) · [Shared snapshot/record](../../../apps/gateway/app/Actions/Instances/StartInstanceDestroyAction.php) · [Native Schedule ownership](../../../apps/gateway/app/Domain/Schedules/NativeSchedules.php)
@@ -26,4 +34,4 @@ Stock PHP and docs revision `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Each lin
 
 Nick’s source-retention and owned-database decisions are in the original `0cb353654d` raw chart, unchanged at the PHP pin. The registered terminal selector predates the Rust drafts.
 
-Draft against spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. The [common trace](../instance-review.md) records the effective registry at `b18b3ea16b43c90e869173f6111710377258dc62`. The [Optimized raw chart](unregister.mmd) proposes execution. Parent review precedes Nick’s review. No native case, runtime count, timing or approval is recorded here.
+Draft against spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. The [common trace](../instance-review.md) records the effective registry at `b18b3ea16b43c90e869173f6111710377258dc62`. The [Optimized raw chart](unregister.mmd) proposes execution. The original draft recorded no native case, runtime count or timing.

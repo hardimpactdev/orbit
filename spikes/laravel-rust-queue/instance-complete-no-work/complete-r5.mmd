@@ -5,6 +5,7 @@ sequenceDiagram
   %% R3 3bd1e4d4478c36b2403445ead552bd788c9dc04a, chart c3bc10240cca81e8b55b7e3a4e11e904bb9f9fbb, brief 7109ee3969964ac8c706bed17636a6d438ae87e2.
   %% Metrics bridge review 424efbd57c8a74aadc6c084f9fec5a6b1e1b62e6, blob 6f28b25f8dd916e1a48bd7e6359ae1d47fc3a561.
   %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
   %% command: instance:complete
   %% kind: instance.complete
   autonumber
@@ -19,6 +20,7 @@ sequenceDiagram
   participant BUS as JetStream<br/>Gateway engine
   participant EN as Rust worker<br/>zero-step plan
   CL->>GW: Complete prepared clone<br/>regular public POST
+  %%> Use the shared orbit-nats transport contract for the Rust binding. Preserve the existing PHP ingress and notices.
   %%> Requirements:
   %%> - Authenticate the active WireGuard peer and enforce owning-Node access. Retain the numeric Instance ID, node:<id> caller, no-options/no-body contract, request ID and caller-bound replay.
   GW->>EN: Qualify Complete plan<br/>private compatibility GET
@@ -26,7 +28,7 @@ sequenceDiagram
   %%> - Reuse the Metrics compatibility probe outside the writer. Require matching SQLite device and inode, an advertised Complete plan and a PHP subscriber that can project it. Missing qualification keeps stock selection before effects.
   GW->>DB: Capture and bind intent<br/>instance:<id> hold
   %%> Requirements:
-  %%> - Under the stock admission transaction check source_resolved, starting commit, the clone runtime and environment registration. Read the actual ended create and capture current development definitions. Require services=seed and reuse InstanceCompleteEngineFlow::nothingLeft with no Route, database, Process or fleet work. Require the stock zero-step engine route with instance.create enabled. Exclude Task-copy and Conn launch ownership.
+  %%> - Under the stock admission transaction check source_resolved, starting commit, the clone runtime and environment registration. Read the actual ended create and capture current development definitions. Require services=seed and reuse InstanceCompleteEngineFlow::nothingLeft with no Route, database, Process or fleet work. Require the stock zero-step engine route with instance.create enabled. Both stock plan names lead to the zero-step path. Reject background Fleet ownership even if stock nothingLeft passes because its child is open or ready. Exclude Task-copy and Conn launch ownership.
   %%> - Keep the authenticated caller, target and owning Node, request ID, exact version, input and instance:<id> lock. Bind a Complete-specific plan, stable engine identity, pending start and created_at + 600 seconds under the same writer. Compatibility and the shape checks precede ownership selection.
   GW-->>CL: 202 Accepted<br/>queued Operation
   %%> Returns:
