@@ -55,6 +55,12 @@ pub(crate) fn trace_websocket_queries() {
 }
 
 
+pub(crate) fn register_analytics_disable(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/analytics-disable-r2", crate::analytics_disable_r2::admit);
+    });
+}
+
 pub(crate) fn register_vault(routing: &mut Routing) {
     routing.api(|route| {
         route.delete("/v1/vault", vault_retention::retain);

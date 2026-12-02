@@ -48,7 +48,8 @@ final class EngineConsumeCommand extends Command
         };
         $maintainClientConsumers();
         $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
-        $relayNotices = $rustEngine || config()->string('orbit.rust_family_sockets.vault') !== '';
+        $relayNotices = $rustEngine || config()->string('orbit.rust_family_sockets.vault') !== ''
+            || config()->string('orbit.rust_analytics_disable_socket') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(

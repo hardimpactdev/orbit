@@ -84,6 +84,8 @@ Tracking Routes mirror the Instance's authoritative Route (Node-scoped, private 
 
 Direct `route:create`, `route:update`, `route:target:set`, `route:target:unset`, `route:converge`, and `route:destroy` refuse `analytics_tracking` Routes (`route.kind_unsupported`, `route.analytics_native_required`, `route.tracking_managed`). Use `orbit instance:analytics:show <instance>` to inspect the CNAME record and script tag, and `orbit instance:analytics:disable <instance> [--yes]` to detach the site and remove tracking Routes while preserving Plausible event history. Disable analytics before destroying an Instance (`analytics.tracking_hosts_exist`).
 
+Disabling an Instance that has a recorded site and no tracking Routes removes the binding in the Gateway and returns an already succeeded Operation. Its result includes the previous site domain and timezone, when recorded.
+
 ### Tracking Operation errors
 
 Analytics enable and disable Operations report these error codes:
