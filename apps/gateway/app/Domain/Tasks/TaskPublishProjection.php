@@ -49,8 +49,10 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
             return $input;
         }
         $instance = Instance::query()->with('runtime')->findOrFail(ValidatedData::integer($operation->input['instance_id']));
+        $group = Task::topLevel()->with('project')->findOrFail($operation->target_id);
         $secrets = [...ValidatedData::object($input['execution_secrets']), 'environment' => app(SwampCommandStep::class)->executionCopy('orbit-control-inputs',
-            'task-publish-environment-'.$operation->id, app(DevelopmentCreateEnvironment::class)->content($instance))];
+            'task-publish-environment-'.$operation->id, app(DevelopmentCreateEnvironment::class)->content($instance)),
+            'read_authorization' => app(TaskGitHubTokens::class)->writeClone($group, ['vault' => 'orbit-control-inputs', 'key' => 'task-publish-read-'.$operation->id])];
         // A nested-fleet copy also holds the Club key in its /run: the check refuses it like a value of the .env.
         $club = $instance->runtime?->incus_project === InstancePlacement::NestedProject ? NestedFleetClubKey::reference() : null;
         if ($club === null) {

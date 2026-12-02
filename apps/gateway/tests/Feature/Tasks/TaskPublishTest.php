@@ -145,9 +145,11 @@ it('gives the run of a copy publish the .env Orbit renders for the Instance as a
     $inputs = app(DirectOperation::class)->workflowInputs($operation);
 
     $key = 'task-publish-environment-'.$operation->id;
+    $readKey = 'task-publish-read-'.$operation->id;
     $rendered = app(DevelopmentCreateEnvironment::class)->content($instance->refresh());
     expect($inputs['execution_secrets']['environment'])->toBe(['vault' => 'orbit-control-inputs', 'key' => $key])
-        ->and($vault->puts)->toBe([['key' => $key, 'value' => $rendered]])
+        ->and($inputs['execution_secrets']['read_authorization'])->toBe(['vault' => 'orbit-control-inputs', 'key' => $readKey])
+        ->and($vault->puts)->toBe([['key' => $key, 'value' => $rendered], ['key' => $readKey, 'value' => '']])
         ->and($rendered)->toContain('base64:not-a-real-key')
         ->and(json_encode($inputs))->not->toContain('not-a-real-key')
         ->and($operation->refresh()->input)->not->toHaveKey('execution_secrets.environment');
@@ -155,7 +157,7 @@ it('gives the run of a copy publish the .env Orbit renders for the Instance as a
     $vm = $operation->replicate();
     $vm->input = array_diff_key($operation->input, ['workspace' => true]);
     expect(app(DirectOperation::class)->workflowInputs($vm)['execution_secrets'])->not->toHaveKey('environment')
-        ->and($vault->puts)->toHaveCount(1);
+        ->and($vault->puts)->toHaveCount(2);
 });
 
 it('gives the run of a nested-fleet copy the Club key reference the nested starts read, and no other copy', function (?string $key, bool $nested, bool $expected): void {

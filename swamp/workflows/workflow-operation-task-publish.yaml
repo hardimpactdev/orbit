@@ -174,13 +174,13 @@ inputs:
     # Vault references only. A task copy's run also names the .env Orbit renders for the Instance (docs/reference/tasks.md#task-copy).
     execution_secrets:
       type: object
-      propertyNames: {enum: [github_token, git_authorization, environment, club_key]}
-      maxProperties: 4
+      propertyNames: {enum: [github_token, git_authorization, read_authorization, environment, club_key]}
+      maxProperties: 5
       additionalProperties:
         type: object
         properties:
           vault: {type: string, enum: [orbit-control-inputs]}
-          key: {type: string, pattern: '^(?:task-publish-(?:token-[a-f0-9-]{36}|environment-[1-9][0-9]*)|nested-fleet-club-api-key)$'}
+          key: {type: string, pattern: '^(?:task-publish-(?:token-[a-f0-9-]{36}|(?:environment|read)-[1-9][0-9]*)|nested-fleet-club-api-key)$'}
         required: [vault, key]
         additionalProperties: false
   required:
@@ -235,7 +235,7 @@ jobs:
         node_id: ${{ inputs.intent.node_id }}
         group_id: ${{ inputs.intent.group_id }}
         phase: export
-        intent: '${{ {"runtime": inputs.intent.workspace.runtime, "branch": inputs.intent.workspace.branch, "head": inputs.intent.commit, "snapshot_id": inputs.intent.workspace.snapshot_id, "ssh_execution": inputs.intent.ssh_execution, "checkout_fingerprint": steps["Preflight the copy"].outputs.evidence.evidence.checkout_fingerprint, "candidate": {"head": inputs.intent.commit, "tree": inputs.intent.tree}, "worker_bundle": steps["Create publication scratch"].outputs.stdout.trim() + "/candidate.bundle", "environment_path": inputs.intent.workspace.environment_path, "worker_environment": steps["Create publication scratch"].outputs.stdout.trim() + "/environment", "proposed_body_path": ".git/orbit/proposed-pr-bodies/" + inputs.intent.branch + ".md", "worker_proposed_body": steps["Create publication scratch"].outputs.stdout.trim() + "/proposed-body"} }}'
+        intent: '${{ {"runtime": inputs.intent.workspace.runtime, "branch": inputs.intent.workspace.branch, "head": inputs.intent.commit, "snapshot_id": inputs.intent.workspace.snapshot_id, "ssh_execution": inputs.intent.ssh_execution, "checkout_fingerprint": steps["Preflight the copy"].outputs.evidence.evidence.checkout_fingerprint, "candidate": {"head": inputs.intent.commit, "tree": inputs.intent.tree}, "start": inputs.intent.workspace.start, "worker_bundle": steps["Create publication scratch"].outputs.stdout.trim() + "/candidate.bundle", "environment_path": inputs.intent.workspace.environment_path, "worker_environment": steps["Create publication scratch"].outputs.stdout.trim() + "/environment", "proposed_body_path": ".git/orbit/proposed-pr-bodies/" + inputs.intent.branch + ".md", "worker_proposed_body": steps["Create publication scratch"].outputs.stdout.trim() + "/proposed-body"} }}'
     dependsOn:
     - step: Preflight the copy
       condition:
@@ -296,6 +296,43 @@ jobs:
     - step: Export the copy
       condition: {type: succeeded}
     writes: true
+  - name: Fetch the start commit
+    # The exported bundle is bounded to start..candidate: fetch the recorded start commit from origin before verifying and importing it.
+    labels:
+      role: swamp
+    queueTimeout: 30
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: ${{ ("task-publish-start-" + string(inputs.intent.node_id) + "-" + string(inputs.intent.group_id)).split(".").join("-") }}
+      methodName: execute
+      inputs:
+        run: >-
+          set -eu;
+          timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags --no-write-fetch-head --depth=1 -- "$ORBIT_REMOTE" "$ORBIT_START" 2>/dev/null;
+          git -C "$ORBIT_REPOSITORY" cat-file -e "$ORBIT_START^{commit}"
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_ALLOW_PROTOCOL: https
+          GIT_CONFIG_COUNT: '4'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: core.hooksPath
+          GIT_CONFIG_VALUE_1: /dev/null
+          GIT_CONFIG_KEY_2: http.followRedirects
+          GIT_CONFIG_VALUE_2: 'false'
+          GIT_CONFIG_KEY_3: http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_3: ${{ vault.get(inputs.execution_secrets.read_authorization.vault, inputs.execution_secrets.read_authorization.key) }}
+          ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
+          ORBIT_REMOTE: ${{ inputs.intent.remote }}
+          ORBIT_START: '${{ inputs.intent.workspace.start }}'
+    dependsOn:
+    - step: Init the bare repo
+      condition:
+        type: succeeded
+    writes: true
   - name: Import the bundle
     labels:
       role: swamp
@@ -306,7 +343,10 @@ jobs:
       behaviorName: ${{ ("task-publish-import-" + string(inputs.intent.node_id) + "-" + string(inputs.intent.group_id)).split(".").join("-") }}
       methodName: execute
       inputs:
-        run: timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags "$ORBIT_BUNDLE" "$ORBIT_REF:refs/heads/candidate"
+        run: >-
+          set -eu;
+          timeout 30 git -C "$ORBIT_REPOSITORY" bundle verify --quiet "$ORBIT_BUNDLE";
+          timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags "$ORBIT_BUNDLE" "$ORBIT_REF:refs/heads/candidate"
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
@@ -314,7 +354,7 @@ jobs:
           ORBIT_BUNDLE: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/candidate.bundle" }}
           ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
     dependsOn:
-    - step: Init the bare repo
+    - step: Fetch the start commit
       condition:
         type: succeeded
     writes: true

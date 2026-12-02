@@ -36,6 +36,8 @@
       - workspace_phase not in workspace_base_phases or (intent.instance_id | default(0) is integer and intent.instance_id | default(0) > 0)
       # The copy check of a publication reads the range from the copy's recorded start.
       - workspace_phase != 'scan' or intent.start | default('') is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
+      # A publication export bounds its bundle to start..candidate.
+      - workspace_phase != 'export' or intent.worker_bundle is not defined or intent.start | default('') is match('^[0-9a-f]{40}([0-9a-f]{24})?$')
       # The handoff check of a copy merges the default head it brought in; uncommitted work goes first, with the check's message.
       - workspace_phase != 'base-merge' or intent.message | default(none) is string
     fail_msg: tasks.workspace_target_invalid
@@ -596,10 +598,29 @@
               candidate = request.get('candidate', {})
               if candidate != {'head': head, 'tree': text('rev-parse', 'HEAD^{tree}')}:
                   refuse('snapshot_mismatch')
+              start = request.get('start')
+              if 'worker_bundle' in request and not start:
+                  refuse('snapshot_mismatch')
               try:
-                  git('bundle', 'create', str(bundle), 'refs/heads/' + request['branch'])
+                  ref = 'refs/heads/' + request['branch']
+                  if start:
+                      if subprocess.run(git_argv + ['cat-file', '-e', start + '^{commit}'], capture_output=True, env=env,
+                                        check=False, timeout=60).returncode != 0:
+                          refuse('snapshot_mismatch')
+                      if subprocess.run(git_argv + ['merge-base', '--is-ancestor', start, ref], capture_output=True, env=env,
+                                        check=False, timeout=60).returncode != 0:
+                          refuse('snapshot_mismatch')
+                      if start == candidate['head']:
+                          # A bundle cannot be empty: when candidate is start itself, include that single commit bounded by its parent(s).
+                          parents = text('rev-list', '--parents', '-n', '1', start).split()[1:]
+                          bundle_args = ['^' + parent for parent in parents] + [ref]
+                      else:
+                          bundle_args = ['^' + start, ref]
+                  else:
+                      bundle_args = [ref]
+                  git('bundle', 'create', str(bundle), *bundle_args)
                   git('bundle', 'verify', str(bundle))
-                  expected = (candidate['head'] + ' refs/heads/' + request['branch'] + '\n').encode()
+                  expected = (candidate['head'] + ' ' + ref + '\n').encode()
                   if git('bundle', 'list-heads', str(bundle)) != expected:
                       refuse('snapshot_mismatch')
                   with bundle.open('rb') as stream:

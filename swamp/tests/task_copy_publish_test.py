@@ -38,12 +38,15 @@ class CopyExportTest(unittest.TestCase):
     assert_node_scratch_removed = base.WorkspaceHarness.assert_node_scratch_removed
 
     def test_a_publication_export_fetches_the_bundle_to_the_worker_and_keeps_no_node_scratch(self):
+        start = self.git('rev-parse', 'HEAD')
+        (self.checkout / 'work.txt').write_text('candidate change\n')
         self.git('add', '--all')
         self.git('commit', '--quiet', '-m', 'Candidate')
         self.intent['head'] = self.git('rev-parse', 'HEAD')
         value, _ = self.phase('preflight')
         self.intent['checkout_fingerprint'] = value['checkout_fingerprint']
         self.intent['candidate'] = {'head': self.intent['head'], 'tree': self.git('rev-parse', 'HEAD^{tree}')}
+        self.intent['start'] = start
         scratch = Path('/tmp/orbit-task-publish-' + uuid.uuid4().hex)
         scratch.mkdir(mode=0o700)
         self.addCleanup(shutil.rmtree, scratch, True)
@@ -52,6 +55,13 @@ class CopyExportTest(unittest.TestCase):
         self.assertEqual(exported['bundle'], self.intent['worker_bundle'])
         self.assertNotIn('node_scratch', exported)
         self.assertEqual(hashlib.sha256(Path(exported['bundle']).read_bytes()).hexdigest(), exported['sha256'])
+        # The exported bundle is bounded to start..candidate and requires start as a prerequisite.
+        empty = self.root / 'empty.git'
+        self.git('init', '--quiet', '--bare', str(empty), cwd=self.root)
+        verify = subprocess.run(['git', '-C', str(empty), 'bundle', 'verify', exported['bundle']],
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(verify.returncode, 0)
+        self.assertIn(start, verify.stderr)
         self.assert_node_scratch_removed()
         self.assertFalse((self.scratch / 'export.bundle').exists())
         # The production evidence reader accepts exactly this result.
@@ -65,6 +75,15 @@ class CopyExportTest(unittest.TestCase):
                           '{writeResource: async (_spec, _name, value) => value}); console.log(JSON.stringify(value));')
         read = subprocess.run(['deno', 'run', '-A', str(script), str(folder)], capture_output=True, text=True, check=True, timeout=60)
         self.assertEqual(json.loads(read.stdout), {'phase': 'export', 'evidence': exported})
+
+    def test_a_publication_export_refuses_missing_or_unrelated_start_commit(self):
+        (self.checkout / 'apps/web').mkdir(parents=True)
+        (self.checkout / 'apps/web/.env').write_bytes(b'APP_KEY=base64:not-a-real-key\n')
+        self.publication()
+        without_start = {k: v for k, v in self.intent.items() if k != 'start'}
+        self.phase('export', intent=without_start, ok=False)
+        unknown_start = dict(self.intent, start='f' * 40)
+        self.phase('export', intent=unknown_start, ok=False)
 
 
     def test_a_publication_export_fetches_the_copy_environment_file_to_the_worker_and_never_returns_it(self):
@@ -169,6 +188,7 @@ class TaskPublishTest(unittest.TestCase):
         steps = {'Create publication scratch': {'status': 'succeeded', 'outputs': {'stdout': '/tmp/orbit-task-publish-abc\n'}},
                  'Preflight the copy': {'status': 'succeeded', 'outputs': {'evidence': {'evidence': {'checkout_fingerprint': {}}}}}}
         exported = self.cel('Export the copy', 'intent', intent, steps)
+        self.assertEqual(exported['start'], 'a' * 40)
         self.assertEqual(exported['proposed_body_path'], '.git/orbit/proposed-pr-bodies/task-42.md')
         self.assertEqual(exported['worker_proposed_body'], '/tmp/orbit-task-publish-abc/proposed-body')
         # Both values pass the phase's own input schema, so the export takes them.
@@ -538,6 +558,65 @@ class TaskPublishTest(unittest.TestCase):
                                      'ORBIT_PULL_TITLE': '', 'ORBIT_PULL_BODY': '', 'ORBIT_NESTED': '', 'ORBIT_CLUB': ''})
         self.assertEqual(absent.returncode, 1)
         self.assertTrue(absent.stderr.startswith('tasks.publish_secret_unchecked'), absent.stderr)
+
+    def test_bounded_bundle_prerequisite_fetch_unbundle_and_failure_states(self):
+        origin = self.root / 'origin.git'
+        self.git('init', '--quiet', '--bare', '--initial-branch=main', str(origin), cwd=self.root)
+        self.git('config', 'uploadpack.allowReachableSHA1InWant', 'true', cwd=origin)
+        seed = self.root / 'seed'
+        self.git('clone', '--quiet', str(origin), str(seed), cwd=self.root)
+        ancient = self.commit(seed, 'ancient', {'ancient.txt': 'old history\n'})
+        start = self.commit(seed, 'start', {'app.txt': 'seed\n', '.env.example': 'APP_NAME=Orbit\nDB_PORT=8080\n'})
+        self.git('push', '--quiet', 'origin', 'main', cwd=seed)
+
+        work = self.root / 'bounded-work'
+        self.git('clone', '--quiet', str(origin), str(work), cwd=self.root)
+        self.git('checkout', '--quiet', '-b', 'task-1', cwd=work)
+        cand = self.commit(work, 'agent work', {'app.txt': 'changed\n'})
+
+        bundle = self.root / 'bounded.bundle'
+        self.git('bundle', 'create', str(bundle), '^' + start, 'refs/heads/task-1', cwd=work)
+
+        bare = self.root / 'bounded-bare.git'
+        self.git('init', '--quiet', '--bare', str(bare), cwd=self.root)
+        fetch_run = self.cel('Fetch the start commit', 'run', self.copy, {})
+        import_run = self.cel('Import the bundle', 'run', self.copy, {})
+        ref = self.cel('Import the bundle', 'env.ORBIT_REF', self.copy, {})
+        remote = 'file://' + str(origin)
+
+        # Fetch the prerequisite start commit (--depth=1, excluding ancient history), then verify & import the bounded bundle.
+        fetched = subprocess.run(['/bin/sh', '-c', fetch_run], capture_output=True, text=True, check=False, timeout=60,
+                                 env={'PATH': os.environ['PATH'], 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+                                      'GIT_ALLOW_PROTOCOL': 'file', 'ORBIT_REPOSITORY': str(bare), 'ORBIT_REMOTE': remote, 'ORBIT_START': start})
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        # Ancient history before start is not fetched.
+        self.assertNotEqual(subprocess.run(['git', '-C', str(bare), 'cat-file', '-e', ancient + '^{commit}'],
+                                           capture_output=True, check=False).returncode, 0)
+        imported = subprocess.run(['/bin/sh', '-c', import_run], capture_output=True, text=True, check=False, timeout=60,
+                                  env={'PATH': os.environ['PATH'], 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+                                       'ORBIT_REPOSITORY': str(bare), 'ORBIT_BUNDLE': str(bundle), 'ORBIT_REF': ref})
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(self.git('rev-parse', 'refs/heads/candidate', cwd=bare), cand)
+        # Full range & content/.env/PR-text checks pass on the bounded-bundle bare repo.
+        self.assertEqual(self.environment_check(bare, start).returncode, 0)
+        self.assertEqual(self.content_check(bare, start, pull_request={'title': 'Fix', 'body': 'Done.'}).returncode, 0)
+        self.refused(self.content_check(bare, start, pull_request={'title': 'Leak pa55-w0rd-xyz', 'body': 'Done.'}), 'pull request title or body')
+
+        # Failure state: missing prerequisite on origin fails closed.
+        missing_bare = self.root / 'missing-bare.git'
+        self.git('init', '--quiet', '--bare', str(missing_bare), cwd=self.root)
+        missing = subprocess.run(['/bin/sh', '-c', fetch_run], capture_output=True, text=True, check=False, timeout=60,
+                                 env={'PATH': os.environ['PATH'], 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+                                      'GIT_ALLOW_PROTOCOL': 'file', 'ORBIT_REPOSITORY': str(missing_bare), 'ORBIT_REMOTE': remote, 'ORBIT_START': 'f' * 40})
+        self.assertNotEqual(missing.returncode, 0)
+
+        # Failure state: corrupt/incomplete bundle fails closed during verify/import.
+        corrupt = self.root / 'corrupt.bundle'
+        corrupt.write_bytes(bundle.read_bytes()[:32])
+        failed = subprocess.run(['/bin/sh', '-c', import_run], capture_output=True, text=True, check=False, timeout=60,
+                                env={'PATH': os.environ['PATH'], 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+                                     'ORBIT_REPOSITORY': str(bare), 'ORBIT_BUNDLE': str(corrupt), 'ORBIT_REF': ref})
+        self.assertNotEqual(failed.returncode, 0)
 
 if __name__ == '__main__':
     unittest.main()
