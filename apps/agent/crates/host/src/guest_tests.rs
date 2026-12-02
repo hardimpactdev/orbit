@@ -752,3 +752,40 @@ fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
     guest.hook.set(Some((swap, |guest| guest.pids.replace(vec![5151]).clear())));
     assert_eq!(observe("/srv", None).unwrap_err().code, "file.read_failed");
 }
+
+#[test]
+fn guest_file_stat_reports_mapped_owner_and_acl_presence_without_following_links() {
+    let guest = Box::new();
+    let folder = guest.guest("/srv");
+    let metadata = folder.metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("2750 {} 1\n", metadata.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("33 {} 1\n", metadata.gid()).as_bytes());
+    std::os::unix::fs::symlink("srv", guest.guest("/link")).unwrap();
+
+    let mut order = json!({"at": at(), "revision": true, "permissions": true, "path": "/srv"});
+    let read = |order: &Value| crate::file_stat(&guest, order).map(|answer| json!(answer));
+    let before = read(&order).unwrap();
+    assert_eq!(
+        before["permissions"],
+        json!({"uid": 2750, "gid": 33, "mode": format!("{:04o}", metadata.mode() & 0o7777),
+            "access_acl": false, "default_acl": false})
+    );
+
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, mode, id) in [(1u16, 7u16, u32::MAX), (2, 5, 123), (4, 5, u32::MAX), (16, 5, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(mode.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    for name in [crate::acl::ACCESS, crate::acl::DEFAULT] {
+        rustix::fs::setxattr(&folder, name, &acl, rustix::fs::XattrFlags::empty()).unwrap();
+    }
+    let after = read(&order).unwrap();
+    assert_eq!(after["permissions"]["access_acl"], true);
+    assert_eq!(after["permissions"]["default_acl"], true);
+
+    order["path"] = json!("/link");
+    assert_eq!(read(&order).unwrap_err().code, "file.stat_failed");
+    order["path"] = json!("/srv/missing");
+    assert_eq!(read(&order).unwrap(), json!({"status":"absent"}));
+}

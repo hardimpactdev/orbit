@@ -1,11 +1,12 @@
 use std::fs::File;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 use serde::{Deserialize, Serialize};
 
-use crate::{bounded, invalid, parse, Failure, System};
+use crate::{Failure, System, bounded, invalid, parse};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +19,8 @@ struct Input {
 struct RevisionInput {
     path: String,
     revision: bool,
+    #[serde(default)]
+    permissions: bool,
 }
 
 /// The modification time of one regular file, in UTC Unix seconds.
@@ -41,7 +44,25 @@ pub enum FileStat {
         ctime_nanoseconds: u32,
         /// Size reported by lstat, without following a final link.
         size: u64,
+        /// Owner, mode and ACL presence, only when requested.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        permissions: Option<GuestPermissions>,
     },
+}
+
+/// A guest file or folder's access metadata, without its bytes.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct GuestPermissions {
+    /// Owner translated into the guest's account namespace.
+    pub uid: u32,
+    /// Group translated into the guest's account namespace.
+    pub gid: u32,
+    /// Permission and special bits, in octal.
+    pub mode: String,
+    /// The entry carries an access ACL.
+    pub access_acl: bool,
+    /// The entry carries an inherited default ACL.
+    pub default_acl: bool,
 }
 
 /// Read metadata only. Absence requires a successful lookup in an opened parent directory.
@@ -52,11 +73,15 @@ pub enum FileStat {
 pub fn file_stat(system: &impl System, input: &serde_json::Value) -> Result<FileStat, Failure> {
     let (input, at) = crate::at::take(input)?;
     if let Some(at) = at {
-        let RevisionInput { path, revision } = parse(&input)?;
+        let RevisionInput {
+            path,
+            revision,
+            permissions,
+        } = parse(&input)?;
         if !revision || !bounded(&path) {
             return Err(invalid("guest revision path"));
         }
-        return guest_revision(system, &at, &path);
+        return guest_revision(system, &at, &path, permissions);
     }
     let Input { path } = parse(&input)?;
     if !bounded(&path) {
@@ -97,6 +122,7 @@ fn guest_revision(
     system: &impl System,
     at: &crate::at::At,
     path: &str,
+    permissions: bool,
 ) -> Result<FileStat, Failure> {
     use std::time::Duration;
 
@@ -120,11 +146,41 @@ fn guest_revision(
     ) {
         Ok(entry) => {
             let stat = fstat(&entry).map_err(|_| failed())?;
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            let permissions = if permissions {
+                if !matches!(kind, FileType::Directory | FileType::RegularFile) {
+                    return Err(failed());
+                }
+                let (uid, gid) = guest
+                    .guest_ids(stat.st_uid, stat.st_gid)
+                    .map_err(|_| failed())?;
+                let acl = |name| match system.xattr(entry.as_fd(), name) {
+                    Ok(read) => Ok(read.is_some()),
+                    Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(false),
+                    Err(_) => Err(failed()),
+                };
+                let access_acl = acl(crate::acl::ACCESS)?;
+                let default_acl = kind == FileType::Directory && acl(crate::acl::DEFAULT)?;
+                let after = fstat(&entry).map_err(|_| failed())?;
+                if (after.st_ctime, after.st_ctime_nsec) != (stat.st_ctime, stat.st_ctime_nsec) {
+                    return Err(failed());
+                }
+                Some(GuestPermissions {
+                    uid,
+                    gid,
+                    mode: format!("{:04o}", stat.st_mode & 0o7777),
+                    access_acl,
+                    default_acl,
+                })
+            } else {
+                None
+            };
             FileStat::Revision {
-                kind: crate::guest::kind_name(FileType::from_raw_mode(stat.st_mode)),
+                kind: crate::guest::kind_name(kind),
                 ctime_unix_seconds: stat.st_ctime,
                 ctime_nanoseconds: u32::try_from(stat.st_ctime_nsec).map_err(|_| failed())?,
                 size: u64::try_from(stat.st_size).map_err(|_| failed())?,
+                permissions,
             }
         }
         Err(rustix::io::Errno::NOENT) => FileStat::Absent,
