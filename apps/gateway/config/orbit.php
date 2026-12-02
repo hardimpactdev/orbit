@@ -30,6 +30,7 @@ return [
         'firewall' => env('ORBIT_RUST_FIREWALL_SOCKET', ''),
         'route' => env('ORBIT_RUST_ROUTE_SOCKET', ''),
     ],
+    'rust_github_app_show_socket' => env('ORBIT_RUST_GITHUB_APP_SHOW_SOCKET', ''),
     // Keep serving persisted Rust-owned Operations while public admission is switched back to PHP.
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', ''),
     'rust_metrics_exporter_preference' => (bool) env('ORBIT_RUST_METRICS_EXPORTER_PREFERENCE', false),

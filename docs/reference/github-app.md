@@ -41,6 +41,8 @@ Run [`orbit github:app:install`](/cli/github/app-install) from a machine whose b
 
 Neither registration nor sync creates an Operation. Callback exchanges expire after 1 hour (`github.registration_invalid`, 422, or `github.registration_failed`, 502). Sync signs a 9-minute App JWT, lists up to 10 pages of 100 installations, and updates `installations_status` (`unknown`, `current`, or `stale` after 5 minutes; `github.app_missing`, 404, or `github.unavailable`, 503).
 
+The Gateway development spike can project registered App status through a private Rust listener. PHP validates the stored credentials and supplies the public settings URL and installation observation. Observations exactly five minutes old are stale. Pending registration and missing App responses stay on the ordinary PHP path. [Spike settings](/reference/gateway-environment#github-app-show-in-the-development-spike)
+
 ## Instance source credentials
 
 Deploy, automatic deploy, development create, production clone, and source-reading removals mint a repository-scoped `contents: read` token before fetching (missing installations fall back to anonymous access only when GitHub confirms the repository is public). Swamp runs mint a fresh token per run; Gateway engine `fetch` steps reuse an encrypted, scope-verified token in `GitHubTokenCache` for 50 minutes (clearing the entry on any fetch failure).
@@ -111,6 +113,7 @@ GitHub App endpoints return these error codes:
 | Code | HTTP | Meaning |
 | --- | --- | --- |
 | `github.app_missing` | 404 | No GitHub App is registered on this Gateway. |
+| `github.app_show_unavailable` | 503 | The private Show projector could not return a valid result in the development spike. |
 | `github.registration_invalid` | 422 | Callback state is invalid or registration expired (1 hour). |
 | `github.registration_failed` | 502 | GitHub refused the manifest code exchange. |
 | `github.unavailable` | 503 | GitHub API unreachable or App credential rejected. |

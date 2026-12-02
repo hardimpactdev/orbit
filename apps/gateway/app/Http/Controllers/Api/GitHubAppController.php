@@ -33,7 +33,7 @@ final class GitHubAppController extends Controller
 
     public function show(Request $request, ShowGitHubAppAction $action): JsonResponse
     {
-        return $this->response($request, $action->handle()->toArray());
+        return $this->response($request, $action->handle($request));
     }
 
     public function destroy(Request $request, DestroyGitHubAppAction $action): JsonResponse

@@ -61,6 +61,10 @@ To serve Firewall and Activity together, set both family sockets on PHP. Start t
 
 An unreachable socket returns HTTP 503 with `activity.gateway_unavailable`. Clear the PHP setting, rebuild the cache and reload the web workers to serve both reads in PHP. Neither read starts an Operation.
 
+## GitHub App Show in the development spike
+
+Set `ORBIT_RUST_GITHUB_APP_SHOW_SOCKET` on a disposable PHP Gateway to the private Unix socket opened by `SPIKE_GITHUB_APP_SHOW_SOCKET` in the matching Rust `serve` process. The listener uses an owner-only directory and socket. It receives the redacted registered App and its observation after PHP admission. An empty PHP setting selects ordinary PHP Show. [GitHub App status](/reference/github-app#register-and-install)
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.

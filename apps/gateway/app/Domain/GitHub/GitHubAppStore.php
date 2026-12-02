@@ -107,12 +107,33 @@ final readonly class GitHubAppStore
         $this->settings->delete($this->scope(), self::REGISTRATION);
     }
 
-    /** @return array<string,mixed>|null */
+    /** @return array<array-key, mixed>|null */
     public function observation(): ?array
     {
-        $stored = $this->decode($this->settings->get($this->scope(), self::OBSERVATION));
+        $stored = $this->readObservation();
 
-        return ($stored['app_id'] ?? null) === $this->credentials()?->appId ? $stored : null;
+        return self::matchObservation($stored, $this->credentials()?->appId);
+    }
+
+    /** @return array<array-key, mixed>|null */
+    public function observationFor(?int $appId): ?array
+    {
+        return self::matchObservation($this->readObservation(), $appId);
+    }
+
+    /** @return array<array-key, mixed>|null */
+    private function readObservation(): ?array
+    {
+        return $this->decode($this->settings->get($this->scope(), self::OBSERVATION));
+    }
+
+    /**
+     * @param  array<array-key, mixed>|null  $stored
+     * @return array<array-key, mixed>|null
+     */
+    private static function matchObservation(?array $stored, ?int $appId): ?array
+    {
+        return ($stored['app_id'] ?? null) === $appId ? $stored : null;
     }
 
     /** @param array<string,mixed> $result */
