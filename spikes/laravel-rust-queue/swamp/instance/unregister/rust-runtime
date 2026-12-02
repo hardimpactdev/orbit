@@ -41,11 +41,13 @@ mount -t tmpfs -o mode=0755 tmpfs "$guest/var/lib/orbit/executor"
 install -m 0644 "$state/keys/signing-public" "$guest/etc/orbit/executor/gateway.pub"
 printf 'host\n' >"$guest/etc/orbit/executor/enabled"
 printf '1\n' >"$guest/etc/orbit/executor/node"
+printf '16\n' >"$guest/etc/orbit/executor/restore-threads"
 printf '{"url":"%s"}\n' "$SPIKE_NATS_URL" >"$guest/etc/orbit/executor/nats.json"
 touch "$guest/run/orbit-executor"
 mount --bind "$base/rust-executor" "$guest/run/orbit-executor"
 launch executor chroot "$guest" /run/orbit-executor serve
 progress unregister-rust-node-report
+wait_for test -S "$guest/run/orbit-executor.sock"
 wait_for as_orbit php "$base/rust.php" report
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
