@@ -123,6 +123,7 @@ services)
     if [[ $owner == rust ]]; then
         key_fixture="$base/setup-fixture.php"
         if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        echo bus-keys >"$base/stage"
         php "$key_fixture" "$base" bus-keys
         if [[ $case_name == env_import ]]; then
             export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
@@ -131,18 +132,21 @@ services)
         export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+        echo broker >"$base/stage"
         "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
         for ((i=0;i<50;i++)); do
             if grep -Fq 'Server is ready' "$base/nats.log"; then break; fi
             sleep .1
         done
         grep -Fq 'Server is ready' "$base/nats.log"
+        echo rust-listener >"$base/stage"
         "$base/rust-gateway" engine:worker >"$base/engine.log" 2>&1 &
         for ((i=0;i<50;i++)); do
             [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break
             sleep .1
         done
         test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        echo engine-consumer >"$base/stage"
         php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
         for ((i=0;i<100;i++)); do
             if grep -Fq 'consuming receipts and engine events' "$base/consumer.log"; then break; fi
@@ -150,6 +154,7 @@ services)
         done
         grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
         if [[ $case_name == env_import ]]; then
+            echo executor-capabilities >"$base/stage"
             touch "$base/bus-ready"
             php "$base/fixture.php" "$base" capabilities
         fi

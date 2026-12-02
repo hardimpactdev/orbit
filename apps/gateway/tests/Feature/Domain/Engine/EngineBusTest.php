@@ -173,7 +173,7 @@ function engineReceiptFromWire(array $body, string $messageId): Payload
 
 it('relays the wire message ID and intact line only for a Rust owner, acknowledging after worker confirmation', function (): void {
     config(['orbit.rust_engine_socket' => '/test/engine.sock']);
-    DB::table('nodes')->insert(['id' => 3, 'name' => 'receipt-fixture', 'status' => 'active']);
+    DB::table('nodes')->insert(['id' => 3, 'name' => 'receipt-fixture', 'status' => 'active', 'public_ssh_host' => '127.0.0.3']);
     $operation = Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance',
         'target_id' => 7, 'node_id' => 3, 'input' => [], 'status' => 'running', 'state' => ['engine' => ['owner' => 'rust']]]);
     Http::fake(['http://127.0.0.1/engine/receipt' => Http::sequence()->pushStatus(503)->pushStatus(204)]);
