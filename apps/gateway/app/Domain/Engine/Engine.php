@@ -89,6 +89,8 @@ final readonly class Engine
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->projectRustSchedule($operation);
+
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -109,6 +111,8 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+            $this->projectRustSchedule($operationId);
+
             return;
         }
         $repeat = null;
@@ -137,6 +141,17 @@ final readonly class Engine
             }
         }
         $this->advance($operationId);
+    }
+
+    private function projectRustSchedule(int $operationId): void
+    {
+        $operation = Operation::query()->whereKey($operationId)->where('kind', ScheduleEnableEngineFlow::Kind)->first();
+        if ($operation === null || $operation->status->terminal() || ! self::owns($operation) || ! RustEngineWorker::owns($operation)
+            || (ValidatedData::object($operation->state['engine'] ?? [])['finished_ms'] ?? null) === null) {
+            return;
+        }
+
+        $this->finish($operation, $this->kinds->definition($operation->kind));
     }
 
     /**

@@ -25,6 +25,7 @@ mod firewall_list;
 mod firewall_ingress;
 mod firewall_remove;
 mod firewall_notices;
+mod local_operation;
 mod firewall_swamp;
 mod mcp;
 mod operation_show;
@@ -34,6 +35,7 @@ mod route_create;
 mod route_destroy;
 mod route_ingress;
 mod route_update;
+mod schedule_enable;
 mod route_engine;
 mod sanitizer;
 
@@ -427,12 +429,14 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
-    if serving && [&activity_socket, &firewall_socket, &route_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
+    let schedule_enable_socket = std::env::var_os("SPIKE_SCHEDULE_ENABLE_SOCKET");
+    if serving && [&activity_socket, &firewall_socket, &route_socket, &schedule_enable_socket].into_iter().filter(|s| s.is_some()).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_activity = serving && activity_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let private_schedule_enable = serving && schedule_enable_socket.is_some();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -466,6 +470,7 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                    route.get("/engine/local-plans", engine_worker::local_plans);
                 });
                 return;
             }
@@ -474,6 +479,12 @@ fn main() -> ExitCode {
                     route.post("/v1/routes", route_create::admit);
                     route.delete("/v1/routes/{route}", route_ingress::destroy);
                     route.patch("/v1/routes/{route}", route_ingress::update);
+                });
+                return;
+            }
+            if private_schedule_enable {
+                routing.api(|route| {
+                    route.post("/v1/schedules/{schedule}/activate", schedule_enable::admit);
                 });
                 return;
             }
@@ -517,7 +528,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket) {
+    if serving && let Some(path) = activity_socket.or(firewall_socket).or(route_socket).or(schedule_enable_socket) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

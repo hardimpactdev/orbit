@@ -21,6 +21,7 @@ use App\Http\Requests\Schedules\EmptyScheduleQueryRequest;
 use App\Http\Requests\Schedules\EmptyScheduleRequest;
 use App\Http\Requests\Schedules\ScheduleLogsRequest;
 use App\Http\Requests\Schedules\StoreScheduleRequest;
+use App\Infrastructure\Schedules\RustScheduleEnable;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
@@ -118,8 +119,10 @@ final class SchedulesController extends Controller
         #[SensitiveParameter]
         Schedule $schedule,
         ActivateScheduleAction $action,
+        RustScheduleEnable $rust,
     ): JsonResponse {
-        return $this->operationResponse($request, $action->admit($schedule, $this->caller($request), $request->attributes->getString('orbit.request_id')));
+        return $this->operationResponse($request, $rust->admit($request, $schedule)
+            ?? $action->admit($schedule, $this->caller($request), $request->attributes->getString('orbit.request_id')));
     }
 
     #[RequiresNodeAccess(ServingNode::ScheduleOwning)]
