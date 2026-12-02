@@ -65,6 +65,8 @@ mod apt;
 mod conditional;
 mod observe;
 mod private_file;
+mod phpactor_index;
+pub use phpactor_index::{phpactor_index_ensure, PhpactorIndex};
 mod wireguard;
 mod download;
 mod file;

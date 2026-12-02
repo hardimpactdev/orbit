@@ -674,3 +674,38 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
     assert!(!wrong_subject.detail.contains(TOKEN));
 }
+
+#[test]
+fn phpactor_index_runs_a_fixed_index_build_for_the_admitted_guest_account() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(4..10), Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice()));
+        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
+        let code = if argv.iter().any(|arg| arg == "/usr/bin/test") {
+            let flag = argv[argv.len()-2].as_str();
+            let path = argv.last().unwrap().as_str();
+            if guest.invocation.get() == 1 || path.ends_with("/php") || (guest.invocation.get() == 3 && flag == "-L") { 0 } else { 1 }
+        } else {
+            assert!(argv.ends_with(&strings(&[
+                "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "PATH=/runtime/bin:/usr/bin",
+                "/usr/bin/timeout", "--kill-after=10", "20", "/usr/bin/nice", "-n", "19", "/usr/bin/ionice", "-c", "3",
+                "/runtime/bin/phpactor", "index:build", "--no-interaction", "--no-ansi",
+            ])));
+            0
+        };
+        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "checkout": "/workspace/app",
+        "php": "/runtime/bin/php", "phpactor": "/runtime/bin/phpactor", "phpactor_part": "/runtime/phpactor",
+        "search_path": ["/runtime/bin", "/usr/bin"], "seconds": 20});
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Updated);
+    guest.invocation.set(2);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Skipped);
+    guest.invocation.set(3);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "phpactor.index_failed");
+    input["uid"] = json!(0);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "index:build")).count(), 1);
+}

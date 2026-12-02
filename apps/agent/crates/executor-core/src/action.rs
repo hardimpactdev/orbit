@@ -362,6 +362,8 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// Build one Phpactor index in a verified local guest under a non-root account.
+    PhpactorIndexEnsure = "phpactor.index.ensure", Host, Node, fenced, at_most_once;
     /// Read host OS release and machine architecture.
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
