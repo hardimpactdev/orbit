@@ -2,6 +2,92 @@
   "branch": "migration/instance-fleet",
   "family": "instance",
   "operations": {
+    "instance.clone": {
+      "blockers": [
+        "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "32cda839364f1d3a4600a6e40509614f49c98ef5",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/clone-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/clone.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Fresh app-prod clone from an active candidate with a private same-Node preview. SQLite and Vite+ branches require separate qualification.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.clone",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "production-clone-private-preview",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
+        }
+      ]
+    },
+    "instance.connection_environment": {
+      "blockers": [
+        "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3846281a433bcf1d451a2c2d06d35d8bb3f0ac31",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/connection-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Shared bridge endpoint ownership reconciliation, stock all-occurrence/reference/metadata guest dotenv edits, guest try-restart, and Laravel cache clear as the app account."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.connection_environment",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "container-sync-sets-one-stored-key",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/connection_environment/proof.yaml"
+        }
+      ]
+    },
     "instance.deploy": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
@@ -42,6 +128,304 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/deploy/proof.yaml"
+        }
+      ]
+    },
+    "instance.destroy": {
+      "blockers": [
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "ee5ad530527a2d0a7bc7302f8839834be04440c9",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/destroy-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/destroy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Forced removal of one non-default development clone with distinct source, private exclusive withdrawal where present, and no Schedule, DB, Process or teardown work.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [],
+        "status": "not_started",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.destroy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "force-destroy-development-clone",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/destroy/proof.yaml"
+        }
+      ]
+    },
+    "instance.env_import": {
+      "blockers": [
+        "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "34e0a105d73ab87d655f54736b5539a46b4e1e69",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/env-import-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/env-import.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Ordinary host-checkout env:import in merge mode for one Instance-owned file. Production release control and guest ownership are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Same-descriptor regular/nonlink expected UID and 1 MiB whole-file guard before reading or hashing, including growth checks and range identity."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.env_import",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "host-env-import-adopts-owned-file",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/env_import/proof.yaml"
+        }
+      ]
+    },
+    "instance.mail_update": {
+      "blockers": [
+        "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6f9b9fc7b001ae38b78f4dc759b718510c0ab71d",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/mail-update-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/mail-update.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Active running development container with an eligible unit, plain mailer line, and a scoped Mailpit endpoint; preserve conflict skips.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Full guest unit/link/listener ownership observation, shared bridge ownership reconciliation, exact mailer edit semantics, durable guest activation obligations, guest try-restart and app-account cache clear."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.mail_update",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "development-mail-delivers-through-socket",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/mail_update/proof.yaml"
+        }
+      ]
+    },
+    "instance.migrate": {
+      "blockers": [
+        "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "9eb02094c8d212a277f2703c63e366b4b918561f",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/migrate-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/migrate.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Default development host checkout to a fresh container with first seed; retain the old checkout only after readiness and cutover. Non-default T3 registration is outside the proof scope.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.migrate",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "host-default-migrates-with-first-seed",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/migrate/proof.yaml"
+        }
+      ]
+    },
+    "instance.node_service_detach": {
+      "blockers": [
+        "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b17bf2c9174edcbac753d0ad1017d0e709c05f1b",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/node-service-detach-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/node-service-detach.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Local container attachment with a distinct retained sibling listener. Host checkout record-only branch and remote attachments are outside this proof.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Revision-guarded guest file edits/deletes, standalone guest daemon-reload, guest try-restart and complete unit/link/listener checks. Remote detach adds bridge ownership, UFW and NO_PROXY work."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.node_service_detach",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "detach-one-local-proxy-preserves-sibling",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/node_service_detach/proof.yaml"
+        }
+      ]
+    },
+    "instance.php_index": {
+      "blockers": [
+        "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "bae324e56a757a7c3a766d951ec63048f0ef5476",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/php-index-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/php-index.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Artisan refresh for an eligible running Laravel default with changed fingerprint at the same HEAD and one container seed; excludes nested volume seeds.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Scoped Phpactor build as the guest agent, same-directory fingerprint rename as agent, snapshot rename and guarded seed promotion/recovery."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.php_index",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "php-index-retakes-same-commit-seed",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/php_index/proof.yaml"
+        }
+      ]
+    },
+    "instance.restore": {
+      "blockers": [
+        "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3b4e82157570bb514802adbeabfbce949094bd76",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/restore-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/restore.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "One interrupted host-checkout removal with PostgreSQL owned connections and one saved retiring Route; excludes containers, unregister, Schedules and SQLite.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "PostgreSQL catalog availability read and OID/name-matched fence clearance transaction; staged Caddy validation and exact promotion for general publication."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.restore",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "restore-interrupted-postgresql-removal",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/restore/proof.yaml"
         }
       ]
     },
@@ -86,6 +470,92 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/rollback/proof.yaml"
+        }
+      ]
+    },
+    "instance.run_steps": {
+      "blockers": [
+        "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "278aff40181cd6d9235bd862154a55dbe400d853",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/run-steps-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/run-steps.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Ordered Project setup list on a development checkout; includes the empty no-op and stopping at the first timed-out or failed member.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.run_steps",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "project-setup-stops-at-first-failure",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/run_steps/proof.yaml"
+        }
+      ]
+    },
+    "instance.seed_copy": {
+      "blockers": [
+        "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "223a719399f2405efa6724b4c4eebca45da2f1a9",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/seed-copy-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/seed-copy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Independent after-commit seed copy triggered by ci-runner role convergence, one eligible CI target, container and inner volume; preserve partial-copy and claim precedence.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.seed_copy",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "ci-runner-converge-copies-one-seed",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/seed_copy/proof.yaml"
         }
       ]
     },
@@ -224,6 +694,92 @@
         }
       ]
     },
+    "instance.sync_environment": {
+      "blockers": [
+        "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "59fd51acf083cece7ca661d6debc65d029a436eb",
+        "brief_path": "spikes/laravel-rust-queue/instance-environment-support/sync-environment-review.md",
+        "path": "spikes/laravel-rust-queue/instance-environment-support/sync-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Development host checkout with a single planned .env write, no testing database and no requested runtime refresh. Production and container dispatch are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Account-equivalent host file writer and link/ownership parity, numeric standalone group readback or equivalent comparison, and private content retention and cleanup decision."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.sync_environment",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "development-host-sync-publishes-exact-env",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/sync_environment/proof.yaml"
+        }
+      ]
+    },
+    "instance.transfer": {
+      "blockers": [
+        "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
+        "Isolated stock fixture driver pending.",
+        "Native Swamp validation: auth_gate_blocked/no_credential.",
+        "Task-check CI planner has no spikes/ source-root mapping."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2b7194840aa2792168a11710b1c3d7007fcddf0b",
+        "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/transfer-review.md",
+        "path": "spikes/laravel-rust-queue/instance-copy-removal/transfer.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "One schedule-free development host checkout, distinct clustered app-dev Nodes, explicit private hostname, one Process and no SQLite.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [
+          "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support."
+        ],
+        "rust_modules": [],
+        "status": "blocked",
+        "uses_laravel_rust_012": false,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.transfer",
+      "stage": "approved",
+      "swamp_proofs": [
+        {
+          "case_id": "host-checkout-transfers-private-route",
+          "evidence_path": null,
+          "notes": "Local YAML, dependency and shell checks passed. Native workflow validation blocked at account gate. No stock or candidate execution.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/transfer/proof.yaml"
+        }
+      ]
+    },
     "instance.wake": {
       "blockers": [
         "The disposable fixture driver must be implemented and staged under the shared fleet lock.",
@@ -267,5 +823,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:24:28Z"
+  "updated_at": "2026-12-02T13:26:50Z"
 }
