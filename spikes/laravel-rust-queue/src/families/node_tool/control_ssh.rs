@@ -150,6 +150,19 @@ impl<'a> SshIdentity<'a> {
         Ok(Self { path })
     }
 
+    pub(super) async fn matches_public_key(&self, expected: &str, deadline: Instant) -> bool {
+        let mut command = Command::new("/usr/bin/ssh-keygen");
+        command.args(["-y", "-P", "", "-f"]).arg(self.path);
+        let Ok(bytes) = bounded(command, &[], 2048, deadline, Duration::from_secs(3)).await else {
+            return false;
+        };
+        std::str::from_utf8(&bytes).is_ok_and(|key| {
+            key.split_ascii_whitespace()
+                .take(2)
+                .eq(expected.split_ascii_whitespace().take(2))
+        })
+    }
+
     pub(super) async fn read(
         &self,
         endpoint: &Endpoint<'_>,
@@ -175,6 +188,8 @@ impl<'a> SshIdentity<'a> {
             "/dev/null",
             "-T",
             "-oBatchMode=yes",
+            "-oControlMaster=no",
+            "-oControlPath=none",
             "-oIdentitiesOnly=yes",
             "-oIdentityAgent=none",
             "-oPreferredAuthentications=publickey",

@@ -74,6 +74,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "conn.environment_renew.r1",
     ]
     .into_iter()
+    .chain(crate::families::node_tool::ssh_operations::plans())
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
     .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({

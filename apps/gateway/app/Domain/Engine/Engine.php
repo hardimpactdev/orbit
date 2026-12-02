@@ -8,6 +8,7 @@ use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -349,7 +350,7 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
-        if (RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.destroy', 'database.import', 'database_server.destroy'], true) && RustEngineWorker::owns($operation))) {
+        if (RustNodeSshPlan::owns($operation) || RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.destroy', 'database.import', 'database_server.destroy'], true) && RustEngineWorker::owns($operation))) {
             return true;
         }
 
@@ -597,6 +598,11 @@ final readonly class Engine
             ->whereNotNull('state->engine->finished_ms')->first();
         if ($operation === null) {
             return false;
+        }
+        if (RustNodeSshPlan::owns($operation)) {
+            app(RustNodeSshPlan::class)->settle($id);
+
+            return true;
         }
         $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
             || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));

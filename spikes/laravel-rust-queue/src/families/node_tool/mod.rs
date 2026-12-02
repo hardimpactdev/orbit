@@ -15,6 +15,8 @@ use crate::route_engine::Step;
 mod add;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
 mod base_inventory;
+mod inventory_receipt;
+pub(crate) mod ssh_operations;
 #[allow(dead_code, reason = "first-Router bind and projection pending")]
 mod cluster_router_set;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
@@ -28,7 +30,7 @@ pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {

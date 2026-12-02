@@ -6,6 +6,8 @@ proof=${NODE_NESTED_PROOF:-worker_known_hosts}
 case "$proof" in
     worker_known_hosts) scenario=worker-known-hosts-first-pin-stable-worker ;;
     update) scenario=node-update-explicit-apps-root ;;
+    base_inventory) scenario=base-inventory-services-bounded-observation ;;
+    ssh_access_converge) scenario=ssh-access-preserves-operator-line ;;
     *) exit 2 ;;
 esac
 proof_dir="$here/../../$proof"
@@ -37,12 +39,18 @@ cleanup() {
     remote test ! -e "$base"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 mkdir "$stage/grants"
 cp "$here"/{adapter,launch.sh,runtime.sh,seed.php,bus.php,scope.py,observe.py} "$stage/"
 printf '%s\n' "$scenario" >"$stage/scenario"
 printf '%s\n' "$proof" >"$stage/proof"
 if [[ $proof == update ]]; then
     cp "$proof_dir/nested/observe.py" "$stage/"
+fi
+if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
+    cp "$here/../../ssh-operation-fixture/"{observe.py,setup.sh} "$stage/"
+    git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts | tar -xf - -C "$stage"
 fi
 spike="$root/spikes/laravel-rust-queue"
 cp "$spike/swamp/fixture/tls-front.php" "$stage/"
@@ -86,7 +94,8 @@ with (stage / "agent").open("rb") as agent:
     sha256 = hashlib.file_digest(agent, "sha256").hexdigest()
 (stage / "agent-manifest.json").write_text(json.dumps({
     "commit": commit, "version": "0.56.0",
-    "artifacts": {"executor-linux-x86_64": {"sha256": sha256, "path": "agent", "url": "https://swamp.orbit/agent"}},
+    "artifacts": {name: {"sha256": sha256, "path": "agent", "url": "https://swamp.orbit/agent"}
+                  for name in ("executor-linux-x86_64", "linux-x86_64")},
 }))
 PYTHON
 remote mkdir "$base/bundle" "$base/bundle/source"

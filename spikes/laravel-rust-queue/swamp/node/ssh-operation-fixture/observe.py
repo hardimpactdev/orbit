@@ -1,0 +1,215 @@
+"""Public HTTP and independent host, bus and persistence checks in the private fixture."""
+import hashlib
+import http.client
+import json
+import os
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import UUID
+
+base = Path(sys.argv[1])
+owner = sys.argv[2]
+proof = (base / "proof").read_text().strip()
+inventory = proof == "base_inventory"
+node = 17 if inventory else 1
+kind = "node." + proof
+operation_path = f"nodes/{node}/" + ("base-inventory" if inventory else "ssh-access/converge")
+tls = ssl.create_default_context(cafile=str(base / "cert.pem"))
+
+
+def api(path, method="GET", status=200, key=None):
+    with closing(http.client.HTTPSConnection("127.0.0.2", 18443, context=tls, timeout=10)) as conn:
+        headers = {"Accept": "application/json"}
+        if key:
+            headers["Idempotency-Key"] = key
+        conn.request(method, "/api/v1/" + path, headers=headers)
+        response = conn.getresponse()
+        payload = json.load(response)
+    assert response.status == status and payload["meta"]["request_id"], (
+        response.status, payload.get("error", {}).get("code")
+    )
+    return payload["data"]
+
+
+def ingest_fact():
+    # The agent request takes the target's peer address directly, in this namespace.
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    body = json.dumps({
+        "kind": "host", "observed_at": stamp,
+        "data": {"os": "fixture", "arch": "x86_64", "filesystems": [
+            {"mount": "/", "size": 100_000_000_000, "free": 90_000_000_000, "observed_at": stamp}
+        ]},
+    })
+    with closing(http.client.HTTPConnection("127.0.0.2", 18431, source_address=("127.0.0.3", 0), timeout=5)) as conn:
+        conn.request("POST", "/api/v1/agent/facts", body=body, headers={
+            "Authorization": "Bearer " + (base / "fact-token").read_text(),
+            "Content-Type": "application/json", "Accept": "application/json",
+        })
+        response = conn.getresponse()
+        assert response.status == 204, response.status
+    return stamp
+
+
+def output(*args):
+    return subprocess.check_output(args, stderr=subprocess.DEVNULL).decode()
+
+
+def database():
+    connection = sqlite3.connect(base / "gateway.sqlite")
+    connection.row_factory = sqlite3.Row
+    return closing(connection)
+
+
+if inventory:
+    fact_time = ingest_fact()
+else:
+    keyfile = Path("/home/orbit/.ssh/authorized_keys")
+    before = keyfile.stat(), keyfile.read_bytes()
+    assert before[1] == (base / "operator.pub").read_bytes()
+    assert (base / "id.pub").read_bytes() not in before[1]
+
+started = time.monotonic()
+op_id = api(operation_path, "POST", 202, "ssh-pair-initial")["id"]
+for _ in range(90):
+    if owner == "stock-php":
+        subprocess.run(["php", str(base / "seed.php"), "reconcile"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    result = api(f"operations/{op_id}")
+    if result["status"] in {"succeeded", "failed", "cancelled", "interrupted"}:
+        break
+    time.sleep(1)
+terminal_ms = int((time.monotonic() - started) * 1000)
+assert result["status"] == "succeeded", (result["status"], result["error_code"])
+assert api(operation_path, "POST", 202, "ssh-pair-initial")["id"] == op_id
+if not inventory:
+    assert api(operation_path, "POST", 202, "ssh-pair-reuse")["id"] == op_id
+
+with database() as db:
+    row, = db.execute("select * from operations where kind=?", (kind,)).fetchall()
+    assert row["id"] == op_id and row["lock_key"] is None
+    state = json.loads(row["state"])
+    saved = json.loads(row["input"])
+    graph = db.execute(
+        "select name, action, status, output from operation_engine_steps where operation_id=?", (op_id,)
+    ).fetchall()
+    if not inventory:
+        footprint, = db.execute("select ssh_access_digest from node_footprints where node_id=?", (node,)).fetchone()
+        assert footprint == saved["intent"]["digest"]
+
+native_steps = []
+native_job = None
+run_id = state["swamp_run_id"]
+ssh_log = (base / "sshd.log").read_text()
+logins = ssh_log.count("Accepted publickey for orbit")
+observations = {}
+if inventory:
+    data = result["result"]
+    doctor = data.pop("doctor")
+    assert data["node_id"] == node and data["profile"] == "services"
+    assert data["agent_secret_match"] == {"status": "ok", "match": True}
+    assert data["files"]["/etc/orbit/agent/secret"] == {
+        "status": "ok", "owner": "root", "group": "root", "mode": "0600", "type": "regular",
+    }
+    assert data["files"]["/etc/orbit/agent/config.toml"]["digest"]["matches_intent"] is False
+    assert doctor["facts"]["host"]["fresh_for_capture"] is True
+    assert doctor["facts"]["units"]["fresh_for_capture"] is False
+    assert doctor["facts"]["ufw"]["fresh_for_capture"] is False
+    assert datetime.fromisoformat(doctor["facts"]["host"]["observed_at"]) == datetime.fromisoformat(fact_time)
+    assert doctor["doctor_fresh_for_capture"] is False
+    secret = (base / "fact-token").read_bytes()
+    verifier = hashlib.sha256(secret).hexdigest()
+    public = json.dumps(result) + row["input"] + row["state"]
+    assert verifier not in public and secret.decode() not in public
+    assert output("sudo", "-n", "sha256sum", "/etc/orbit/agent/secret").split()[0] == (
+        base / "secret-before"
+    ).read_text().strip()
+    assert not graph and logins == 1
+    if owner == "rust":
+        assert "verifier" not in saved["rust_ssh"]
+    else:
+        copy = saved["execution_secrets"]["verifier"]
+        keys = output("swamp", "vault", "list-keys", copy["vault"], "--repo-dir", str(base / "repo"), "--json")
+        assert copy["key"] not in keys
+    # Compare stable public observations. Uptime, apt cache age and capture timestamps vary across runs.
+    for field in ("captured_at", "uptime", "apt_cache"):
+        del data[field]
+    observations = {
+        "report_digest": hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest(),
+        "collector_logins": logins, "secret_match_only": True, "private_input_gone": True,
+        "target_secret_unchanged": True, "independent_doctor": True,
+    }
+else:
+    assert result["result"] == {"ssh_access_ready": True}
+    metadata = keyfile.stat()
+    key = (base / "id.pub").read_bytes()
+    assert keyfile.read_bytes() == before[1] + key
+    assert (metadata.st_mode, metadata.st_uid, metadata.st_gid) == (
+        before[0].st_mode, before[0].st_uid, before[0].st_gid
+    )
+    assert stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1
+    assert logins >= (2 if owner == "stock-php" else 1)
+    if owner == "rust":
+        assert logins == 1
+    # Force a second independent pinned connection. The OpenSSH log confirms
+    # the prior operation login authenticated against the managed file itself.
+    assert "found at /home/orbit/.ssh/authorized_keys:2" in ssh_log
+    subprocess.run([
+        "/usr/bin/ssh", "-F", "/dev/null", "-T", "-i", str(base / "id"),
+        "-oIdentitiesOnly=yes", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oControlPath=none",
+        "-oGlobalKnownHostsFile=/dev/null", "-oUserKnownHostsFile=/home/orbit/.ssh/known_hosts",
+        "orbit@127.0.0.1", "/usr/bin/true",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    observations = {"ready": True, "footprint_digest_matches": True, "preserved_operator_line": True,
+                    "mode": "0600", "metadata_matches": True, "fresh_pinned_login": True}
+
+events = [json.loads(line) for line in (base / "wire.log").read_text().splitlines() if line.startswith("{")]
+orders = [event for event in events if event["sid"] == 3]
+receipts = [event for event in events if event["sid"] == 2]
+if owner == "rust":
+    assert run_id == f"engine-{op_id}" and state["engine"]["owner"] == "rust"
+    assert "swamp_start" not in state
+    if not inventory:
+        assert [tuple(step) for step in graph] == [
+            ("append-authorized-key", "ssh.authorized_key.ensure", "done", "1")
+        ]
+        order, = orders
+        receipt, = receipts
+        wire, line = order["body"], receipt["body"]["line"]
+        assert order["signature_verified"] and wire["nonce"] in receipt["headers"]
+        assert order["subject"] == "orbit.node.1.orders" and receipt["subject"] == "orbit.receipts.1"
+        assert wire["operation"] == line["operation"] == f"{op_id}:append-authorized-key"
+        assert wire["action"] == line["action"] == "ssh.authorized_key.ensure"
+        assert wire["target"] == line["target"] == str(node)
+        assert wire["input"]["path"] == "/home/orbit/.ssh/authorized_keys"
+        assert line["status"] == "applied" and line["changes"] == 1
+        assert events.index(order) < events.index(receipt)
+    run_id = None
+else:
+    UUID(run_id)
+    assert not graph
+    native_job = "inventory" if inventory else "ssh_access"
+    native_steps = ["Publish the inventory"] if inventory else ["Write the Orbit keys", "Log in with Swamp identity"]
+    history = json.loads(output(
+        "swamp", "workflow", "history", "get", run_id, "--server", "ws://127.0.0.1:9418",
+        "--token-file", str(base / "user-read.token"), "--json",
+    ))
+    job, = [job for job in history["jobs"] if job["name"] == native_job]
+    assert job["status"] == "succeeded"
+    for name in native_steps:
+        assert any(step["name"] == name and step["status"] == "succeeded" for step in job["steps"])
+
+if inventory or owner == "stock-php":
+    assert orders == receipts == []
+print(json.dumps({
+    "owner": owner, "status": "succeeded", "http_status": 202, "native_run_id": run_id,
+    "native_steps": native_steps, "native_job": native_job, "replay_same_operation": True,
+    "observations": observations, "signed_orders": len(orders), "signed_receipts": len(receipts),
+    "terminal_ms": terminal_ms,
+}))

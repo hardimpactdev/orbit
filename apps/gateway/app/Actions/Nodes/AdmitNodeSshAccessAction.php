@@ -7,6 +7,7 @@ namespace App\Actions\Nodes;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Nodes\NodeSshAccessProjection;
 use App\Domain\Nodes\SwampNode;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -30,9 +31,15 @@ final readonly class AdmitNodeSshAccessAction
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
             $intent = $this->intent($node);
 
-            return $this->existing($node, $intent) ?? $this->operations->execute('node.ssh_access_converge', 'node', $node->id, $node->id,
-                ['intent' => $intent, 'execution_secrets' => [],
-                    'participant_node_ids' => array_values(array_unique([SwampNode::id(), $node->id]))], 'operator', $requestId);
+            if (($existing = $this->existing($node, $intent)) !== null) {
+                return $existing;
+            }
+            $input = ['intent' => $intent, 'execution_secrets' => [],
+                'participant_node_ids' => array_values(array_unique([SwampNode::id(), $node->id]))];
+
+            return app(RustNodeSshPlan::class)->admit(RustNodeSshPlan::Access, $node, $input, $intent, $requestId)
+                ?? $this->operations->execute('node.ssh_access_converge', 'node', $node->id, $node->id, $input,
+                    'operator', $requestId, lockKey: RustNodeSshPlan::accountHold($node));
         });
     }
 

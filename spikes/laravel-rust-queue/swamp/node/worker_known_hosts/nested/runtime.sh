@@ -55,6 +55,12 @@ export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN APP_KEY
 ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
 ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
 APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
+proof=$(<"$base/proof")
+if [[ $proof == base_inventory ]]; then
+    mkdir "$ORBIT_HOME/ca"
+    openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=InventoryFixture \
+        -addext basicConstraints=critical,CA:TRUE -keyout "$base/root.key" -out "$ORBIT_HOME/ca/root.pem" >"$base/root.log" 2>&1
+fi
 touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/seed.php" seed "$base" >"$base/seed.log" 2>&1
@@ -70,13 +76,17 @@ php "$base/bus.php" configuration "$base" >"$base/bus-configuration.log" 2>&1
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
 proof=$(<"$base/proof")
 if [[ $owner == rust ]]; then
+    if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
+        export ORBIT_RUST_NODE_SSH_CONTROL_NODE=1
+        [[ $proof != ssh_access_converge ]] || export ORBIT_RUST_NODE_SSH_ACCESS_NODE=1
+    fi
     export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
     if [[ $proof == update ]]; then
         export ORBIT_RUST_RECEIPT_PLANS=node.update
-    else
+    elif [[ $proof == worker_known_hosts ]]; then
         export ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE=2 ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE=1
         export ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE="$base/scope.json"
     fi

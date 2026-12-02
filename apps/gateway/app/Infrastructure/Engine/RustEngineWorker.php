@@ -10,6 +10,7 @@ use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Nodes\RustNodeSshPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -76,7 +77,7 @@ final readonly class RustEngineWorker
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
-            if (RustHostControl::owns($operation) && ! $operation->status->terminal()) {
+            if ((RustHostControl::owns($operation) || RustNodeSshPlan::owns($operation)) && ! $operation->status->terminal()) {
                 $this->observeHostJournal($operation, $socket);
             }
             if (RustReceiptPlan::owns($operation)) {
@@ -84,7 +85,7 @@ final readonly class RustEngineWorker
             }
         }
         try {
-            $reply = $this->client($socket)->timeout(10)
+            $reply = $this->client($socket)->timeout(RustNodeSshPlan::owns($operation) ? 105 : 10)
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
         } catch (ConnectionException) {
             throw new RuntimeException('engine.rust_worker_unavailable');
@@ -96,7 +97,9 @@ final readonly class RustEngineWorker
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
 
-        if (RustWorkerKnownHosts::owns($operation)) {
+        if (RustNodeSshPlan::owns($operation)) {
+            app(RustNodeSshPlan::class)->settle($operationId);
+        } elseif (RustWorkerKnownHosts::owns($operation)) {
             app(RustWorkerKnownHosts::class)->settle($operationId);
         } elseif ($operation->kind !== 'instance.complete') {
             app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
@@ -123,7 +126,7 @@ final readonly class RustEngineWorker
         } catch (RuntimeException) {
             return;
         }
-        if (is_array($line) && $this->client($socket)->timeout(10)
+        if (is_array($line) && $this->client($socket)->timeout(RustNodeSshPlan::owns($operation) ? 105 : 10)
             ->post('http://127.0.0.1/engine/receipt', ['node' => $step->node_id, 'line' => $line])->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
         }
