@@ -1,0 +1,230 @@
+{
+  "case_id": "nested-gateway-process-upgrade",
+  "run_id": "71e9ded4-8f7e-4d61-b36b-b75772e66416",
+  "workflow": "process-upgrade-paired",
+  "comparison": {
+    "job": "paired",
+    "step": "parity",
+    "passed": true
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "step": "no-leg-state",
+    "leftovers": 0
+  },
+  "revisions": {
+    "php": "ab7ce91d08c0479e7cd248e7d7cf8f6732495edd",
+    "rust": "ab7ce91d08c0479e7cd248e7d7cf8f6732495edd",
+    "rust_host_implementation": "b9a92da437",
+    "rust_worker_implementation": "15ff9ae28c"
+  },
+  "verified_at": "2026-12-02T21:56:52.558Z",
+  "cases": [
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "upgrade",
+        "result": {
+          "before": "1.0",
+          "after": "1.1",
+          "outcome": "upgraded",
+          "pruned": [
+            "0.8"
+          ]
+        },
+        "version": "1.1",
+        "sha256": "9c7e30bbba41a2cbf47f932afeddd53f9bc29f838e16613d4994b0a0376b497d",
+        "retained": "1.0",
+        "invocation_replaced": true
+      },
+      "php": {
+        "operation": 1,
+        "admission_ms": 545,
+        "terminal_ms": 35805,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "stock_run": "4f564031-305e-48e7-82d8-791cbad317fa",
+          "stock_steps": [
+            "input",
+            "Read the installed release",
+            "Download the release",
+            "Unpack the release",
+            "Check the binary",
+            "Switch current",
+            "Restart the Process",
+            "Verify it runs",
+            "Keep the previous release",
+            "result",
+            "cleanup"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 1,
+        "admission_ms": 447,
+        "terminal_ms": 11977,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "engine_run": "engine-1",
+          "signed_orders": 27,
+          "receipts": 10,
+          "ordered_actions": [
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.download.ensure",
+            "archive.unpack",
+            "file.ensure",
+            "file.read",
+            "file.executable.version",
+            "directory.publish_if_absent",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read"
+          ]
+        }
+      }
+    },
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "unchanged",
+        "result": {
+          "before": "1.1",
+          "after": "1.1",
+          "outcome": "unchanged",
+          "pruned": []
+        },
+        "archive_fetches": 0,
+        "invocation_preserved": true
+      },
+      "php": {
+        "operation": 2,
+        "admission_ms": 116,
+        "terminal_ms": 82,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "local": true
+        }
+      },
+      "rust": {
+        "operation": 2,
+        "admission_ms": 98,
+        "terminal_ms": 73,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "local": true
+        }
+      }
+    },
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "rollback",
+        "result": {
+          "before": "1.0",
+          "after": "1.0",
+          "outcome": "rolled_back",
+          "pruned": [],
+          "error_code": "process.upgrade_rolled_back"
+        },
+        "version": "1.0",
+        "invocation_replaced": true,
+        "artifact_version": "1.0"
+      },
+      "php": {
+        "operation": 3,
+        "admission_ms": 110,
+        "terminal_ms": 37941,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "stock_run": "d3c4484b-9b5f-4cca-8331-73f2d9aef0ce",
+          "stock_steps": [
+            "input",
+            "Read the installed release",
+            "Download the release",
+            "Unpack the release",
+            "Check the binary",
+            "Switch current",
+            "Restart the Process",
+            "result",
+            "cleanup"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 3,
+        "admission_ms": 187,
+        "terminal_ms": 11833,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "engine_run": "engine-3",
+          "signed_orders": 24,
+          "receipts": 11,
+          "ordered_actions": [
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.download.ensure",
+            "archive.unpack",
+            "file.ensure",
+            "file.read",
+            "file.executable.version",
+            "directory.publish_if_absent",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read"
+          ]
+        }
+      }
+    }
+  ]
+}

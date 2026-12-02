@@ -49,6 +49,7 @@ install_case() {
     target sh -ec 'cat >"/etc/systemd/system/$1"' _ "$unit" <<UNIT
 [Unit]
 Description=Process release proof
+StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=orbit

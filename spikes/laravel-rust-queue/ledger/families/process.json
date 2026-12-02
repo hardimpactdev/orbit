@@ -256,9 +256,7 @@
       ]
     },
     "process.upgrade": {
-      "blockers": [
-        "Live paired Gateway proof pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -280,11 +278,22 @@
         "uses_orbit_nats": true
       },
       "kind": "process.upgrade",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-upgrade",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/upgrade/evidence/nested-gateway-live-pair.json",
+          "notes": "The ordinary Gateway route produced matching upgrade and prune results, a recorded-version shortcut with no fetch, and verified rollback to the prior release. Each owner used a separate disposable Gateway and systemd fixture.",
+          "php_vs_rust_parity": true,
+          "run_id": "71e9ded4-8f7e-4d61-b36b-b75772e66416",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:56:52.558Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/upgrade/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:55:56.679Z"
+  "updated_at": "2026-12-02T21:56:52.558Z"
 }
