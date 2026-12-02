@@ -32,7 +32,7 @@ test ! -e /run/nologin
 
 chmod 0711 "$outer" "$outer/legs" "$outer/$owner" "$outer/$owner/apps" "$source" "$source/public"
 install -d -o orbit -g orbit -m 0711 "$base"
-install -d -o orbit -g orbit -m 0700 "$base/orbit" "$base/orbit/"{ca,ssh} "$base/web" "$base/keys" "$base/executor"
+install -d -o orbit -g orbit -m 0700 "$base/orbit" "$base/orbit/"{ca,ssh} "$base/web" "$base/keys" "$base/executor" "$base/engine"
 export ORBIT_HOME="$base/orbit" ORBIT_GATEWAY_CHECKOUT="$source" ORBIT_GATEWAY_WEB="$base/web"
 export ORBIT_AGENT_DELIVERY="$bundle/agent-manifest.json"
 export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
@@ -129,7 +129,7 @@ else
     printf '16\n' >/etc/orbit/executor/restore-threads
     install -m 0644 "$base/keys/public" /etc/orbit/executor/gateway.pub
     printf '{"url":"nats://%s:14222"}\n' "$GATEWAY_ADDRESS" >/etc/orbit/executor/nats.json
-    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=metrics.enable,metrics.disable
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine/worker.sock" ORBIT_RUST_RECEIPT_PLANS=metrics.enable,metrics.disable
     export SPIKE_NATS_URL="nats://$GATEWAY_ADDRESS:14222" SPIKE_NATS_SEED_FILE="$base/keys/gateway"
     export ORBIT_DATABASE_RECIPIENTS="$(<"$base/keys/recipients.json")"
     export ORBIT_RUST_METRICS_PACKAGE_VERSIONS

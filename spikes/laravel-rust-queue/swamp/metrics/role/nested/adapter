@@ -61,6 +61,8 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
         r"POST /api/v1/direct-operations/[0-9]+/certificates/sign [1-5][0-9]{2}|"
         r"Swamp direct start response unavailable|Swamp direct start refused|swamp\.start_refused|"
         r"error sending request|unknown issuer|invalid peer certificate|network is unreachable|"
+        r"private Gateway listener|engine\.bus_(?:connect_timeout|connect_failed|key_unreadable|unconfigured)|"
+        r"Gateway socket needs a private directory|unable to open database file|no such table|"
         r"failed to mount|failed to start|failed to create|failed to set up|"
         r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
         r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
