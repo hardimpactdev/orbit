@@ -22,6 +22,7 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
+use App\Models\DatabaseConnection;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
@@ -50,6 +51,12 @@ final readonly class RouteRustFamily
             throw new LogicException('Family routing requires a matched API route.');
         }
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
+            return $next($request);
+        }
+
+        if ($family === 'database' && $route->named('database:destroy')
+            && DatabaseConnection::query()->where('slug', $route->originalParameter('database_connection'))
+                ->whereNull('database_server_id')->exists()) {
             return $next($request);
         }
 

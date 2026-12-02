@@ -740,6 +740,8 @@ Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted wi
 
 When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
 
+With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
+
 ### Where the consumer runs
 
 With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.

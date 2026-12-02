@@ -1,0 +1,91 @@
+{
+  "scope": "unmanaged record-only deletion",
+  "environment": "nested-gateway",
+  "merge_base": "3c3736f718",
+  "comparison": {
+    "expected": "Both public listeners return HTTP 200 with equivalent connection data and the records disappear.",
+    "observed": "Both deletions returned HTTP 200 with equivalent data. Both subsequent stock reads returned 404.",
+    "routing_control": "Deleting the absent fixture through the Rust-configured listener returned HTTP 503 database.gateway_unavailable.",
+    "cleanup": "Both fixture records were absent in both runs."
+  },
+  "runs": [
+    {
+      "id": "9f2ccbf1-ceab-47f8-823b-ee7f92488f6d",
+      "workflowName": "migration-database-destroy-record-paired",
+      "status": "succeeded",
+      "startedAt": "2026-12-02T16:11:45.113Z",
+      "duration": 1669,
+      "jobs": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "compare",
+              "status": "succeeded"
+            },
+            {
+              "name": "require-record-parity",
+              "status": "succeeded"
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "remove",
+              "status": "succeeded"
+            },
+            {
+              "name": "zero-leftovers",
+              "status": "succeeded"
+            }
+          ]
+        }
+      ],
+      "leg": "paired",
+      "leftovers": 0
+    },
+    {
+      "id": "ec3989e9-5cdc-4c3a-82ba-35e1e4822f62",
+      "workflowName": "migration-database-destroy-record-paired",
+      "status": "failed",
+      "startedAt": "2026-12-02T16:12:10.887Z",
+      "duration": 1875,
+      "jobs": [
+        {
+          "name": "exercise",
+          "status": "failed",
+          "steps": [
+            {
+              "name": "compare",
+              "status": "failed"
+            },
+            {
+              "name": "require-record-parity",
+              "status": "skipped"
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "remove",
+              "status": "succeeded"
+            },
+            {
+              "name": "zero-leftovers",
+              "status": "succeeded"
+            }
+          ]
+        }
+      ],
+      "leg": "merge_base_control",
+      "leftovers": 0
+    }
+  ]
+}
