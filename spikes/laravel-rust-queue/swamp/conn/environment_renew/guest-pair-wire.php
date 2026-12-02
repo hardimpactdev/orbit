@@ -86,6 +86,17 @@ switch ($argv[1]) {
         echo json_encode(['leg' => $argv[3], 'authenticated' => true, 'older_session_revoked' => true, 'old_credential_refused' => true, 'remaining_gateway_sessions' => 1], JSON_THROW_ON_ERROR)."\n";
         break;
 
+    case 'verify-cleanup':
+        $leg = $root.'/'.$argv[3];
+        $session = $read($leg.'/replacement-revoked');
+        $rows = $read($leg.'/final-sessions');
+        $matching = array_filter($rows['sessions'] ?? $rows,
+            static fn (array $row): bool => ($row['client']['label'] ?? null) === 'Orbit Gateway');
+        if (($session['authenticated'] ?? null) !== false || $matching !== []) {
+            throw new RuntimeException('Guest retained a fixture credential.');
+        }
+        break;
+
     default:
         exit(2);
 }

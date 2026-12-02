@@ -110,7 +110,10 @@ case "${1:-}" in
         mount --make-rprivate /
         mount --bind "$here/etc" /etc/orbit
         mount --bind "$here/data" /var/lib/orbit
-        mount --bind "$here/run" /run
+        systemctl show "$tag-ssh.service" -p MainPID --value >"$here/host-main-pid"
+        mkdir -p "$here/run/systemd"
+        mount --bind /run/systemd "$here/run/systemd"
+        mount --rbind "$here/run" /run
         mount --bind "$here/passwd" /etc/passwd
         "$here/executor" serve >"$here/executor.log" 2>&1 &
         pid=$!
@@ -121,6 +124,7 @@ case "${1:-}" in
             ph "$1" "$name" | timeout 30 setpriv --reuid=61890 --regid=61890 --clear-groups "$here/executor" relay >"$here/$1"
             ph verify "$1"
         }
+        relay runtime
         relay unwritten
         write_name "$desired"
         relay idle

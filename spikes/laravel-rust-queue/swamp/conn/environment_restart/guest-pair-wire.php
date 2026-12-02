@@ -25,7 +25,7 @@ if ($case === 'verify') {
     $line = $receipt($name);
     $expectedAction = match ($name) {
         'unwritten', 'written' => 'file.read',
-        'busy', 'idle' => 'systemd.unit.read',
+        'busy', 'idle', 'runtime' => 'systemd.unit.read',
         'restart', 'replay', 'refused' => 'systemd.unit.restart',
         'label' => 'http.probe',
     };
@@ -45,6 +45,9 @@ if ($case === 'verify') {
     $ready = static fn (array $value): bool => $value['label'] === 'restart.proof'
         && $value['environmentId'] === trim(file_get_contents($root.'/signed-environment'));
     $ok = match ($name) {
+        'runtime' => $data['load_state'] === 'loaded' && $data['active_state'] === 'active'
+            && $data['main_pid'] > 0 && $data['main_pid'] === (int) file_get_contents($root.'/host-main-pid')
+            && str_ends_with($data['control_group'], '/'.basename($root).'-ssh.service'),
         'unwritten' => is_string($data['sha256']) && $data['sha256'] !== $expectedHash,
         'written' => $data['sha256'] === $expectedHash,
         'busy' => $data['invocation_id'] === $before && in_array('sleep', array_column($data['processes'], 'comm'), true),
@@ -60,6 +63,7 @@ $at = ['instance' => ['project' => 'orbit-instances', 'name' => $name]];
 $unit = ['at' => $at, 'unit' => 't3.service'];
 [$action, $input] = match ($case) {
     'unwritten', 'written' => ['file.read', ['path' => '/etc/machine-info', 'at' => $at]],
+    'runtime' => ['systemd.unit.read', ['unit' => basename($root).'-ssh.service', 'runtime' => true, 'budget_ms' => 5000]],
     'busy', 'idle' => ['systemd.unit.read', [...$unit, 'processes' => true, 'budget_ms' => 5000]],
     'restart', 'replay', 'refused' => ['systemd.unit.restart', [...$unit, 'budget_ms' => 20_000, 'expect_invocation' => $before,
         'expect_members' => array_column($facts('idle')['processes'], 'pid')]],

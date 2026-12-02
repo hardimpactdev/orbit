@@ -103,6 +103,11 @@ for leg in stock signed; do
     ph header "$here/$leg/old" | guest curl -fsS -H @- "$url/api/auth/session" >"$here/$leg/revoked-session"
     guest runuser -u agent -- env HOME=/home/agent "$server" auth session list --json >"$here/$leg/sessions"
     ph verify "$leg"
+    replacement=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["sessionId"];' "$here/$leg/new")
+    guest runuser -u agent -- env HOME=/home/agent "$server" auth session revoke "$replacement" >/dev/null
+    ph header "$here/$leg/new" | guest curl -fsS -H @- "$url/api/auth/session" >"$here/$leg/replacement-revoked"
+    guest runuser -u agent -- env HOME=/home/agent "$server" auth session list --json >"$here/$leg/final-sessions"
+    ph verify-cleanup "$leg"
     inc delete "$name" --force >/dev/null
 done
 printf 'guest_pair=passed\n'
