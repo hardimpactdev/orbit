@@ -8,9 +8,8 @@ covers:
   - apps/gateway/{app/Infrastructure/AgentCommands/**,database/migrations/2027_01_02_000000_add_agent_failed_pin_to_nodes.php}
   - apps/gateway/app/{Http/Controllers/Api/AgentRealtimeController,Actions/Gateway/BootstrapGatewayAction}.php
   - {apps/gateway/app/Http/Middleware/RequireNodeAgentSecret.php,swamp/workflows/workflow-operation-node-agent-rekey.yaml}
-  - apps/gateway/database/migrations/2027_04_03_000003_create_node_agent_rekey_transfers.php
   - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeConverge*,RustNodeAgentRekey,RustNodeBaseConverge},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
-  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
+  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table,2027_04_03_000003_create_node_agent_rekey_transfers}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
 ---
 
 # Node agent
@@ -268,7 +267,7 @@ php artisan orbit:node-agent-rekey <node-id> [--attempt=N]
 
 This starts `node.agent_rekey`, which writes the new secret, restarts `orbit-agent.service`, verifies the SHA-256 on disk, and only then updates the stored verifier. `--attempt` defaults to `1` and forms the Operation idempotency key (`node-agent-rekey-<node-id>-<attempt>`): reusing a Node ID and attempt number returns the existing Operation without generating a new secret, so increment `--attempt` for every new rotation or retry after a failed attempt.
 
-The Rust receipt plan for rekey is opt-in. The Gateway needs the public key for the Node's independent executor recipient in `ORBIT_NODE_AGENT_REKEY_RECIPIENTS`, keyed by Node ID. Provision the corresponding root-owned `0600` recipient on the Node and qualify independent recovery before selecting this plan. A failure after the file write keeps the Gateway's previous verifier. Restore the matching Node credential over the independent recovery channel before retrying.
+The Rust receipt plan for rekey is opt-in. The Gateway needs the public key for the Node's independent executor recipient in `ORBIT_NODE_AGENT_REKEY_RECIPIENTS`, keyed by Node ID. Install the recipient’s private key at `/etc/orbit/executor/agent-rekey.key` on the Node with owner `root:root` and mode `0600`. Verify independent recovery before selecting the plan. A failure after the file write keeps the Gateway's previous verifier. Restore the matching Node credential over the independent recovery channel before retrying.
 
 The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 
