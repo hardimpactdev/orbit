@@ -175,6 +175,10 @@ abstract readonly class InstancePower implements DirectOperationProjection
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
             throw new ResourceOperationException('instance.lifecycle_busy', 'The Instance has unfinished lifecycle work.', 409);
         }
+        if (Operation::query()->where('target_type', 'instance_schedules')->where('target_id', $instance->id)
+            ->where('input->container_schedule', true)->whereIn('status', OperationStatus::openValues())->exists()) {
+            throw new ResourceOperationException('instance.lifecycle_busy', 'A container Schedule change is still settling.', 409);
+        }
     }
 
     /** An open Operation of this kind that a second caller joins; only a wake is joined. */
