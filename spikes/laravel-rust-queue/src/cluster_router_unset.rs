@@ -72,6 +72,7 @@ struct Apply {
     root: i64,
     version: i64,
     input_json: String,
+    write_nodes: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -122,6 +123,9 @@ impl Writer {
         if !wal.eq_ignore_ascii_case("wal") || foreign_keys != 1 || tables != 9 || triggers != 3 {
             return Err(unqualified().into());
         }
+        sqlx::query("SELECT write_nodes FROM operations LIMIT 0")
+            .execute(&mut *connection)
+            .await?;
         Ok(Self {
             main: main.into(),
             identity,
@@ -272,9 +276,10 @@ async fn record(
     if deprecated {
         return Ok(Answer::VersionDeprecated);
     }
-    let id: i64 = sqlx::query_scalar("INSERT INTO operations (kind,target_type,target_id,node_id,input,state,status,sequence,attempts,triggered_by,request_id,idempotency_key,idempotency_fingerprint,operation_version,child_versions,created_at,updated_at)
-        VALUES (?, 'cluster_router', ?, ?, ?, '[]', 'queued', 1, 0, 'operator', ?, ?, ?, ?, '[]', datetime('now'), datetime('now')) RETURNING id")
-        .bind(KIND).bind(cluster).bind(apply.root).bind(&apply.input_json).bind(&request.request_id).bind(&request.key)
+    let write_nodes = json!(apply.write_nodes).to_string();
+    let id: i64 = sqlx::query_scalar("INSERT INTO operations (kind,target_type,target_id,node_id,input,write_nodes,state,status,sequence,attempts,triggered_by,request_id,idempotency_key,idempotency_fingerprint,operation_version,child_versions,created_at,updated_at)
+        VALUES (?, 'cluster_router', ?, ?, ?, ?, '[]', 'queued', 1, 0, 'operator', ?, ?, ?, ?, '[]', datetime('now'), datetime('now')) RETURNING id")
+        .bind(KIND).bind(cluster).bind(apply.root).bind(&apply.input_json).bind(write_nodes).bind(&request.request_id).bind(&request.key)
         .bind(&request.fingerprint).bind(apply.version).fetch_one(&mut *db).await?;
     let created = firewall_notices::operation_snapshot(db, id, true).await?;
     let state = json!({"swamp_start":{"key":format!("operation:{id}"),"workflow":"operation-cluster-router-unset"}});
@@ -319,7 +324,12 @@ fn bound_input(input: &Value, request: &Prepare, apply: &Apply) -> bool {
                     && nodes
                         .iter()
                         .all(|node| node.as_i64().is_some_and(|id| id > 0))
+                    && apply
+                        .write_nodes
+                        .iter()
+                        .all(|id| nodes.contains(&json!(id)))
             })
+        && apply.write_nodes.windows(2).all(|pair| pair[0] < pair[1])
         && [
             "check_nodes",
             "retire_nodes",

@@ -12,6 +12,7 @@ use App\Domain\Operations\DirectOperationPrivateBindings;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustFirewallNotices;
@@ -104,7 +105,7 @@ final readonly class RustClusterRouterUnset
     }
 
     /** @param Closure(): array{Cluster,int,array<string,mixed>} $capture
-     * @return array{root:int,version:int,input_json:string}|null
+     * @return array{root:int,version:int,input_json:string,write_nodes:list<int>}|null
      */
     private function snapshot(Connection $connection, Closure $capture, int $assignment): ?array
     {
@@ -132,7 +133,10 @@ final readonly class RustClusterRouterUnset
                 }
                 app(DirectOperationPrivateBindings::class)->assertAdmission($input, [], $root);
 
-                return ['root' => $root, 'version' => $version, 'input_json' => json_encode($input, JSON_THROW_ON_ERROR)];
+                return [
+                    'root' => $root, 'version' => $version, 'input_json' => json_encode($input, JSON_THROW_ON_ERROR),
+                    'write_nodes' => RouteWriteNodes::of($input),
+                ];
             } finally {
                 $pdo->exec('ROLLBACK');
             }
@@ -146,7 +150,7 @@ final readonly class RustClusterRouterUnset
     {
         if ($cluster->state !== ClusterState::Inactive || $cluster->tld !== null || $input['assignment_ids'] !== [$assignment]
             || ReconcileSwampOperations::open([self::Kind, 'cluster.router_set', 'node.role_remove'], includeReleasedTimeouts: true)->exists()
-            || DB::table('route_publication_holds')->exists()) {
+            || DB::table('route_publication_holds')->exists() || DB::table('route_withdrawal_holds')->exists()) {
             return false;
         }
         $row = NodeRole::query()->with('node')->whereKey($assignment)->where('status', 'active')->whereNull('failed_step')->whereNull('error_code')->first();
@@ -190,7 +194,8 @@ final readonly class RustClusterRouterUnset
             return false;
         }
         foreach ($renders as $render) {
-            if (! is_array($render) || $render['before'] !== $render['prepared'] || $render['before'] !== $render['caddy'] || $render['dns'] !== $render['dns_before']) {
+            if (! is_array($render) || $render['before'] !== $render['prepared'] || $render['before'] !== $render['caddy']
+                || json_encode($render['dns'], JSON_THROW_ON_ERROR) !== json_encode($render['dns_before'], JSON_THROW_ON_ERROR)) {
                 return false;
             }
         }
