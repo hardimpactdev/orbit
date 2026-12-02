@@ -109,7 +109,7 @@ final class RecordEventBroadcaster
     public function deliver(RecordBroadcast $event, array $context): void
     {
         $this->deliverReverb($event, $context);
-        if ($event instanceof RecordBroadcast && $event->channel === 'orbit') {
+        if ($event->channel === 'orbit') {
             app(EngineBus::class)->publishEvent($event->type, $event->id, $event->at, $event->data);
         }
     }
