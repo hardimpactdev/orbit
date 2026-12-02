@@ -1,29 +1,34 @@
 sequenceDiagram
-  %% Target design: the existing redacted GitHub App observation read.
+  %% Target design: GitHub App Show R2, with a redacted private projection.
   %% status: draft
   %% command: github:app:show
   %% kind: github.app_show
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
   participant CLI as CLI / API<br/>orbit · clients
-  participant GW as Gateway<br/>App settings
-  CLI->>GW: github:app:show<br/>GET /github/app
+  participant PHP as PHP Gateway<br/>App settings
+  participant R as Rust Gateway<br/>private projection
+  CLI->>PHP: github:app:show<br/>GET /github/app
   %%> Command:
   %%> - orbit github:app:show
   %%> - syntax: github:app:show [--json]
-  Note over GW: Read redacted App state
+  Note over PHP: Read redacted App state
   %%> Requirements:
-  %%> - Use Gateway access and the locally stored App, pending state and matching installation observation.
+  %%> - Enforce Gateway authority. Read App, protected key and pending state through the existing custody helper.
   alt Registered or pending
-    Note over GW: Project observation age
+    PHP->>R: Project public App state<br/>redacted snapshot · clock
+    %%> Input:
+    %%> - Redacted identity or pending flag and matching public observation. PHP keeps all protected values.
+    R-->>PHP: Return App view
     %%> Result:
-    %%> - Omit credential material. Keep unknown, current and stale separate, including the last observed timestamp.
-    GW-->>CLI: Return App state
+    %%> - Keep unknown, current and stale separate, including the last observed timestamp.
+    PHP-->>CLI: Return App state
     %%> Result:
-    %%> - Return HTTP 200 with the public App or pending shape.
+    %%> - Return HTTP 200 with the public App or pending shape and request ID.
   else No App or pending state
-    GW--xCLI: Return missing App<br/>github.app_missing
+    PHP--xCLI: Return missing App<br/>github.app_missing
     %%> Result:
-    %%> - Return 404 for an authorized caller.
+    %%> - Return 404 for an authorized caller without a private invocation.
   end
