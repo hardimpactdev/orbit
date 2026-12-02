@@ -15,7 +15,7 @@ sequenceDiagram
   CLI->>GW: database:server:destroy<br/>SLUG
   %%> Command:
   %%> - `orbit database:server:destroy SLUG`
-  %%> - syntax: `orbit database:server:destroy SLUG`
+  %%> - syntax: `orbit database:server:destroy SLUG [--force] [--json]`
   Note over GW: Select and bind plan
   %%> Requirements:
   %%> - Require an empty Server, a recorded Docker Process and no competing Server, Process or database operation.

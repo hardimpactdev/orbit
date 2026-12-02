@@ -10,4 +10,4 @@ On exact success atomically project `backend=absent` and delete the Server and P
 
 ## Proposed PHP comparison
 
-Use ordinary `orbit database:server:destroy SLUG --json` on equivalent disposable empty managed Servers. Compare terminal result, removal of Server and Process records and exact container, and retained named volume. Confirm an unrelated container and volume stay intact. Swamp may drive the future pair.
+Use ordinary `orbit database:server:destroy SLUG --force --json` on equivalent disposable empty managed Servers. Compare terminal result, removal of Server and Process records and exact container, and retained named volume. Confirm an unrelated container and volume stay intact. Swamp may drive the future pair.
