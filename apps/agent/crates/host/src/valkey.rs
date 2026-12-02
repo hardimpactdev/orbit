@@ -1,12 +1,13 @@
 //! Typed Valkey reads and a guarded password change for one ACL user.
 
-use std::io::{BufRead as _, BufReader, Read, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Seek as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use orbit_executor_core::order::VerifiedOrder;
-use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+use rustix::fs::{linkat, openat2, AtFlags, Dir, Mode, OFlags, ResolveFlags, CWD};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -57,6 +58,139 @@ struct Endpoint {
     endpoint: SocketAddr,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AclCreate {
+    volume: orbit_executor_docker::DedicatedVolume,
+    filename: String,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointLogin {
+    endpoint: Endpoint,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+/// Publishes a private initial ACL at a vacant name in a dedicated local volume.
+///
+/// # Errors
+///
+/// The volume, filename, sealed credential or exclusive file publication failed.
+pub fn valkey_acl_file_create(order: &VerifiedOrder, key_path: &Path) -> Result<Value, Failure> {
+    let input: AclCreate = database_run::input(order)?;
+    let name = &input.filename;
+    if name.contains('/') || !acl_path(&format!("/{name}")) {
+        return Err(invalid("invalid ACL filename"));
+    }
+    let login: Login = database_run::secret(order, key_path)?;
+    let password = zeroize::Zeroizing::new(login.password);
+    database_run::validate_password(&password)?;
+    let hash = format!("{:x}", Sha256::digest(password.as_bytes()));
+    let docker = orbit_executor_docker::NodeSystem::new(
+        "/var/run/docker.sock",
+        Instant::now() + Duration::from_secs(10),
+    );
+    let lookup = || {
+        input
+            .volume
+            .unmounted_path(&docker)
+            .map_err(|_| acl_create_failed())
+    };
+    let path = lookup()?;
+    let directory = openat2(
+        CWD,
+        &path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|_| acl_create_failed())?;
+    write_acl(&directory, name, &hash, || {
+        if lookup()? == path {
+            Ok(())
+        } else {
+            Err(acl_create_failed())
+        }
+    })?;
+    Ok(json!({"created":true}))
+}
+
+fn write_acl(
+    directory: &impl std::os::fd::AsFd,
+    name: &str,
+    hash: &str,
+    check_volume: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    for entry in Dir::read_from(directory).map_err(|_| acl_create_failed())? {
+        let entry = entry.map_err(|_| acl_create_failed())?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            return Err(acl_create_failed());
+        }
+    }
+    let fd = openat2(
+        directory,
+        ".",
+        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|_| acl_create_failed())?;
+    let mut file = std::fs::File::from(fd);
+    let bytes = zeroize::Zeroizing::new(format!("user default on #{hash} ~* &* +@all\n"));
+    let mode = Mode::RUSR | Mode::WUSR;
+    rustix::fs::fchmod(&file, mode).map_err(|_| acl_create_failed())?;
+    file.write_all(bytes.as_bytes())
+        .map_err(|_| acl_create_failed())?;
+    file.sync_all().map_err(|_| acl_create_failed())?;
+    file.rewind().map_err(|_| acl_create_failed())?;
+    let mut verified = zeroize::Zeroizing::new(vec![0; bytes.len()]);
+    file.read_exact(&mut verified)
+        .map_err(|_| acl_create_failed())?;
+    if verified.as_slice() != bytes.as_bytes() {
+        return Err(acl_create_failed());
+    }
+    check_volume()?;
+    let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+    linkat(CWD, source, directory, name, AtFlags::SYMLINK_FOLLOW)
+        .map_err(|_| acl_create_failed())?;
+    rustix::fs::fsync(directory).map_err(|_| acl_create_failed())
+}
+
+fn acl_create_failed() -> Failure {
+    Failure::new(
+        "valkey.acl_create_failed",
+        "the private ACL file could not be published exclusively",
+    )
+}
+
+/// Authenticates on the exact container's published endpoint and checks for PONG.
+///
+/// # Errors
+///
+/// The sealed login, exact run, published binding or authenticated PING failed.
+pub fn valkey_endpoint_authenticate(
+    order: &VerifiedOrder,
+    key_path: &Path,
+) -> Result<Value, Failure> {
+    let input: EndpointLogin = database_run::input(order)?;
+    let login: Login = database_run::secret(order, key_path)?;
+    let password = zeroize::Zeroizing::new(login.password);
+    database_run::validate_password(&password)?;
+    let endpoint = input.endpoint;
+    endpoint.attest(|socket, deadline| {
+        let mut client = Client::authenticate(socket, deadline, "default", &password)?;
+        if matches!(client.command(&["PING"])?, Resp::Pong) {
+            Ok(json!({"authenticated":true}))
+        } else {
+            Err(failed())
+        }
+    })
+}
+
 /// Tests passwordless PING on a fresh socket to an exact run's published TCP endpoint.
 ///
 /// # Errors
@@ -65,33 +199,40 @@ struct Endpoint {
 pub fn valkey_endpoint_read(_: &crate::NodeSystem, input: &Value) -> Result<Value, Failure> {
     let input: Endpoint = serde_json::from_value(input.clone())
         .map_err(|_| invalid("invalid published Valkey endpoint input"))?;
-    if input.port == 0 || input.endpoint.port() == 0 || input.endpoint.ip().is_unspecified() {
-        return Err(invalid(
-            "the published probe requires a specific TCP endpoint",
-        ));
+    input.attest(|socket, deadline| Ok(json!({"requires_password":probe(socket, deadline)?})))
+}
+
+impl Endpoint {
+    fn attest(
+        self,
+        check: impl FnOnce(TcpStream, Instant) -> Result<Value, Failure>,
+    ) -> Result<Value, Failure> {
+        if self.port == 0 || self.endpoint.port() == 0 || self.endpoint.ip().is_unspecified() {
+            return Err(invalid(
+                "the published probe requires a specific TCP endpoint",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let docker = orbit_executor_docker::NodeSystem::new("/var/run/docker.sock", deadline);
+        let inspect = || {
+            docker
+                .exact_published_tcp(&self.id, &self.started_at, self.port, self.endpoint)
+                .map_err(|_| failed())
+        };
+        let pid = inspect()?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(failed)?;
+        let socket = TcpStream::connect_timeout(&self.endpoint, left).map_err(|_| failed())?;
+        let mut result = check(socket, deadline)?;
+        if inspect()? != pid {
+            return Err(failed());
+        }
+        result["id"] = json!(self.id);
+        result["started_at"] = json!(self.started_at);
+        result["endpoint"] = json!(self.endpoint);
+        Ok(result)
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let docker = orbit_executor_docker::NodeSystem::new("/var/run/docker.sock", deadline);
-    let inspect = || {
-        docker
-            .exact_published_tcp(&input.id, &input.started_at, input.port, input.endpoint)
-            .map_err(|_| failed())
-    };
-    let pid = inspect()?;
-    let left = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or_else(failed)?;
-    let socket = TcpStream::connect_timeout(&input.endpoint, left).map_err(|_| failed())?;
-    let requires_password = probe(socket, deadline)?;
-    if inspect()? != pid {
-        return Err(failed());
-    }
-    Ok(json!({
-        "id": input.id,
-        "started_at": input.started_at,
-        "endpoint": input.endpoint,
-        "requires_password": requires_password,
-    }))
 }
 
 fn probe(socket: TcpStream, deadline: Instant) -> Result<bool, Failure> {
@@ -406,7 +547,7 @@ impl Client {
     }
 
     fn command(&mut self, args: &[&str]) -> Result<Resp, Failure> {
-        let mut request = format!("*{}\r\n", args.len());
+        let mut request = zeroize::Zeroizing::new(format!("*{}\r\n", args.len()));
         for arg in args {
             use std::fmt::Write as _;
             write!(request, "${}\r\n{arg}\r\n", arg.len()).map_err(|_| failed())?;
@@ -551,6 +692,34 @@ fn unknown() -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{acl_fields, acl_path, config_value, is_drained, response, saved_user};
+
+    #[test]
+    fn initial_acl_is_private_exclusive_and_requires_validated_provenance() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = fs::File::open(temp.path()).unwrap();
+        let path = temp.path().join("users.acl");
+
+        assert!(super::write_acl(&directory, "users.acl", "first", || Err(
+            super::acl_create_failed()
+        ))
+        .is_err());
+        assert!(!path.exists());
+        fs::write(temp.path().join("unrelated-data"), "existing data").unwrap();
+        assert!(super::write_acl(&directory, "users.acl", "first", || Ok(())).is_err());
+        fs::remove_file(temp.path().join("unrelated-data")).unwrap();
+
+        super::write_acl(&directory, "users.acl", "first", || Ok(())).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(super::write_acl(&directory, "users.acl", "second", || Ok(())).is_err());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "user default on #first ~* &* +@all\n"
+        );
+    }
 
     #[test]
     fn published_probe_sends_only_ping_and_requires_a_definitive_reply() {

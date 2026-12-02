@@ -199,6 +199,10 @@ actions! {
     Discard = "discard", Power, Instance, fenced;
     /// Check one A or AAAA answer from an explicit private resolver.
     DnsPrivateQuery = "dns.private.query", Host, Node, read_only;
+    /// Create a configured container at a vacant name.
+    DockerContainerConfiguredCreate = "docker.container.configured.create", Docker, Node, fenced, once_per_order;
+    /// Wait for health of an exact configured container run.
+    DockerContainerConfiguredHealth = "docker.container.configured.health", Docker, Node, fenced, once_per_order;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -209,6 +213,8 @@ actions! {
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
+    /// Ensure one dedicated unused local Docker volume with exact ownership labels.
+    DockerVolumeDedicated = "docker.volume.dedicated", Docker, Node, fenced;
     /// Converge one named Docker volume: present, or absent when it is unused (ADR 0271 N3). Its target is the Node.
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
@@ -427,10 +433,14 @@ actions! {
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
     /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
     UserTtyRead = "user.tty.read", Host, Node, read_only;
+    /// Exclusively publish a sealed initial Valkey ACL in one dedicated volume.
+    ValkeyAclFileCreate = "valkey.acl_file.create", Host, Node, fenced, once_per_order;
     /// Close and verify passwordless login for the default ACL user of one exact Valkey run.
     ValkeyAclUserEnsure = "valkey.acl_user.ensure", Host, Node, fenced, once_per_order;
     /// Read the database count of one exact Valkey run.
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
+    /// Attest authenticated PING on one exact published Valkey endpoint.
+    ValkeyEndpointAuthenticate = "valkey.endpoint.authenticate", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.

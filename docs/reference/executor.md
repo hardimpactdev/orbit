@@ -146,10 +146,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
+| `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
+| `docker.container.configured.health` | Wait for health of the exact configured container run and verify its specification | Built | |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
@@ -233,8 +236,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
+| `valkey.acl_file.create` | Exclusively publish a sealed initial Valkey ACL in an empty dedicated volume | Built | |
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
+| `valkey.endpoint.authenticate` | Authenticate and require PONG at one exact run’s published Valkey TCP endpoint | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
@@ -915,6 +920,10 @@ PostgreSQL requires an authenticated login to the named database. The update req
 Before COMMIT, the executor journals the transaction ID, database OID, postmaster start and affected count. Recovery of an open order with that evidence checks PostgreSQL transaction status on the pinned run. A committed transaction yields the original count. An aborted transaction fails `postgres.query_failed`. Missing authoritative status after a possible COMMIT fails `postgres.write_outcome_unknown`. Recovery never sends the UPDATE again.
 
 The Valkey ACL change requires an enabled passwordless default user in both live state and the ACL file. It checks that its own session is the only default session. A competing session fails `valkey.acl_in_use`. It records intent, replaces the default user's password list with the new credential's SHA-256 hash, saves the ACL and reads back the live and persisted default entry. It then kills other default sessions while keeping its own. Recovery verifies the saved state and absence of other default sessions using the new login. An unconfirmed effect fails `valkey.acl_outcome_unknown`.
+
+The fenced `valkey.acl_file.create` order takes a dedicated `volume` identity, an ACL `filename` and a sealed default-user password. It opens the local volume directory without following symlinks, requires it to be empty and publishes a mode-0600 file at a vacant name. The file contains the password hash. The receipt contains only `created: true`.
+
+The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields as `valkey.endpoint.read` in an `endpoint` object, plus a sealed default-user password. It checks the published binding before and after authentication and requires PONG on the authenticated socket. The receipt returns the exact run and address with `authenticated: true`.
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
 
@@ -2848,6 +2857,14 @@ An executor reports `docker.container.ensure` and `docker.container.restart` in 
 The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to the inspect limit. The primitive does not follow a chunked body. An `error` object fails `docker.pull_failed` with the detail `the pull failed`. The registry text stays out of the log and the receipt.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. It holds no Orbit name or path: the only fixed path is the Docker default socket. The order sends the repository and the digest. It reads the image, pulls or removes only a difference, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+
+#### Configured Docker containers and dedicated volumes
+
+The fenced `docker.volume.dedicated` order takes a `name` and exact ownership `labels`. It verifies that the volume is unused and that Docker reports the default local driver with no driver options. The mountpoint must match the volume's data directory under Docker's reported data root.
+
+The fenced `docker.container.configured.create` order takes the container `name`, digest-pinned `image`, `command`, `working_directory`, dedicated `volume` identity, `volume_target`, TCP `ports`, `labels` and `health_command`. The process starts at a vacant name with private IPv4 bindings and the `unless-stopped` restart policy. The receipt gives the immutable container ID and the exact start timestamp.
+
+The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
 
 #### docker.volume.ensure
 
