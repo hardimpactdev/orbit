@@ -977,6 +977,7 @@ mod tests {
         assert!(reads(Action::GitHistoryRead), "GitHistoryRead reads only");
         assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
+        assert!(reads(Action::IncusAclRead), "IncusAclRead reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
         assert!(reads(Action::IncusVolumeList), "IncusVolumeList reads only");
         assert!(reads(Action::IncusPoolRead), "IncusPoolRead reads only");

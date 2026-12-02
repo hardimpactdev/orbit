@@ -128,6 +128,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -138,6 +139,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
@@ -153,6 +155,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
@@ -163,10 +166,16 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
+| `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
+| `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
@@ -177,7 +186,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
-| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
@@ -316,7 +325,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out` or `destination`) takes the exact form.
+`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
 | Input | Form |
 | --- | --- |
@@ -338,14 +347,43 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 
 | Field | Value |
 | --- | --- |
-| `action` | `allow` |
+| `action` | `allow`, or `deny` on a rule that is not `route` |
 | `route` | `true` for a `ufw route` rule; `false` when left out |
 | `interface_in` | `in on <interface>`, an exact name |
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
-| `source`, `destination` | `any` or one canonical IPv4 or IPv6 address; `destination` is `any` when left out |
+| `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
 | `port`, `protocol` | One port; `tcp` or `udp` |
+| `position` | The 1-based place in `ufw status numbered`. An expanded application profile is one number. Left out, the rule is appended and not moved |
 
-Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a network, a port range or list, another action or protocol, a log, a direction, an application and `retain`.
+Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
+
+#### Placing one rule
+
+An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and `position` on the exact form. An older executor refuses `position` as a field it does not know, and refuses `deny` and a CIDR as a rule it does not write.
+
+The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
+
+`ufw status numbered` lists every IPv4 rule, then every IPv6 rule. An application profile that expands to several protocol and port tuples is one number, the way ufw's `get_rules_count` counts stored tuples. A position names that number, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
+
+A later place among the family's rules is `ufw insert`. The number is the stored position ufw 0.36.2's `set_rule` walks, and the read-back checks the logical number. Each extra stored tuple of an expanded profile adds one to that stored position.
+
+The frontend calls `get_rules_count` before `set_rule`. It refuses a position past the logical IPv4 count plus the logical IPv6 count. With IPv6 in use, an IPv4 position past the IPv4 count is refused as well. A stored position the frontend refuses is not sent.
+
+With a two-tuple profile and then two ordinary rules, the list has three logical rules. Logical place 3 needs stored position 4, and the frontend refuses 4. That place is `firewall.input_invalid` before any change. `insert 3` in that list lands at logical place 2.
+
+With a two-tuple profile and then three ordinary rules, the logical count is 4. Logical place 3 is `insert 4`, which the frontend admits. The backend steps past a later tuple that repeats the application key of destination, source and application names.
+
+The next place after a family's rules appends, at the end of that family. A rule already at its logical number is left alone.
+
+An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. The IPv6 numbers follow the logical IPv4 count, which skips a repeated application tuple. A repeat changes nothing.
+
+A rule at another number is deleted by its specification and inserted at that admitted position. The read-back checks the logical number. The delete runs only when the previous place is also a position the frontend would admit on the list without the rule. An unreachable new place or an unreachable restore refuses `firewall.input_invalid` before the delete.
+
+An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was.
+
+When the insert fails after that delete, the primitive inserts the previous place again and reads the records back. When the records match the original order, the original failure is returned. When they differ, the result is `firewall.verify_failed`.
+
+A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before any change, and so does a place the frontend would not admit. Two application rules that share a destination, source and application name, and differ by port, leave the place between them unreachable.
 
 #### Records the exact form reads
 
@@ -355,12 +393,12 @@ ufw keeps one rule per traffic tuple and family. An add that differs only in act
 
 | Ensure | Families | Change |
 | --- | --- | --- |
-| `present` | The address's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record: `ufw [route] <spec> comment <comment>`. Refuses an inactive ufw. |
+| `present` | The address's or the CIDR's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record, or places that one record at `position`: `ufw [insert <n>] [route] <spec> comment <comment>`. Refuses an inactive ufw. |
 | `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
 
 ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
 
-Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list.
+Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list. A CIDR compares as its canonical network text, the network address and the prefix.
 
 A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each family's record is added and deleted on its own. Each answers one change per family and reads the records back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
 
@@ -385,6 +423,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | --- | --- | --- |
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
+| `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
 
 ### The host family
 
@@ -395,15 +434,22 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
+| `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
+| `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
+| `postgres.database.ensure` | The session fields, `database`, `state`, `owner` when `present`, and optional `expected_owner` | Creates the database, transfers it only when `expected_owner` matches, or drops it. See [Databases](#databases). |
+| `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)); `reset_failed` (feature `systemd.unit.ensure_reset_failed`); `try_restart` with `from_invocation` (feature `systemd.unit.ensure_try_restart`) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`, and [The systemd manager](#the-systemd-manager) for `reset_failed` and `try_restart`. |
@@ -603,6 +649,36 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### An archive
+
+`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
+
+The executor opens the archive file and the destination parent, and proves those descriptors disjoint. It refuses when the two are the same location or one lies inside the other, including a bind of a descendant and a mount on the archive file. Higher ancestors are read from the opened directories. If a higher ancestor or a mount source cannot be proved disjoint, the executor refuses before it writes. Staging and the exchange use the opened parent. When that parent changes before publication, the unpack publishes into the opened directory and the original source entry stays.
+
+The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
+
+The opened archive is copied to a private snapshot, hashing the bytes as they are copied. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
+
+| Answer | When |
+| --- | --- |
+| `0` | The destination, root included, already has this length, owner, mode and tree, so nothing is replaced |
+| `1` | The staged tree was renamed into place |
+| `host.input_invalid` | The input is outside the admitted shape, the locations overlap, or disjointness cannot be established |
+| `archive.digest_mismatch` | The snapshot hash differs and nothing is written |
+| `archive.entry_refused` | An entry is not a safe file, directory or link inside the destination |
+| `archive.unpack_failed` | A read, write or read-back fails before commit and the previous tree is restored. Anything other than a directory at the destination is left as it is |
+| `archive.restore_failed` | The previous tree could not be restored. That recovery copy stays beside the destination when the exchange back fails |
+| `archive.cleanup_failed` | The new tree is committed and removing the previous tree failed |
+
+Only regular files, directories, symlinks and hard links are accepted. An absolute path, a `..` component, a hard link that is not a regular file in the archive, a duplicate path, a device, a fifo or a sparse entry is refused. A symlink is resolved through the archive's other symlinks for at most 40 hops, and a chain that leaves the destination is refused. A path of `.` is the destination itself and is skipped. Pax and GNU long-name headers are metadata. More than 1,000,000 entries, or more than 8 GiB of entry bytes, is refused.
+
+The walk stops at the first difference. A file matches by its length, its SHA-256, the executor's ownership and its full mode, with setuid, setgid and sticky clear. A different length is not hashed, and the opened file is read only up to that length. A directory matches by the executor's ownership and its full mode. The destination root is owned by the executor and is mode `0755`. A symlink matches by its target and the executor's ownership. A hard link matches as the file it names. A directory the archive does not name is mode `0755`.
+
+A tree that differs is built in the opened parent from the snapshot. The stage is checked against the same manifest, its mode is set to `0755`, and one rename in that parent moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names in that parent.
+
+The previous tree is kept until the destination reads back and the parent directory is synced. A failure before that commit restores the previous tree. If the exchange that puts it back fails, that recovery copy stays beside the destination and the result is `archive.restore_failed`. Removing the previous tree after the commit is `archive.cleanup_failed`, and the new tree stays.
+
+So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
 #### A cgroup, a listener and a session
 
@@ -623,6 +699,35 @@ The cgroup path compared with a process is the mounted subtree's root joined to 
 `cgroup.busy.read` is only a partial reading of the service cgroup a restart checks. The service's main PID alone answers busy. A direct `cgroup.procs` can be empty while a child cgroup holds members, and that answers idle. Before this result can decide a restart, the caller still has to separate that main PID and its allowed workers from a terminal or a command, and refuse a child-cgroup layout it cannot read.
 
 Each meets the [five conditions](#what-a-primitive-may-be). It is one cgroup, the listeners of one address or one port, or one session or one tty. The name holds no Orbit path. The Gateway sends every path and number. The read changes nothing. The action runs no command from the order.
+
+#### Databases
+
+`mysql.database.ensure`, `mysql.role.ensure` and `mysql.grant.ensure` each converge one MySQL object. `postgres.database.ensure`, `postgres.role.ensure` and `postgres.grant.ensure` do the same for PostgreSQL. The object is present or absent. Each action is receipt-fenced and targets the Node. The Gateway names the object and the session that reaches the server. The executor runs `mysql` or `psql` with a fixed argument list.
+
+The session is `host`, `port`, `user`, `password_file` and `catalog`. `host` is a host name or address of at most 253 bytes and does not start with `-`. `port` is from 1 to 65535. `user`, `catalog`, and every database, role and owner are one unquoted identifier: a letter or `_`, then letters, digits or `_`. A MySQL name holds at most 64 bytes and a PostgreSQL name at most 63. Any other name, a second field, or an unknown field fails `host.input_invalid` before a client starts.
+
+The password file is an absolute path. The executor opens it nonblocking, without following a link, and reads it only when that descriptor is a regular file, at most 4096 bytes, dropping one trailing newline. It passes those bytes as `MYSQL_PWD` or `PGPASSWORD` and clears every other variable except the inherited `PATH`. The password stays out of the argument list, the receipt, the result and the log. A missing file, a link, a FIFO, an empty file, or any other kind fails `mysql.password_unreadable` or `postgres.password_unreadable` before a client starts.
+
+`mysql` runs as `mysql --no-defaults --skip-commands --skip-system-command --protocol=TCP --host <host> --port <port> --user <user> --database <catalog> --batch --skip-column-names`. `psql` runs as `psql --no-psqlrc --host <host> --port <port> --username <user> --dbname <catalog> --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1`. The statement is the client's standard input. Each call is limited to 30 seconds. `--skip-commands` and `--skip-system-command` keep MySQL from running client commands, and `--no-psqlrc` keeps psql from reading a startup file. The statements are fixed in Rust.
+
+| Action | Present | Absent |
+| --- | --- | --- |
+| `mysql.database.ensure` | The named database exists | The named database is gone |
+| `mysql.role.ensure` | The account `role` at host `%` exists, holds a credential, and is unlocked | That account is gone |
+| `mysql.grant.ensure` | The role holds exactly the named privileges on that database | The role holds none of the managed privileges on that database |
+| `postgres.database.ensure` | The named database exists and `owner` owns it | The named database is gone |
+| `postgres.role.ensure` | The role can log in, and it is not a superuser and cannot create databases, create roles or replicate | The role is gone |
+| `postgres.grant.ensure` | The role holds exactly the named database privileges | The role holds none of `CONNECT`, `CREATE` and `TEMPORARY` on that database |
+
+A MySQL grant names a non-empty subset of `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `REFERENCES`, `INDEX`, `ALTER`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE VIEW`, `SHOW VIEW`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT` and `TRIGGER`, with no duplicates. A PostgreSQL grant names a non-empty subset of `CONNECT`, `CREATE` and `TEMPORARY`. An absent grant names no privilege list. The read compares the held set with the named set, grants what is missing, revokes what is extra, and reads the set again.
+
+A MySQL role that is `present` also names `credential_file`, an absolute path read like the session password. The account is created locked, or kept locked, until that file's credential is installed. Only then does the action unlock it. The credential is the file the Gateway names, sent on standard input in the account statement, and it is never an argument or a second store. A failed install or unlock leaves the account locked. A retry reads that lock and continues. `absent` drops the account and names no credential file.
+
+An existing PostgreSQL database whose owner is not `owner` stays as it is unless `expected_owner` names that current owner. The action then transfers ownership and reads it back. When that owner is someone else, a missing or different `expected_owner` fails `postgres.name_conflict` before any change. A role that already exists with different rights stays as it is unless `expected_role` names those rights, as five `t` or `f` flags: login, superuser, createdb, createrole, replication. A mismatch fails `postgres.name_conflict` before any change. Creating a missing database or role needs no expected field. PostgreSQL role statements set no password.
+
+A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. A PostgreSQL object held under another owner or other rights answers `postgres.name_conflict`. The detail stays in the log.
+
+A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
 
 #### One nftables table
 
@@ -1771,7 +1876,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.acl.read`, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -1981,7 +2086,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config` (string map) and `ingress` and `egress` rules | Reads `/1.0/network-acls/<name>`. Creates it, or replaces description, configuration and rules with `PUT` under the `ETag` it read, only when one differs. `absent` deletes it only when `used_by` is empty, else `incus.acl_in_use`. |
+| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config`, rules and `etag` | Creates the ACL, or replaces a differing description, configuration or rules with `PUT` under the given `ETag`, else its own read. `absent` deletes an unused ACL, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
 | `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` and optional `config` and `take_from`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
@@ -2047,6 +2152,43 @@ Their receipts are fenced like `incus.instance.ensure`'s, because they are steps
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incus resource, a program on the host with its own interface. Its name and input describe the ACL, device or volume, and the Gateway sends every project, pool, name, device, rule and key; the Rust code holds only the Incus default socket and the `user.source` and `user.source.copying` keys. Each is desired state with a read-back. Each sends only typed JSON that it builds itself, never a command from the order.
+
+#### incus.acl.read
+
+`incus.acl.read` takes `project`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/network-acls/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. A present ACL answers `{"state": "present", "project", "description", "config", "ingress", "egress", "used_by", "etag"}`.
+
+`project` is the project on the ACL Incus returned. It is a non-empty string and must equal the requested project, the same check as `name`. Incus serves an ACL from `default` when `features.networks` is off. A request for another project then fails `incus.api_failed`. A shared ACL is read by its effective project. `etag` is that answer's `ETag`. A present ACL with none fails `incus.api_failed`.
+
+`config` is the ACL's configuration as a map of strings. `ingress` and `egress` list the rules in Incus's order. Each rule carries every field `incus.acl.ensure` compares (`action`, `state`, `description`, `source`, `destination`, `protocol`, `source_port`, `destination_port`, `icmp_type`, `icmp_code`), and a field Incus left unset reads as `""`. `used_by` lists Incus's URLs of the resources that use the ACL. Incus answers `null` for none, which reads as `[]`.
+
+An answer for another name or project, without a string description, with a configuration or rule field that is not a string, or with a `used_by` that is not a list of strings, fails `incus.api_failed`. Any other Incus error fails the same way. The answer is bounded at 60 KiB like the other reads.
+
+The read is how a flow learns the rules it does not own. `instance.connection_environment` adds connection rules and reconciles the descriptions it owns. `instance.node_service_detach` replaces the rules whose description starts with its own prefix. The bridge writer adds and removes endpoint rules on one ACL. Each of those steps reads one ACL, decides the full desired rules in the Gateway, and writes them with `incus.acl.ensure`.
+
+`incus.acl.ensure` takes optional `etag` (feature `incus.acl.ensure_etag`). `etag` applies to the `PUT` only. The Gateway sends the `ETag` from this read, and that `PUT` uses it as `If-Match`. A live `ETag` that differs fails `incus.acl_changed` and writes nothing, so the caller reads again and plans again. Without `etag`, the `PUT` uses the `ETag` of ensure's own read. A delete is not conditional on this Incus, so `etag` with `absent` fails `incus.input_invalid` before any DELETE. An earlier executor refuses the unknown field. The feature has no version gate.
+
+The bridge writer also keeps host files and reads Docker's DNAT table. Those are not Incus resources, and no primitive holds them. Withdrawal discovery is an open migration step. It still lists every live ACL whose name is `instance-` and a number, including a leftover the Gateway does not know. `incus.acl.read` is not that inventory. Checking only names the Gateway knows can remove a shared bridge rule while another live ACL still admits the endpoint. That live list stays until a replacement is proved.
+
+It meets the [five conditions](#what-a-primitive-may-be): one network ACL, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
+
+#### Caller steps
+
+These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
+
+| Step | Primitive |
+| --- | --- |
+| Read one network ACL | `incus.acl.read` |
+| Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
+| The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
+| Read an instance, including its snapshot names and creation times | `incus.instance.read` |
+| Copy, start, stop or remove an instance, and selected config on a copy that records its source | `incus.instance.ensure` |
+| One device of one instance. The bridge writer attaches no device | `incus.device.ensure` |
+| Read one storage pool | `incus.pool.read` |
+| Copy or remove one custom volume | `incus.volume.ensure` |
+| List the volumes of one pool | `incus.volume.list` |
+| Read one volume, including its snapshot names and creation times | `incus.volume.read` |
 
 #### No ZFS dataset repair
 
@@ -2126,16 +2268,18 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
+| `incus.acl.ensure_etag` | `incus.acl.ensure` | `etag` on the `PUT` only |
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure` and `docker.container.restart` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
+| `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
 The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -2240,7 +2384,28 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Dock
 
 `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
 
-An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them.
+An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them. It reports `docker.volume.ensure` with the other actions of the family.
+
+#### docker.volume.ensure
+
+`docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver or command.
+
+`labels` is the ownership map, one to 32 entries. Each key and each value is a non-empty string of at most 256 bytes, with no space or control character. Any other map fails `docker.input_invalid` before a request. Create writes the map onto the new volume. An existing volume matches when every named label is present with the same value. A label the order leaves out stays out of the comparison. A missing or different label refuses `docker.volume_label_mismatch` before any delete, and the volume's files stay.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| Missing | `present` | `POST /volumes/create` with that name, driver `local` and the order's labels, then a read-back. One change |
+| The named volume whose labels match | `present` | Nothing. Its files stay. The answer is 0 |
+| A volume whose `Name` is not the ordered name | `present` or `absent` | Refuses `docker.volume_unrelated`. It does not create or delete |
+| The named volume whose labels differ | `present` or `absent` | Refuses `docker.volume_label_mismatch` before any delete. Its files stay |
+| Missing | `absent` | Nothing. A repeat is 0 |
+| `UsageData.RefCount` above 0, or any container mounts it, when the labels match | `absent` | Refuses `docker.volume_in_use` and does not delete |
+| The named volume, unused, labels matching | `absent` | `DELETE /volumes/<name>`. A 409 is `docker.volume_in_use`. A 404 means it went meanwhile |
+| Still present after a delete, or missing or differently labeled after a create | either | `docker.readback_mismatch` |
+
+`RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
+
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 
 #### Features of the docker family
 

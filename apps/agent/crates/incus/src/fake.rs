@@ -1,0 +1,291 @@
+//! A fake Incus for this crate's tests: one unix socket, one JSON document per request target.
+//!
+//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`. `PUT` and `PATCH`
+//! replace the keys they carry, under the `ETag` of the last read, and `PATCH` merges a `config` object (an empty value
+//! removes that key). `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
+//! changes nothing.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use crate::read::encode;
+
+/// One request the fake answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Call {
+    /// The HTTP method.
+    pub method: String,
+    /// The path and query, as the client sent them.
+    pub target: String,
+    /// The `If-Match` header, when the client sent one.
+    pub if_match: Option<String>,
+    /// The JSON body, or null when the request had none.
+    pub body: Value,
+}
+
+struct Doc {
+    body: Value,
+    version: u32,
+    /// When false, a `GET` answers no `ETag`, as a malformed Incus.
+    etag: bool,
+}
+
+struct State {
+    docs: BTreeMap<String, Doc>,
+    calls: Vec<Call>,
+}
+
+/// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
+pub(crate) struct Fake {
+    _dir: tempfile::TempDir,
+    socket: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl Fake {
+    /// An empty Incus on a socket in a scratch folder.
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let socket = dir.path().join("unix.socket");
+        let listener = UnixListener::bind(&socket).expect("the fake socket");
+        let state = Arc::new(Mutex::new(State {
+            docs: BTreeMap::new(),
+            calls: Vec::new(),
+        }));
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream, &shared));
+            }
+        });
+        Self {
+            _dir: dir,
+            socket: socket.display().to_string(),
+            state,
+        }
+    }
+
+    /// The socket path an order names.
+    pub(crate) fn socket(&self) -> String {
+        self.socket.clone()
+    }
+
+    /// Stores `body` at `target`, as a document Incus already holds. Its `ETag` is `"t1"`.
+    pub(crate) fn insert(&self, target: &str, body: Value) {
+        self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
+    }
+
+    /// Replaces the document and bumps its `ETag`, as a writer other than this order.
+    pub(crate) fn revise(&self, target: &str, body: Value) {
+        let mut state = self.state.lock().expect("state");
+        let version = state.docs.get(target).map_or(1, |doc| doc.version + 1);
+        state.docs.insert(
+            target.to_owned(),
+            Doc {
+                body,
+                version,
+                etag: true,
+            },
+        );
+    }
+
+    /// The next `GET` of `target` answers no `ETag`.
+    pub(crate) fn hide_etag(&self, target: &str) {
+        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(target) {
+            doc.etag = false;
+        }
+    }
+
+    /// The document at `target`, after the primitive ran.
+    pub(crate) fn doc(&self, target: &str) -> Option<Value> {
+        self.state
+            .lock()
+            .expect("state")
+            .docs
+            .get(target)
+            .map(|doc| doc.body.clone())
+    }
+
+    /// Every request, in order.
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        self.state.lock().expect("state").calls.clone()
+    }
+}
+
+fn serve(mut stream: UnixStream, state: &Mutex<State>) {
+    let mut raw = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let (head, body) = loop {
+        let read = stream.read(&mut buffer).expect("a request");
+        if read == 0 {
+            return;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8(raw[..split].to_vec()).expect("UTF-8 headers");
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .map_or(0, |n| n.parse().expect("a length"));
+            while raw.len() < split + 4 + length {
+                let read = stream.read(&mut buffer).expect("a body");
+                raw.extend_from_slice(&buffer[..read]);
+            }
+            break (
+                head,
+                String::from_utf8(raw[split + 4..split + 4 + length].to_vec())
+                    .expect("a UTF-8 body"),
+            );
+        }
+    };
+    let line = head.lines().next().expect("a request line");
+    let mut parts = line.split(' ');
+    let (method, target) = (
+        parts.next().expect("a method").to_owned(),
+        parts.next().expect("a target").to_owned(),
+    );
+    let body: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&body).expect("a JSON body")
+    };
+    let if_match = head
+        .lines()
+        .find_map(|line| line.strip_prefix("If-Match: "))
+        .map(str::to_owned);
+    let mut state = state.lock().expect("state");
+    state.calls.push(Call {
+        method: method.clone(),
+        target: target.clone(),
+        if_match: if_match.clone(),
+        body: body.clone(),
+    });
+    let (status, metadata, etag) = answer(&mut state, &method, &target, &body, if_match.as_deref());
+    drop(state);
+    let envelope = if (200..300).contains(&status) {
+        json!({"type": "sync", "status": "Success", "status_code": status, "metadata": metadata})
+    } else {
+        json!({"type": "error", "error_code": status, "error": metadata["error"].as_str().unwrap_or("failed")})
+    };
+    let text = envelope.to_string();
+    let tag = etag
+        .map(|tag| format!("ETag: {tag}\r\n"))
+        .unwrap_or_default();
+    let reply = format!("HTTP/1.0 {status} X\r\nContent-Type: application/json\r\n{tag}Content-Length: {}\r\n\r\n{text}", text.len());
+    let _ = stream.write_all(reply.as_bytes());
+}
+
+/// The status, the metadata (or an error object), and the `ETag` when the document is still there.
+fn answer(
+    state: &mut State,
+    method: &str,
+    target: &str,
+    body: &Value,
+    if_match: Option<&str>,
+) -> (u16, Value, Option<String>) {
+    match method {
+        "GET" => state.docs.get(target).map_or_else(not_found, |doc| {
+            let etag = doc.etag.then(|| tag(doc.version));
+            (200, doc.body.clone(), etag)
+        }),
+        "DELETE" => state
+            .docs
+            .remove(target)
+            .map_or_else(not_found, |_| (200, Value::Null, None)),
+        "POST" => create(state, target, body),
+        "PUT" | "PATCH" => write(state, method, target, body, if_match),
+        _ => (400, json!({"error": "method"}), None),
+    }
+}
+
+fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<String>) {
+    let Some(name) = body["name"].as_str() else {
+        return (400, json!({"error": "no name"}), None);
+    };
+    let (collection, query) = target
+        .split_once('?')
+        .map_or((target, ""), |(path, query)| (path, query));
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    let key = format!("{collection}/{}{query}", encode(name));
+    if state.docs.contains_key(&key) {
+        return (409, json!({"error": "already exists"}), None);
+    }
+    let mut stored = body.clone();
+    let object = stored.as_object_mut().expect("an object body");
+    object.entry("description").or_insert_with(|| json!(""));
+    object.entry("config").or_insert_with(|| json!({}));
+    object.entry("used_by").or_insert_with(|| json!([]));
+    state.docs.insert(
+        key,
+        Doc {
+            body: stored.clone(),
+            version: 1,
+            etag: true,
+        },
+    );
+    (200, stored, None)
+}
+
+fn write(
+    state: &mut State,
+    method: &str,
+    target: &str,
+    body: &Value,
+    if_match: Option<&str>,
+) -> (u16, Value, Option<String>) {
+    let Some(doc) = state.docs.get(target) else {
+        return not_found();
+    };
+    if if_match != Some(tag(doc.version).as_str()) {
+        return (412, json!({"error": "etag"}), None);
+    }
+    let version = doc.version + 1;
+    let mut stored = doc.body.clone();
+    let object = stored.as_object_mut().expect("a stored object");
+    if method == "PATCH" {
+        if let Some(config) = body.get("config").and_then(Value::as_object) {
+            let slot = object.entry("config").or_insert_with(|| json!({}));
+            let slot = slot.as_object_mut().expect("config");
+            for (key, value) in config {
+                if value.as_str() == Some("") {
+                    slot.remove(key);
+                } else {
+                    slot.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    for (key, value) in body.as_object().expect("an object body") {
+        if method == "PATCH" && key == "config" {
+            continue;
+        }
+        object.insert(key.clone(), value.clone());
+    }
+    state.docs.insert(
+        target.to_owned(),
+        Doc {
+            body: stored.clone(),
+            version,
+            etag: true,
+        },
+    );
+    (200, stored, Some(tag(version)))
+}
+
+fn tag(version: u32) -> String {
+    format!("\"t{version}\"")
+}
+
+fn not_found() -> (u16, Value, Option<String>) {
+    (404, json!({"error": "not found"}), None)
+}

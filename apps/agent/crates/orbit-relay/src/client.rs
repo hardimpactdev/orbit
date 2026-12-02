@@ -21,14 +21,24 @@ impl RelayClient {
         Self(client)
     }
 
-    /// Opens this connection's ephemeral record consumer.
+    /// Opens this connection's ephemeral record consumer. A pull recreates the consumer after a
+    /// reconnect, and once after it disappears; the caller resumes by stream sequence.
     /// # Errors
     /// Returns provisioning or transport errors.
     pub async fn events(&self) -> Result<EventSubscription, RelayError> {
-        Subscription::open(self.0.clone(), "c", subjects::EVENTS, "events".to_owned()).await
+        Subscription::open(
+            self.0.clone(),
+            "c",
+            subjects::EVENTS,
+            "events".to_owned(),
+            OnLoss::Reprovision,
+        )
+        .await
     }
 
-    /// Opens the consumer for the authenticated environment and generation.
+    /// Opens the consumer for the authenticated environment and generation. The subscription
+    /// fails closed: it never recreates its consumer, so a reconnect or a lost consumer ends it
+    /// with an error, and the caller must open a new one from a fresh authority snapshot.
     /// # Errors
     /// Returns provisioning or transport errors.
     pub async fn revocations(
@@ -41,6 +51,7 @@ impl RelayClient {
             "t",
             subjects::TARGET_NOTICES,
             subjects::target_revoked(environment, generation),
+            OnLoss::Fail,
         )
         .await?;
         Ok(RevocationSubscription {
@@ -59,7 +70,69 @@ pub struct Subscription<T> {
     stream: &'static str,
     scope: String,
     name: String,
+    on_loss: OnLoss,
     kind: PhantomData<T>,
+}
+
+/// What a pull does when its consumer is lost or its connection was replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnLoss {
+    /// Recreates the consumer; the stream replays from the caller's sequence.
+    Reprovision,
+    /// Ends the subscription with an error.
+    Fail,
+}
+
+/// How a pull reply's status code is handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reply {
+    /// A message.
+    Delivered,
+    /// The pull expired with nothing to deliver.
+    Idle,
+    /// The consumer is gone or was replaced.
+    Lost,
+    /// Any other refusal.
+    Refused,
+}
+
+impl Reply {
+    fn of(status: Option<u16>) -> Self {
+        match status {
+            None => Self::Delivered,
+            Some(408) => Self::Idle,
+            Some(404 | 409) => Self::Lost,
+            Some(_) => Self::Refused,
+        }
+    }
+}
+
+/// Whether one `pull` may recreate its consumer.
+#[derive(Clone, Copy, Debug)]
+struct Recovery {
+    allowed: bool,
+    used: bool,
+}
+
+impl Recovery {
+    fn new(on_loss: OnLoss) -> Self {
+        Self {
+            allowed: on_loss == OnLoss::Reprovision,
+            used: false,
+        }
+    }
+
+    /// A reconnect gave the connection a new name, so its consumer must be opened again.
+    fn renamed(self) -> bool {
+        self.allowed
+    }
+
+    /// The consumer disappeared. A pull recreates it at most once.
+    fn lost(&mut self) -> bool {
+        let recreate = self.allowed && !self.used;
+        self.used = true;
+        recreate
+    }
 }
 
 impl<T> Subscription<T> {
@@ -68,6 +141,7 @@ impl<T> Subscription<T> {
         role: &'static str,
         stream: &'static str,
         scope: String,
+        on_loss: OnLoss,
     ) -> Result<Self, RelayError> {
         let mut subscription = Self {
             client,
@@ -75,6 +149,7 @@ impl<T> Subscription<T> {
             stream,
             scope,
             name: String::new(),
+            on_loss,
             kind: PhantomData,
         };
         subscription.provision().await?;
@@ -118,9 +193,12 @@ impl<T> Subscription<T> {
     }
 
     async fn pull(&mut self) -> Result<Option<jetstream::Message>, RelayError> {
-        let mut reopened = false;
+        let mut recovery = Recovery::new(self.on_loss);
         loop {
             if self.name != self.connection_name() {
+                if !recovery.renamed() {
+                    return Err("revocation subscription connection changed".into());
+                }
                 self.provision().await?;
             }
             let subject = format!("relay.MSG.NEXT.{}.{}", self.stream, self.name);
@@ -128,23 +206,25 @@ impl<T> Subscription<T> {
                 .request(&self.name, subject, r#"{"batch":1,"expires":2000000000}"#)
                 .await
             {
-                Err(error)
-                    if !reopened && error.kind() == async_nats::RequestErrorKind::NoResponders =>
-                {
-                    reopened = true;
+                Err(error) if error.kind() == async_nats::RequestErrorKind::NoResponders => {
+                    if !recovery.lost() {
+                        return Err(error.into());
+                    }
                     self.provision().await?;
                     continue;
                 }
                 result => result?,
             };
-            match message.status.map(|code| code.as_u16()) {
-                Some(408) => {}
-                Some(404 | 409) if !reopened => {
-                    reopened = true;
+            match Reply::of(message.status.map(|code| code.as_u16())) {
+                Reply::Idle => {}
+                Reply::Lost => {
+                    if !recovery.lost() {
+                        return Err("relay consumer lost".into());
+                    }
                     self.provision().await?;
                 }
-                Some(_) => return Err("relay pull refused".into()),
-                None => {
+                Reply::Refused => return Err("relay pull refused".into()),
+                Reply::Delivered => {
                     return Ok(Some(jetstream::Message {
                         message,
                         context: jetstream::new(self.client.clone()),
@@ -183,7 +263,8 @@ impl EventSubscription {
 impl RevocationSubscription {
     /// Reads a notice and returns its `JetStream` message with the delivery metadata.
     /// # Errors
-    /// Reports delivery errors, invalid JSON and notices for another environment or generation.
+    /// Reports delivery errors, a reconnect, a lost consumer, invalid JSON and notices for
+    /// another environment or generation. After an error, open a new subscription.
     pub async fn next(
         &mut self,
     ) -> Result<Option<(AuthorityRevokedNotice, jetstream::Message)>, RelayError> {
@@ -212,6 +293,32 @@ impl RevocationSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_pull_replies() {
+        assert_eq!(Reply::of(None), Reply::Delivered);
+        assert_eq!(Reply::of(Some(408)), Reply::Idle);
+        assert_eq!(Reply::of(Some(404)), Reply::Lost);
+        assert_eq!(Reply::of(Some(409)), Reply::Lost);
+        assert_eq!(Reply::of(Some(503)), Reply::Refused);
+    }
+
+    #[test]
+    fn revocations_never_recreate_their_consumer() {
+        let mut recovery = Recovery::new(OnLoss::Fail);
+        assert!(!recovery.renamed());
+        assert!(!recovery.lost());
+        assert!(!recovery.lost());
+    }
+
+    #[test]
+    fn events_recreate_a_lost_consumer_once_per_pull() {
+        let mut recovery = Recovery::new(OnLoss::Reprovision);
+        assert!(recovery.renamed());
+        assert!(recovery.lost());
+        assert!(!recovery.lost());
+        assert!(recovery.renamed());
+    }
 
     #[test]
     fn rejects_revocations_outside_the_subscription() {

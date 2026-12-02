@@ -105,9 +105,8 @@ dependencies = [
 
 [[package]]
 name = "async-nats"
-version = "0.51.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4f92759f418774b78c36ef07885849150ce950c67d9bcdeff8a9c253f57d9a1"
+version = "0.53.0"
+source = "git+https://github.com/nats-io/nats.rs?rev=5e7011dcf1afc1062b19fa4e0495506a00eb3eea#5e7011dcf1afc1062b19fa4e0495506a00eb3eea"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -119,7 +118,6 @@ dependencies = [
  "rand 0.10.3",
  "regex",
  "ring",
- "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -1766,6 +1764,7 @@ dependencies = [
  "base64 0.22.1",
  "crypto_box",
  "ed25519-dalek",
+ "flate2",
  "libc",
  "orbit-executor-core",
  "orbit-executor-incus",
@@ -1774,6 +1773,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
 ]
 
@@ -2760,7 +2760,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -2936,11 +2936,9 @@ dependencies = [
  "http",
  "httparse",
  "rand 0.10.3",
- "rustls-pki-types",
  "sha1_smol",
  "simdutf8",
  "tokio",
- "tokio-rustls",
  "tokio-util",
 ]
 

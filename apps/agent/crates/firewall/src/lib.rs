@@ -193,7 +193,7 @@ pub fn rule_list(ufw: &impl Ufw, input: &serde_json::Value) -> Result<owned::Lis
 #[must_use]
 pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
-        // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, and is receipt-fenced.
-        (4, "ufw.ensure_rule", &["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]),
+        // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, is receipt-fenced, and places a deny, a CIDR and a position.
+        (4, "ufw.ensure_rule", &["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced", "ufw.ensure_rule_placed"]),
     ]
 }
