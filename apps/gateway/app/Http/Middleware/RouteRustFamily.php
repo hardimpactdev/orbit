@@ -63,7 +63,7 @@ final readonly class RouteRustFamily
         $contentType = 'application/json';
         if ($schedule !== null) {
             app(EmptyScheduleRequest::class)->validated();
-            $caller = $request->user();
+            $caller = $request->getUserResolver()();
             $query = '';
             $body = json_encode([
                 'caller_node_id' => $caller instanceof Node ? $caller->id : null,
