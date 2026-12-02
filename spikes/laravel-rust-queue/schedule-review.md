@@ -1,6 +1,6 @@
 # Schedule enable and disable handoff
 
-The two chart drafts are assigned in separate worktrees on Beast `gateway-rust-spike` 4225. The parent owns this shared PHP trace at `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Compare executor capabilities at spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. Each author's brief owns its chart pins, exact primitive requirements and one planned native comparison. Parent review precedes Nick's individual decision.
+The two original chart drafts were assigned in separate worktrees on Beast `gateway-rust-spike` 4225. The parent owns this shared PHP trace at `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. Compare executor capabilities at spike `2a8fecfcc3090e996cd60df88af48b29e6522399`. Each author's brief owns its chart pins, exact primitive requirements and one planned native comparison. The Enable decision below records the later delegated release.
 
 | Operation | Branch | Worktree |
 |---|---|---|
@@ -40,7 +40,7 @@ The call counts here come from source. Native comparison cases remain planned an
 
 ## Reviewed draft pins
 
-Both owners completed in their assigned Beast 4225 worktrees. The Codex turn metadata for each worktree records `gpt-6.2-sol` with `high` effort. Parent review checked the exact chart and brief blobs against their pinned sources. Nick's individual decisions are pending.
+Both owners completed in their assigned Beast 4225 worktrees. The Codex turn metadata for each worktree records `gpt-6.2-sol` with `high` effort. This table preserves the original parent review of the exact chart and brief blobs.
 
 | Operation | Chart and brief | Commit | Chart blob | Brief blob | Parent disposition |
 |---|---|---|---|---|---|
@@ -49,6 +49,14 @@ Both owners completed in their assigned Beast 4225 worktrees. The Codex turn met
 
 - Enable's clean host comparison has one signed order and one matched receipt on each engine. This is the existing PHP engine's count. The public action refuses a Node-owned retained timer with `schedule.target_invalid` and HTTP 422. The AppProd guest path keeps its release selection, lock, post-enable reload and host release-record write. Native enable keeps its distinct Swamp publication path and can retain the workflow ID after a trigger error. [Enable action](../../apps/gateway/app/Actions/Schedules/ActivateScheduleAction.php) · [Enable engine](../../apps/gateway/app/Domain/Schedules/ScheduleEnableEngineFlow.php) · [Guest release control](../../swamp/ansible/files/instance-control-schedule.py)
 - Disable's ordinary active native branch has one `workflow.trigger.remove` request, zero signed orders and no queued disable run. A normal reply follows removal of the serve override and a live scheduler update. Serve can log an update failure and still reply, so the planned case independently observes the effective trigger and subsequent cron slots. PHP accepts `not_found`, keeps the workflow and command copy, and returns HTTP 202 with a terminal Operation only after the record transaction. [Native control](../../apps/gateway/app/Domain/Schedules/NativeSchedules.php) · [PHP request adapter](../../apps/gateway/app/Infrastructure/Swamp/SwampScheduleWorkflows.php) · [Pinned serve handler](https://github.com/swamp-club/swamp/blob/537e03d18f517965c7a0e49b9f5954365f4da70c/src/serve/handlers/workflow_handlers.ts#L3930)
+
+## Schedule Enable R1 delegated decision
+
+**Approved by the parent under Nick's delegation on 2026-12-02 UTC.** Commit `3db457ec571d64a62bfef1633ad29c6ab39c7905`, chart `a855c9a551e3b7696992067d1e9b8080e658e5cf`, brief `d1ea4ded478c5c9f0784bc2e07023ad38557c5e9`. The 22:23 UTC chart-only instruction predated the 23:23:14 UTC delegation. The 23:25:58 UTC source follow-up explicitly permits the scoped signed timer design to progress within its declared slice. The 00:15:25 UTC instruction requesting replacement designs concerned the four separate Schedule runtime drafts.
+
+The selected scope is the ordinary authorized Enable of an already-installed Instance-owned development host timer. Require the exact retained Node trigger, resolved stock host placement and account, and the reported `systemd.unit.ensure`, `systemd.unit.strict` and `systemd.unit.strict_parity` contract. The parent checked the matched stock admission, fence, step, receipt and `ScheduleControlProjection`/`ScheduleOperationCompletion` source at `0517c52b` and `12e31ef8c`. The signed path needs neither a command vault materialization nor a native workflow launch or result read. Keep the durable receipt fence, stock status and error mapping, and independent notices. A cancellation or a lost receipt stays with the owner and does not select the stock workflow. Release only this path and its existing ordinary pair.
+
+The retained timer is persistent and its service calls the separate stock `schedule.run`. Its own firing, including catch-up, can involve Swamp. Qualify the isolated comparison with a calendar whose first possible event is in the future, no missed activation, and no existing pending fire. Independently observe that the Run path did not fire during Enable. Recurring catch-up, cron publication, production/container release timers, the Run worker and wider enrollment remain outside this decision. The proposed ordinary proof is one signed timer order and matching terminal receipt per leg. [Exact Enable brief](/home/agent/.t3/userdata/worktrees/workspace/t3-3743c382-9518feefef2ba2f1/spikes/laravel-rust-queue/schedule-enable/enable-review.md)
 
 ## Schedule Install R3
 
