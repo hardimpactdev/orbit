@@ -101,6 +101,8 @@ A run that ended after its deadline stays timed out, but a projection that decla
 
 A signed worker known-hosts publication keeps its file hold beyond its deadline while a published order is unsettled. The saved owner continues to receive its receipts and releases the hold with the terminal result. Competing worker publications and Node Add admissions return `operation.target_busy` during that window.
 
+The development spike's receipt-bound Process lifecycle and retained Schedule installation plans reserve their targets during PHP admission. Rust records the executor outcome against the admitted steps, and the Gateway applies the domain projection before releasing the reservation. [Receipt-bound Engine plans](/reference/gateway-engine)
+
 A [signed clone removal](/reference/gateway-engine#instancedestroy) does not release its Instance lock on a deadline. After dispatch only an executor result can settle it; the Gateway keeps asking for the result of the same step.
 
 `instance.migrate` adds a 60-second grace window after verified native end for missing finish output; proven rollback releases the reservation (`instance.migrate_result_unavailable`), while uncertain cutover keeps the reservation fenced (`instance.migrate_recovery_required`).
