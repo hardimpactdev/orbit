@@ -2,7 +2,7 @@
 name = "orbit-executor"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.81"
+rust-version = "1.89"
 description = "The Orbit executor: runs Gateway-signed orders on a Node; a mode of orbit-agent (ADR 0266, ADR 0267, ADR 0271)"
 
 [lib]
@@ -14,6 +14,7 @@ name = "orbit-executor"
 path = "src/main.rs"
 
 [dependencies]
+orbit-relay = { path = "../orbit-relay", default-features = false }
 libc = "0.2"
 orbit-agent-contract = { path = "../contract" }
 orbit-executor-core = { path = "../executor-core" }
@@ -32,7 +33,7 @@ base64 = "0.22"
 sha2 = "0.10"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
-async-nats = { version = "=0.51.0", default-features = false, features = ["ring", "jetstream", "nuid", "server_2_14"] }
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "nuid", "server_2_14"] }
 
 [dev-dependencies]
 # Opens a sealed file.read answer in the read dispatch test.

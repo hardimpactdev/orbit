@@ -9,7 +9,7 @@ use App\Models\Node;
 
 /**
  * The machine bus's server on the Gateway host (ADR 0271; docs/reference/gateway-engine.md#the-machine-bus): `nats-server` with
- * JetStream and one account, `ORBIT`. The Gateway joins as its nkey user. Every other connection goes to the Gateway's auth
+ * JetStream accounts for the machine bus and relay. Each Gateway nkey joins its own account. Peer connections go to the auth
  * callout, which admits only an active Node's WireGuard address. The server listens on the Gateway's WireGuard address alone, so
  * the bus is never reachable from the Internet, whatever the host's firewall. The configuration holds only public keys; the seed
  * stays in the Gateway's environment. Only a Gateway with the engine's key and a WireGuard address runs it.
@@ -34,13 +34,34 @@ final readonly class GatewayBus
         }
         $gateway = self::gatewayKey();
 
+        $relay = NatsCredentials::publicKey(self::relaySeed());
+        $exports = ['{ service: "relay.open.>", accounts: [RELAY_CLIENTS] }'];
+        $imports = ['{ service: { account: RELAY, subject: "relay.open.>" } }'];
+        foreach (['EVENTS', 'TARGET_NOTICES'] as $stream) {
+            foreach (['INFO' => 'singleton', 'MSG.NEXT' => 'stream'] as $operation => $response) {
+                $subject = "\$JS.API.CONSUMER.{$operation}.{$stream}.*";
+                $exports[] = "{ service: \"{$subject}\", accounts: [RELAY_CLIENTS], response_type: {$response} }";
+                $imports[] = "{ service: { account: RELAY, subject: \"{$subject}\" }, to: \"relay.{$operation}.{$stream}.*\" }";
+            }
+        }
+
+        $ws = '';
+        if (($port = self::wsPort()) !== null) {
+            $cert = json_encode(config('orbit.engine.nats.ws_cert'), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $key = json_encode(config('orbit.engine.nats.ws_key'), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $ws = "websocket { same_origin: true, listen: {$address}:{$port}, tls { cert_file: {$cert}, key_file: {$key} } }\n";
+        }
+
         return "# Managed by Orbit: the machine bus (ADR 0271). Public keys only; the seed stays in the Gateway's environment.\n"
             .'listen: '.$address.':'.self::port()."\nserver_name: orbit-gateway\nmax_payload: 1MB\n"
+            .$ws
             ."jetstream { store_dir: /var/lib/nats, max_memory_store: 64MB, max_file_store: 4GB }\n"
-            ."accounts {\n  ORBIT { jetstream: enabled, users: [ { nkey: {$gateway} } ] }\n}\n"
+            ."accounts {\n  ORBIT { jetstream: enabled, users: [ { nkey: {$gateway}, allowed_connection_types: [ STANDARD ] } ] }\n"
+            ."  RELAY { jetstream: enabled, users: [ { nkey: {$relay}, allowed_connection_types: [ STANDARD ] } ], exports: [".implode(', ', $exports)."] }\n"
+            .'  RELAY_CLIENTS { jetstream: disabled, imports: ['.implode(', ', $imports)."] }\n}\n"
             ."# Every connection but the Gateway's asks the Gateway, which answers for an active Node's WireGuard address.\n"
-            .'authorization { auth_callout { issuer: '.NatsCredentials::publicKey(self::seed())
-            .", account: ORBIT, auth_users: [ {$gateway} ] } }\n";
+            .'authorization { auth_callout { issuer: '.NatsCredentials::publicKey(self::calloutSeed())
+            .", account: ORBIT, auth_users: [ {$gateway}, {$relay} ] } }\n";
     }
 
     /** The Gateway runs the machine bus only once it holds the engine's key (`orbit:engine-keys`). */
@@ -70,6 +91,24 @@ final readonly class GatewayBus
         return is_int($port) ? $port : 4222;
     }
 
+    public static function wsPort(): ?int
+    {
+        $cert = config('orbit.engine.nats.ws_cert');
+        $key = config('orbit.engine.nats.ws_key');
+        $port = config('orbit.engine.nats.ws_port');
+
+        return self::enabled() && is_string($cert) && $cert !== '' && is_string($key) && $key !== ''
+            && is_int($port) && $port > 0 && $port <= 65535 && $port !== self::port() ? $port : null;
+    }
+
+    public static function relayUrl(): ?string
+    {
+        $port = self::wsPort();
+        $address = $port === null ? null : self::address();
+
+        return $address === null ? null : "wss://{$address}:{$port}";
+    }
+
     /** The account seed `ORBIT_NATS_SEED`, or '' when it is not set. */
     public static function seed(): string
     {
@@ -78,10 +117,20 @@ final readonly class GatewayBus
         return is_string($seed) ? $seed : '';
     }
 
+    public static function calloutSeed(): string
+    {
+        return self::wsPort() === null ? self::seed() : NatsCredentials::websocketCalloutSeed(self::seed());
+    }
+
     /** The Gateway's own user seed, derived from the account seed. */
     public static function gatewaySeed(): string
     {
         return NatsCredentials::userSeed(self::seed(), 'gateway');
+    }
+
+    public static function relaySeed(): string
+    {
+        return NatsCredentials::userSeed(self::seed(), 'gateway-relay');
     }
 
     private static function gatewayKey(): string

@@ -13,8 +13,9 @@ use super::{boot_read, machine_reboot, BootId, Failure, Reboot, System};
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const BOOT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const OTHER_BOOT: &str = "11111111-2222-3333-4444-555555555555";
-const NONCE: &str = "00112233445566778899aabbccddeeff";
-const OTHER_NONCE: &str = "ffeeddccbbaa99887766554433221100";
+/// The order's `operation` value for one step. `signStep` keeps it across sends and mints a new nonce each time.
+const STEP: &str = "42:reboot";
+const OTHER_STEP: &str = "99:reboot";
 const MARKER: &str = "/run/reboot-marker";
 
 struct RebootCall {
@@ -102,12 +103,12 @@ fn input() -> serde_json::Value {
     json!({"marker": MARKER})
 }
 
-fn marker_bytes(nonce: &str, boot_id: &str) -> Vec<u8> {
-    format!("{nonce}\n{boot_id}\n").into_bytes()
+fn marker_bytes(step: &str, boot_id: &str) -> Vec<u8> {
+    format!("{step}\n{boot_id}\n").into_bytes()
 }
 
-fn reboot(host: &Host, nonce: &str) -> Result<Reboot, Failure> {
-    machine_reboot(host, &input(), nonce)
+fn reboot(host: &Host, step: &str) -> Result<Reboot, Failure> {
+    machine_reboot(host, &input(), step)
 }
 
 #[test]
@@ -144,9 +145,9 @@ fn boot_read_returns_the_kernel_boot_id() {
 #[test]
 fn the_marker_is_synced_before_the_reboot_command() {
     let host = Host::with_boot();
-    let wanted = marker_bytes(NONCE, BOOT);
+    let wanted = marker_bytes(STEP, BOOT);
     assert_eq!(
-        reboot(&host, NONCE).expect("reboot"),
+        reboot(&host, STEP).expect("reboot"),
         Reboot::Requested {
             boot_id: BOOT.to_owned()
         }
@@ -179,18 +180,20 @@ fn the_marker_is_synced_before_the_reboot_command() {
 }
 
 #[test]
-fn the_same_nonce_does_not_reboot_again() {
+fn a_lost_receipt_and_a_fresh_delivery_of_the_same_step_reboots_once() {
     let host = Host::with_boot();
     assert_eq!(
-        reboot(&host, NONCE).expect("first"),
+        reboot(&host, STEP).expect("first delivery"),
         Reboot::Requested {
             boot_id: BOOT.to_owned()
         }
     );
     let syncs = host.syncs.borrow().len();
-    fs::remove_file(host.path(BOOT_ID)).expect("the boot id file is not needed for a repeat");
+    // The receipt never arrived, so the journal is gone with the reboot. The next send is signed
+    // again: a new nonce, the same step. The primitive compares only that reference.
+    fs::write(host.path(BOOT_ID), format!("{OTHER_BOOT}\n")).expect("a later boot id");
     assert_eq!(
-        reboot(&host, NONCE).expect("repeat"),
+        reboot(&host, STEP).expect("newly signed delivery"),
         Reboot::AlreadyRequested {
             boot_id: BOOT.to_owned()
         }
@@ -201,15 +204,20 @@ fn the_same_nonce_does_not_reboot_again() {
         "the reboot command ran once"
     );
     assert_eq!(host.syncs.borrow().len(), syncs, "a repeat writes nothing");
+    assert_eq!(
+        fs::read(host.marker()).expect("marker"),
+        marker_bytes(STEP, BOOT),
+        "the original boot id stays for reconciliation"
+    );
 }
 
 #[test]
-fn a_different_nonce_reboots() {
+fn a_different_step_reference_reboots() {
     let host = Host::with_boot();
-    reboot(&host, NONCE).expect("first");
+    reboot(&host, STEP).expect("first");
     fs::write(host.path(BOOT_ID), format!("{OTHER_BOOT}\n")).expect("a new boot id");
     assert_eq!(
-        reboot(&host, OTHER_NONCE).expect("second"),
+        reboot(&host, OTHER_STEP).expect("second"),
         Reboot::Requested {
             boot_id: OTHER_BOOT.to_owned()
         }
@@ -217,14 +225,14 @@ fn a_different_nonce_reboots() {
     assert_eq!(host.reboots.borrow().len(), 2);
     assert_eq!(
         fs::read(host.marker()).expect("marker"),
-        marker_bytes(OTHER_NONCE, OTHER_BOOT)
+        marker_bytes(OTHER_STEP, OTHER_BOOT)
     );
 }
 
 #[test]
 fn a_failed_marker_write_runs_no_reboot() {
     let host = Host::with_boot();
-    let error = machine_reboot(&host, &json!({"marker": "/missing/parent/marker"}), NONCE)
+    let error = machine_reboot(&host, &json!({"marker": "/missing/parent/marker"}), STEP)
         .expect_err("missing folder");
     assert_eq!(error.code, "machine.reboot_failed");
     assert!(
@@ -236,7 +244,7 @@ fn a_failed_marker_write_runs_no_reboot() {
         "a failed write syncs nothing"
     );
     assert_eq!(
-        machine_reboot(&host, &json!({"marker": "run/marker"}), NONCE)
+        machine_reboot(&host, &json!({"marker": "run/marker"}), STEP)
             .expect_err("relative")
             .code,
         "host.input_invalid"
@@ -245,15 +253,22 @@ fn a_failed_marker_write_runs_no_reboot() {
         machine_reboot(
             &host,
             &json!({"marker": MARKER, "command": "/bin/reboot"}),
-            NONCE
+            STEP
         )
         .expect_err("command")
         .code,
         "host.input_invalid"
     );
+    let long = "a".repeat(129);
     assert_eq!(
-        machine_reboot(&host, &input(), "not-a-nonce")
-            .expect_err("nonce")
+        machine_reboot(&host, &input(), &long)
+            .expect_err("long")
+            .code,
+        "host.input_invalid"
+    );
+    assert_eq!(
+        machine_reboot(&host, &input(), "42/reboot")
+            .expect_err("step")
             .code,
         "host.input_invalid"
     );
@@ -268,17 +283,17 @@ fn a_failed_reboot_command_leaves_the_marker() {
     let host = Host::with_boot();
     host.fail_reboot.set(true);
     assert_eq!(
-        reboot(&host, NONCE).expect_err("command").code,
+        reboot(&host, STEP).expect_err("command").code,
         "machine.reboot_failed"
     );
     assert_eq!(host.reboots.borrow().len(), 1, "the command was attempted");
     assert_eq!(
         fs::read(host.marker()).expect("marker"),
-        marker_bytes(NONCE, BOOT)
+        marker_bytes(STEP, BOOT)
     );
     host.fail_reboot.set(false);
     assert_eq!(
-        reboot(&host, NONCE).expect("repeat"),
+        reboot(&host, STEP).expect("repeat"),
         Reboot::AlreadyRequested {
             boot_id: BOOT.to_owned()
         }
@@ -286,7 +301,7 @@ fn a_failed_reboot_command_leaves_the_marker() {
     assert_eq!(
         host.reboots.borrow().len(),
         1,
-        "the same nonce does not reboot again"
+        "the same step does not reboot again"
     );
 }
 

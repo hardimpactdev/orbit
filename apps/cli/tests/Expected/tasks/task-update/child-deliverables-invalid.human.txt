@@ -1,1 +1,1 @@
-The deliverables file must hold a JSON array of at most 5 objects with string fields.
+The deliverables file must hold a JSON array of objects with string fields.

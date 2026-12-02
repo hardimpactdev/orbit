@@ -261,7 +261,7 @@ try { crates = readdirSync(`${root}/${CRATES}`, { withFileTypes: true }).filter(
 for (const crate of PREDATING_CRATES) if (!crates.includes(crate)) fail(`${CRATES}/${crate} is gone; remove it from PREDATING_CRATES in bin/check-executor-actions`)
 for (const crate of crates) {
   if (PREDATING_CRATES.includes(crate)) continue
-  // Executor crates only; the observer's contract crate is not one.
+  // Scan host primitives in executor crates. The shared orbit-relay transport owns the wire names used by all peers.
   if (!/^name = "orbit-executor/m.test(readFileSync(`${root}/${CRATES}/${crate}/Cargo.toml`, 'utf8'))) continue
   // Every Rust file of the crate, build.rs included, but its integration tests, benches and examples; then every file a
   // `#[path]` loads from elsewhere.

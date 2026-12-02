@@ -14,12 +14,12 @@ orbit task:update [task] [--title=TEXT] [--brief=TEXT] [--status=STATUS] [--prev
 | Option | Meaning |
 | --- | --- |
 | `--title=TEXT` | New title. |
-| `--brief=TEXT` | New brief. |
-| `--status=STATUS` | `backlog` or `todo`; an external group also accepts its current status or an allowed active status move. |
+| `--brief=TEXT` | New brief. Moving `backlog` -> `todo` enforces the [todo brief contract](/reference/tasks#todo-brief-contract) (`**Problem:**`, `**Expected outcome:**`, `**Guardrails:**` with list items, optional `**Proof:**`, subtask `**Slice:**`, no unresolved `<Owner:` markers). Updating a `todo` subtask outside `backlog` enforces a non-empty `**Slice:**` section and no `<Owner:` markers. |
+| `--status=STATUS` | `backlog` or `todo`; an external group also accepts its current status or an allowed active status move. Moving `backlog` -> `todo` enforces shape (prefer standalone PRs; never 1 subtask), brief structure, and `command`-or-`Proof` verification. Backlog responses return inline `todo_readiness`. |
 | `--preview` | Keep the sandbox running during review. It can change while the task is in `backlog`, waiting, or active. |
 | `--no-preview` | Let the sandbox park during review. Do not combine it with `--preview`. |
 | `--position=N` | A subtask's new position, starting at 1. |
-| `--deliverables=FILE` | A JSON file whose list replaces the deliverables of a subtask, or of a [task with no subtask](/reference/tasks#a-task-with-no-subtask). |
+| `--deliverables=FILE` | A JSON file whose list replaces the deliverables of a subtask, or of a [task with no subtask](/reference/tasks#a-task-with-no-subtask). Replacing deliverables on a `todo` subtask or standalone work outside `backlog` requires at least one `command` deliverable unless the group brief has a `**Proof:**` section with list items. |
 | `--work-status=STATUS` | The status of the work of a task with no subtask, by the moves of a subtask's status: `todo`, `reserved`, `running`, `reviewing`, `completed`, `failed` or `cancelled`. `completed` approves the work; `running` reopens it. `--status` stays the task's own. Send it alone. Another value returns `task.work_status_invalid` and sends nothing. |
 | `--reason=TEXT` | Why a [correction after a failed check](/reference/tasks#correct-the-deliverables-of-a-started-subtask) replaces a started subtask's deliverables in a task copy, 1 to 500 characters. Only that correction takes it, and it needs it. |
 | `--implementer-provider=NAME` | The implementer's provider in a [task copy](/reference/tasks#copy-turn-agents): `claude`, `codex` or `antigravity`. Antigravity needs a copy on the Conn Server. When the update sets any of a role's three values, the Gateway [checks that whole role](/reference/tasks#copy-turn-agents) as it resolves from the task, the Project and the Gateway, and refuses one whose provider cannot honour its model and effort. |
@@ -52,6 +52,8 @@ In a terminal, the task list includes active tasks for a status update. Title an
 | `tasks.no_subtasks` | A move to `todo` for a task without subtasks or deliverables of its own. Add at least two subtasks with deliverables. Or give a task with no subtask its own `--deliverables`, as [a task that leaves backlog](/reference/tasks#tasks-and-subtasks) says. |
 | `tasks.one_subtask` | A move to `todo` for a task with exactly one subtask, before its deliverables are checked. Add a second subtask, or fold the one into the task: destroy it and give the task its `--deliverables`, as [a task that leaves backlog](/reference/tasks#tasks-and-subtasks) says. |
 | `tasks.subtask_deliverables_missing` | A move to `todo` while one of two or more subtasks has no deliverables, and then the error details name them, or for a task whose own deliverables are empty. |
+| `tasks.brief_invalid` | A move from `backlog` to `todo` (or a brief edit on a `todo` subtask outside `backlog`) that fails the [todo brief contract](/reference/tasks#todo-brief-contract): missing `Problem`, `Expected outcome`, `Guardrails` list items, missing subtask `Slice`, or an unresolved `<Owner:` marker. `error.details` lists failing `issues` and `required_template`. |
+| `tasks.command_deliverable_required` | A move from `backlog` to `todo` (or a deliverables replacement on a `todo` subtask or standalone work outside `backlog`) with no `command` deliverable and no `Proof` section with list items in the group brief. `error.details` lists failing `issues` and `required_template`. |
 | `task.pr_mode_invalid` | `--pr-mode` is not `review_before_pr` or `pr_when_done`. The API answers `validation.failed` on `pr_mode`. |
 | `tasks.pr_mode_locked` | The group has a pull request, a publish of it runs, or it has ended. |
 | `tasks.already_claimed` | The scheduler claimed the task before the status change. |

@@ -487,7 +487,7 @@ impl<R: Run> Executor<R> {
         let written = append(&record);
         // An at-most-once action keeps its result in memory even when the record is lost: it acted, so a resend answers the
         // result and never runs it again, and after a restart its synced open record ends it as interrupted.
-        if !outcome.ends_operation(key.action) || (answers_after_done(key.action, replay) && written.is_err() && replay != Replay::AtMostOnce) {
+        if !journal::ends_operation(outcome, key.action) || (answers_after_done(key.action, replay) && written.is_err() && replay != Replay::AtMostOnce) {
             return written;
         }
         let mut done = self.done.lock().expect("done map lock poisoned");

@@ -53,9 +53,12 @@ pub struct Input {
     /// `out on <interface>`, on a route rule with `interface_in`.
     #[serde(default, deserialize_with = "given")]
     pub interface_out: Option<String>,
-    /// `any` or one address; `any` when it is left out.
+    /// `any` or one address; `any` when it is left out. A canonical CIDR is a network in the placed form.
     #[serde(default, deserialize_with = "given")]
     pub destination: Option<String>,
+    /// The 1-based place in `ufw status numbered` (feature `ufw.ensure_rule_placed`). Left out, the rule is appended.
+    #[serde(default, deserialize_with = "given")]
+    pub position: Option<u32>,
 }
 
 /// An optional field's value when it is given: an explicit `null` is refused, not read as left out.
@@ -112,6 +115,7 @@ pub fn validated(input: Input) -> Result<Rule, Refusal> {
         || input.interface_in.is_some()
         || input.interface_out.is_some()
         || input.destination.is_some()
+        || input.position.is_some()
     {
         return Err(bad);
     }

@@ -1094,6 +1094,23 @@ it('maps a Form Request in a route group to its versioned OpenAPI operation', fu
     expect(array_column($report['surfaces'], 'owner'))->toContain('PUT /api/v1/widgets');
 });
 
+it('maps helper Form Requests and traits referenced by a controller Form Request to its OpenAPI operation', function (): void {
+    $root = docsImpactFixture();
+    file_put_contents($root.'/apps/gateway/routes/api.php', "<?php Route::put('widgets', [WidgetController::class, 'update']);\n");
+    file_put_contents($root.'/apps/gateway/app/Http/Requests/Widgets/ValidatesWidgetRules.php', "<?php trait ValidatesWidgetRules {}\n");
+    file_put_contents($root.'/apps/gateway/app/Http/Requests/Widgets/WidgetChildRequest.php', "<?php class WidgetChildRequest { use ValidatesWidgetRules; }\n");
+    file_put_contents($root.'/apps/gateway/app/Http/Requests/Widgets/UpdateWidgetRequest.php', "<?php class UpdateWidgetRequest { public function rules(): array { return (new WidgetChildRequest)->rules(); } }\n");
+    exec('git -C '.escapeshellarg($root).' add .');
+
+    $childReport = new DocsImpact($root)->report(null, ['apps/gateway/app/Http/Requests/Widgets/WidgetChildRequest.php']);
+    $traitReport = new DocsImpact($root)->report(null, ['apps/gateway/app/Http/Requests/Widgets/ValidatesWidgetRules.php']);
+
+    expect($childReport['errors'])->toBe([])
+        ->and(array_column($childReport['surfaces'], 'owner'))->toContain('PUT /api/v1/widgets')
+        ->and($traitReport['errors'])->toBe([])
+        ->and(array_column($traitReport['surfaces'], 'owner'))->toContain('PUT /api/v1/widgets');
+});
+
 it('routes a renamed command to its current page without requiring a retired family', function (): void {
     $root = docsImpactFixture();
     $path = 'apps/cli/app/Commands/RenamedCommand.php';

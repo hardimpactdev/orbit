@@ -50,7 +50,7 @@ final class GatewayFailureRenderer
      */
     public static function safeDetails(string $code, array $details): array
     {
-        if ($code === 'validation.failed') {
+        if (in_array($code, ['validation.failed', 'tasks.brief_invalid', 'tasks.command_deliverable_required'], true)) {
             return self::fieldDetails($details);
         }
 

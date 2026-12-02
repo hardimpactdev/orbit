@@ -38,7 +38,7 @@ final readonly class CreateTaskGroupAction
         }
 
         if ($data->status === TaskGroupStatus::Todo) {
-            TaskGroupGuard::leavesBacklog($data->deliverables === null ? null : $data->deliverables !== [], self::shape($data->tasks));
+            TaskGroupGuard::leavesBacklog($data->brief, $data->deliverables, self::shape($data->tasks));
         }
 
         $group = Task::topLevel()->make([
@@ -86,16 +86,19 @@ final readonly class CreateTaskGroupAction
     }
 
     /**
-     * Whether each subtask input has deliverables, keyed as an error names it, for the rule of a task that leaves backlog.
+     * Subtask brief and deliverables keyed as an error names each subtask, for the rule of a task that leaves backlog.
      *
      * @param  list<TaskInputData>  $tasks
-     * @return array<string, bool>
+     * @return array<string, array{brief: string, deliverables: list<array<string, string|bool|list<string>>>}>
      */
     public static function shape(array $tasks): array
     {
         $shape = [];
         foreach ($tasks as $index => $task) {
-            $shape['position '.($index + 1).' "'.$task->title.'"'] = $task->deliverables !== [];
+            $shape['position '.($index + 1).' "'.$task->title.'"'] = [
+                'brief' => $task->brief,
+                'deliverables' => $task->deliverables,
+            ];
         }
 
         return $shape;

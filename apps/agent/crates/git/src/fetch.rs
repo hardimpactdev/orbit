@@ -27,6 +27,9 @@ struct FetchInput {
     /// Makes a missing repository bare, in the source's object format, once the source is known to hold the ref.
     #[serde(default)]
     create: bool,
+    /// With `create`: `bare` is the default, and `worktree` makes a non-bare repository (feature `git.fetch.init`).
+    #[serde(default, deserialize_with = "crate::given")]
+    layout: Option<Layout>,
     /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
@@ -43,6 +46,14 @@ enum Source {
     },
     /// A bundle file on this host: the bundle transfer between two repositories.
     Bundle { path: String },
+}
+
+/// How `create` lays out a missing repository. Left out, it is bare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Layout {
+    Bare,
+    Worktree,
 }
 
 /// A credential for one host: what askpass answers when, and only when, the server asks.
@@ -97,6 +108,9 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         return Err(invalid(
             "a fetch without into takes a bundle source and no create",
         ));
+    }
+    if input.layout.is_some() && !input.create {
+        return Err(invalid("layout goes only with create"));
     }
     if input.at.is_some() && input.create {
         return Err(invalid("create makes a repository on the Node only"));
@@ -164,8 +178,16 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     let Some(into) = into else {
         return imported(system, &repository, &source, reference);
     };
-    converge(system, &repository, &source, reference, into, missing)
-        .map_err(|failure| failure.without(&masks))
+    converge(
+        system,
+        &repository,
+        &source,
+        reference,
+        into,
+        missing,
+        input.layout.unwrap_or(Layout::Bare),
+    )
+    .map_err(|failure| failure.without(&masks))
 }
 
 /// A bundle's objects for `reference` imported into an existing repository, writing no ref, no `FETCH_HEAD`, and
@@ -284,6 +306,7 @@ fn converge(
     reference: &str,
     into: &str,
     missing: Missing,
+    layout: Layout,
 ) -> Result<Fetched, Failure> {
     // As `Path::exists`: a link is followed, so a dangling one, a loop or a path below a file is a missing repository.
     let exists = system.exists(CODE, repository)?;
@@ -327,18 +350,13 @@ fn converge(
         });
     };
     let name = repository.display().to_string();
-    system.text(
-        CODE,
-        &scratch.0,
-        &[
-            "init",
-            "--quiet",
-            "--bare",
-            &format!("--object-format={}", format(&object)),
-            "--",
-            &name,
-        ],
-    )?;
+    let format_arg = format!("--object-format={}", format(&object));
+    let args: Vec<&str> = if layout == Layout::Worktree {
+        vec!["init", "--quiet", "--template=", &format_arg, "--", &name]
+    } else {
+        vec!["init", "--quiet", "--bare", &format_arg, "--", &name]
+    };
+    system.text(CODE, &scratch.0, &args)?;
     match fetched(system, repository, source, reference, into) {
         Ok(after) => Ok(Fetched {
             commit: Some(after),

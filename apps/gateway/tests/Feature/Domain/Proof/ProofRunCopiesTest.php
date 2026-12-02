@@ -993,7 +993,7 @@ describe('proof:run in copies: the warm pool', function (): void {
             ->and(Task::topLevel()->whereKey($runs->pluck('target_id'))->pluck('title')->every(static fn (string $title): bool => str_starts_with($title, 'Proof firewall:')))->toBeTrue()
             // The work of a taken task repeats the task's new title and brief.
             ->and(Task::query()->whereIn('parent_id', $runs->pluck('target_id'))->where('type', TaskType::Work)->get()
-                ->every(static fn (Task $work): bool => str_starts_with($work->title, 'Proof firewall:') && str_starts_with($work->brief, 'Prove firewall:')))->toBeTrue()
+                ->every(static fn (Task $work): bool => str_starts_with($work->title, 'Proof firewall:') && str_contains($work->brief, 'Prove firewall:')))->toBeTrue()
             // The taken copy is active, so its run is due at once.
             ->and($runs->map(fn (Operation $run): string => app(ProofCopies::class)->state($run))->unique()->all())->toBe(['ready'])
             // Two places run the proof; the third takes one new warm copy.

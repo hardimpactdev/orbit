@@ -85,6 +85,25 @@ Deno.test("Project routine asks again for its own group, which the Gateway reuse
     assertEquals(retry.result().requests, first.result().requests);
 });
 
+Deno.test("Project routine does not re-request a completed pre-upgrade weekly routine task", async () => {
+    const f = routineFixture();
+    const legacyBrief =
+        "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: 20-routine-2026-10-26";
+    await metadata.methods.routine.execute({
+        ...routineInput,
+        groups: [{
+            id: 12,
+            project_id: 20,
+            status: "completed",
+            brief: legacyBrief,
+            taskable_id: null,
+        }],
+    }, f.ctx);
+    assertEquals(f.result().key, "20-routine-2026-10-26");
+    assertEquals(f.result().requests, []);
+    assertEquals(f.result().blocked, []);
+});
+
 Deno.test("native PR reads reject a different repository before exposing the vault credential", async () => {
     for (
         const url of [

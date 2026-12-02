@@ -15,12 +15,17 @@ mod json;
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);
 
+/// An observer run before a scripted command answers, to inspect on-disk state while it runs.
+type OnRun = Box<dyn Fn(&[String])>;
+
 /// A scratch root: every user and group is the test's own, blobs live in a map, and commands are recorded and answered
 /// by the first rule whose program they run.
 struct Fake {
     root: tempfile::TempDir,
     blobs: BTreeMap<String, Vec<u8>>,
     fail: RefCell<Vec<&'static str>>,
+    /// The error a scripted failure returns. `None` keeps the short default.
+    fail_detail: RefCell<Option<String>>,
     answers: RefCell<Vec<(&'static str, String)>>,
     ran: RefCell<Vec<Vec<String>>>,
     /// The `set_xattr` call that fails, counted from 1.
@@ -54,6 +59,8 @@ struct Fake {
     own_groups: RefCell<Option<Vec<u32>>>,
     /// A path whose attribute reads fail with this error number, as on a file system without ACLs.
     unsupported: RefCell<Option<(&'static str, i32)>>,
+    /// An observer run before a command answers.
+    on_run: RefCell<Option<OnRun>>,
 }
 
 /// How the fake's next `set_hostname` misbehaves.
@@ -67,7 +74,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), fail_detail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default(), on_run: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -113,10 +120,13 @@ impl System for Fake {
     #[expect(clippy::panic_in_result_fn, reason = "a scripted stop stands for a crash of the executor")]
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.ran.borrow_mut().push(argv.to_vec());
+        if let Some(observe) = self.on_run.borrow().as_ref() {
+            observe(argv);
+        }
         assert!(!self.stop.borrow().is_some_and(|program| argv.iter().any(|arg| arg == program)), "the executor stopped");
         self.seal_after(argv);
         if self.fail.borrow().iter().any(|program| argv.iter().any(|arg| arg == program)) {
-            return Err("scripted failure".to_owned());
+            return Err(self.fail_detail.borrow().clone().unwrap_or_else(|| "scripted failure".to_owned()));
         }
         if let Some((_, out)) = self.answers.borrow().iter().find(|(program, _)| argv.iter().any(|arg| arg == program)) {
             return Ok(out.clone());
@@ -372,6 +382,347 @@ fn config_apply_rolls_back_and_reloads_the_old_file_when_the_reload_fails() {
     assert_eq!(fake.ran("web.service"), 2);
     assert_eq!(fake.ran("/usr/sbin/dnsmasq"), 1);
     assert!(fake.ran.borrow().iter().any(|argv| argv == &strings(&["/usr/sbin/dnsmasq", "--test", "--conf-file=/conf/dnsmasq.conf", "--conf-dir=/conf/dnsmasq.d,.dpkg-dist"])), "dnsmasq checks the configuration the service loads");
+}
+
+#[test]
+fn config_apply_checks_sudoers_with_visudo_keeps_the_prior_file_and_bounds_the_error() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/etc/sudoers.d/rule", b"old\n");
+    let validator = json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"});
+    let input = sudoers_order(&mut fake, b"root ALL=(ALL) NOPASSWD: ALL\n", Some(b"old\n"), &validator);
+    assert_eq!(config_apply(&fake, &input), Ok(1));
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+    assert_eq!(fs::metadata(fake.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o440);
+    let ran = fake.ran.borrow().iter().find(|argv| argv.first().map(String::as_str) == Some("/usr/sbin/visudo")).cloned().expect("visudo ran");
+    assert_eq!(&ran[..3], &strings(&["/usr/sbin/visudo", "-c", "-f"]));
+    assert_eq!(ran.len(), 4);
+    let staged = Path::new(&ran[3]);
+    assert_ne!(staged, fake.path("/etc/sudoers.d/rule"));
+    assert!(staged.starts_with(fake.path("/recovery")), "visudo checks a staged copy under recovery_dir");
+    assert!(!staged.exists(), "the staged copy is removed after validation");
+    // A repeat of the same settings changes nothing. The check still runs.
+    assert_eq!(config_apply(&fake, &input), Ok(0));
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+    assert_eq!(fake.ran("/usr/sbin/visudo"), 2);
+
+    let mut refused = Fake::new();
+    lock_folder(&refused);
+    refused.write("/etc/sudoers.d/rule", b"old\n");
+    for validator in [
+        json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule", "command": "/bin/true"}),
+        json!({"kind": "sudoers", "file": "rule"}),
+        json!({"kind": "sudoers", "argv": ["-c"]}),
+        json!({"kind": "sudoers", "file": "/etc/sudoers.d/other"}),
+    ] {
+        let order = sudoers_order(&mut refused, b"root ALL=(ALL) NOPASSWD: ALL\n", Some(b"old\n"), &validator);
+        assert_eq!(config_apply(&refused, &order).expect_err("a caller command or a bad file").code, "host.input_invalid");
+    }
+    assert_eq!(refused.read("/etc/sudoers.d/rule"), b"old\n");
+    assert!(refused.ran.borrow().is_empty(), "a refused order runs nothing");
+
+    let mut invalid = Fake::new();
+    lock_folder(&invalid);
+    invalid.write("/etc/sudoers.d/rule", b"old\n");
+    let noise = "syntax error near line 1\n".repeat(80);
+    invalid.fail.borrow_mut().push("/usr/sbin/visudo");
+    invalid.fail_detail.replace(Some(noise.clone()));
+    let order = sudoers_order(&mut invalid, b"not sudoers\n", Some(b"old\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let failure = config_apply(&invalid, &order).expect_err("visudo rejects the file");
+    assert_eq!(failure.code, "config.validate_failed");
+    assert_eq!(failure.detail, format!("{} [truncated]", &noise[..512]));
+    assert!(!failure.detail.contains("not sudoers"));
+    assert_eq!(invalid.read("/etc/sudoers.d/rule"), b"old\n");
+    assert_eq!(fs::metadata(invalid.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o640);
+    assert_eq!(invalid.ran("/usr/sbin/visudo"), 1);
+    assert!(fs::read_dir(invalid.path("/recovery")).expect("recovery").next().is_none());
+}
+
+#[test]
+fn config_apply_never_writes_rejected_sudoers_to_the_live_path() {
+    use std::rc::Rc;
+
+    // Replacing an existing rule: while visudo runs, the live file still holds the working policy and same inode.
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/etc/sudoers.d/rule", b"old\n");
+    let live = fake.path("/etc/sudoers.d/rule");
+    let recovery = fake.path("/recovery");
+    let dir_during = fake.path("/etc/sudoers.d");
+    let before_ino = fs::metadata(&live).expect("meta").ino();
+    let observed = Rc::new(std::cell::Cell::new(false));
+    let seen = Rc::clone(&observed);
+    let live_during = live.clone();
+    let recovery_during = recovery.clone();
+    *fake.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            seen.set(true);
+            assert_eq!(&argv[..3], &strings(&["/usr/sbin/visudo", "-c", "-f"]));
+            assert_eq!(argv.len(), 4);
+            let staged = Path::new(&argv[3]);
+            assert_ne!(staged, live_during);
+            assert!(staged.starts_with(&recovery_during), "staged file lives under recovery_dir");
+            assert_eq!(fs::read(staged).expect("staged bytes"), b"not sudoers\n");
+            assert_eq!(fs::metadata(staged).expect("staged meta").mode() & 0o7777, 0o600);
+            assert_eq!(fs::read(&live_during).expect("live bytes"), b"old\n", "live file is untouched while visudo runs");
+            let meta = fs::metadata(&live_during).expect("live meta");
+            assert_eq!(meta.mode() & 0o7777, 0o640);
+            assert_eq!(meta.ino(), before_ino, "live file was never replaced");
+            let entries: Vec<_> = fs::read_dir(&dir_during).expect("sudoers.d").map(|entry| entry.expect("entry").file_name()).collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("rule")], "nothing is staged beside the live sudoers file");
+        }
+    }));
+    fake.fail.borrow_mut().push("/usr/sbin/visudo");
+    let order = sudoers_order(&mut fake, b"not sudoers\n", Some(b"old\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let failure = config_apply(&fake, &order).expect_err("visudo rejects invalid sudoers");
+    assert_eq!(failure.code, "config.validate_failed");
+    assert!(observed.get(), "visudo ran on the staged copy");
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), b"old\n");
+    assert_eq!(fs::metadata(&live).expect("meta").mode() & 0o7777, 0o640);
+    assert_eq!(fs::metadata(&live).expect("meta").ino(), before_ino, "live file was never replaced or restored");
+    assert!(fs::read_dir(&recovery).expect("recovery").next().is_none(), "staged copy is cleaned up");
+
+    // Creating a brand-new rule: rejected content never appears at the live path.
+    let mut created = Fake::new();
+    lock_folder(&created);
+    fs::create_dir_all(created.path("/etc/sudoers.d")).expect("sudoers.d");
+    let missing_live = created.path("/etc/sudoers.d/rule");
+    let created_seen = Rc::new(std::cell::Cell::new(false));
+    let seen_flag = Rc::clone(&created_seen);
+    let missing_during = missing_live.clone();
+    *created.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            seen_flag.set(true);
+            assert!(!missing_during.exists(), "rejected new sudoers file never exists at the live path");
+            assert_eq!(fs::read(&argv[3]).expect("staged bytes"), b"not sudoers\n");
+        }
+    }));
+    created.fail.borrow_mut().push("/usr/sbin/visudo");
+    let new_order = sudoers_order(&mut created, b"not sudoers\n", None, &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&created, &new_order).expect_err("rejected").code, "config.validate_failed");
+    assert!(created_seen.get());
+    assert!(!missing_live.exists());
+    assert!(fs::read_dir(created.path("/recovery")).expect("recovery").next().is_none());
+
+    // Interruption during visudo leaves the live file untouched and blocks no later order.
+    let mut stopped = Fake::new();
+    lock_folder(&stopped);
+    stopped.write("/etc/sudoers.d/rule", b"old\n");
+    let stopped_live = stopped.path("/etc/sudoers.d/rule");
+    let stopped_ino = fs::metadata(&stopped_live).expect("meta").ino();
+    *stopped.stop.borrow_mut() = Some("/usr/sbin/visudo");
+    let bad = sudoers_order(&mut stopped, b"not sudoers\n", Some(b"old\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| config_apply(&stopped, &bad))).is_err());
+    assert_eq!(stopped.read("/etc/sudoers.d/rule"), b"old\n");
+    assert_eq!(fs::metadata(&stopped_live).expect("meta").ino(), stopped_ino);
+    *stopped.stop.borrow_mut() = None;
+    let good = sudoers_order(&mut stopped, b"root ALL=(ALL) NOPASSWD: ALL\n", Some(b"old\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&stopped, &good), Ok(1));
+    assert_eq!(stopped.read("/etc/sudoers.d/rule"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+    assert!(fs::read_dir(stopped.path("/recovery")).expect("recovery").next().is_none());
+}
+
+#[test]
+fn config_apply_checks_sudoers_includes_against_the_candidate_set() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/etc/sudoers.d/rule", b"old rule\n");
+    fake.write("/etc/sudoers.d/other", b"old other\n");
+    let rule = b"@include other\n";
+    let other = b"root ALL=(ALL) NOPASSWD: ALL\n";
+    let order = sudoers_files(&mut fake, &[SudoersFile { path: "/etc/sudoers.d/rule", bytes: rule, from: Some(b"old rule\n") }, SudoersFile { path: "/etc/sudoers.d/other", bytes: other, from: Some(b"old other\n") }], &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let saw = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = std::rc::Rc::clone(&saw);
+    *fake.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            flag.set(true);
+            let staged = Path::new(&argv[3]);
+            assert_eq!(fs::read(staged).expect("staged rule"), b"@include other\n");
+            assert_eq!(fs::read(staged.parent().expect("dir").join("other")).expect("staged sibling"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+        }
+    }));
+    assert_eq!(config_apply(&fake, &order), Ok(2));
+    assert!(saw.get(), "visudo ran on the staged rule");
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), rule);
+    assert_eq!(fake.read("/etc/sudoers.d/other"), other);
+
+    // An absolute include names the other managed file. visudo is pointed at the staged copy; the sibling's proposed
+    // bytes are staged at the same relative place, which the mount shows at the absolute path.
+    let mut absolute = Fake::new();
+    lock_folder(&absolute);
+    absolute.write("/etc/sudoers.d/rule", b"old rule\n");
+    absolute.write("/etc/sudoers.d/other", b"old other\n");
+    let rule = b"@include /etc/sudoers.d/other\n";
+    let proposed = b"root ALL=(ALL) NOPASSWD: /bin/ls\n";
+    let during = std::rc::Rc::new(std::cell::Cell::new(false));
+    let during_flag = std::rc::Rc::clone(&during);
+    let live_rule = absolute.path("/etc/sudoers.d/rule");
+    let live_other = absolute.path("/etc/sudoers.d/other");
+    *absolute.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            during_flag.set(true);
+            let staged = Path::new(&argv[3]);
+            assert_eq!(fs::read(staged).expect("staged rule"), b"@include /etc/sudoers.d/other\n");
+            assert_eq!(fs::read(staged.parent().expect("dir").join("other")).expect("staged other"), b"root ALL=(ALL) NOPASSWD: /bin/ls\n");
+            assert_eq!(fs::read(&live_rule).expect("live rule"), b"old rule\n");
+            assert_eq!(fs::read(&live_other).expect("live other"), b"old other\n");
+        }
+    }));
+    let order = sudoers_files(&mut absolute, &[SudoersFile { path: "/etc/sudoers.d/rule", bytes: rule, from: Some(b"old rule\n") }, SudoersFile { path: "/etc/sudoers.d/other", bytes: proposed, from: Some(b"old other\n") }], &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&absolute, &order), Ok(2));
+    assert!(during.get());
+}
+
+#[test]
+fn config_apply_refuses_a_sudoers_include_outside_the_candidate_set() {
+    let mut escaped = Fake::new();
+    lock_folder(&escaped);
+    escaped.write("/etc/sudoers.d/rule", b"old rule\n");
+    for rule in [b"@include other\n".as_slice(), b"@include /etc/sudoers.d/other\n".as_slice(), b"#include /etc/passwd\n".as_slice(), b"@include \"unterminated\n".as_slice()] {
+        let order = sudoers_order(&mut escaped, rule, Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+        let failure = config_apply(&escaped, &order).expect_err("an include outside the candidate set");
+        assert_eq!(failure.code, "config.validate_failed", "{rule:?} -> {failure:?}");
+    }
+    assert_eq!(escaped.read("/etc/sudoers.d/rule"), b"old rule\n");
+    assert_eq!(escaped.ran("/usr/sbin/visudo"), 0, "an escaping include is refused before visudo");
+    assert_eq!(fs::metadata(escaped.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o640);
+
+    // A comment that mentions include is not a directive. `#include` with a leading blank is a comment too.
+    let mut comment = Fake::new();
+    lock_folder(&comment);
+    comment.write("/etc/sudoers.d/rule", b"old rule\n");
+    let text = b"# @include /etc/passwd\n  #include /etc/passwd\nroot ALL=(ALL) NOPASSWD: ALL\n";
+    let order = sudoers_order(&mut comment, text, Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&comment, &order), Ok(1));
+    assert_eq!(comment.ran("/usr/sbin/visudo"), 1);
+
+    // `@includedir` reads every eligible file. One that the order does not name is outside the set.
+    let mut directory = Fake::new();
+    lock_folder(&directory);
+    directory.write("/etc/sudoers.d/rule", b"old rule\n");
+    directory.write("/etc/sudoers.d/extra", b"root ALL=(ALL) NOPASSWD: /bin/true\n");
+    let order = sudoers_order(&mut directory, b"@includedir /etc/sudoers.d\n", Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let failure = config_apply(&directory, &order).expect_err("includedir reads extra");
+    assert_eq!(failure.code, "config.validate_failed");
+    assert!(failure.detail.contains("/etc/sudoers.d/extra"), "{}", failure.detail);
+    assert_eq!(directory.read("/etc/sudoers.d/extra"), b"root ALL=(ALL) NOPASSWD: /bin/true\n");
+    assert_eq!(directory.ran("/usr/sbin/visudo"), 0);
+
+    // The same directory is closed when every eligible file is in the order. A backup name is not eligible.
+    let mut closed = Fake::new();
+    lock_folder(&closed);
+    closed.write("/etc/sudoers.d/rule", b"old rule\n");
+    closed.write("/etc/sudoers.d/rule.bak", b"not sudoers\n");
+    closed.write("/etc/sudoers.d/other", b"old other\n");
+    let order = sudoers_files(
+        &mut closed,
+        &[
+            SudoersFile { path: "/etc/sudoers.d/rule", bytes: b"@includedir /etc/sudoers.d\n", from: Some(b"old rule\n") },
+            SudoersFile { path: "/etc/sudoers.d/other", bytes: b"root ALL=(ALL) NOPASSWD: ALL\n", from: Some(b"old other\n") },
+        ],
+        &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}),
+    );
+    assert_eq!(config_apply(&closed, &order), Ok(2));
+    assert_eq!(closed.ran("/usr/sbin/visudo"), 1);
+    assert_eq!(closed.read("/etc/sudoers.d/rule.bak"), b"not sudoers\n");
+
+    let host = short_host(&closed.hostname().expect("host"));
+    let named = format!("/etc/sudoers.d/other.{host}");
+    let mut expanded = Fake::new();
+    lock_folder(&expanded);
+    expanded.write("/etc/sudoers.d/rule", b"old rule\n");
+    expanded.write(&named, b"old other\n");
+    let order = sudoers_files(
+        &mut expanded,
+        &[
+            SudoersFile { path: "/etc/sudoers.d/rule", bytes: b"@include other.%h\n", from: Some(b"old rule\n") },
+            SudoersFile { path: &named, bytes: b"root ALL=(ALL) NOPASSWD: ALL\n", from: Some(b"old other\n") },
+        ],
+        &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}),
+    );
+    assert_eq!(config_apply(&expanded, &order), Ok(2), "percent-h names the managed sibling");
+}
+
+#[test]
+fn visudo_reads_the_staged_sibling_and_the_proposed_absolute_include() {
+    if !Path::new("/usr/sbin/visudo").is_file() {
+        return;
+    }
+    // visudo refuses a sudoers directory that is not owned by root. The executor runs as root. A
+    // non-root runner, including CI, re-enters this test through sudo, so the staged directory is
+    // root-owned and both the relative include and the absolute include still run.
+    let root_owned = rustix::process::geteuid().as_raw() == 0;
+    if !root_owned {
+        let output = std::process::Command::new("sudo")
+            .args(["-n", "--"])
+            .arg(std::env::current_exe().expect("the test executable"))
+            .arg("tests::visudo_reads_the_staged_sibling_and_the_proposed_absolute_include")
+            .arg("--exact")
+            .output()
+            .expect("sudo");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "visudo fixture as root: status {} {text} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().expect("root");
+    let stage = root.path().join("stage/sudoers.d");
+    fs::create_dir_all(&stage).expect("stage");
+    fs::write(stage.join("other"), b"root ALL=(ALL) NOPASSWD: /bin/ls\n").expect("other");
+    fs::write(stage.join("rule"), b"@include other\n").expect("rule");
+    let relative = config::run_visudo_mounted(30, &stage.join("rule"), &[]);
+    assert!(relative.is_ok(), "relative include beside -f: {relative:?}");
+
+    let live_dir = root.path().join("live/sudoers.d");
+    fs::create_dir_all(&live_dir).expect("live");
+    let live_other = live_dir.join("other");
+    fs::write(&live_other, b"root ALL=(ALL) NOPASSWD: /bin/old\n").expect("live other");
+    let layout = root.path().join("layout");
+    let staged_other = layout.join("live/sudoers.d/other");
+    fs::create_dir_all(staged_other.parent().expect("parent")).expect("upper");
+    fs::write(&staged_other, b"not sudoers\n").expect("staged other");
+    let staged_rule = layout.join("live/sudoers.d/rule");
+    fs::write(&staged_rule, format!("@include {}\n", live_other.display())).expect("staged rule");
+    let overlays = config::sudoers_overlays(root.path(), &layout, std::slice::from_ref(&live_other)).expect("overlays");
+    let rejected = config::run_visudo_mounted(30, &staged_rule, &overlays);
+    assert!(rejected.is_err(), "absolute include must read the proposed invalid file, not the live one");
+    assert_eq!(fs::read(&live_other).expect("unchanged"), b"root ALL=(ALL) NOPASSWD: /bin/old\n");
+
+    fs::write(&live_other, b"not sudoers\n").expect("live now invalid");
+    fs::write(&staged_other, b"root ALL=(ALL) NOPASSWD: /bin/new\n").expect("staged now valid");
+    let accepted = config::run_visudo_mounted(30, &staged_rule, &overlays);
+    assert!(accepted.is_ok(), "absolute include must read the proposed valid file: {accepted:?}");
+    assert_eq!(fs::read(&live_other).expect("still unchanged"), b"not sudoers\n");
+}
+
+struct SudoersFile<'a> {
+    path: &'a str,
+    bytes: &'a [u8],
+    from: Option<&'a [u8]>,
+}
+
+fn sudoers_files(fake: &mut Fake, files: &[SudoersFile<'_>], validator: &serde_json::Value) -> serde_json::Value {
+    let files = files.iter().map(|file| {
+        json!({"path": file.path, "content": fake.put(file.bytes), "from_sha256": file.from.map(sha256), "owner": {"user": "someone", "group": "someone", "mode": "0440"}})
+    }).collect::<Vec<_>>();
+    json!({"lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery", "files": files, "validators": [validator]})
+}
+
+fn short_host(name: &str) -> String {
+    name.split('.').next().unwrap_or(name).replace('/', "_")
+}
+
+fn sudoers_order(fake: &mut Fake, desired: &[u8], from: Option<&[u8]>, validator: &serde_json::Value) -> serde_json::Value {
+    let content = fake.put(desired);
+    json!({
+        "lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery",
+        "files": [{"path": "/etc/sudoers.d/rule", "content": content, "from_sha256": from.map(sha256), "owner": {"user": "someone", "group": "someone", "mode": "0440"}}],
+        "validators": [validator],
+    })
 }
 
 #[test]
@@ -1090,7 +1441,7 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
     fake.write("/etc/app.conf", b"listen = 9000\n");
     fs::set_permissions(fake.path("/etc/app.conf"), fs::Permissions::from_mode(0o4640)).expect("mode");
     let (uid, gid) = me();
-    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None };
+    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None, listing: None };
     let first = file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read");
     assert_eq!(first, expected);
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("repeat"), first);
@@ -1112,11 +1463,87 @@ fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let (uid, gid) = me();
     for path in ["/etc/link.conf", "/etc/dangling.conf"] {
         // The link itself, never the file it names: no digest, and the link's own mode.
-        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None }, "{path}");
+        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None, listing: None }, "{path}");
     }
     fs::create_dir_all(fake.path("/srv/site")).expect("folder");
     fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o2750)).expect("mode");
-    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None, listing: None });
+}
+
+#[test]
+fn file_read_entries_answers_a_stored_target_and_bounded_directory_names_without_following() {
+    let fake = Fake::new();
+    let (uid, gid) = me();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
+    std::os::unix::fs::symlink("../outside", fake.path("/etc/up.conf")).expect("stored");
+    let link = file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 4}})).expect("link");
+    assert_eq!(link, Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".into(), content: None, size: None, listing: Some(super::read::Listing::Target { target: "app.conf".into() }) });
+    assert_eq!(fake.read("/etc/app.conf"), b"listen = 9000\n", "the target is not opened");
+    let up = file_read(&fake, &json!({"path": "/etc/up.conf", "entries": {"limit": 1}})).expect("stored");
+    assert!(matches!(up, Read::Present { kind: "symlink", listing: Some(super::read::Listing::Target { target }), .. } if target == "../outside"));
+    fs::create_dir_all(fake.path("/srv/site")).expect("folder");
+    fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o755)).expect("mode");
+    for name in ["c", "a", "b"] {
+        fake.write(&format!("/srv/site/{name}"), b"x");
+    }
+    let listed = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("directory");
+    assert_eq!(listed, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "entries": {"limit": 1}})).expect("file"), Read::Present { kind: "file", sha256: None, uid, gid, mode: "0640".into(), content: None, size: None, listing: Some(super::read::Listing::Absent) });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/gone", "entries": {"limit": 1}})).expect("absent"), Read::Absent);
+    for path in ["/etc/../app.conf", "/etc/./app.conf"] {
+        assert_eq!(file_read(&fake, &json!({"path": path, "entries": {"limit": 1}})).expect_err(path).code, "host.input_invalid", "{path}");
+    }
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 0}})).expect_err("limit").code, "host.input_invalid");
+    assert!(fake.ran.borrow().is_empty(), "it runs no command");
+}
+
+#[test]
+fn file_read_entries_continues_after_a_name_and_keeps_the_directory_access_time() {
+    let fake = Fake::new();
+    let (uid, gid) = me();
+    fs::create_dir_all(fake.path("/srv/site")).expect("folder");
+    fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o755)).expect("mode");
+    for name in ["c", "a", "b"] {
+        fake.write(&format!("/srv/site/{name}"), b"x");
+    }
+    // An access time older than the change time, so relatime would update it on a plain listing.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    fs::File::options().read(true).open(fake.path("/srv/site")).expect("open").set_times(fs::FileTimes::new().set_accessed(old)).expect("old atime");
+    let before = fs::metadata(fake.path("/srv/site")).expect("meta");
+    assert_eq!(before.atime(), 946_684_800);
+    let page = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("page");
+    assert_eq!(page, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(fs::metadata(fake.path("/srv/site")).expect("meta").atime(), before.atime(), "listing does not touch the access time");
+    let next = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2, "after": "b"}})).expect("next");
+    assert_eq!(next, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["c".into()], truncated: false }) });
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 1, "after": "b"}})).expect_err("after on a link").code, "host.input_invalid");
+    for after in ["", ".", "..", "a/b"] {
+        assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 1, "after": after}})).expect_err(after).code, "host.input_invalid", "{after}");
+    }
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 1, "after": null}})).expect_err("null").code, "host.input_invalid");
+}
+
+#[test]
+fn file_read_entries_stops_before_the_relay_bound_when_a_name_needs_escaping() {
+    let fake = Fake::new();
+    fs::create_dir_all(fake.path("/srv/wide")).expect("folder");
+    for index in 0..64 {
+        let name = format!("{index:02}{}", "\"".repeat(250));
+        fs::write(fake.path(&format!("/srv/wide/{name}")), b"x").expect("name");
+    }
+    let read = file_read(&fake, &json!({"path": "/srv/wide", "entries": {"limit": 64}})).expect("wide");
+    let Read::Present { listing: Some(super::read::Listing::Names { names, truncated: true }), .. } = &read else { panic!("cut listing: {read:?}") };
+    assert!(!names.is_empty() && names.len() < 64, "{names:?}");
+    let line = serde_json::json!(&read).to_string();
+    assert!(orbit_executor_core::relay::output_fits(&line), "{} bytes", line.len());
+    let last = names.last().expect("one name").clone();
+    let rest = file_read(&fake, &json!({"path": "/srv/wide", "entries": {"limit": 8, "after": last}})).expect("rest");
+    let Read::Present { listing: Some(super::read::Listing::Names { names: more, .. }), .. } = &rest else { panic!("rest: {rest:?}") };
+    assert!(!more.is_empty() && more[0].as_str() > last.as_str());
+    assert!(orbit_executor_core::relay::output_fits(&serde_json::json!(&rest).to_string()));
 }
 
 #[test]

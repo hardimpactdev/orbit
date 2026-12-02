@@ -29,11 +29,13 @@ pub(crate) const CONDITIONAL_INCLUDE: &str = "include_if";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigInput {
-    /// The configuration Git writes: only the user's global one, which Git itself locates.
+    /// The configuration Git writes: the user's global one, which Git itself locates, or one file the order names.
     scope: Scope,
-    /// One of `safe.directory`, `user.name` and `user.email`.
+    /// One of `safe.directory`, `user.name` and `user.email`, or, for a file and `absent`, also `core.worktree` or
+    /// `core.bare`.
     key: String,
-    /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`.
+    /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`. Empty only for a
+    /// file removal of `core.worktree` or `core.bare`, which then removes every value of that key.
     #[serde(default)]
     values: Vec<String>,
     state: State,
@@ -41,15 +43,33 @@ struct ConfigInput {
     /// written.
     #[serde(default)]
     keep_existing: bool,
-    /// The instance and user Git runs as: required, as the file is a guest's.
-    at: crate::At,
+    /// The instance and user Git runs as. Required for `global`, and absent for `file`.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
+    /// The configuration file `scope: file` reads and writes. An absolute path of a plain file.
+    #[serde(default, deserialize_with = "crate::given")]
+    file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
     Global,
+    File,
 }
+
+/// Keys a file-scoped removal may name. The three global keys, plus the two a recovery config drops.
+const FILE_KEYS: [&str; 5] = [
+    SAFE_DIRECTORY,
+    "user.name",
+    "user.email",
+    "core.worktree",
+    "core.bare",
+];
+
+/// Keys a copied repository drops entirely. The caller has no list of their old values, so an empty `values` removes
+/// every one.
+const RECOVERY_KEYS: [&str; 2] = ["core.worktree", "core.bare"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,7 +111,13 @@ pub struct Configured {
 /// `git.input_invalid`, `git.config_link`, `git.config_failed`, or the instance failures.
 pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, Failure> {
     let input: ConfigInput = parse(input)?;
-    let Scope::Global = input.scope;
+    if input.scope == Scope::File {
+        return file_absent(system, &input);
+    }
+    let at = input.at.as_ref().ok_or_else(|| invalid("at is required"))?;
+    if input.file.is_some() {
+        return Err(invalid("file goes only with scope file"));
+    }
     let key = input.key.as_str();
     if !KEYS.contains(&key) {
         return Err(invalid(
@@ -99,7 +125,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         ));
     }
     for value in &input.values {
-        checked(key, value, &input.at)?;
+        checked(key, value, at)?;
     }
     let identity = key != SAFE_DIRECTORY;
     if input.values.is_empty() || identity && input.values.len() != 1 {
@@ -112,7 +138,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
             "keep_existing goes only with present and an identity key",
         ));
     }
-    let guest = system.targeted(Some(&input.at), None)?;
+    let guest = system.targeted(Some(at), None)?;
     let home = guest.home()?;
     unlinked(&guest, &home)?;
     if !identity && input.state == State::Present {
@@ -183,6 +209,256 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         changes,
         reason,
     })
+}
+
+/// Removes values of one key from the file the order names. Every other key stays, a valueless boolean included. Exact
+/// values are removed one by one. For `core.worktree` and `core.bare`, an empty `values` removes every value of the key.
+/// A missing file whose existing prefix has no link answers 0. A link on that prefix, a dangling link or a link loop
+/// refuses `git.config_link`.
+fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, Failure> {
+    if input.at.is_some() || input.keep_existing || input.state != State::Absent {
+        return Err(invalid(
+            "scope file removes values and takes no at or keep_existing",
+        ));
+    }
+    let key = input.key.as_str();
+    if !FILE_KEYS.contains(&key) {
+        return Err(invalid(
+            "key is not safe.directory, user.name, user.email, core.worktree or core.bare",
+        ));
+    }
+    if input.values.is_empty() {
+        if !RECOVERY_KEYS.contains(&key) {
+            return Err(invalid("absent names the value to remove"));
+        }
+    } else {
+        for value in &input.values {
+            if value.is_empty()
+                || value.len() > 4096
+                || value
+                    .bytes()
+                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
+            {
+                return Err(invalid(
+                    "a value holds no NUL or line break and at most 4096 bytes",
+                ));
+            }
+        }
+    }
+    let file = path(
+        input
+            .file
+            .as_deref()
+            .ok_or_else(|| invalid("file is required"))?,
+        "file",
+    )?;
+    match file_place(&file)? {
+        FilePlace::Missing => {
+            return Ok(Configured {
+                values: Vec::new(),
+                changes: 0,
+                reason: None,
+            });
+        }
+        FilePlace::Plain => {}
+    }
+    let before = file_list(system, &file)?;
+    let mut changes = 0;
+    if input.values.is_empty() {
+        if !file_values(system, &file, key)?.is_empty() {
+            changes += file_unset_key(system, &file, key)?;
+        }
+    } else {
+        for value in &input.values {
+            if file_values(system, &file, key)?
+                .iter()
+                .any(|held| held == value)
+            {
+                changes += file_unset(system, &file, key, value)?;
+            }
+        }
+    }
+    let after_values = file_values(system, &file, key)?;
+    let lingering = if input.values.is_empty() {
+        !after_values.is_empty()
+    } else {
+        input
+            .values
+            .iter()
+            .any(|value| after_values.iter().any(|held| held == value))
+    };
+    if lingering {
+        return Err(Failure::new(CODE, "the key does not read back as asked"));
+    }
+    let after = file_list(system, &file)?;
+    if before
+        .iter()
+        .filter(|(held, _)| held != key)
+        .ne(after.iter().filter(|(held, _)| held != key))
+    {
+        return Err(Failure::new(CODE, "another key changed"));
+    }
+    Ok(Configured {
+        values: after_values,
+        changes,
+        reason: None,
+    })
+}
+
+/// Where the named file is, read without following a link. A missing leaf whose existing prefix has no link is
+/// [`FilePlace::Missing`]. A link anywhere on the prefix, the file included, refuses `git.config_link`.
+fn file_place(file: &Path) -> Result<FilePlace, Failure> {
+    let mut at = PathBuf::from("/");
+    let mut parts = file.components().skip(1).peekable();
+    if parts.peek().is_none() {
+        return Err(invalid("file is not a plain file"));
+    }
+    while let Some(component) = parts.next() {
+        at.push(component);
+        let last = parts.peek().is_none();
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Failure::new(
+                    "git.config_link",
+                    format!("{} is a link", at.display()),
+                ));
+            }
+            Ok(meta) if last && meta.is_file() => return Ok(FilePlace::Plain),
+            Ok(_) if last => return Err(invalid("file is not a plain file")),
+            Ok(meta) if !last && meta.is_dir() => {}
+            Ok(_) => return Ok(FilePlace::Missing),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::NotADirectory =>
+            {
+                return Ok(FilePlace::Missing);
+            }
+            Err(error) => return Err(Failure::new(CODE, error.to_string())),
+        }
+    }
+    Ok(FilePlace::Missing)
+}
+
+/// Whether the configuration file is present as a plain file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePlace {
+    Missing,
+    Plain,
+}
+
+/// Every entry of the file, in Git's order. A valueless boolean has no value.
+fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--list", "--null"],
+    )?;
+    let fields = nul_fields(&ran, "git config")?;
+    fields
+        .iter()
+        .map(|field| {
+            let text = String::from_utf8(field.clone())
+                .map_err(|_| Failure::new(CODE, "a value is not UTF-8"))?;
+            if text.is_empty() {
+                return Err(Failure::new(CODE, "git config answered no key"));
+            }
+            Ok(match text.split_once('\n') {
+                Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
+                None => (text, None),
+            })
+        })
+        .collect()
+}
+
+/// Every value of one key in the file, in order.
+fn file_values(system: &NodeSystem, file: &Path, key: &str) -> Result<Vec<String>, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--null", "--get-all", "--", key],
+    )?;
+    match ran.code {
+        Some(0 | 1) => {}
+        _ => {
+            return Err(Failure::new(
+                CODE,
+                format!("git config: {}", ran.stderr.trim()),
+            ))
+        }
+    }
+    nul_fields(&ran, "git config")?
+        .into_iter()
+        .map(|value| {
+            String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
+        })
+        .collect()
+}
+
+fn file_unset_key(system: &NodeSystem, file: &Path, key: &str) -> Result<u32, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--unset-all", "--", key],
+    )?;
+    match ran.code {
+        Some(0) => Ok(1),
+        Some(NOTHING_TO_UNSET) => Ok(0),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+fn file_unset(system: &NodeSystem, file: &Path, key: &str, value: &str) -> Result<u32, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &[
+            "config",
+            "--file",
+            &path,
+            "--unset-all",
+            "--fixed-value",
+            "--",
+            key,
+            value,
+        ],
+    )?;
+    match ran.code {
+        Some(0) => Ok(1),
+        Some(NOTHING_TO_UNSET) => Ok(0),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+/// The NUL-separated fields of a successful config read, or none when Git found nothing.
+fn nul_fields(ran: &crate::Ran, what: &str) -> Result<Vec<Vec<u8>>, Failure> {
+    match ran.code {
+        Some(0 | 1) => {
+            let mut fields = Vec::new();
+            let mut rest = ran.stdout.as_slice();
+            while let Some(end) = rest.iter().position(|byte| *byte == 0) {
+                fields.push(rest[..end].to_vec());
+                rest = &rest[end + 1..];
+            }
+            if !rest.is_empty() {
+                return Err(Failure::new(
+                    CODE,
+                    format!("{what} answered an unterminated value"),
+                ));
+            }
+            Ok(fields)
+        }
+        _ => Err(Failure::new(CODE, format!("{what}: {}", ran.stderr.trim()))),
+    }
 }
 
 /// One value for its key, refused (`git.input_invalid`) before anything runs. A `safe.directory` value is an absolute,

@@ -29,7 +29,7 @@ final class CreateTaskRequest extends FormRequest
             'title' => ['required', 'string', 'max:160'],
             'brief' => ['required', 'string', 'max:8000'],
             'topology' => ['sometimes', 'array', 'list'],
-            'deliverables' => ['sometimes', 'array', 'list', 'max:5', new DistinctDeliverableIds],
+            'deliverables' => ['sometimes', 'array', 'list', new DistinctDeliverableIds],
             'deliverables.*' => ['required', 'array:id,type,description,path,change,command,directory,fails_on_base,paths'],
             'deliverables.*.id' => ['required', 'string', 'max:64', 'regex:/\A[a-z0-9]+(?:-[a-z0-9]+)*\z/'],
             'deliverables.*.type' => ['required', 'string', Rule::enum(TaskDeliverableType::class)],
