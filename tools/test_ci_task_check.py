@@ -147,16 +147,18 @@ class PestSelectionTest(unittest.TestCase):
         calls = []
         mcp_test = 'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'
         with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
-                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
             part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=False)
         self.assertEqual(part.status, 'passed')
+        self.assertEqual(part.seconds, 3.0)
         self.assertEqual(calls[0], ['bin/build-api'])
         self.assertIn('vendor/bin/pest', calls[1])
         calls.clear()
         with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
-                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed', 1.5)}):
             part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=True)
         self.assertEqual(part.status, 'passed')
+        self.assertEqual(part.seconds, 1.5)
         self.assertEqual(len(calls), 1)
         self.assertIn('vendor/bin/pest', calls[0])
 
@@ -821,11 +823,29 @@ class CiPolicyTest(unittest.TestCase):
         self.assertIn('selected by .agents/swamp-upstream/skills/swamp/SKILL.md, which a policy test reads', output.getvalue())
 
     def test_ci_policy_scopes_to_referencing_test_files_for_non_tooling_changes(self):
+        discover = lambda name: ['python3', '-m', 'unittest', 'discover', '-s', 'tools', '-p', name]
         self.assertEqual(check['ci_policy_commands'](['bin/task-check']), check['CI_POLICY'])
         self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php']),
-                         [['python3', '-m', 'unittest', 'tools/test_ci_task_check.py']])
-        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php']),
-                         [['python3', '-m', 'unittest', 'tools/test_ci_build_plan.py', 'tools/test_ci_task_check.py']])
+                         [discover('test_ci_task_check.py')])
+        # Table-backed literal CI inputs select test_ci_table.py alongside any literal readers.
+        direct_cmds = check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php'])
+        self.assertIn(discover('test_ci_table.py'), direct_cmds)
+        self.assertIn(discover('test_ci_build_plan.py'), direct_cmds)
+        self.assertIn(discover('test_ci_task_check.py'), direct_cmds)
+        self.assertIn(discover('test_ci_table.py'), check['ci_policy_commands'](['apps/agent/scripts/source-commit']))
+        # Bundled Swamp skills select test_ci_swamp_skills.py alone and alongside other matched paths.
+        skill = '.agents/swamp-upstream/skills/swamp/SKILL.md'
+        tracks = '.agents/swamp-upstream/skills/swamp-getting-started/references/tracks.md'
+        self.assertIn(discover('test_ci_swamp_skills.py'), check['ci_policy_commands']([skill]))
+        self.assertIn(discover('test_ci_swamp_skills.py'), check['ci_policy_commands']([tracks]))
+        combined = check['ci_policy_commands']([tracks, 'apps/gateway/app/Domain/Tasks/TaskTurn.php'])
+        self.assertIn(discover('test_ci_swamp_skills.py'), combined)
+        self.assertIn(discover('test_ci_task_check.py'), combined)
+        # Mixed change set where one policy-read path has unknown coverage falls back to full CI_POLICY.
+        unknown = 'docs/' + 'unreferenced-' + 'policy-input.md'
+        with patch.dict(check['ci_policy_commands'].__globals__, {'CI_POLICY_READS': (*check['CI_POLICY_READS'], unknown)}):
+            self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php', unknown]),
+                             check['CI_POLICY'])
 
     def test_a_docs_page_that_no_policy_test_reads_leaves_the_part_to_ci(self):
         ran = []
