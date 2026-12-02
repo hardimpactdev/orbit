@@ -1,0 +1,13 @@
+# Finalize a Conn reservation
+
+The [persistent stock workflow](proof.yaml) runs through the [shared Instance proof launcher](../complete/README.md). Its driver needs an authorized disposable Conn device and profile, a non-web Project with a ready cloneable default and no database, Valkey or Route plans, and a Conn Server that can reload its label in place.
+
+Before Finalize, reserve through ordinary Conn ingress and wait for the real deferred Create to succeed. Record the guest identity, draft branch and commit, Conn environment identity, and original connected session. Submit the final name with a fresh caller-bound key and omit the branch. Verify the reservation's operation link, guest names and unchanged commit, the reloaded label on the same environment, continuity of the original session, and the ordinary completion child. Retire the reservation and every isolated guest, process and authority created by the run.
+
+## Bound Git mutation
+
+The default rename needs to compare both the symbolic source branch and its commit at mutation time. An unrelated branch at the same commit also has to refuse. Replay can accept the destination only at the expected commit.
+
+Git 2.53.0 rejected a single `update-ref --stdin` transaction combining `symref-update HEAD refs/heads/final ref refs/heads/draft` with either a source deletion or source verification against the expected object ID. Both the files and reftable backends reported multiple updates for HEAD when the transaction included a source deletion. Git treats the source as HEAD's referent during preparation. The `oid` form of `symref-update` compares the commit, so it can also match a different branch at that commit. The existing `git.checkout` rename invokes `git branch --move` after inspecting HEAD and has no commit precondition in the mutation.
+
+The stock reservation test suite exercises the Gateway boundary and mocked executor receipts. The live workflow still needs a fixture driver. Its Rust leg also requires the bound Git mutation, the Finalize candidate, and shared worker registration.
