@@ -9,6 +9,7 @@ covers:
   - packages/php-sdk/src/{Requests,Responses}/Operations/**
   - apps/cli/app/{Commands/Operations/**,Support/Operations/**,Commands/Concerns/FollowsOperations.php}
   - apps/web/src/{api/operations.ts,realtime/operation.ts,pages/OperationPanel.tsx}
+  - spikes/laravel-rust-queue/src/local_operation.rs
 ---
 
 # Operations
@@ -83,6 +84,8 @@ Every direct Operation tracks its execution budget from `started_at`. `Operation
 | History-derived fallback | 1.5× the longest succeeded run of that kind over the past 14 days (rounded up to a minute, floor 15 minutes; 30 minutes with no history) |
 
 Unbound admissions with zero attempts have a separate 600-second admission budget.
+
+Preference-only Metrics exporter Operations in the development spike retain their admission deadline through Rust settlement. Their local successes are excluded from native run budget history, and a local timeout keeps the pre-start `operation.timed_out` response. [Worker settlement](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike)
 
 A `tasks.cancel` that waits for its task copy's `instance.destroy` has no deadline: it is recorded `running` without a lock, and it ends when the destroy ends, succeeded or failed with the destroy's error code. The destroy's budget bounds it, except a [signed clone removal](/reference/gateway-engine#instancedestroy), which stays fenced past its budget until its Node returns the result ([`task:cancel`](/cli/task/cancel)).
 
