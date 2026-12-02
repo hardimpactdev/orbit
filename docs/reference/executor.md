@@ -2148,6 +2148,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | --- | --- | --- |
 | `git.host_account` | `git.fetch`, `git.checkout`, `git.history.read`, `git.worktree.read`, `git.tree.read` | `account: {name, uid, gid, home}` pins the non-root checkout identity against the current host passwd entry. A mismatch fails with `git.account_changed`. |
 | `git.checkout.lock_worktree` | `git.checkout` | `lock_worktree: true` holds the host checkout directory's nonblocking flock through checkout. Contention fails with `git.checkout_busy`. |
+| `git.checkout.guard_head` | `git.checkout` | `from_checkout: {branch, head}` guards a locked recreation at a full commit. A changed revision or tracked change fails with `git.checkout_changed`. |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |

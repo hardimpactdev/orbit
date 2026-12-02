@@ -8208,6 +8208,17 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
 
     order["account"]["home"] = held;
+    let current_branch = git(&tree, &["branch", "--show-current"]);
+    order["recreate"] = json!(true);
+    order["from_checkout"] = json!({"branch": current_branch, "head": first});
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    order["from_checkout"]["head"] = json!(before);
+    std::fs::write(tree.join("a.txt"), "a local change\n").unwrap();
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+    git(&tree, &["restore", "--", "a.txt"]);
+
     let done = checkout(&s.system, &order).unwrap();
     assert_eq!(done.head.as_deref(), Some(first.as_str()));
+    assert_eq!(checkout(&s.system, &order).unwrap().changes, 0);
 }

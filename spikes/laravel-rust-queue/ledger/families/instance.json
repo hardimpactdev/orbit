@@ -217,7 +217,7 @@
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false,
         "verification": [
-          "Focused Git tests passed for pinned host account and worktree flock contention, and paginated commit directory paths with newline and non-UTF-8 bytes."
+          "Focused Git tests passed for the pinned host account, worktree flock contention, stale HEAD and tracked-edit refusal, idempotent checkout, and paginated directory paths with newline and non-UTF-8 bytes."
         ]
       },
       "kind": "instance.deploy",
@@ -843,7 +843,7 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/server_switch.rs"
         ],
-        "status": "complete",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [

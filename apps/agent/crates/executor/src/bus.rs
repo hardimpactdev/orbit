@@ -820,6 +820,7 @@ mod tests {
         ("git", &[
             "git.host_account",
             "git.checkout.lock_worktree",
+            "git.checkout.guard_head",
             "git.worktree.renames",
             "git.worktree.counts_only",
             "git.worktree.lossy_names",
