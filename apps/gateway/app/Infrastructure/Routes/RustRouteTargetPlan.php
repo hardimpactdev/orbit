@@ -18,6 +18,8 @@ use App\Http\Requests\Routes\SetRouteTargetRequest;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Models\Instance;
 use App\Models\Route;
+use App\Models\RouteTarget;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 final readonly class RustRouteTargetPlan
@@ -65,7 +67,7 @@ final readonly class RustRouteTargetPlan
             $association = clone $old;
             $association->instance_id = $target->id;
             $association->setRelation('instance', $target);
-            $candidate->setRelation('targets', $route->targets->map(static fn () => $association));
+            $candidate->setRelation('targets', $route->targets->map(static fn (RouteTarget $old): RouteTarget => $association));
             $intent = ['mode' => 'target', 'instance_id' => $target->id, 'previous_target_instance_ids' => [$old->instance_id]];
             $capture = app(NativeRouteTargetInput::class)->capture($candidate, $intent, $target);
 
@@ -77,7 +79,7 @@ final readonly class RustRouteTargetPlan
                     'target_instance_ids' => [$target->id], 'removed_instance_ids' => [], 'detached_instances' => [],
                     'instance_placements' => [['instance_id' => $target->id, 'node_id' => $node->id, 'production' => false]],
                     'public_process' => false, 'route_target' => $capture['intent'], 'certificates' => $capture['certificates'],
-                    'participant_node_ids' => array_values(array_unique([$node->id, ...$capture['participant_node_ids']])),
+                    'participant_node_ids' => array_values(array_unique([$node->id, ...ValidatedData::integerList($capture['participant_node_ids'])])),
                     'execution_secrets' => $capture['execution_secrets'], 'catalog_caddy_sha256' => hash('sha256', $prior->content),
                     'instance_updated_at' => $target->getRawOriginal('updated_at'), 'checkout_path' => $target->checkout_path,
                 ],
