@@ -129,7 +129,10 @@
       ]
     },
     "database.read": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -142,19 +145,21 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "b0b4806d1a",
         "missing_primitives": [
           "postgres.catalog.read",
           "Bounded sealed result transport",
           "Inbound sealed credentials bound to the pinned Node decryption identity"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/read.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.read",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "database-read-stock",
@@ -165,11 +170,24 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:15.716Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/proof.yaml"
+        },
+        {
+          "case_id": "database-read-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/paired-admission.json",
+          "notes": "Private Rust candidate admission: verified denial, replay, conflict and missing-capability refusal with zero fresh Operations. Stock PHP effect and cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "b02eb332-6f83-489a-8ea3-90d4bb108270",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:07:49.462Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/paired.yaml"
         }
       ]
     },
     "database.update": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -182,18 +200,20 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "b0b4806d1a",
         "missing_primitives": [
           "valkey.config.read",
           "Inbound sealed credentials bound to the pinned Node decryption identity"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/update.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.update",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "database-update-stock",
@@ -204,11 +224,24 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:30:57.988Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/update/proof.yaml"
+        },
+        {
+          "case_id": "database-update-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/update/evidence/paired-admission.json",
+          "notes": "Private Rust candidate admission: verified denial, replay, conflict and missing-capability refusal with zero fresh Operations. Stock PHP effect and cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "a6c967c8-f809-4772-b5a5-30f6f0de69e1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:04:41.192Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/update/paired.yaml"
         }
       ]
     },
     "database.write": {
-      "blockers": [],
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives"
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:35:11Z",
         "approved_by": "delegated-parent",
@@ -221,18 +254,20 @@
       },
       "family": "database",
       "implementation": {
-        "commit": null,
+        "commit": "b0b4806d1a",
         "missing_primitives": [
           "postgres.row.update with recoverable commit evidence",
           "Inbound sealed credentials bound to the pinned Node decryption identity"
         ],
-        "rust_modules": [],
-        "status": "not_started",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/write.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "database.write",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "database-write-stock",
@@ -243,11 +278,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:33:29.824Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database/write/proof.yaml"
+        },
+        {
+          "case_id": "database-write-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/write/evidence/paired-admission.json",
+          "notes": "Private Rust candidate admission: verified denial, replay, conflict and missing-capability refusal with zero fresh Operations. Stock PHP effect and cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "f06b0cd3-778d-4613-a4f9-b0cf11e5a27d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:11:43.090Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/write/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:36:13Z"
+  "updated_at": "2026-12-02T14:13:21Z"
 }
