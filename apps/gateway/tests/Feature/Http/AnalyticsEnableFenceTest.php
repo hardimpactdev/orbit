@@ -2,9 +2,14 @@
 
 declare(strict_types=1);
 
+use App\Domain\Analytics\AnalyticsStatsKeyStore;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Routes\RouteEngineFlow;
+use App\Domain\Settings\SettingRepository;
+use App\Domain\Settings\SettingScope;
+use App\Domain\Settings\SettingScopeType;
+use App\Domain\Settings\SettingValueProtection;
 use App\Infrastructure\Engine\EngineBus;
 use App\Models\Cluster;
 use App\Models\Instance;
@@ -78,7 +83,16 @@ it('admits a valid default private tracking host with both Rust fences through H
 
     $url = '/api/v1/instances/'.$instance->id.'/analytics';
     $headers = ['Idempotency-Key' => 'analytics-enable-private'];
-    $response = $this->withServerVariables(['REMOTE_ADDR' => $node->wireguard_ip])->postJson($url, [], $headers);
+    $this->withServerVariables(['REMOTE_ADDR' => $node->wireguard_ip])->postJson($url, [], $headers)
+        ->assertConflict()->assertJsonPath('error.code', 'analytics.credentials_missing');
+    expect(Operation::query()->count())->toBe(0)
+        ->and(Route::query()->where('domain', 'analytics.shop.fixture.test')->exists())->toBeFalse();
+    $settings = app(SettingRepository::class);
+    $scope = new SettingScope(SettingScopeType::Gateway);
+    $settings->put($scope, 'analytics.management_email', 'proof@example.invalid');
+    $settings->put($scope, 'analytics.management_password', 'fixture-only', SettingValueProtection::Secret);
+    app(AnalyticsStatsKeyStore::class)->put('fixture-only');
+    $response = $this->postJson($url, [], $headers);
     $response->assertAccepted();
     $id = $response->json('data.id');
     $operation = Operation::query()->findOrFail($id);

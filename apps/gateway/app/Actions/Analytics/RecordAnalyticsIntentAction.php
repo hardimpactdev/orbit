@@ -71,6 +71,9 @@ final readonly class RecordAnalyticsIntentAction
             $binding = $this->settings->get(new SettingScope(SettingScopeType::Gateway), "analytics.site.{$instance->id}");
             $nodeId = $analytics->id ?? $instance->node_id;
             $input = $this->capture($instance, $analytics, $owner, $binding, $existing, $enabled, $desired, $timezone, $goals);
+            $credentials = $enabled
+                ? app(AnalyticsPlausibleCredentials::class)->forSite(ValidatedData::string(ValidatedData::object($input['site'])['domain']), $goals !== [])
+                : null;
 
             if ($enabled) {
                 $rust = app(RustAnalyticsEnable::class);
@@ -92,10 +95,9 @@ final readonly class RecordAnalyticsIntentAction
             }
             $operation = $this->operations->execute($kind, 'instance', $instance->id, $nodeId, $input,
                 'operator', request()->attributes->getString('orbit.request_id'));
-            if ($enabled && $operation->wasRecentlyCreated) {
+            if ($credentials !== null && $operation->wasRecentlyCreated) {
                 app(AnalyticsPublicationHold::class)->acquire($operation);
                 $reference = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'])['plausible_credentials']);
-                $credentials = app(AnalyticsPlausibleCredentials::class)->forSite(ValidatedData::string(ValidatedData::object($input['site'])['domain']), $goals !== []);
                 app(SwampCommandStep::class)->executionCopy(ValidatedData::string($reference['vault']), ValidatedData::string($reference['key']),
                     json_encode($credentials, JSON_THROW_ON_ERROR));
             }
