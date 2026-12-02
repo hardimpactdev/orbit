@@ -125,7 +125,7 @@
     },
     "schedule.install_instance_definitions": {
       "blockers": [
-        "The Node advertises file.ensure.path_guard for expected-absent creation and revision-guarded unlink. The installer still requires private wrapper admission, receipt-bound execution and settlement, and paired proof through ScheduleInstanceOperation::execute."
+        "The first retained AppProd slice is wired through the registered wrapper. The paired live proof is pending. Replacement and obsolete cleanup require a persisted ownership witness and are outside the current slice."
       ],
       "chart": {
         "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
@@ -138,13 +138,15 @@
       "family": "schedule",
       "implementation": {
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/schedule_install.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "schedule.install_instance_definitions",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": []
     },
     "schedule.run": {

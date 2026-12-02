@@ -88,6 +88,8 @@ Enable publishes the trigger and records `enabled` (creating the workflow first 
 
 ## Node timers
 
+The internal Schedule definition installer can use the receipt-bound worker for retained AppProd checkouts. It accepts a missing unit file or the exact unit it intends to install. It verifies both files and confirms that the timer is loaded, inactive, and disabled before it activates the captured Schedule records. The eligible empty set completes without Node orders. [Receipt-bound setup](/reference/gateway-engine#schedule-definition-installation)
+
 A Node-timer Schedule installs two root-owned `0644` unit files on its Node:
 
 | Artifact | Path |

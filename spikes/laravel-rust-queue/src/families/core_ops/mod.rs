@@ -1,6 +1,7 @@
 pub(crate) mod process_control;
 mod process_lifecycle;
 pub(crate) mod schedule_enable;
+pub(crate) mod schedule_install;
 pub(crate) mod metrics_exporter;
 mod vault_retention;
 pub(crate) mod route_caddy;
@@ -81,6 +82,7 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     process_lifecycle::HANDLER,
+    schedule_install::ENGINE,
     super::EngineHandler {
         supports: metrics_exporter::for_kind,
         advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),
@@ -93,7 +95,6 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
     },
 ];
-
 
 pub(crate) const PROCESS_LIFECYCLE_PLANS: &[&str] = process_lifecycle::PLANS;
 
