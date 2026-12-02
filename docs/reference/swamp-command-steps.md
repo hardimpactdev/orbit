@@ -19,7 +19,7 @@ Migrated Schedule log reads use the native vault key: `nckrtl-process-command-as
 
 Recorded reads such as [`node:metrics`](/cli/node/metrics) do not use command steps. The Gateway reads its saved observation and agent state without creating an Operation, starting a workflow, or asking Swamp to collect a fresh sample.
 
-The reconciliation pass checks durable engine ownership before it selects a native result. For an Operation that changes only the Metrics exporter preference, that check lets the reconciler recover a pending start without reading workflow history. [Worker settlement](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike)
+The reconciliation pass checks durable engine ownership before it selects a native result. For an Operation that changes only the Metrics exporter preference, that check lets the reconciler recover a pending start without reading workflow history. A prepared clone's completion uses the same ownership check to recover its start and release an unclaimed timeout after local verification. [Exporter settlement](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) · [Prepared clone completion](/reference/gateway-engine#completing-a-prepared-clone-with-rust-in-the-development-spike)
 
 ## Secret inputs
 

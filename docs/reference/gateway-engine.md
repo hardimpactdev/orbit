@@ -39,6 +39,14 @@ PHP writes and reads back the preference and admits a queued Operation in one tr
 
 The worker settles the stored readback without writing the preference again. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
 
+## Completing a prepared clone with Rust in the development spike
+
+The owning Node can use the Rust worker for an ordinary completion of a running T3 clone whose ended create used seeded services. The clone has no Route, database, Process units or fleet work. PHP checks the existing engine selection under the admission writer and holds the Instance until settlement. The compatibility check uses the same private socket as exporter admission. [Spike settings](/reference/gateway-environment#prepared-clone-completion-in-the-development-spike)
+
+The worker commits the start and its checked result under the writer. It preserves the Instance hold until the PHP subscriber runs the normal completion projection. The subscriber acknowledges after terminal settlement or a durable projection retry. The admission budget runs for 600 seconds from creation. A committed claim starts a new 1,800-second budget.
+
+An unclaimed cancellation keeps the usual retained-clone recovery. Reconciliation can verify an unclaimed timeout and release the hold in a separate write. A timeout after claim retains the hold until the stale-hold sweep passes the 60-minute threshold. A terminal timeout prevents further projection.
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:
