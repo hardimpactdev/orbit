@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Fleet\RustFleetReboot;
+use App\Domain\GatewayReleases\RustRetainedRelease;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
@@ -71,6 +72,18 @@ final readonly class RustEngineWorker
             return true;
         }
 
+        $retainedRelease = RustRetainedRelease::owns($operation) ? app(RustRetainedRelease::class) : null;
+        if ($retainedRelease !== null) {
+            if ($operation->status->terminal() || isset($operation->state['engine']['finished_ms'])) {
+                $retainedRelease->settle($operationId);
+
+                return true;
+            }
+            if ($endpoint === 'event') {
+                $retainedRelease->acquire($operation);
+            }
+        }
+
         // Ownership was fixed at admission. Route rollback or an absent worker must leave this delivery on JetStream.
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
@@ -96,6 +109,12 @@ final readonly class RustEngineWorker
         }
         if ($reply->status() !== 204) {
             throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        }
+
+        if ($retainedRelease !== null) {
+            $retainedRelease->settle($operationId);
+
+            return true;
         }
 
         if (RustReceiptPlan::nativeMember($operation)) {

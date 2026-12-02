@@ -57,6 +57,7 @@ case "$phase" in
     [[ $# == 2 ]] || exit 64
     record=$1 live=$2
     [[ $record =~ ^[1-9][0-9]*$ && $live =~ ^[a-f0-9]{40}$ && $live != "$sha" ]] || exit 64
+    if [[ $phase == retained-refusal-release && ! -e $refusal && ! -L $refusal ]]; then exit 0; fi
     # Match the entire retained generation and the journal markers that stock
     # recovery would act on. Stale or partially staged handovers are unqualified.
     for marker in operation operation.next rollback rollback.next prep-owed reconcile publication; do
@@ -74,7 +75,6 @@ case "$phase" in
       fi
       exit 0
     fi
-    if [[ $phase == retained-refusal-release ]]; then exit 0; fi
     # The stock cleanup would park an owned preparer or remove built-<operation>.
     # A failed Incus read supplies no evidence that either is absent.
     incus_cli=(incus --force-local --project orbit-releases)
