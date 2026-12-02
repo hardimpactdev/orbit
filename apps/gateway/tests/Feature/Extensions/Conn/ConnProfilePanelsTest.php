@@ -252,6 +252,7 @@ describe('ConnProfile panels section', function (): void {
         $builtin = ['id' => 'a', 'driver' => 'builtin'];
         $orbit = ['id' => 'a', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', 'url' => 'https://default.radar.test'];
         $cases = [
+            'unknown driver' => [['id' => 'a', 'driver' => 'oribt'], 'driver'],
             'missing driver' => [['id' => 'a'], 'driver'],
             'blank driver' => [['id' => 'a', 'driver' => ''], 'driver'],
             'missing id' => [['driver' => 'builtin'], 'id'],
@@ -291,7 +292,7 @@ describe('ConnProfile panels section', function (): void {
 
     it('checks schema, JSON list shape, distinct ids, item count and section size', function (): void {
         $item = ['id' => 'same', 'driver' => 'builtin'];
-        foreach ([['schema' => 1, 'items' => []], panels_value([$item, $item]), panels_value([['id' => 'big', 'driver' => 'custom', 'extension' => str_repeat('x', 131072)]])] as $invalid) {
+        foreach ([['schema' => 1, 'items' => []], panels_value([$item, $item]), panels_value([['id' => 'big', 'driver' => 'builtin', 'extension' => str_repeat('x', 131072)]])] as $invalid) {
             panels_patch($this->desktop, 0, $invalid)->assertUnprocessable();
         }
         panels_patch_raw($this->desktop, '{"sections":{"panels":{"version":0,"value":{"schema":2,"items":{}}}}}')->assertUnprocessable();
@@ -305,7 +306,7 @@ describe('ConnProfile panels section', function (): void {
     it('round-trips extension fields across patch, settings replace and a fresh list', function (): void {
         $items = [
             ['id' => str_repeat('-', 64), 'driver' => 'builtin', 'settings' => (object) [], 'enabled' => true, 'order' => 0, 'needsProject' => false, 'icon' => 'star', 'extension' => ['empty' => '', 'object' => (object) [], 'list' => []]],
-            ['id' => 'future', 'driver' => 'future', 'name' => (object) [], 'tools' => '', 'settings' => [false], 'extra' => (object) ['0' => '  ']],
+            ['id' => 'tasks', 'driver' => 'builtin', 'extra' => (object) ['0' => '  ']],
         ];
         panels_patch($this->desktop, 0, panels_value($items))->assertOk();
         panel_call($this->phone, 'PUT', "profiles/{$this->profile->name}/settings", ['version' => 2, 'settings' => ['workspaces' => []]])->assertOk();
@@ -329,7 +330,8 @@ describe('ConnProfile panels section', function (): void {
                 ->and($value['required'])->toBe(['schema', 'items'], $source)
                 ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source)
                 ->and($value['properties']['schema']['const'])->toBe(2)
-                ->and($value['properties']['items']['items']['required'])->toBe(['id', 'driver']);
+                ->and($value['properties']['items']['items']['required'])->toBe(['id', 'driver'])
+                ->and($value['properties']['items']['items']['properties']['driver']['enum'])->toBe(['builtin', 'orbit'], $source);
         }
     });
 });
