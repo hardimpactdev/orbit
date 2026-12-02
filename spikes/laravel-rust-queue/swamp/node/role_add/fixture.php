@@ -6,6 +6,9 @@ use App\Actions\Nodes\RecordAgentClientsAction;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Models\Node;
 use App\Models\Operation;
@@ -17,6 +20,25 @@ $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 
 [$script, $action, $case] = $argv;
+if ($action === 'seed-bus') {
+    DB::table('node_roles')->insert([
+        'node_id' => Node::query()->where('name', 'caller')->sole()->id,
+        'role' => 'gateway',
+        'status' => 'active',
+    ]);
+    echo NatsCredentials::newSeed();
+    exit;
+}
+if ($action === 'bus-config') {
+    echo str_replace('/var/lib/nats', getenv('TMPDIR').'/jetstream', GatewayBus::config());
+    exit;
+}
+if ($action === 'bus-setup') {
+    app(EngineBus::class)->setup();
+    EngineBus::connect(realtime: true)->api('STREAM.INFO.EVENTS');
+    exit;
+}
+
 if ($action === 'seed') {
     $makeNode = static fn (string $name, string $address): Node => Node::withoutEvents(
         static fn (): Node => Node::query()->create([
@@ -64,8 +86,22 @@ if (getenv('PROOF_OWNER') === 'rust' && $case !== 'role_converge') {
     }
 }
 
+$events = null;
+if (GatewayBus::enabled()) {
+    $client = EngineBus::connect(realtime: true);
+    $state = $client->api('STREAM.INFO.EVENTS')->state;
+    $events = [];
+    for ($sequence = $state->first_seq; $state->messages > 0 && $sequence <= $state->last_seq; $sequence++) {
+        $message = $client->api('STREAM.MSG.GET.EVENTS', ['seq' => $sequence])->message;
+        if ($message->subject === 'orbit.events.node.updated') {
+            $events[] = json_decode(base64_decode($message->data, true), true, flags: JSON_THROW_ON_ERROR);
+        }
+    }
+}
+
 echo json_encode([
-    'target' => $observe('target'),
+    ...($events === null ? [] : ['jetstream_events' => $events]),
+    'target'  => $observe('target'),
     'neighbor' => $observe('neighbor'),
     'operations' => Operation::query()->orderBy('id')->get()->map(static fn (Operation $operation): array => [
         'id' => $operation->id,

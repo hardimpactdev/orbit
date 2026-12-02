@@ -38,6 +38,11 @@ git archive "$pin" apps/gateway packages/php-sdk swamp |
 tar -cf - -C "$here" fixture.sh fixture.php observe.py evidence.py compare.py |
     nested "umask 077; tar -xf - -C '$repo/bundle'"
 nested "umask 077; cat > '$repo/proof.yaml'" < "$here/../$op/$workflow_file"
+if [[ -n ${SPIKE_NATS_BIN:-} ]]; then
+    [[ "$mode" == pair && "$op" != role_converge ]]
+    [[ $("$SPIKE_NATS_BIN" --version) == "nats-server: v2.15.2" ]]
+    nested "umask 077; cat > '$repo/bundle/nats-server'; chmod 700 '$repo/bundle/nats-server'" < "$SPIKE_NATS_BIN"
+fi
 candidate_commit=
 if [[ "$mode" == pair ]]; then
     spike=$(cd -- "$here/../../.." && pwd -P)

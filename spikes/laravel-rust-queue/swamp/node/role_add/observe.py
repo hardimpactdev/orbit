@@ -23,9 +23,13 @@ def observe():
             log.read_text(), re.DOTALL,
         )
         events = [json.loads(entry) for entry in entries]
-        state["node_events"] = [
-            event["data"] for event in events if event["id"] == state["target"]["id"]
-        ]
+        node_id = state["target"]["id"]
+        events = [event for event in events if event["id"] == node_id]
+        if "jetstream_events" in state:
+            stream = [event for event in state.pop("jetstream_events") if event["id"] == node_id]
+            require(stream == events, "JetStream and Gateway broadcaster envelopes match")
+            state["jetstream_verified"] = True
+        state["node_events"] = [event["data"] for event in events]
     return state
 
 
@@ -105,6 +109,7 @@ def exercise(method, path, body, expected_target, expected_result):
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
         "engine_steps": after["engine_steps"],
+        **({"jetstream_verified": True} if after.get("jetstream_verified") else {}),
         **({"node_updated": event_payload} if event_payload is not None else {}),
     }
 

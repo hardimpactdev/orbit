@@ -55,6 +55,17 @@ case "$action" in
             exit 1
         }
         export PROOF_OWNER="$owner"
+        if [[ -x "$bundle/nats-server" ]]; then
+            export ORBIT_NATS_SEED
+            ORBIT_NATS_SEED=$(php "$bundle/fixture.php" seed-bus "$case_name")
+            php "$bundle/fixture.php" bus-config "$case_name" >"$fixture/nats.conf"
+            "$bundle/nats-server" -c "$fixture/nats.conf" >"$fixture/nats.log" 2>&1 &
+            for ((attempt=0; attempt<50; attempt++)); do
+                if (exec 3<>/dev/tcp/127.0.0.1/4222) 2>/dev/null; then break; fi
+                sleep 0.1
+            done
+            php "$bundle/fixture.php" bus-setup "$case_name" >"$fixture/bus.log" 2>&1
+        fi
         if [[ "$case_name" != role_converge ]]; then
             sed -i "s/'default' => 'null'/'default' => 'log'/" config/broadcasting.php
         fi
