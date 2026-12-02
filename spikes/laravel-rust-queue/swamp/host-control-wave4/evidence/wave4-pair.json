@@ -1,13 +1,13 @@
 {
   "scenario": "wave4-host-control",
-  "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
-  "completed_at": "2026-12-02T17:33:23.427Z",
-  "wall_ms": 36018,
+  "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+  "completed_at": "2026-12-02T17:36:40.047Z",
+  "wall_ms": 46254,
   "runner": "nested-gateway Swamp as orbit",
-  "fixtures": "wave4-H3pWluJe",
+  "fixtures": "wave4-lovY7P7M",
   "revisions": {
     "php": "119f90783d896ef3258d2466ae3b712474617e55",
-    "rust": "7e2e79f514988837014b4b2ac2064c38ee19fa60"
+    "rust": "8a8b6323156f064b9132466462f5b17184d7a246"
   },
   "binary_sha256": {
     "rust_worker": "bca6d2337be1aad9e7090e507b55bb4089da44c894e548e43ee54904bd14b9cf",
@@ -32,7 +32,7 @@
     {
       "owner": "php",
       "sequence": 1,
-      "elapsed_ms": 1654,
+      "elapsed_ms": 1017,
       "parity": {
         "kind": "process.start",
         "http": 202,
@@ -57,7 +57,7 @@
     {
       "owner": "php",
       "sequence": 2,
-      "elapsed_ms": 1526,
+      "elapsed_ms": 1918,
       "parity": {
         "kind": "process.restart",
         "http": 202,
@@ -83,7 +83,7 @@
     {
       "owner": "php",
       "sequence": 3,
-      "elapsed_ms": 919,
+      "elapsed_ms": 620,
       "parity": {
         "kind": "process.stop",
         "http": 202,
@@ -108,7 +108,7 @@
     {
       "owner": "php",
       "sequence": 4,
-      "elapsed_ms": 3629,
+      "elapsed_ms": 1749,
       "parity": {
         "kind": "schedule.enable",
         "http": 202,
@@ -132,7 +132,7 @@
     {
       "owner": "rust",
       "sequence": 1,
-      "elapsed_ms": 1283,
+      "elapsed_ms": 1247,
       "parity": {
         "kind": "process.start",
         "http": 202,
@@ -157,7 +157,7 @@
     {
       "owner": "rust",
       "sequence": 2,
-      "elapsed_ms": 1002,
+      "elapsed_ms": 1287,
       "parity": {
         "kind": "process.restart",
         "http": 202,
@@ -183,7 +183,7 @@
     {
       "owner": "rust",
       "sequence": 3,
-      "elapsed_ms": 985,
+      "elapsed_ms": 1116,
       "parity": {
         "kind": "process.stop",
         "http": 202,
@@ -208,7 +208,7 @@
     {
       "owner": "rust",
       "sequence": 4,
-      "elapsed_ms": 1538,
+      "elapsed_ms": 886,
       "parity": {
         "kind": "schedule.enable",
         "http": 202,
@@ -260,5 +260,6 @@
       "failure": "Stock Schedule admission required the isolated account-liveness cache to be populated.",
       "cleanup": "passed"
     }
-  ]
+  ],
+  "earlier_pass": "de8d62f3-a933-411e-9569-99b438cbadd0"
 }

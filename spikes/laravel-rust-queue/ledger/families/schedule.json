@@ -116,9 +116,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
-          "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
-          "verified_at": "2026-12-02T17:33:23.427Z",
+          "verified_at": "2026-12-02T17:36:40.047Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
         }
       ]
@@ -183,5 +183,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:33:23.427Z"
+  "updated_at": "2026-12-02T17:36:40.047Z"
 }

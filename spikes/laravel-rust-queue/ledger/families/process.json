@@ -111,9 +111,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
-          "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
-          "verified_at": "2026-12-02T17:33:23.427Z",
+          "verified_at": "2026-12-02T17:36:40.047Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
         }
       ]
@@ -146,9 +146,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
-          "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
-          "verified_at": "2026-12-02T17:33:23.427Z",
+          "verified_at": "2026-12-02T17:36:40.047Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
         }
       ]
@@ -181,9 +181,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
-          "run_id": "de8d62f3-a933-411e-9569-99b438cbadd0",
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
-          "verified_at": "2026-12-02T17:33:23.427Z",
+          "verified_at": "2026-12-02T17:36:40.047Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
         }
       ]
@@ -249,5 +249,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:33:23.427Z"
+  "updated_at": "2026-12-02T17:36:40.047Z"
 }
