@@ -91,17 +91,24 @@ class PestSelectionTest(unittest.TestCase):
               'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
             ('apps/gateway/app/Domain/Tasks/TaskTurn.php',
              ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
               'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php']),
             ('apps/gateway/app/Domain/Tasks/direct-operations.php',
              ['apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPullRequestContractTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskPublishTest.php',
+              'apps/gateway/tests/Feature/Tasks/ScheduledCollectorOutputTest.php',
               'apps/gateway/tests/Feature/Tasks/TaskSyncTest.php']),
             ('apps/gateway/app/Http/Controllers/Api/AgentThreadsController.php',
              ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php',
               'apps/gateway/tests/Feature/Http/TaskFamilyTest.php']),
             ('apps/gateway/app/Models/AgentThread.php',
-             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php']),
+             ['apps/gateway/tests/Feature/Tasks/TaskTurnContractTest.php',
+              'apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php']),
             ('apps/gateway/app/Http/Controllers/Api/DependencyBatchMergeController.php',
              ['apps/gateway/tests/Feature/Tasks/TaskMergeRoundTest.php',
+              'apps/gateway/tests/Feature/Tasks/TaskGitHubTokensTest.php',
               'apps/gateway/tests/Feature/Tasks/TaskPullRequestGateTest.php']),
             ('apps/gateway/config/task_pull_requests.php',
              ['apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php',
@@ -118,16 +125,40 @@ class PestSelectionTest(unittest.TestCase):
                 for pin in GATEWAY_PINS:
                     self.assertIn(pin, files)
                 self.assertIn('changed or mapped, 6 pin test files', detail)
-        for cli_path in ('apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php',
-                         'apps/cli/app/Commands/Concerns/ReadsTaskAgentOptions.php',
-                         'apps/cli/app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',
-                         'apps/cli/app/Commands/AiRouter/TaskGuardAiRouterCommand.php'):
+        cli_cases = [
+            ('apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php', []),
+            ('apps/cli/app/Commands/Concerns/ReadsTaskAgentOptions.php', []),
+            ('apps/cli/app/Commands/Projects/Concerns/ParsesTaskWorkspaceRouted.php',
+             ['apps/cli/tests/Feature/Projects/ProjectCommandsTest.php']),
+            ('apps/cli/app/Commands/AiRouter/TaskGuardAiRouterCommand.php',
+             ['apps/cli/tests/Feature/AiRouter/AiRouterCommandsTest.php']),
+        ]
+        for cli_path, extra in cli_cases:
             with self.subTest(path=cli_path):
                 cli_files, cli_status, _detail = pest_plan({'cli-tests': True}, [cli_path])['pest apps/cli']
                 self.assertEqual(cli_status, 'run')
                 self.assertIn('apps/cli/tests/Feature/Tasks/TaskCommandsTest.php', cli_files)
                 self.assertIn('apps/cli/tests/Feature/Extensions/TasksExtensionTest.php', cli_files)
                 self.assertIn('apps/cli/tests/Feature/CommandSurfaceTest.php', cli_files)
+                for expected in extra:
+                    self.assertIn(expected, cli_files)
+
+    def test_mcp_manifest_test_runs_build_api_when_docs_impact_did_not_run(self):
+        calls = []
+        mcp_test = 'apps/gateway/tests/Feature/Http/Mcp/TaskBriefContractMcpTest.php'
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=False)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(calls[0], ['bin/build-api'])
+        self.assertIn('vendor/bin/pest', calls[1])
+        calls.clear()
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', [mcp_test], 'detail', time.monotonic() + 30, api_built=True)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(len(calls), 1)
+        self.assertIn('vendor/bin/pest', calls[0])
 
     def test_renaming_a_tasks_file_out_of_tasks_still_selects_tasks_tests(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -784,10 +815,17 @@ class CiPolicyTest(unittest.TestCase):
         output = io.StringIO()
         with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
             code = check['main'](['--only', 'ci-policy'])
-        self.assertEqual(ran, check['CI_POLICY'])
+        self.assertEqual(ran, check['ci_policy_commands'](['.agents/swamp-upstream/skills/swamp/SKILL.md']))
         self.assertEqual(code, 0)
         self.assertIn('  passed       ci-policy (', output.getvalue())
         self.assertIn('selected by .agents/swamp-upstream/skills/swamp/SKILL.md, which a policy test reads', output.getvalue())
+
+    def test_ci_policy_scopes_to_referencing_test_files_for_non_tooling_changes(self):
+        self.assertEqual(check['ci_policy_commands'](['bin/task-check']), check['CI_POLICY'])
+        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/TaskTurn.php']),
+                         [['python3', '-m', 'unittest', 'tools/test_ci_task_check.py']])
+        self.assertEqual(check['ci_policy_commands'](['apps/gateway/app/Domain/Tasks/direct-operations.php']),
+                         [['python3', '-m', 'unittest', 'tools/test_ci_build_plan.py', 'tools/test_ci_task_check.py']])
 
     def test_a_docs_page_that_no_policy_test_reads_leaves_the_part_to_ci(self):
         ran = []
@@ -879,7 +917,7 @@ class CiPolicyTest(unittest.TestCase):
                          'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
                          'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
                          'timed': lambda name, *_args, **_kwargs: ran.append(name) or Part(name, 'passed'),
-                         'ci_policy': lambda _deadline, _input: ran.append('ci-policy') or Part('ci-policy', 'passed')}
+                         'ci_policy': lambda _deadline, _input, _paths=(): ran.append('ci-policy') or Part('ci-policy', 'passed')}
                 with patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
                     code = check['main'](['--only', 'ci-policy,docs-lint,check-flows'])
                 self.assertEqual(code, 0)
@@ -903,7 +941,7 @@ class CiPolicyTest(unittest.TestCase):
                  'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
                  'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
                  'timed': lambda name, *_args, **_kwargs: order.append(name) or Part(name, 'passed'),
-                 'ci_policy': lambda _deadline, _input: order.append('ci-policy') or Part('ci-policy', 'passed'),
+                 'ci_policy': lambda _deadline, _input, _paths=(): order.append('ci-policy') or Part('ci-policy', 'passed'),
                  'fixture_population': lambda _plan, _deadline, _table: order.append('fixture-population') or Part('fixture-population', 'passed'),
                  'pest_plan': lambda _jobs, _paths, _base: order.append('pest') or [],
                  'fixtures': lambda _plan, _deadline, _table, _paths: order.append('fixtures') or Part('fixtures', 'passed'),
