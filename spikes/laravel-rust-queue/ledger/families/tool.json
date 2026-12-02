@@ -223,7 +223,7 @@
     },
     "tool.remove": {
       "blockers": [
-        "Full live PHP and Rust parity remains pending for the approved slice."
+        "Live oversized-plan admission parity remains pending."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:26:57Z",
@@ -258,6 +258,16 @@
           "run_id": "c23e0695-7e85-43fe-9807-3f2af1aef054",
           "verdict": "failed",
           "verified_at": "2026-12-02T20:34:52Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tool/remove/proof.yaml"
+        },
+        {
+          "case_id": "tool.remove-paired-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tool/remove/evidence/nested-gateway-live-pair.json",
+          "notes": "Both owners matched the public receipt and keyed replay. Independent readback verified physical removal, retained conffile, deleted membership, and unchanged held neighbor. Both fixture namespaces and staging trees retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "2e6b2964-2a78-46da-8455-a5fe4c888a3b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:06:07Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tool/remove/proof.yaml"
         }
       ]
@@ -306,5 +316,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:05:14Z"
+  "updated_at": "2026-12-02T21:07:15Z"
 }
