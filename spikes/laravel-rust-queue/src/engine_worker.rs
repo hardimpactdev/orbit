@@ -75,6 +75,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "conn.environment_restart.r1",
     ]
     .into_iter()
+    .chain(crate::families::instance::LOCAL_PLANS.iter().copied())
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
     .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({

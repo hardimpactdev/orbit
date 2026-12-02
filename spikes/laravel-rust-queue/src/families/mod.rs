@@ -12,6 +12,7 @@ mod cluster;
 pub(crate) mod node_tool;
 pub(crate) mod conn_tasks;
 pub(crate) mod instance_fleet;
+pub(crate) mod instance;
 
 pub(crate) fn register(routing: &mut Routing) {
     core_ops::register(routing);
@@ -39,6 +40,7 @@ fn handler(kind: &str) -> laravel::Result<&'static EngineHandler> {
         node_tool::ENGINE_HANDLERS,
         conn_tasks::ENGINE_HANDLERS,
         instance_fleet::ENGINE_HANDLERS,
+        instance::ENGINE_HANDLERS,
         tool::ENGINE_HANDLERS,
         cluster::ENGINE_HANDLERS,
     ]
