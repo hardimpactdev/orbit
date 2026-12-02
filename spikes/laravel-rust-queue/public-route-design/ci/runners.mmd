@@ -18,9 +18,9 @@ sequenceDiagram
   %%> Requirements:
   %%> - Active peer with Gateway authority.
   alt Gateway access granted
-    Note over GW: Read fleet snapshot
+    Note over GW: Select active CI Nodes
     %%> How:
-    %%> - Select active CI-role Nodes, their managed capacity, current proof copies and stored metrics facts.
+    %%> - Record the request time and select Nodes with the active CI role.
     GW->>GH: Read self-hosted jobs<br/>48-hour window
     %%> How:
     %%> - The Gateway source can serve cached jobs. It retains per-repository errors and unfinished refresh markers.
@@ -31,7 +31,7 @@ sequenceDiagram
     end
     Note over GW: Assemble the runner view
     %%> How:
-    %%> - Join runner names to jobs, calculate places with the Proof capacity rule and derive recent job statistics.
+    %%> - Read current proof copy occupancy and stored host metrics. Join runners to jobs and apply the Proof capacity rule.
     GW-->>CLI: Return snapshot<br/>200 with no-store
     %%> Result:
     %%> - Return both available sources and the field-level errors for sources that failed.
