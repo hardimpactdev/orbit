@@ -38,12 +38,22 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
         r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
         r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
         r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"
-        r"Host key verification failed|Connection closed|bad ownership or modes|a password is required|"
+        r"Host key verification failed|Connection closed|bad (?:owner|ownership) or modes|a password is required|"
+        r"could not open user authorized keys|account is locked|missing privilege separation directory|"
+        r"OpenSSL version mismatch|error while loading shared libraries|GLIBC_[0-9.]+|"
         r"accepted publickey|session opened|session closed|invalid user|user not allowed|"
         r"kex_exchange_identification|fork failed|resource temporarily unavailable|no such file or directory|"
         r"preauth child [0-9]+ (?:exited with status|terminated by signal) [0-9]+|preauth|"
         r"refusing connection|beginning maxstartups throttling|penalty: (?:caused crash|failed authentication)|"
-        r"error in libcrypto|could not load host key|sshd-session|sshd-auth|bad packet length|fatal:|"
+        r"error in libcrypto|could not load host key|bad packet length|fatal:|"
+        r"unable to load host key|ssh_msg_recv failed|stdfd_devnull failed|unable to create connection|"
+        r"cipher_init failed|dup2 stdin failed|dup2 stdout failed|could not chroot|chdir failed|"
+        r"internal error: (?:no startup pipe|hostkeys confused|monitor received no hostkeys)|"
+        r"ssh_sandbox_(?:init|child)|seccomp|privsep|operation not permitted|invalid argument|broken pipe|"
+        r"bad remote protocol version identification|fork of unprivileged child failed|"
+        r"exec of /usr/lib/openssh/sshd-(?:session|auth) failed|sshd-session|sshd-auth|"
+        r"prometheus config mode [0-7]{3,4}|(?:prometheus|grafana) state (?:created|running|restarting|exited|dead) exit [0-9]+ restarts [0-9]+|"
+        r"error loading config|failed to open|"
         r"failed to mount|failed to start|failed to create|failed to set up|"
         r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
         r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
@@ -53,6 +63,8 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     )
     if safe:
         diagnostics[path.name] = sorted(set(safe))
+    if path.name == "sshd.log" and "by PAM account configuration" in log:
+        diagnostics.setdefault(path.name, []).append("PAM account authorization denied")
 statuses = {"pending", "running", "succeeded", "failed", "skipped", "cancelled", "interrupted"}
 workflows = {
     "7398163d-b3e5-48dd-9b25-62cf89fe4c65": "metrics.enable",

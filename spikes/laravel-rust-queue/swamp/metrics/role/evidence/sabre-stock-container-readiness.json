@@ -1,0 +1,35 @@
+{
+  "case_id": "metrics-role-stock-container-readiness",
+  "run_id": "a48c266b-17f9-438c-80a4-a85a6ff805db",
+  "workflow": "metrics-role-paired",
+  "mode": "paired",
+  "verified_at": "2026-12-02T22:57:09Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "fixture": {
+    "pinned_ssh_with_pam_ready": true,
+    "swamp_authenticated_websocket_ready": true
+  },
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "owner": "stock-php",
+      "native_run_bound": true,
+      "completed_steps": ["Install Docker", "Write the configuration"],
+      "failed_step": "Start the containers",
+      "last_running_child_steps": ["prometheus_ready", "grafana_login"],
+      "terminal_status": "failed",
+      "error_code": "operation.native_failed"
+    },
+    "metrics.disable": {
+      "reached": false
+    },
+    "rust_leg_reached": false
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

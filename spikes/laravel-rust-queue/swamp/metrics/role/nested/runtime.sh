@@ -19,8 +19,14 @@ python3 "$bundle/registry.py" "$bundle/images" >"$base/registry.log" 2>&1 &
 systemctl start docker.service
 docker pull --quiet prom/prometheus:v3.5.0 >"$base/pull.log" 2>&1
 docker pull --quiet grafana/grafana:12.1.1 >>"$base/pull.log" 2>&1
+systemctl start systemd-user-sessions.service
+test ! -e /run/nologin
 /usr/sbin/sshd -t -f "$base/sshd.conf" -E "$base/sshd.log"
-/usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log" &
+(
+    # Match the host ssh.service umask when publishing files over SSH.
+    umask 022
+    exec /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"
+) &
 
 chmod 0711 "$outer" "$outer/legs" "$outer/$owner" "$outer/$owner/apps" "$source" "$source/public"
 install -d -o orbit -g orbit -m 0711 "$base"
@@ -165,7 +171,18 @@ as_orbit php artisan queue:work gateway --queue=operation-starts,operations-prom
 timeout 20 bash -c '
     until curl --noproxy "*" --cacert "$ORBIT_HOME/ca/root.pem" -fs -o /dev/null https://gateway.orbit/up; do sleep .3; done
 '
-php "$bundle/observe.php" lifecycle "$base" "$owner" >"$base/result.pending.json"
+if ! php "$bundle/observe.php" lifecycle "$base" "$owner" >"$base/result.pending.json"; then
+    {
+        stat -c 'prometheus config mode %a' /etc/orbit/metrics/prometheus.yml 2>/dev/null || true
+        for service in prometheus grafana; do
+            container="orbit-metrics-$service"
+            timeout 5 docker inspect --format "$service state {{.State.Status}} exit {{.State.ExitCode}} restarts {{.RestartCount}}" "$container" 2>/dev/null || true
+            timeout 5 docker logs --tail 30 "$container" 2>&1 \
+                | grep -Eio 'permission denied|address already in use|error loading config|failed to open|no such file or directory' || true
+        done
+    } >"$base/metrics-host-readiness.log"
+    exit 1
+fi
 docker volume rm orbit-metrics-prometheus-data orbit-metrics-grafana-data >"$base/volume-cleanup.log" 2>&1
 test -z "$(docker ps -aq)"
 test -z "$(docker volume ls -q)"
