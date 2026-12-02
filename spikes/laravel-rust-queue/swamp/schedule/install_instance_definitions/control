@@ -172,7 +172,8 @@ if [[ $owner == php ]]; then
         $expire = app(App\Actions\Operations\ExpireOperationAction::class);
         $until = hrtime(true) + 360_000_000_000;
         do {
-            $operations = $job::open([(string) getenv("FIXTURE_KIND")]);
+            $kind = (string) getenv("FIXTURE_KIND");
+            $operations = $job::open($kind === "schedule.create" ? ["schedule.run"] : [$kind]);
             foreach ($operations->pluck("id") as $id) {
                 $job->settleOne($id, $step, $expire);
             }

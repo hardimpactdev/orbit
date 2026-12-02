@@ -12,12 +12,12 @@ def target(*args):
     return subprocess.check_output([base / "fixture/fx", "target", name, "--", *args], text=True)
 
 marker = "/home/orbit/.native-schedule-proof"
-assert target("cat", marker).splitlines() == ["private-native-fixture-sentinel"]
+assert target("cat", marker).splitlines() == ["private-native-fixture-sentinel"] * 2
 assert target("stat", "-c", "%U", marker).strip() == "orbit"
 identifier = f"SYSLOG_IDENTIFIER=orbit-schedule-{verdict['enabled']}"
 journal = target("journalctl", "--quiet", "--output=cat", "--no-pager", identifier)
-assert journal.splitlines().count("native-schedule-journal") == 1
+assert journal.splitlines().count("native-schedule-journal") == 2
 for key in ("disabled", "enabled"):
     del verdict[key]
-verdict["parity"].update(account_verified=True, journal_markers=1)
+verdict["parity"].update(account_verified=True, journal_markers=2)
 (base / f"{owner}.json").write_text(json.dumps(verdict))

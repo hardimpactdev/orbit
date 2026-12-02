@@ -55,6 +55,15 @@ def stock_trigger(repo, schedule):
     return config.is_file() and f"schedule-{schedule}:" in config.read_text()
 
 
+def trigger_state(schedule, enabled):
+    if owner == "rust":
+        count = db.execute("SELECT count(*) FROM schedule_native_effective WHERE schedule_id=?", [schedule]).fetchone()[0]
+        require(count == int(enabled), "effective native trigger differs")
+        return db.execute("SELECT trigger_epoch FROM schedule_native_definitions WHERE schedule_id=?", [schedule]).fetchone()[0]
+    require(stock_trigger(directory / "swamp", schedule) == enabled, "effective stock trigger differs")
+    return None
+
+
 def create(name, enabled, calendar):
     path = "/schedules"
     payload = {"target_type": "node", "target_id": 2, "name": name, "calendar": calendar,
@@ -119,6 +128,14 @@ def main():
     now = int(time.time())
     second = (now + 18) % 60
     enabled, first = create("native-enabled", True, f"{second} * * * * *")
+    phase = "disable-enable"
+    epoch = trigger_state(enabled, True)
+    operation("POST", f"/schedules/{enabled}/disable", "schedule.disable")
+    trigger_state(enabled, False)
+    operation("POST", f"/schedules/{enabled}/activate", "schedule.enable")
+    rearmed = trigger_state(enabled, True)
+    if owner == "rust":
+        require(rearmed == epoch + 1, "re-arming did not advance the trigger epoch")
     phase = "first-due-fire"
     stop = time.monotonic() + 55
     while True:
@@ -148,6 +165,18 @@ def main():
         require(stock_fire.get("workflow_id") == definition("native-enabled")[1], "projected stock fire belongs to another workflow")
         parent = stock_fire.get("run_id")
     require(isinstance(parent, str) and parent, "fire identity is missing")
+    phase = "manual-run"
+    manual = request("POST", f"/schedules/{enabled}/run", 202, key=secrets.token_hex(16))
+    require(manual["kind"] == "schedule.run" and manual["id"] != fire_id, "manual Run reused automatic fire")
+    stop = time.monotonic() + 30
+    while manual["status"] in ("queued", "running", "waiting"):
+        require(time.monotonic() < stop, "manual Run did not settle")
+        time.sleep(.25)
+        manual = request("GET", f"/operations/{manual['id']}", 200)
+    require(manual["status"] == "succeeded" and manual["result"] == {"ready": True}, "manual Run failed")
+    if owner == "rust":
+        manual_claim = db.execute("SELECT trigger_epoch,disposition FROM schedule_native_fires WHERE operation_id=?", [manual["id"]]).fetchone()
+        require(manual_claim == (None, "admitted"), "manual Run has an automatic slot")
     phase = "enabled-destroy"
     destroy(enabled, first)
     require(request("GET", f"/operations/{history[0][0]}", 200)["status"] == "succeeded", "fire history removed")
@@ -157,7 +186,7 @@ def main():
         "elapsed_ms": round(1000 * (time.monotonic() - started)),
         "parity": {"create_status": 202, "active_enabled": True, "active_disabled": True,
                    "create_replay": True, "stable_repeat": True, "changed_spec_conflict": 409,
-                   "automatic_fire_operations": 1, "fire_history_private": True,
+                   "automatic_fire_operations": 1, "manual_run_operations": 1, "trigger_rearmed": True, "fire_history_private": True,
                    "effective_trigger_verified": True, "material_retired": True,
                    "destroy_status": 202, "destroy_replay": True, "history_retained": True},
     }))
