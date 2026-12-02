@@ -101,10 +101,7 @@
       ]
     },
     "tasks.check": {
-      "blockers": [
-        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner.",
-        "The bounded guest service start, read and stop passed a direct nested guest probe. Qualify signed transport, capture command outcome and any required sanitized output, and prove Gateway admission, cancellation and result parity."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -117,19 +114,18 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "a722ac9ab910ab2c221dd3681fb087d13f899dff",
-        "missing_primitives": [
-          "Invocation-bound output evidence for the declared bounded guest check."
-        ],
+        "commit": "ce1bf16e7d1cb6b8c20a5b1bc63ba25f146c293d",
+        "missing_primitives": [],
         "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_check.rs",
           "apps/agent/crates/instance/src/guest_process.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.check",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-check-stock-contract",
@@ -140,6 +136,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:37:59.778Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/check/proof.yaml"
+        },
+        {
+          "case_id": "tasks-check-live-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/check/evidence/live-pair.json",
+          "notes": "Fixed passing local baseline on independently disposable ready copies. Both legs produced identical public results and verified zero fixture leftovers. The stock run was b1ccc0a9-7fac-4ac6-a4c3-979d63856e5e. The Rust run recorded five signed steps.",
+          "php_vs_rust_parity": true,
+          "run_id": "02063408-14c2-42c3-add5-3374d160a578",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:53:48Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/check/live/proof.yaml"
         }
       ]
     },
