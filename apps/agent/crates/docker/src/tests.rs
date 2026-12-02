@@ -1014,6 +1014,76 @@ fn absent_deletes_exactly_that_container_and_never_its_volumes() {
 }
 
 #[test]
+fn presence_read_distinguishes_a_missing_container_from_an_inspect_failure() {
+    let fake = Fake::new();
+    let input = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 3,
+                       "presence": true, "replay": "first", "labels": ["owner"]});
+    let read = || crate::container_read_presence(&input).map_err(|error| error.code);
+    assert_eq!(read(), Ok(None));
+
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    fake.change("web-1", |container| {
+        container.labels.insert("owner".into(), "fixture".into());
+    });
+    let container = read().unwrap().unwrap();
+    assert_eq!(container.id, id);
+    assert_eq!(
+        container.labels.unwrap().get("owner").map(String::as_str),
+        Some("fixture")
+    );
+
+    fake.state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("json", (500, None, None));
+    assert_eq!(read(), Err("docker.api_failed"));
+    assert!(fake.changing().is_empty());
+}
+
+#[test]
+fn fenced_absence_deletes_by_full_id_and_retries_without_changes() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    let order = fake.order(&json!({"state": "absent", "expected_id": id, "force": true}));
+    assert_eq!(container_ensure(&order), Ok(1));
+    assert_eq!(container_ensure(&order), Ok(0));
+    assert_eq!(
+        fake.changing(),
+        [format!("DELETE /containers/{id}?v=false&force=true")]
+    );
+}
+
+#[test]
+fn fenced_absence_refuses_a_replacement_a_rename_and_an_ambiguous_inspect() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    let order = fake.order(&json!({"state": "absent", "expected_id": id, "force": true}));
+    let assert_absent = fake.order(&json!({"state": "absent", "expected_id": null}));
+    let code = |order| container_ensure(order).map_err(|failure| failure.code);
+    fake.with("web-1", &"b".repeat(64), "exited");
+    assert_eq!(code(&order), Err("docker.container_id_mismatch"));
+    assert_eq!(code(&assert_absent), Err("docker.container_id_mismatch"));
+    fake.state.lock().unwrap().containers.clear();
+    fake.with("renamed", &id, "exited");
+    assert_eq!(code(&order), Err("docker.readback_mismatch"));
+    assert_eq!(code(&assert_absent), Ok(0));
+    fake.state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("json", (500, None, None));
+    assert_eq!(code(&assert_absent), Err("docker.api_failed"));
+    assert_eq!(
+        code(&fake.order(&json!({"state": "absent", "expected_id": "abc"}))),
+        Err("docker.input_invalid")
+    );
+    assert!(fake.changing().is_empty());
+}
+
+#[test]
 fn an_answer_for_another_name_is_refused() {
     let fake = Fake::new();
     // `abc` is no container name, but Docker resolves it as the ID prefix of web-1.

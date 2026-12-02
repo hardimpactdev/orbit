@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Candidate design from pinned PHP. See user-create.md.
-  %% status: draft
+  %% Migration scope reviewed against origin/main. See user-create.md.
+  %% status: superseded by user-create-r2.mmd
   %% command: database:user:create
   %% kind: database_user.create
   autonumber
@@ -52,6 +52,10 @@ sequenceDiagram
   Note over GW,R: Settle failure
   %%> Result:
   %%> - Keep the existing user records intact. Reconcile only the original role and grant orders and preserve the stock failure outcome.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
   end
   loop Until terminal
   CLI->>GW: operation:show OPERATION

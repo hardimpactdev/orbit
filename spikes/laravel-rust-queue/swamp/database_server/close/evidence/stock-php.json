@@ -1,0 +1,92 @@
+{
+  "expected": [
+    "Known-open fixture permits PING",
+    "HTTP 202 and succeeded with default_open=false",
+    "Gateway projects closed, fresh unauthenticated PING returns NOAUTH and authenticated PING returns PONG",
+    "NOAUTH persists after restart",
+    "Cleanup verifies zero fixture records, containers and volumes"
+  ],
+  "fixture": "mddb-d1d3fdf7148f1b62",
+  "jobs": [
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 140712,
+          "name": "apply-and-observe",
+          "observed": [
+            {
+              "kind": "database_server.create",
+              "operation_id": 398,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "kind": "database_server.close",
+              "operation_id": 417,
+              "result": {
+                "default_open": false
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-close",
+              "effect_verified": true
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 19,
+          "name": "verify-effect",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 10431,
+          "name": "remove-fixture",
+          "observed": [
+            {
+              "kind": "database_server.destroy",
+              "operation_id": 424,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-close",
+              "leftovers": 0
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 19,
+          "name": "verify-zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "php_source": "592bb9ef8beb92b355ddb25476ec3d51e93505bc",
+  "php_vs_rust_parity": false,
+  "reviewed_php_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "run_id": "0fd979b8-4b7d-4a15-8b99-8e8e25a5b957",
+  "scenario_id": "migration-database-server-close-php",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "timing": {
+    "completedAt": "2026-12-02T13:26:56.649Z",
+    "duration": 151393,
+    "startedAt": "2026-12-02T13:24:25.256Z"
+  },
+  "verdict": "passed"
+}

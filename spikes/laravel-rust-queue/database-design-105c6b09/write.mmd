@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Candidate design from pinned PHP. See write.md.
-  %% status: draft
+  %% status: reviewed
   %% command: database:query
   %% kind: database.write
   autonumber
@@ -18,30 +18,34 @@ sequenceDiagram
   %%> - syntax: `orbit database:query SLUG SQL --write`
   Note over GW: Select and bind plan
   %%> Requirements:
-  %%> - Apply stock SQL admission, then match one PostgreSQL UPDATE shape targeting a single key.
+  %%> - Apply stock SQL admission, then match a standalone active Docker-managed PostgreSQL Connection and one qualified integer UPDATE by a single integer primary key.
   %%> - Pin managed Connection, server placement, database, login, checked identifiers and encrypted values. Hold the database against competing changes.
   GW-->>CLI: 202 Accepted<br/>OPERATION
   %%> Result:
   %%> - Return the committed Operation ID for ordinary polling.
   GW->>R: Wake bound worker
   %%> Inputs:
-  %%> - Load the persisted target, revision, capabilities and exact sequence. Sign one order per resource call.
+  %%> - Load the pinned target and worker owner. Use orbit-nats machine types and canonical subjects. Recover each step by its durable order identity.
   R->>N: Read exact container<br/>docker.container.read
   %%> How:
-  %%> - Record the first signed image, full ID and start instant of the admitted server.
+  %%> - Sign the exact name with replay=first. Match the configured image and running state before pinning the full ID and start instant.
   N-->>R: Bound container run
   %%> Returns:
   %%> - Require the running admitted image.
   R->>N: Apply guarded update<br/>postgres.row.update
   %%> How:
-  %%> - Within one transaction on the pinned database check the table shape and key, apply once, verify the value and commit.
+  %%> - Within one transaction on the pinned database, verify the plain table and key, refuse automatic effects on other columns or rows, apply once, verify the value and commit.
   N-->>R: Committed count receipt
   %%> Returns:
   %%> - Return authenticated commit status and affected count. Keep operand values and diagnostics private.
   alt Confirmed outcome
   Note over GW,R: Project terminal result
   %%> Result:
-  %%> - Match receipt and resource fences. Publish the stock active result with row_count and truncated.
+  %%> - Match receipt and resource fences. Publish backend=active, row_count=0 or 1 and truncated=false.
+  else Cancellation or deadline
+  Note over GW,R: Keep effect fence
+  %%> Result:
+  %%> - Before dispatch, settle cancellation or timeout. After dispatch, recover the authoritative result or settle unknown without resubmitting.
   else Refusal or uncertain effect
   Note over GW,R: Settle failure
   %%> Result:

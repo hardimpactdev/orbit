@@ -1,10 +1,10 @@
-# Tool Update R1 review
+# Tool Update R2 review
 
-An owned installed Debian package moving to one higher explicitly admitted coordinate within the recorded constraint. Candidate selection remains closed pending the signed metadata and package capability prerequisites. [Optimized chart](tool-update.mmd)
+An owned installed Debian package moving to one higher explicitly admitted coordinate within the recorded constraint. Candidate selection requires the signed metadata reads and guarded APT write. [Optimized chart](tool-update.mmd)
 
 ## Existing and source pins
 
-PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.
+PHP and docs use source `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The table records the exact blobs.
 
 | Source | Blob |
 | --- | --- |
@@ -23,13 +23,15 @@ PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table re
 
 ## Admission, execution and retirement
 
-Resolve ToolOwning at the PHP front door. Admission locks the Node and relevant rows, checks ToolConvergeIntent::assertIdle, sets the manager-derived Tools scope lock, and freezes policy and admitted ownership. Keep keyed replay, late receipt generation precedence and the existing readmission of preceding-release PHP work on their owners. List, show, manager list, scan and adopt remain separate recorded-state surfaces.
+At the PHP front door, `POST /api/v1/tools/{tool}/update` resolves ToolOwning and accepts an optional repository and desired version. Admission locks the Node and relevant rows, checks ToolConvergeIntent::assertIdle, sets the manager-derived Tools scope lock, and freezes policy and admitted ownership. Keep keyed replay, late receipt generation precedence and the existing readmission of preceding-release PHP work on their owners. List, show, manager list, scan and adopt remain separate recorded-state surfaces.
 
 Manager setup is skipped for update. Named-source hold preferences, source refresh and repinning, Homebrew readability, cask metadata and non-APT action selection remain stock. Keep external Conn Server authority and the release recipe branch. An exact owned match or held mismatch preserves its stock decision before any write.
 
-Move Prepare package commands and Choose package action into the Gateway planner. Replace the manager-version probe, installed probe and candidate/removal-plan probe with separate typed reads. Replace Apply/Remove the package with one guarded package.ensure. Replace the final APT inventory with a new package.read, leaving Decode and Assert in the Gateway. The successful mutation is four signed read requests with four core replies and one signed mutation order with one durable receipt. A completed no-write decision uses three read requests and replies. The stock workflow dispatches no signed executor orders on this slice.
+Move Prepare package commands and Choose package action into the Gateway planner. Replace the manager-version probe, installed probe and exact candidate probe plus transaction prequalification with separate typed reads. Replace Apply/Remove the package with one guarded `package.ensure`. Replace the final APT inventory with a new package.read, leaving Decode and Assert in the Gateway. The successful mutation is four signed read requests with four core replies and one signed mutation order with one durable receipt. A completed no-write decision uses three read requests and replies. The stock workflow dispatches no signed executor orders on this slice.
 
-Package owner workspace executor-package-4403 provides exact primitive source a5dbda97eb0e2c3b606c238f2264e4b694de6aad and native evidence 756d327ac9d3b7181f615be811da06a1446e6015. It is a local branch contract, with tested isolated fixture predicates and optional receipt attestation. Its package.read covers installed versions and holds, not the manager-version, candidate or removal-plan observations. Those narrow typed reads and any action advertisement or signer deployment remain eligibility gaps. Never treat its synthetic-package proof as public Tool parity. Retire only after the remaining manager/source/ownership branches and old-writer retirement are proved.
+Landed `package.ensure` (#4429, hardened by #4475) reads installed state internally, checks exact availability with madison, simulates and rejects transactions naming another package, then applies and reads back. Its simulation and live install are separate commands. Require the exact single-package and expected installed-state guard to hold through the live transaction under APT serialization. The internal probes are part of the mutation, and the catalogue exposes no `package.read`, manager-version or candidate/plan read. Verify stock conffile behavior and error mapping on the paired proof before enabling the slice. The stock decision uses `tool.version_probe_failed` for an absent update and `tool.package_held` for a held mismatch. Preserve `unchanged` for a compliant exact match and `blocked_by_constraint` when the stock candidate decision permits a constraint skip. Exact pin selection uses madison. Leave unpinned policy selection, other managers, named repositories, non-higher transitions and package takeovers outside this approval.
+
+Use ADR 0275 and #4490 from the migration base `f9f06d2cb1`. Sign shared `orbit_nats::machine::OrderPayload` with `orbit_nats::crypto::OrderSigner`. Use `orbit_nats::subjects::node_reads` for signed core request/reply and `node_orders` / `node_receipts` for durable orders and receipts. Check reported capabilities before admission. Keep the Operation, steps, retry and expiry policy on their saved worker owner.
 
 ## Planned comparison
 

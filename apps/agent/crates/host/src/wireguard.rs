@@ -1,0 +1,266 @@
+//! The public key and allowed-IP peer set of one live interface.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crypto_box::SecretKey;
+use serde::{Deserialize, Serialize};
+
+use crate::conditional::{conflict, object};
+use zeroize::Zeroizing;
+
+use crate::{bounded, invalid, Failure, System};
+
+type Peers = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Interface {
+    interface: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ensure {
+    interface: String,
+    public_key: String,
+    peers: Vec<Peer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Peer {
+    public_key: String,
+    allowed_ips: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicKey {
+    public_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeerSet {
+    peers: Peers,
+}
+
+/// Derives only the public key from one node-local `WireGuard` private key file.
+///
+/// # Errors
+///
+/// Invalid path, failed read or malformed key file.
+pub fn wireguard_key_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<PublicKey, Failure> {
+    let KeyFile { path } = object(input)?;
+    if !bounded(&path) {
+        return Err(invalid("WireGuard key file"));
+    }
+    let file = crate::private_file::private_contents(system, &path, 45).map_err(|_| failure())?;
+    let public_key = file
+        .map(|bytes| {
+            let wire = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            let mut key = Zeroizing::new([0; 32]);
+            let length = STANDARD
+                .decode_slice(wire, &mut *key)
+                .map_err(|_| failure())?;
+            if length != key.len() || key.iter().all(|&b| b == 0) {
+                return Err(failure());
+            }
+            Ok(STANDARD.encode(SecretKey::from(*key).public_key().as_bytes()))
+        })
+        .transpose()?;
+    Ok(PublicKey { public_key })
+}
+
+/// Reads public peer keys and allowed IPs independently of a write.
+///
+/// # Errors
+///
+/// Invalid interface, failed read or malformed peer state.
+pub fn wireguard_peers_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<PeerSet, Failure> {
+    let Interface { interface } = object(input)?;
+    validate_interface(&interface)?;
+    Ok(PeerSet {
+        peers: peers(system, &interface)?,
+    })
+}
+
+/// Converges the exact public allowed-IP peer set while retaining the interface's installed key.
+///
+/// # Errors
+///
+/// Invalid input, an unexpected interface key, failed write or failed read-back.
+pub fn wireguard_peers_ensure(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<u32, Failure> {
+    let Ensure {
+        interface,
+        public_key,
+        peers: requested,
+    } = object(input)?;
+    validate_interface(&interface)?;
+    if !valid_key(&public_key) || requested.len() > 128 {
+        return Err(invalid("WireGuard key or peer count"));
+    }
+    let mut desired = Peers::new();
+    let mut prefixes = BTreeSet::new();
+    for peer in requested {
+        if !valid_key(&peer.public_key)
+            || peer.public_key == public_key
+            || peer.allowed_ips.len() > 32
+        {
+            return Err(invalid("WireGuard peer"));
+        }
+        let mut allowed = BTreeSet::new();
+        for address in peer.allowed_ips {
+            let prefix = cidr(&address).ok_or_else(|| invalid("WireGuard allowed IP"))?;
+            if !prefixes.insert(prefix.clone()) {
+                return Err(invalid("duplicate WireGuard allowed IP"));
+            }
+            allowed.insert(prefix);
+        }
+        if desired.insert(peer.public_key, allowed).is_some() {
+            return Err(invalid("duplicate WireGuard peer"));
+        }
+    }
+    if key(system, &interface)?.as_ref() != Some(&public_key) {
+        return Err(conflict());
+    }
+    let live = peers(system, &interface)?;
+    let mut args = vec!["set".to_owned(), interface.clone()];
+    let mut changes = 0;
+    for removed in live.keys().filter(|peer| !desired.contains_key(*peer)) {
+        args.extend(["peer".to_owned(), removed.clone(), "remove".to_owned()]);
+        changes += 1;
+    }
+    for (peer, allowed) in desired
+        .iter()
+        .filter(|(peer, allowed)| live.get(*peer) != Some(*allowed))
+    {
+        args.extend([
+            "peer".to_owned(),
+            peer.clone(),
+            "allowed-ips".to_owned(),
+            allowed.iter().cloned().collect::<Vec<_>>().join(","),
+        ]);
+        changes += 1;
+    }
+    if changes != 0 {
+        if key(system, &interface)?.as_ref() != Some(&public_key) {
+            return Err(conflict());
+        }
+        command(system, args)?;
+        if key(system, &interface)?.as_ref() != Some(&public_key)
+            || peers(system, &interface)? != desired
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(changes)
+}
+
+fn validate_interface(name: &str) -> Result<(), Failure> {
+    if name.is_empty()
+        || name.len() > 15
+        || matches!(name, "all" | "." | "..")
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(invalid("WireGuard interface"));
+    }
+    Ok(())
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 44
+        && STANDARD
+            .decode(key)
+            .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|&b| b != 0))
+}
+
+fn cidr(value: &str) -> Option<String> {
+    let (ip, bits) = value.split_once('/')?;
+    let ip: IpAddr = ip.parse().ok()?;
+    let bits: u32 = bits.parse().ok()?;
+    let (number, width) = match ip {
+        IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32),
+        IpAddr::V6(ip) => (u128::from(ip), 128),
+    };
+    if bits > width || (bits..width).any(|bit| number & (1 << (width - bit - 1)) != 0) {
+        return None;
+    }
+    Some(format!("{ip}/{bits}"))
+}
+
+fn failure() -> Failure {
+    Failure::new(
+        "wireguard.command_failed",
+        "WireGuard public state unavailable or could not be applied",
+    )
+}
+
+fn command(system: &impl System, arguments: Vec<String>) -> Result<String, Failure> {
+    let mut argv = vec!["/usr/bin/wg".to_owned()];
+    argv.extend(arguments);
+    system
+        .run_clean(Duration::from_secs(3), &argv)
+        .map_err(|_| failure())
+}
+
+fn key(system: &impl System, name: &str) -> Result<Option<String>, Failure> {
+    let output = command(
+        system,
+        vec!["show".to_owned(), name.to_owned(), "public-key".to_owned()],
+    )?;
+    match output.trim() {
+        "(none)" => Ok(None),
+        key if valid_key(key) => Ok(Some(key.to_owned())),
+        _ => Err(failure()),
+    }
+}
+
+fn peers(system: &impl System, name: &str) -> Result<Peers, Failure> {
+    let output = command(
+        system,
+        vec!["show".to_owned(), name.to_owned(), "allowed-ips".to_owned()],
+    )?;
+    if output.len() > 24 * 1024 {
+        return Err(failure());
+    }
+    let mut result = Peers::new();
+    for line in output.lines() {
+        let (key, allowed) = line.split_once('\t').ok_or_else(failure)?;
+        if !valid_key(key) {
+            return Err(failure());
+        }
+        let allowed = if allowed == "(none)" {
+            BTreeSet::new()
+        } else {
+            allowed
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .filter(|field| !field.is_empty())
+                .map(|field| cidr(field).ok_or_else(failure))
+                .collect::<Result<_, _>>()?
+        };
+        if result.insert(key.to_owned(), allowed).is_some() {
+            return Err(failure());
+        }
+    }
+    Ok(result)
+}

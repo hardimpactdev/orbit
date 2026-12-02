@@ -1,0 +1,49 @@
+id: 09a308fb-aa8f-46a1-b8d9-78efc300d2bc
+name: cluster-router-unset-stock-php
+version: 1
+description: Clear and replay a dormant Router assignment through the staged Gateway.
+inputs:
+  type: object
+  properties:
+    runner: {type: string, pattern: '^/home/orbit/router-unset\.[a-zA-Z0-9]+/scenario$'}
+  required: [runner]
+  additionalProperties: false
+jobs:
+  - name: router-unset
+    steps:
+      - name: delete-and-replay
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: router-unset-delete
+          methodName: execute
+          inputs:
+            env: {RUNNER: '${{ inputs.runner }}'}
+            run: 'timeout --kill-after=5 90 "$RUNNER"'
+      - name: durable-result
+        dependsOn: [{step: delete-and-replay, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["delete-and-replay"].outputs.stdout.trim() == "router unset observations verified"'
+          message: The recorded Operation and independent observations must agree.
+          severity: high
+  - name: cleanup
+    dependsOn:
+      - {job: router-unset, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+    steps:
+      - name: down
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: router-unset-down
+          methodName: execute
+          inputs:
+            env: {RUNNER: '${{ inputs.runner }}'}
+            run: '"$RUNNER" down'
+      - name: zero leftovers
+        dependsOn: [{step: down, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.down.outputs.stdout.trim() == "fixture removed"'
+          message: The isolated Gateway, database and network must be gone.
+          severity: high

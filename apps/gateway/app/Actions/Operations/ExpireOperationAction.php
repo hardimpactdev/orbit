@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Operations;
 
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
@@ -22,6 +23,9 @@ final readonly class ExpireOperationAction
 {
     public function execute(Operation $operation): Operation
     {
+        if (RustLocalOperation::owns($operation)) {
+            return $operation;
+        }
         $deadline = OperationRunBudgets::deadline($operation);
         if ($operation->status->terminal() || $deadline === null || $deadline->isFuture() || ! DirectOperation::owns($operation) || Engine::requiresReceipt($operation)) {
             return $operation;
@@ -29,6 +33,9 @@ final readonly class ExpireOperationAction
 
         return DB::transaction(function () use ($operation): Operation {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (RustLocalOperation::owns($current)) {
+                return $current;
+            }
             $deadline = OperationRunBudgets::deadline($current);
             if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current)) {
                 return $current;

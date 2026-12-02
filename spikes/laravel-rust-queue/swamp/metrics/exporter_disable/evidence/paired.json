@@ -1,0 +1,96 @@
+{
+  "candidate_sha256": "6a0c3385a626a32a6ab333720138694e8c68bc323ea5bd842a39c6460543b5ac",
+  "case_id": "metrics-exporter-disable-paired",
+  "completed_at": "2026-12-02T15:40:23.753Z",
+  "expected": {
+    "admission": 202,
+    "engine_steps": 0,
+    "initial_status": "queued",
+    "operations": 1,
+    "preference": "disabled",
+    "read": 200,
+    "replay": 202,
+    "result": {
+      "node_id": 2,
+      "preference_only": true,
+      "status": "disabled"
+    },
+    "same_operation": true,
+    "status": "succeeded"
+  },
+  "jobs": [
+    {
+      "duration": 36273,
+      "name": "paired",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare-gateways",
+          "status": "succeeded"
+        },
+        {
+          "name": "parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "duration": 215,
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-legs",
+          "status": "succeeded"
+        },
+        {
+          "name": "no-leg-state",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "leftovers": 0,
+  "observed": {
+    "php": {
+      "admission": 202,
+      "engine_steps": 0,
+      "gateway_exercise_ms": 5528,
+      "initial_status": "queued",
+      "operations": 1,
+      "preference": "disabled",
+      "read": 200,
+      "replay": 202,
+      "result": {
+        "node_id": 2,
+        "preference_only": true,
+        "status": "disabled"
+      },
+      "runtime": "swamp",
+      "same_operation": true,
+      "status": "succeeded"
+    },
+    "rust": {
+      "admission": 202,
+      "engine_steps": 0,
+      "gateway_exercise_ms": 951,
+      "initial_status": "queued",
+      "operations": 1,
+      "preference": "disabled",
+      "read": 200,
+      "replay": 202,
+      "result": {
+        "node_id": 2,
+        "preference_only": true,
+        "status": "disabled"
+      },
+      "runtime": "rust",
+      "same_operation": true,
+      "status": "succeeded"
+    }
+  },
+  "outer_fixture_removed": true,
+  "php_vs_rust_parity": true,
+  "run_id": "c961d153-8b1f-43c9-98d6-2375ec9928cb",
+  "verdict": "passed"
+}

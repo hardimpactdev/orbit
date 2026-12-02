@@ -130,20 +130,29 @@ if ($argv[1] === 'replay') {
     requireFact($reply['data']['id'] === $id && $reply['data']['status'] === 'succeeded', 'replay diverged');
     exit;
 }
-$history = json_decode(file_get_contents($data.'/native-history.json'), true, 512, JSON_THROW_ON_ERROR);
-requireFact($history['id'] === $observed['stock_run_id'] && $history['status'] === 'succeeded', 'native history disagreed');
-$observed['native_workflow'] = [
-    'name' => $history['workflowName'],
-    'status' => $history['status'],
-    'duration_ms' => $history['duration'],
-    'jobs' => array_map(static fn (array $job): array => [
-        'name' => $job['name'],
-        'status' => $job['status'],
-        'steps' => array_map(static fn (array $step): array => [
-            'name' => $step['name'], 'status' => $step['status'], 'duration_ms' => $step['duration'] ?? null,
-        ], $job['steps']),
-    ], $history['jobs']),
-];
+if (getenv('PROOF_REGISTER_RUST') === '1') {
+    $observed['rust_worker'] = $operation->state['engine']['owner'] === 'rust';
+    $step = DB::table('operation_engine_steps')->where('operation_id', $id)
+        ->where('name', 'protect-environment')->where('action', 'file.ensure')->first();
+    $observed['protect_step_applied'] = $step?->status === 'done';
+    $observed['protect_step_sends'] = $step?->sends;
+    $observed['worker_elapsed_ms'] = $operation->state['engine']['finished_ms'] - $operation->state['engine']['started_ms'];
+} else {
+    $history = json_decode(file_get_contents($data.'/native-history.json'), true, 512, JSON_THROW_ON_ERROR);
+    requireFact($history['id'] === $observed['stock_run_id'] && $history['status'] === 'succeeded', 'native history disagreed');
+    $observed['native_workflow'] = [
+        'name' => $history['workflowName'],
+        'status' => $history['status'],
+        'duration_ms' => $history['duration'],
+        'jobs' => array_map(static fn (array $job): array => [
+            'name' => $job['name'],
+            'status' => $job['status'],
+            'steps' => array_map(static fn (array $step): array => [
+                'name' => $step['name'], 'status' => $step['status'], 'duration_ms' => $step['duration'] ?? null,
+            ], $job['steps']),
+        ], $history['jobs']),
+    ];
+}
 if ($scenario === 'peer_dns') {
     $runs = json_decode(file_get_contents($data.'/native-search.json'), true, 512, JSON_THROW_ON_ERROR)['results'];
     requireFact(count($runs) === 1 && $runs[0]['runId'] === $observed['stock_run_id'], 'expected one native run');

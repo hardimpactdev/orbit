@@ -8132,3 +8132,27 @@ fn count_set_answers_a_count_past_32_bits_in_full_and_count_stays_32_bit() {
         json!(4_294_967_295_u32)
     );
 }
+
+#[test]
+fn blob_read_ignores_replace_refs_and_reads_only_the_requested_range() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["replace", &first, &second]);
+    let input = |revision: &str, file: &str| json!({
+        "repository": tree,
+        "commit": revision,
+        "path": file,
+        "offset": 1,
+        "max_bytes": 2,
+        "budget_ms": 10_000,
+    });
+
+    let blob = blob_read(&s.system, &input(&first, "a.txt")).expect("immutable blob");
+    let blob = serde_json::to_value(blob).expect("serializable evidence");
+    assert_eq!(blob["text"], "ne");
+    assert_eq!(blob["size"], 4);
+    assert_eq!(blob["sha256"], "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806");
+    assert!(blob_read(&s.system, &input("HEAD", "a.txt")).is_err());
+    assert!(blob_read(&s.system, &input(&first, "../a.txt")).is_err());
+    assert!(blob_read(&s.system, &input(&first, "missing")).is_err());
+}

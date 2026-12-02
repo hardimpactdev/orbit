@@ -16,6 +16,7 @@
 
 mod activity_http;
 mod activity_list;
+mod analytics_disable_r2;
 mod ci_runners;
 mod doctor_role;
 mod engine;
@@ -434,18 +435,30 @@ fn main() -> ExitCode {
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let instance_socket = std::env::var_os("SPIKE_INSTANCE_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
+    let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
+    let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
     let route_socket = std::env::var_os("SPIKE_ROUTE_SOCKET");
+    let websocket_socket = std::env::var_os("SPIKE_WEBSOCKET_SYNC_SOCKET");
+    let node_roles_socket = std::env::var_os("SPIKE_NODE_ROLES_SOCKET");
     let doctor_socket = std::env::var_os("SPIKE_DOCTOR_ROLE_SOCKET");
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
     let private_instance = serving && instance_socket.is_some();
     let private_activity = serving && activity_socket.is_some();
+    let private_analytics_disable = serving && analytics_disable_socket.is_some();
+    let private_vault = serving && vault_socket.is_some();
     let private_route = serving && route_socket.is_some();
+    let private_websocket = serving && websocket_socket.is_some();
+    if private_websocket && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
+        eprintln!("WebSocket admission requires a process environment without Gateway encryption keys");
+        return ExitCode::FAILURE;
+    }
+    let private_node_roles = serving && node_roles_socket.is_some();
     let private_doctor = serving && doctor_socket.is_some();
     let private_ci = serving && ci_socket.is_some();
     let extension_boot = extension_socket.clone().filter(|_| serving);
@@ -468,7 +481,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write {
+            } else if private_write || worker {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -514,11 +527,17 @@ fn main() -> ExitCode {
             }
         })
         .booted(move |app| async move {
+            if worker {
+                engine::check_worker_dependencies().await?;
+            }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
             }
             if private_write {
                 app.resolve::<gateway_sqlite_write::Writer>().await?;
+            }
+            if private_websocket {
+                families::core_ops::trace_websocket_queries();
             }
             Ok::<(), laravel::Error>(())
         })
@@ -527,7 +546,12 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
+                    route.get("/engine/local-plans", engine_worker::local_plans);
                 });
+                return;
+            }
+            if private_node_roles {
+                families::node_tool::register(routing);
                 return;
             }
             if private_doctor {
@@ -557,6 +581,18 @@ fn main() -> ExitCode {
             }
             if private_instance {
                 families::instance_fleet::register(routing);
+                return;
+            }
+            if private_analytics_disable {
+                families::core_ops::register_analytics_disable(routing);
+                return;
+            }
+            if private_vault {
+                families::core_ops::register_vault(routing);
+                return;
+            }
+            if private_websocket {
+                families::core_ops::register_websocket_routes(routing);
                 return;
             }
             if private_route {
@@ -600,7 +636,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = activity_socket.or(firewall_socket).or(instance_socket).or(route_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = analytics_disable_socket.or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Runs inside the fixture PID, network and mount namespaces as the fixture owner.
+set -euo pipefail
+umask 077
+D=$1 backend=$2
+source "$D/env.sh"
+cd "$(dirname "$B")/php/apps/gateway"
+mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions}
+export HOME=$D APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
+export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php"
+export VIEW_COMPILED_PATH="$D/storage/framework/views"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
+# Use the same address for the Gateway identity and its bus. All addresses are private to the fixture.
+sqlite3 "$DB_DATABASE" "UPDATE nodes SET wireguard_ip='10.231.0.1' WHERE id=1"
+# PHP captures the SSH identity at admission even when the signed engine will execute the rule.
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+read -r key_type host_key _ <"$D/keys/fixture-ssh.pub"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
+sqlite3 "$DB_DATABASE" "
+    UPDATE nodes SET user='orbit', ssh_host_key_type='$key_type', ssh_host_key='$host_key' WHERE id IN (1,2);
+    INSERT INTO node_roles(node_id,role,status,created_at,updated_at)
+      VALUES (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+if [[ $backend == rust ]]; then
+    mkdir -m700 "$D/sockets"
+    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_FIREWALL_SOCKET="$D/sockets/firewall.sock"
+    SPIKE_FIREWALL_SOCKET="$ORBIT_RUST_FIREWALL_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
+    launch rust-worker "$B" engine:worker
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_FIREWALL_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+setsid "$B" bus:tap </dev/null >"$D/tap.jsonl" 2>"$D/tap.err" &
+launch serve php -S 10.231.0.1:18431 -t public public/index.php
+export CONSUMER_LOG="$D/consumer.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG" && curl --noproxy "*" -fsS http://10.231.0.1:18431/up >/dev/null 2>&1; do sleep .1; done'
+# Provision the same Node consumer the Gateway creates on enrolment and wait for its real capability report.
+php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $bus = app(App\Infrastructure\Engine\EngineBus::class);
+    $bus->ensureNode(2);
+    $deadline = hrtime(true) + 20_000_000_000;
+    do {
+        if (in_array("ufw.ensure_rule", $bus->nodeActions(2), true)) {
+            exit(0);
+        }
+        usleep(200_000);
+    } while (hrtime(true) < $deadline);
+    exit(1);
+'

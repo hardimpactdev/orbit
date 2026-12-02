@@ -35,13 +35,27 @@ pub fn seal(recipient: &str, plaintext: &[u8]) -> Result<String, SealError> {
     Ok(STANDARD.encode(sealed))
 }
 
+/// Opens a libsodium sealed box using the recipient's raw X25519 secret key.
+///
+/// # Errors
+///
+/// The ciphertext is malformed or was sealed to a different recipient.
+pub fn unseal(recipient: [u8; 32], ciphertext: &str) -> Result<Vec<u8>, SealError> {
+    let sealed = STANDARD.decode(ciphertext).map_err(|_| SealError)?;
+    let ephemeral: [u8; 32] = sealed.get(..32).ok_or(SealError)?.try_into().map_err(|_| SealError)?;
+    if curve25519_dalek::MontgomeryPoint(ephemeral).mul_clamped(recipient).to_bytes() == [0; 32] {
+        return Err(SealError);
+    }
+    crypto_box::SecretKey::from(recipient).unseal(&sealed).map_err(|_| SealError)
+}
+
 #[cfg(test)]
 mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use crypto_box::SecretKey;
 
-    use super::{seal, SealError};
+    use super::{seal, unseal, SealError};
 
     /// The contract fixture: a box the Gateway's PHP test opens with the same fixed key (contract/fixtures/sealed-output.json).
     const FIXTURE: &str = include_str!("../../../contract/fixtures/sealed-output.json");
@@ -62,6 +76,16 @@ mod tests {
 
         assert_eq!(secret().unseal(&sealed).expect("opens"), b"session-token");
         assert!(SecretKey::from([7; 32]).unseal(&sealed).is_err(), "another key cannot open it");
+    }
+
+    #[test]
+    fn opening_rejects_noncontributory_ephemeral_points() {
+        let recipient = secret();
+        let public = STANDARD.encode(recipient.public_key().as_bytes());
+        let sealed = seal(&public, b"private").expect("sealed");
+        assert_eq!(unseal(recipient.to_bytes(), &sealed).expect("opened"), b"private");
+        assert_eq!(unseal([7; 32], &sealed), Err(SealError));
+        assert_eq!(unseal(recipient.to_bytes(), &STANDARD.encode([0; 48])), Err(SealError));
     }
 
     #[test]

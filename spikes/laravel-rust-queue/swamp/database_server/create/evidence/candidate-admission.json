@@ -1,0 +1,46 @@
+{
+  "scenario": "database_server.create",
+  "run_id": "16f2acab-0323-48af-9e1e-b993511f0dcf",
+  "workflow": "migration-database-server-create-pair",
+  "status": "succeeded",
+  "started_at": "2026-12-02T14:00:39.182Z",
+  "duration_ms": 171281,
+  "stock": {
+    "job": "exercise",
+    "assert_step": "verify-effect",
+    "duration_ms": 140188,
+    "expected": "succeeded",
+    "observed": {
+      "kind": "database_server.create",
+      "operation_id": 514,
+      "result": {
+        "backend": "active"
+      },
+      "status": "succeeded"
+    }
+  },
+  "candidate": {
+    "job": "candidate",
+    "assert_step": "verify-admission",
+    "duration_ms": 1640,
+    "expected": {
+      "candidate_http": 409,
+      "executor_refusal": true,
+      "unknown_peer_http": 403,
+      "host_mutation": false
+    },
+    "observed": {
+      "candidate_admission_verified": true,
+      "case": "server-create",
+      "candidate_http": 409,
+      "unknown_peer_http": 403,
+      "host_mutation": false,
+      "executor_refusal": true
+    },
+    "transport": "private Rust Unix ingress without an executor bus"
+  },
+  "cleanup_leftovers": {
+    "cleanup": 0,
+    "cleanup-candidate": 0
+  }
+}

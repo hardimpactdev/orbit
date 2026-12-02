@@ -4,8 +4,7 @@
   "operations": {
     "route.caddy_converge": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
+        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -17,22 +16,51 @@
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [],
-        "rust_modules": [
-          "spikes/laravel-rust-queue/src/route_caddy.rs"
+        "missing_primitives": [
+          "config.caddy_staged_publication"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/route_caddy.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "route.caddy_converge",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "route-caddy-converge-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/evidence/core-ops-php-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "3bfe885f-f2fb-4492-afd6-d5ad535f6c92",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/proof.yaml"
+        },
+        {
+          "case_id": "route-caddy-converge-rust",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/evidence/core-ops-rust-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "e714fbae-f11c-4410-9489-d03de138053d",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-caddy-converge/proof.yaml"
+        },
+        {
+          "case_id": "private-route-caddy-converge",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/evidence/paired-attempt.json",
+          "notes": "The paired attempt confirmed Rust admission refused the missing executor capability. Teardown succeeded.",
+          "php_vs_rust_parity": false,
+          "run_id": "5c838fca-57a4-4df8-a42f-d4e326b5758e",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T15:49:24Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/caddy_converge/proof.yaml"
+        }
+      ]
     },
     "route.create": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -52,13 +80,22 @@
         "uses_orbit_nats": true
       },
       "kind": "route.create",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/create/evidence/paired.json",
+          "notes": "Created a new private root Route and served its Instance bytes over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "d91d8e04-c55b-480e-8de6-9c667eb2fce7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:58:25Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/create/proof.yaml"
+        }
+      ]
     },
     "route.destroy": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -78,13 +115,24 @@
         "uses_orbit_nats": true
       },
       "kind": "route.destroy",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-destroy",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/destroy/evidence/paired.json",
+          "notes": "Withdrew the secondary Route while the sibling continued serving over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "511e86f6-d3d6-4cf3-8ef1-ae1a193dd1bd",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:57:30Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/destroy/proof.yaml"
+        }
+      ]
     },
     "route.target_set": {
       "blockers": [
-        "Archive handler is not wired into the upgraded binary.",
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
+        "The current executor does not report config.caddy_staged_publication or accept the staged Caddy publication input.",
+        "The stock PHP target-set fixture has yet to reach its terminal parity assertion."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
@@ -96,22 +144,51 @@
       },
       "family": "route",
       "implementation": {
-        "missing_primitives": [],
-        "rust_modules": [
-          "spikes/laravel-rust-queue/src/route_target_set.rs"
+        "missing_primitives": [
+          "config.caddy_staged_publication"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/route_target_set.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "route.target_set",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "route-target-set-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-target-set/evidence/core-ops-php-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "3c7f28a2-5550-42d3-9951-7f2fef7df996",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-target-set/proof.yaml"
+        },
+        {
+          "case_id": "route-target-set-rust",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route-target-set/evidence/core-ops-rust-attempt.json",
+          "notes": "Fixture setup failed before any operation parity assertion. Fixture directory and scope were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "81cb72c3-e453-41b6-8391-a2e1fb776add",
+          "verdict": "failed",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route-target-set/proof.yaml"
+        },
+        {
+          "case_id": "private-route-target-set",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/target_set/evidence/paired-attempt.json",
+          "notes": "The paired attempt confirmed Rust admission refused the missing executor capability. Teardown succeeded.",
+          "php_vs_rust_parity": false,
+          "run_id": "115c32bd-6d7a-4167-bf30-0b313e6c52f1",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T15:55:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/target_set/proof.yaml"
+        }
+      ]
     },
     "route.update": {
-      "blockers": [
-        "Persistent paired Swamp proof on the upgraded runtime is pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
@@ -131,11 +208,22 @@
         "uses_orbit_nats": true
       },
       "kind": "route.update",
-      "stage": "implemented",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "private-development-update",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/route/update/evidence/paired.json",
+          "notes": "Published the new hostname and withdrew the old hostname over trusted HTTPS. Both fixtures were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "46f054fa-3e5f-4bce-bd87-60799e3fbab5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:57:30Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/route/update/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:51:38Z"
+  "updated_at": "2026-12-02T14:58:25Z"
 }

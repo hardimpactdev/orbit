@@ -1,0 +1,76 @@
+# Sourced after the shared registration fixture has seeded the isolated checkout.
+progress register-rust
+cd "$base/source/apps/gateway"
+export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)" LOG_CHANNEL=stderr CACHE_STORE=array
+export DB_CONNECTION=sqlite DB_DATABASE=$state/data/gateway.sqlite ORBIT_HOME=$state/data ORBIT_GATEWAY_QUEUE_DRIVER=database
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$state/keys/worker.pub")"
+export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=register PROOF_REGISTER_RUST=1
+export SPIKE_NATIVE_DB=$state/data/native.sqlite SPIKE_NATS_SEED_FILE=$state/keys/nats-user
+export SPIKE_NATS_URL=nats://127.0.0.4:14222 ORBIT_NATS_PORT=14222 ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock
+progress register-migrate
+as_orbit touch "$DB_DATABASE"
+as_orbit php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1
+as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1
+as_orbit php "$base/rust.php" keys
+export ORBIT_NATS_SEED="$(cat "$state/keys/nats-account")"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$state/keys/signing-key")"
+ip route replace local 127.0.0.4/32 dev lo src 127.0.0.2 table local
+as_orbit php "$base/rust.php" nats >"$state/nats.conf"
+printf 'http: 127.0.0.1:18222\n' >>"$state/nats.conf"
+chmod 0644 "$state/nats.conf"
+launch nats as_orbit "$base/nats-server" -c "$state/nats.conf"
+wait_for() {
+    for _ in {1..120}; do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .2
+    done
+    progress "not ready: $1"
+    return 1
+}
+progress register-nats
+wait_for curl -fsS http://127.0.0.1:18222/varz
+launch consumer as_orbit php artisan orbit:engine-consume
+launch rust-worker as_orbit "$base/rust-gateway" engine:worker
+wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+
+mkdir -p "$guest/etc/orbit/executor" "$guest/var/lib/orbit/executor"
+mount -t tmpfs -o mode=0755 tmpfs "$guest/etc/orbit/executor"
+mount -t tmpfs -o mode=0755 tmpfs "$guest/var/lib/orbit/executor"
+install -m 0644 "$state/keys/signing-public" "$guest/etc/orbit/executor/gateway.pub"
+printf 'host\n' >"$guest/etc/orbit/executor/enabled"
+printf '1\n' >"$guest/etc/orbit/executor/node"
+printf '16\n' >"$guest/etc/orbit/executor/restore-threads"
+printf '{"url":"%s"}\n' "$SPIKE_NATS_URL" >"$guest/etc/orbit/executor/nats.json"
+touch "$guest/run/orbit-executor"
+mount --bind "$base/rust-executor" "$guest/run/orbit-executor"
+launch executor chroot "$guest" /run/orbit-executor serve
+progress register-node-report
+wait_for as_orbit php "$base/rust.php" report
+
+launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
+wait_for curl -sS http://127.0.0.1:8080/
+body=$(printf '{"project_id":1,"source_path":"%s","setup":false}' "$checkout")
+progress register-request
+status=$(as_orbit curl --interface 127.0.0.2 --max-time 30 --silent --show-error \
+    -o "$state/data/http.json" -w '%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+    -H "Idempotency-Key: ${base##*/}" -d "$body" http://127.0.0.1:8080/api/v1/instances/register)
+progress "http_status=$status"
+[[ $status == 202 ]]
+progress register-bind
+as_orbit php "$base/rust.php" bind
+progress register-project
+as_orbit php "$base/rust.php" project
+public_status=$(as_orbit curl --interface 127.0.0.2 --max-time 10 --silent --show-error \
+    -o "$state/data/public-operation.json" -w '%{http_code}' -H 'Accept: application/json' \
+    "http://127.0.0.1:8080/api/v1/operations/$(as_orbit php "$base/rust.php" id)")
+[[ $public_status == 200 ]]
+as_orbit php "$base/rust.php" public
+env_file=$guest$checkout/.env
+[[ $(stat -c '%i %u' "$env_file") == "$(cat "$state/data/env-stat")" ]]
+[[ "$env_file" -ef "$guest$checkout/.env-link" ]]
+expected_group=$(chroot "$guest" getent group orbit-env | cut -d: -f3)
+[[ -n $expected_group && $(stat -c '%g %a' "$env_file") == "$expected_group 640" ]]
+sha256sum --quiet -c "$state/data/checkout.sha256"
+[[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
+as_orbit php "$base/stock.php" observe >"$base/observed.json"
+chmod 0644 "$base/observed.json"

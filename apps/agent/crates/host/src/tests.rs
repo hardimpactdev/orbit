@@ -10,7 +10,9 @@ use serde_json::json;
 use super::*;
 
 mod acl_hard_links;
+mod conditional;
 mod json;
+mod identity_network;
 
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);
@@ -2930,4 +2932,28 @@ fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat(
     assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
     assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
     assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
+}
+
+#[test]
+fn metadata_only_file_ensure_keeps_inode_bytes_and_hard_links() {
+    let fake = Fake::new();
+    fake.write("/etc/shared", b"private bytes");
+    let path = fake.path("/etc/shared");
+    let link = fake.path("/etc/linked");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+    fs::hard_link(&path, &link).expect("hard link");
+    let before = fs::metadata(&path).expect("before");
+    let input = json!({
+        "state": "metadata", "path": "/etc/shared",
+        "owner": {"user": "someone", "group": "someone", "mode": "0640"}
+    });
+    assert_eq!(file_ensure(&fake, &input).expect("apply"), 1);
+    assert_eq!(file_ensure(&fake, &input).expect("repeat"), 0);
+    let after = fs::metadata(&link).expect("after");
+    assert_eq!((after.ino(), after.uid(), after.nlink()), (before.ino(), before.uid(), 2));
+    assert_eq!(after.mode() & 0o7777, 0o640);
+    assert_eq!(fs::read(&link).expect("bytes"), b"private bytes");
+    fs::remove_file(&path).expect("unlink");
+    std::os::unix::fs::symlink(&link, &path).expect("symlink");
+    assert_eq!(file_ensure(&fake, &input).expect_err("refuse link").code, "file.ensure_failed");
 }

@@ -1,0 +1,42 @@
+{
+  "assert_step": "check_contract",
+  "case_id": "database-write-stock",
+  "cleanup": {
+    "assert_step": "check_no_leftovers",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T13:33:29.824Z",
+  "duration_ms": 315632,
+  "expected": {
+    "http": 202,
+    "missing_key_count": 0,
+    "row_count": 1,
+    "same_value_count": 1,
+    "selective_effect": true,
+    "truncated": false
+  },
+  "fixture": "p1db-w-a599e5fb180e",
+  "guest": "nested-app-prod",
+  "job": "stock",
+  "job_durations_ms": {
+    "cleanup": 17951,
+    "setup": 216863,
+    "stock": 80742
+  },
+  "observed": {
+    "http": 202,
+    "missing_key_count": 0,
+    "row_count": 1,
+    "same_value_count": 1,
+    "selective_effect": true,
+    "truncated": false
+  },
+  "operation_id": 472,
+  "php_vs_rust_parity": false,
+  "run_id": "7ae1d401-020c-4599-87cf-5e5ed7ed317f",
+  "source_pin": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "started_at": "2026-12-02T13:28:14.192Z",
+  "verdict": "passed",
+  "workflow": "phase1-database-write-stock"
+}

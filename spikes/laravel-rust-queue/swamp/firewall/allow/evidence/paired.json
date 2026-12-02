@@ -1,0 +1,213 @@
+{
+  "base_commit": "89ae3aace343a8767a26ee77763e2093ad5a361d",
+  "case_id": "allow-http-paired",
+  "cleanup": {
+    "php": {
+      "directory_removed": true,
+      "processes": 0
+    },
+    "rust": {
+      "directory_removed": true,
+      "processes": 0
+    }
+  },
+  "duration_ms": 36324,
+  "executor_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "expected": {
+    "admission": [
+      202,
+      "queued",
+      "firewall.allow"
+    ],
+    "after": [
+      "200:0",
+      "000:28"
+    ],
+    "before": [
+      "000:28",
+      "000:28"
+    ],
+    "bus": {
+      "changes": 1,
+      "nonce_matches": true,
+      "orders": [
+        [
+          "ufw.ensure_rule",
+          {
+            "action": "allow",
+            "comment": "orbit parity",
+            "ensure": "present",
+            "port": "8443",
+            "protocol": "tcp",
+            "retain": false,
+            "source": "10.231.0.1"
+          }
+        ]
+      ],
+      "receipts": 1,
+      "status": "applied"
+    },
+    "record": [
+      {
+        "action": "allow",
+        "label": "parity",
+        "port": "8443",
+        "protocol": "tcp",
+        "source": "10.231.0.1",
+        "status": "active"
+      }
+    ],
+    "rows": [
+      "8443/tcp ALLOW IN 10.231.0.1 # orbit parity",
+      "8443/tcp DENY IN Anywhere",
+      "22/tcp ALLOW IN Anywhere",
+      "8443/tcp (v6) DENY IN Anywhere (v6)",
+      "22/tcp (v6) ALLOW IN Anywhere (v6)"
+    ],
+    "terminal": {
+      "error_code": null,
+      "kind": "firewall.allow",
+      "result": {
+        "backend": "active"
+      },
+      "status": "succeeded",
+      "steps": [
+        [
+          "ensure-0",
+          "succeeded"
+        ]
+      ]
+    }
+  },
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded"
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "admission": [
+      202,
+      "queued",
+      "firewall.allow"
+    ],
+    "after": [
+      "200:0",
+      "000:28"
+    ],
+    "before": [
+      "000:28",
+      "000:28"
+    ],
+    "bus": {
+      "changes": 1,
+      "nonce_matches": true,
+      "orders": [
+        [
+          "ufw.ensure_rule",
+          {
+            "action": "allow",
+            "comment": "orbit parity",
+            "ensure": "present",
+            "port": "8443",
+            "protocol": "tcp",
+            "retain": false,
+            "source": "10.231.0.1"
+          }
+        ]
+      ],
+      "receipts": 1,
+      "status": "applied"
+    },
+    "record": [
+      {
+        "action": "allow",
+        "label": "parity",
+        "port": "8443",
+        "protocol": "tcp",
+        "source": "10.231.0.1",
+        "status": "active"
+      }
+    ],
+    "rows": [
+      "8443/tcp ALLOW IN 10.231.0.1 # orbit parity",
+      "8443/tcp DENY IN Anywhere",
+      "22/tcp ALLOW IN Anywhere",
+      "8443/tcp (v6) DENY IN Anywhere (v6)",
+      "22/tcp (v6) ALLOW IN Anywhere (v6)"
+    ],
+    "terminal": {
+      "error_code": null,
+      "kind": "firewall.allow",
+      "result": {
+        "backend": "active"
+      },
+      "status": "succeeded",
+      "steps": [
+        [
+          "ensure-0",
+          "succeeded"
+        ]
+      ]
+    }
+  },
+  "operation": "firewall.allow",
+  "php_vs_rust_parity": true,
+  "run_id": "6981e585-c4c9-43da-8fce-4fae6b38b305",
+  "rust_binary_sha256": "aa3b2a0ca2318b5bcdc08b4f4afe4d152b64f54c2db8844680d132c87abed3c0",
+  "verdict": "passed",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/allow/proof.yaml",
+  "workflow_sha256": "ea24e826020ba0c2b1f7fdc646cfbab8e3dc669c06f03e9ef556a57ae14ef806"
+}

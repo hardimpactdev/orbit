@@ -1,0 +1,87 @@
+{
+  "branch": "migration/database",
+  "family": "database_user",
+  "operations": {
+    "database_user.create": {
+      "blockers": [
+        "Durable worker fencing and database operation dispatch and receipt integration",
+        "Executor capabilities listed in implementation.missing_primitives",
+        "Public route uses the PHP domain action even with a Rust family socket configured"
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:35:11Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b55d60ae460851b0f2f3418fd5395d48c9f2344a",
+        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/user-create-r2.md",
+        "path": "spikes/laravel-rust-queue/database-design-105c6b09/user-create-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "One fresh non-replication PostgreSQL reader on a standalone database with quiescent DDL. Writes, existing-login updates, replication, MySQL and Valkey stay on stock paths.",
+        "status": "approved"
+      },
+      "family": "database_user",
+      "implementation": {
+        "commit": "21db4b17ea",
+        "missing_primitives": [
+          "Exact-run and OID-bound PostgreSQL sessions and receipts",
+          "PostgreSQL role and ACL preflight reads",
+          "Sealed SCRAM assignment",
+          "PostgreSQL schema, relation and default ACL actions",
+          "Fresh PostgreSQL login attestation"
+        ],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/database/user_create.rs"
+        ],
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "database_user.create",
+      "stage": "in_progress",
+      "swamp_proofs": [
+        {
+          "case_id": "migration-database-user-create-php",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/stock-php.json",
+          "notes": "Stock PHP baseline passed in the nested fleet and verified zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "ab6837bb-1ba2-4f65-86ac-f1b72e68c310",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:33:04.389Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/proof.yaml"
+        },
+        {
+          "case_id": "database_user-create-paired-admission",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/candidate-admission.json",
+          "notes": "Private Rust admission proof passed with stock PHP effect and zero fixture leftovers. Fresh host mutations were refused before dispatch.",
+          "php_vs_rust_parity": false,
+          "run_id": "782b64f7-835e-448a-b02f-1fb78860d6fe",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:15:46.809Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/paired-proof.yaml"
+        },
+        {
+          "case_id": "migration-database-public-ingress",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database/read/evidence/public-ingress.json",
+          "notes": "Public absent-target rejection matched stock PHP. The request did not reach the Rust socket.",
+          "php_vs_rust_parity": false,
+          "run_id": "c48d1609-ef85-49fc-87c0-ae0bcd92383b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:25:28.778Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database/read/public-ingress.yaml"
+        },
+        {
+          "case_id": "database-public-pair-user-create",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_user/create/evidence/public-pair.json",
+          "notes": "Both public listeners used PHP for admission and execution orchestration. Accepted requests, host effects, and zero fixture leftovers matched.",
+          "php_vs_rust_parity": false,
+          "run_id": "dae64c66-37bd-43e9-a643-07db06dd7aec",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:19:38.836Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_user/create/public-pair.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-database",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T16:20:40Z"
+}

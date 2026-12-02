@@ -20,7 +20,6 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Bounded signed artifact download",
           "Fixed unprivileged CLI version and self-update-help inspection",
           "Guarded atomic symlink publication",
           "Cross-writer CLI publication lease"
@@ -63,7 +62,7 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Bounded signed artifact download and archive member listing",
+          "Bounded archive member listing",
           "Typed loaded ExecStart/address evidence",
           "Qualified bounded direct health JSON identity/version evidence"
         ],
@@ -104,7 +103,6 @@
         "commit": null,
         "missing_primitives": [
           "Typed live WireGuard link/public-key read",
-          "Section-aware digest-guarded replacement of one managed Interface PostUp",
           "Authoritative cross-writer peer configuration fence"
         ],
         "rust_modules": [],
@@ -117,12 +115,12 @@
       "swamp_proofs": [
         {
           "case_id": "peer-dns-split-policy",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/stock.json",
-          "notes": "Live stock PHP baseline passed using a private database and a namespaced Linux guest with an overlay root. Cleanup verified zero leftovers.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/stock-wave-3.json",
+          "notes": "Stock PHP rerun passed, including same-key replay and zero fixture leftovers. Paired Rust proof requires a writer fence across hook, marker, resolver, repair and removal paths.",
           "php_vs_rust_parity": false,
-          "run_id": "30d0f3fb-95d0-4fd0-9af1-5d0cd08252f9",
+          "run_id": "bef264f8-36f3-427e-92fb-58ec080085ae",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:16:40Z",
+          "verified_at": "2026-12-02T16:31:38Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof.yaml"
         }
       ]
@@ -187,7 +185,6 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Bounded signed artifact download",
           "Running executable digest bound to one systemd invocation and process",
           "Cross-writer publication lease"
         ],
@@ -214,5 +211,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:16:40Z"
+  "updated_at": "2026-12-02T16:31:38Z"
 }

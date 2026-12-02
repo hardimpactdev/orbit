@@ -5,9 +5,13 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Engine\RustLocalOperation;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 
 /** The PHP durable consumer acknowledges a Rust-owned delivery only after the worker commits it. */
@@ -22,13 +26,40 @@ final readonly class RustEngineWorker
         return is_array($engine) && ($engine['owner'] ?? null) === self::Owner;
     }
 
+    public function supportsLocalPlan(string $plan): bool
+    {
+        $socket = config()->string('orbit.rust_engine_socket');
+        $connection = DB::connection();
+        $path = $connection->getDatabaseName();
+        if ($socket === '' || $connection->getDriverName() !== 'sqlite' || ! is_file($path)
+            || ! Schema::hasTable('rust_firewall_notices')) {
+            return false;
+        }
+        clearstatcache(true, $path);
+        $store = stat($path);
+        if ($store === false) {
+            return false;
+        }
+        try {
+            $reply = $this->client($socket)->timeout(1)->get('http://127.0.0.1/engine/local-plans');
+        } catch (ConnectionException) {
+            return false;
+        }
+
+        return $reply->ok() && $reply->json('store.device') === $store['dev'] && $reply->json('store.inode') === $store['ino']
+            && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
+    }
+
     /** @param array<string, mixed> $payload */
     public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?string $kind = null): bool
     {
         $operation = Operation::query()->whereKey($operationId)->where('state->engine->owner', self::Owner)
-            ->when($kind !== null, static fn ($query) => $query->where('kind', $kind))->first(['id', 'kind']);
+            ->when($kind !== null, static fn ($query) => $query->where('kind', $kind))->first();
         if ($operation === null) {
             return false;
+        }
+        if ($endpoint === 'receipt' && RustLocalOperation::owns($operation)) {
+            return true;
         }
 
         // Ownership was fixed at admission. Route rollback or an absent worker must leave this delivery on JetStream.
@@ -40,8 +71,7 @@ final readonly class RustEngineWorker
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
         }
         try {
-            $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(10)
-                ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
+            $reply = $this->client($socket)->timeout(10)
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
         } catch (ConnectionException) {
             throw new RuntimeException('engine.rust_worker_unavailable');
@@ -56,5 +86,11 @@ final readonly class RustEngineWorker
         app(RustInstanceSettlement::class)->apply($operationId, $operation->kind);
 
         return true;
+    }
+
+    private function client(string $socket): PendingRequest
+    {
+        return Http::withoutRedirecting()->connectTimeout(1)
+            ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]]);
     }
 }

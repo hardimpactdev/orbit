@@ -1,0 +1,51 @@
+id: 20ab6ce0-4aeb-4bc1-83f4-1cb54d36347d
+name: migration-database-destroy-record-paired
+version: 1
+description: Compare unmanaged connection deletion through stock and Rust-configured public PHP Gateway routes.
+inputs:
+  type: object
+  properties:
+    stock: {type: string}
+    routed: {type: string}
+    fixture: {type: string, pattern: '^mdb-record-[a-f0-9]{12}$'}
+    helper: {type: string}
+  required: [stock, routed, fixture, helper]
+jobs:
+- name: exercise
+  steps:
+  - name: compare
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: database-destroy-record-compare
+      inputs:
+        env: &env
+          STOCK: '${{ inputs.stock }}'
+          ROUTED: '${{ inputs.routed }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          HELPER: '${{ inputs.helper }}'
+        run: 'python3 "$HELPER" exercise "$STOCK" "$ROUTED" "$FIXTURE"'
+  - name: require-record-parity
+    dependsOn: [{step: compare, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("paired-record-removal=passed routing-control=passed")'
+      message: Both public routes must delete the record and project the same connection fields.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: exercise, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: database-destroy-record-cleanup
+      inputs:
+        env: *env
+        run: 'python3 "$HELPER" cleanup "$STOCK" "$ROUTED" "$FIXTURE"'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains("left=0")'
+      message: Both fixture records must be absent.
+      severity: high

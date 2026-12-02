@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
   %% command: tool:remove
   %% kind: tool.remove
   autonumber
@@ -46,11 +46,11 @@ sequenceDiagram
     %%> - Check the one-package no-change-neighbor removal plan. The stock plan reads after manager and package state, even to decide refusal.
     N-->>EN: Deliver plan evidence
     %%> Result:
-    %%> - Gateway chooses the same result and admits a write only when plan and state justify it. Revalidate under the executor transaction lock.
+    %%> - Gateway chooses the same result and admits a write only when plan and state justify it. The landed mutation has no expected-prior-state field or lock carried across separate requests.
     opt Physical change required
       EN->>N: Remove one package<br/>ORDERS · package.ensure
       %%> On the Node:
-      %%> - Remove precisely the named package, preserving conffiles and other packages. Recheck hold and dependency changes under the frontend lock.
+      %%> - Remove precisely the named package, preserving conffiles and other packages. The action rechecks holds. The Gateway still requires the separate stock dependency-plan observation.
       N-->>EN: Deliver mutation receipt
       %%> Result:
       %%> - Correlate the fixed step and saved ownership. Retain the fence while a published result is unknown.
@@ -74,3 +74,6 @@ sequenceDiagram
       %%> - Preserve stock response fields, skip/refusal codes and observable membership state.
     end
   end
+  Note over EN: Preserve stock settlement
+  %%> Result:
+  %%> - Membership-only relinquish stays on the synchronous PHP path. Physical removal requires a separate stock-equivalent dependency plan before the write and a final installed-state read even after a known failure where stock requests one. Timeout, cancellation and late reports retain the admission generation until reconciled.

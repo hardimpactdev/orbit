@@ -1,0 +1,236 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crypto_box::{aead::OsRng, SecretKey};
+
+#[test]
+fn authorized_key_preserves_options_comments_unmanaged_bytes_and_mode() {
+    let system = Fake::new();
+    let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    blob.extend([1; 32]);
+    let key = format!("ssh-ed25519 {}", STANDARD.encode(&blob));
+    let before = format!("# local entry\ncommand=\"echo hello\",restrict {key} existing comment\n# no trailing newline");
+    system.write("/authorized_keys", before.as_bytes());
+    let acl = [
+        (1, NONE, 6),
+        (2, WEB, 4),
+        (4, NONE, 4),
+        (0x10, NONE, 4),
+        (0x20, NONE, 0),
+    ];
+    put(&system, "/authorized_keys", crate::acl::ACCESS, &acl);
+    let mut input = json!({
+        "path": "/authorized_keys", "key": format!("{key} managed comment"),
+        "owner": {"user": "self", "group": "self", "mode": "0600"},
+    });
+    assert_eq!(authorized_key_ensure(&system, &input).expect("existing"), 0);
+    assert_eq!(system.read("/authorized_keys"), before.as_bytes());
+
+    *blob.last_mut().expect("public key byte") = 2;
+    let new = format!("ssh-ed25519 {} new key", STANDARD.encode(blob));
+    input["key"] = json!(new);
+    assert_eq!(authorized_key_ensure(&system, &input).expect("append"), 1);
+    assert_eq!(authorized_key_ensure(&system, &input).expect("repeat"), 0);
+    assert_eq!(
+        system.read("/authorized_keys"),
+        format!("{before}\n{new}\n").as_bytes()
+    );
+    assert_eq!(
+        fs::metadata(system.path("/authorized_keys"))
+            .expect("file")
+            .mode()
+            & 0o777,
+        0o640
+    );
+    assert_eq!(
+        listed(&system, "/authorized_keys", crate::acl::ACCESS).as_deref(),
+        Some(acl.as_slice())
+    );
+    input["key"] = json!(format!("{new}\n{key}"));
+    assert!(authorized_key_ensure(&system, &input).is_err());
+    fs::hard_link(system.path("/authorized_keys"), system.path("/alias")).expect("hard link");
+    input["key"] = json!(new);
+    assert!(authorized_key_ensure(&system, &input).is_err());
+}
+
+#[test]
+fn sealed_file_checks_recipient_expected_revision_and_match_only_output() {
+    let system = Fake::new();
+    fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
+        .expect("private directory");
+    let key = [7; 32];
+    let secret = SecretKey::from(key);
+    let bytes = b"fixture-private-value";
+    let digest = sha256(bytes);
+    system.write("/recipient", &key);
+    fs::set_permissions(system.path("/recipient"), fs::Permissions::from_mode(0o600))
+        .expect("mode");
+    let sealed = secret.public_key().seal(&mut OsRng, bytes).expect("seal");
+    let mut input = json!({
+        "path": "/private", "recipient_path": "/recipient",
+        "owner": {"user": "self", "group": "self", "mode": "0600"},
+        "sealed": STANDARD.encode(&sealed), "sha256": digest,
+    });
+    let matching = json!({"path": "/private", "sha256": digest});
+    let matches = |input| {
+        serde_json::to_value(private_file_match(&system, input).expect("match")).expect("answer")
+    };
+    assert_eq!(matches(&matching), json!({"matches": false}));
+    assert_eq!(sealed_file_ensure(&system, &input).expect("publish"), 1);
+    assert_eq!(matches(&matching), json!({"matches": true}));
+    assert_eq!(sealed_file_ensure(&system, &input).expect("repeat"), 0);
+    assert_eq!(
+        fs::metadata(system.path("/private"))
+            .expect("metadata")
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    fs::write(system.path("/private"), b"new revision").expect("independent writer");
+    assert_eq!(matches(&matching), json!({"matches": false}));
+    assert_eq!(
+        sealed_file_ensure(&system, &input)
+            .expect_err("unguarded")
+            .code,
+        "owned_revision_conflict"
+    );
+    input["from_sha256"] = json!(sha256(b"new revision"));
+    let mut damaged = sealed;
+    damaged[49] ^= 1;
+    let mut invalid = input.clone();
+    invalid["sealed"] = json!(STANDARD.encode(damaged));
+    let failed = sealed_file_ensure(&system, &invalid).expect_err("damaged box");
+    assert_eq!(failed.code, "file.sealed_failed");
+    assert_eq!(system.read("/private"), b"new revision");
+    assert_eq!(sealed_file_ensure(&system, &input).expect("guarded"), 1);
+
+    std::os::unix::fs::symlink("private", system.path("/link")).expect("link");
+    assert!(private_file_match(&system, &json!({"path": "/link", "sha256": digest})).is_err());
+}
+
+#[test]
+fn platform_and_symlink_evidence_match_only_the_admitted_resource() {
+    let system = Fake::new();
+    system.write(
+        "/os-release",
+        b"ID=ubuntu\nVERSION_ID=\"24.04\"\nOTHER=$(untrusted)\n",
+    );
+    let platform = platform_read(&system, &json!({"os_release": "/os-release"})).expect("platform");
+    let platform = serde_json::to_value(platform).expect("answer");
+    assert_eq!(platform["id"], "ubuntu");
+    assert_eq!(platform["version_id"], "24.04");
+    assert_eq!(platform["architecture"], std::env::consts::ARCH);
+    system.write("/bin/release", b"binary");
+    system.write("/bin/other", b"binary");
+    std::os::unix::fs::symlink("/bin/release", system.path("/bin/current")).expect("link");
+    let digest = sha256(b"binary");
+    let input =
+        |target_path| json!({"path": "/bin/current", "target_path": target_path, "sha256": digest});
+    let evidence = symlink_digest_read(&system, &input("/bin/release")).expect("valid");
+    assert_eq!(
+        serde_json::to_value(evidence).expect("answer"),
+        json!({"target": "/bin/release", "sha256": digest})
+    );
+    assert!(symlink_digest_read(&system, &input("/bin/other")).is_err());
+    system.write("/bin/release", b"changed");
+    assert!(symlink_digest_read(&system, &input("/bin/release")).is_err());
+}
+
+#[test]
+fn private_dns_requires_exact_owner_type_and_answer_and_rejects_public_servers() {
+    let system = Fake::new();
+    let mut query = json!({"server": "100.64.0.2", "name": "site.example", "address": "10.0.0.8"});
+    let answers = |answer: &str| {
+        system
+            .answers
+            .replace(vec![("/usr/bin/dig", answer.to_owned())])
+    };
+    answers("SITE.example. IN A 10.0.0.8\n");
+    let matches = |input| {
+        serde_json::to_value(private_dns_query(&system, input).expect("query")).expect("answer")
+    };
+    assert_eq!(matches(&query), json!({"matches": true}));
+    answers("site.example. IN A 10.0.0.8\nsite.example. IN A 10.0.0.9\n");
+    assert_eq!(matches(&query), json!({"matches": false}));
+    answers("other.example. IN A 10.0.0.8\n");
+    assert_eq!(matches(&query), json!({"matches": false}));
+    assert_eq!(system.ran("/usr/bin/dig"), 3);
+    query["server"] = json!("8.8.8.8");
+    assert!(private_dns_query(&system, &query).is_err());
+    assert_eq!(system.ran("/usr/bin/dig"), 3);
+}
+
+#[test]
+fn wireguard_reconciles_public_peers_and_refuses_a_mismatched_interface_key() {
+    let system = std::rc::Rc::new(Fake::new());
+    let hub = STANDARD.encode([1; 32]);
+    let departed = STANDARD.encode([2; 32]);
+    let neighbor = STANDARD.encode([3; 32]);
+    let set = format!("{departed}\t10.0.0.2/32\n{neighbor}\t10.0.0.3/32\n");
+    let after = format!("{neighbor}\t10.0.0.3/32\n");
+    let observed = std::rc::Rc::downgrade(&system);
+    let key = hub.clone();
+    let remove = departed.clone();
+    let live = RefCell::new(set);
+    system.on_run.replace(Some(Box::new(move |argv| {
+        let reply = match &argv[1..] {
+            [show, name, field] if show == "show" && name == "wg0" && field == "public-key" => {
+                key.clone()
+            }
+            [show, name, field] if show == "show" && name == "wg0" && field == "allowed-ips" => {
+                live.borrow().clone()
+            }
+            [set, name, peer, public, action]
+                if set == "set"
+                    && name == "wg0"
+                    && peer == "peer"
+                    && public == &remove
+                    && action == "remove" =>
+            {
+                live.replace(after.clone());
+                String::new()
+            }
+            _ => panic!("unexpected command: {argv:?}"),
+        };
+        observed
+            .upgrade()
+            .expect("fixture")
+            .answers
+            .replace(vec![("/usr/bin/wg", reply)]);
+    })));
+    let read = json!({"interface": "wg0"});
+    let mut input = json!({"interface": "wg0", "public_key": departed, "peers": [
+        {"public_key": neighbor, "allowed_ips": ["10.0.0.3/32"]},
+    ]});
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input)
+            .expect_err("wrong key")
+            .code,
+        "owned_revision_conflict"
+    );
+    input["public_key"] = json!(hub);
+    let persisted = [5; 32];
+    system.write(
+        "/key",
+        format!("{}\n", STANDARD.encode(persisted)).as_bytes(),
+    );
+    fs::set_permissions(system.path("/key"), fs::Permissions::from_mode(0o600)).expect("mode");
+    let ready =
+        wireguard_key_read(&*system, &json!({"path": "/key"})).expect("persisted public key");
+    assert_eq!(
+        serde_json::to_value(ready).expect("answer"),
+        json!({
+            "public_key": "UKYUCbHd0DJemxa3AOcZ6XcsBwALG9d4bpB8ZT0gSV0=",
+        })
+    );
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input).expect("remove peer"),
+        1
+    );
+    assert_eq!(wireguard_peers_ensure(&*system, &input).expect("repeat"), 0);
+    let peers = wireguard_peers_read(&*system, &read).expect("independent public read");
+    assert_eq!(
+        serde_json::to_value(peers).expect("answer"),
+        json!({"peers": {(neighbor): ["10.0.0.3/32"]}})
+    );
+}

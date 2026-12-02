@@ -2,6 +2,12 @@
 
 Design the already-converged manual base scope first. It retains the platform and independent end checks even when the saved phase digests skip every mutation. [Optimized chart](node-converge.mmd)
 
+## Phase 1 source review
+
+Stock reference is `origin/main` at `3c2770a9d8422540e6dfd48c8af2491ee4e4cd96`. The transport contract is ADR 0275 and #4490 at `f9f06d2cb1917ed750371897a5805e0af5b797fe` on the migration base. The earlier pins below identify the historical design and fixture.
+
+Host file.read entries can return stored symlink text without following it (#4456/#4461). It does not bind that link to a second file read. The candidate needs a bounded same-resolution link/digest contract (or an equivalent proven resource fence) and typed OS/architecture evidence. Keep phase decisions in Gateway.
+
 ## Existing and source pins
 
 PHP and docs use source `e41b21770bcdcebab1299b8476b61246484a48c5`. The table records the exact blobs.

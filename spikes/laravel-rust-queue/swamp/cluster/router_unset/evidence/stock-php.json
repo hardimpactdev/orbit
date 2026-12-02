@@ -1,0 +1,55 @@
+{
+  "assert_step": "durable-result",
+  "case_id": "cluster-router-unset-stock-php",
+  "cleanup_assert_step": "zero leftovers",
+  "fixture_leftovers": 0,
+  "job": "router-unset",
+  "observed": {
+    "activity_count": 2,
+    "executor_receipts": 0,
+    "finished_at": "2026-12-02 13:44:57",
+    "http_statuses": [
+      202,
+      202
+    ],
+    "network_configuration_unchanged": true,
+    "notices": [
+      [
+        "operation.created",
+        "orbit",
+        "queued",
+        1
+      ],
+      [
+        "operation.updated",
+        "operation.1",
+        "succeeded",
+        2
+      ],
+      [
+        "operation.updated",
+        "orbit",
+        "succeeded",
+        2
+      ]
+    ],
+    "operation_id": 1,
+    "payload_replayed": true,
+    "preserved_router_assignment": 5,
+    "private_wireguard": true,
+    "product_http_or_queue_calls": 0,
+    "removed_router_assignment": 4,
+    "result": {
+      "cleanup_complete": true,
+      "ready": true,
+      "selected": true
+    },
+    "started_at": "2026-12-02 13:44:57",
+    "status": "succeeded",
+    "write_nodes": [
+      1
+    ]
+  },
+  "run_id": "26e976c8-0c00-45e1-bbcb-151fb3ea3823",
+  "stock_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96"
+}

@@ -1,0 +1,83 @@
+{
+  "expected": [
+    "HTTP 202 and succeeded with backend=absent",
+    "Server, Process and exact container absent",
+    "Dedicated named volume retained by destroy",
+    "Cleanup verifies zero fixture records, containers and volumes"
+  ],
+  "fixture": "mddb-7928d81c825652f9",
+  "jobs": [
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 77013,
+          "name": "apply-and-observe",
+          "observed": [
+            {
+              "kind": "database_server.create",
+              "operation_id": 397,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "kind": "database_server.destroy",
+              "operation_id": 411,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-destroy",
+              "effect_verified": true
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 12,
+          "name": "verify-effect",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "duration": 2749,
+          "name": "remove-fixture",
+          "observed": [
+            {
+              "case": "server-destroy",
+              "leftovers": 0
+            }
+          ],
+          "status": "succeeded"
+        },
+        {
+          "duration": 4,
+          "name": "verify-zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "php_source": "592bb9ef8beb92b355ddb25476ec3d51e93505bc",
+  "php_vs_rust_parity": false,
+  "reviewed_php_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "run_id": "2da8f899-ce52-43f3-84ef-5b75be59739b",
+  "scenario_id": "migration-database-server-destroy-php",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "timing": {
+    "completedAt": "2026-12-02T13:25:45.333Z",
+    "duration": 79937,
+    "startedAt": "2026-12-02T13:24:25.396Z"
+  },
+  "verdict": "passed"
+}

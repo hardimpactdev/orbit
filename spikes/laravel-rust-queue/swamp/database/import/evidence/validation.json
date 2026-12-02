@@ -1,0 +1,151 @@
+{
+  "case_id": "mig-database-import-stock",
+  "run_id": "b68548f7-8301-4df8-9d6d-f1e1af698d36",
+  "fixture": "mdb-60a78518e2fa",
+  "port": "47635",
+  "status": "succeeded",
+  "started_at": "2026-12-02T13:29:17.310Z",
+  "duration_ms": 277555,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "provision",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "probe",
+          "status": "succeeded"
+        },
+        {
+          "name": "stock-result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "setup": [
+      {
+        "kind": "database_server.create",
+        "http": 202
+      },
+      {
+        "kind": "database_server.create",
+        "id": 452,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 164433
+      },
+      {
+        "kind": "database.create",
+        "http": 202
+      },
+      {
+        "kind": "database.create",
+        "id": 471,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 26122
+      },
+      {
+        "kind": "database.create",
+        "http": 202
+      },
+      {
+        "kind": "database.create",
+        "id": 475,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 33377
+      },
+      {
+        "setup": "ready"
+      }
+    ],
+    "exercise": [
+      {
+        "kind": "database.import",
+        "http": 202
+      },
+      {
+        "kind": "database.import",
+        "id": 482,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 13606
+      },
+      {
+        "tables": 1,
+        "bytes_read": 1024,
+        "exit_code": 0,
+        "rows": 2,
+        "dump_unchanged": true
+      },
+      {
+        "sibling_unchanged": true
+      }
+    ],
+    "cleanup": [
+      {
+        "kind": "database.destroy",
+        "http": 202
+      },
+      {
+        "kind": "database.destroy",
+        "id": 488,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 16788
+      },
+      {
+        "kind": "database.destroy",
+        "http": 202
+      },
+      {
+        "kind": "database.destroy",
+        "id": 490,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 8458
+      },
+      {
+        "kind": "database_server.destroy",
+        "http": 202
+      },
+      {
+        "kind": "database_server.destroy",
+        "id": 492,
+        "status": "succeeded",
+        "error_code": null,
+        "elapsed_ms": 4290
+      },
+      {
+        "left": 0,
+        "claimed": true
+      }
+    ]
+  }
+}

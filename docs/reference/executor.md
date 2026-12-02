@@ -128,6 +128,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
@@ -137,15 +140,22 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
+| `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
+| `file.download.ensure` | One absent file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
+| `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
+| `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
+| `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
@@ -184,15 +194,22 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
+| `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
+| `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
+| `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
+| `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
@@ -203,7 +220,12 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
+| `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
+| `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
+| `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
+| `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
 Three notes apply to every row.
 
@@ -447,10 +469,10 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
-| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key` or `existing`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
@@ -540,6 +562,50 @@ A change is written to a new file beside the old one, with that host owner, mode
 A missing name is published with `renameat2` and `RENAME_NOREPLACE`. A file that appears after that read stays, and the order answers `owned_revision_conflict`. An existing name is renamed over with no further lock. The read and that rename are separate, as they are for `file.line.ensure` on the Node, so a name replaced in between can be overwritten. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
+
+#### Host identity and network checks
+
+These actions take signed orders targeted to the Node itself and require the host family. Writes are receipt-fenced and return the change count after read-back. Reads run outside the journal.
+
+| Action | Signed input | Result and checks |
+| --- | --- | --- |
+| `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
+| `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
+| `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
+| `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
+| `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
+| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
+| `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
+| `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
+| `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
+
+The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner.
+
+Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
+
+Private DNS queries accept private, loopback and shared-address IPv4 servers and unique-local and loopback IPv6 servers.
+
+#### Conditional files and APT observations
+
+These actions take object inputs on the Node. Signed reads run outside the journal. Writes are fenced and answer a change count.
+
+| Action | Input | Result |
+| --- | --- | --- |
+| `package.read` | `package` | `present`, the exact installed `coordinate` (or null), and `held`. Installed architectures must agree on the coordinate. |
+| `apt.manager_version` | Empty object | `version` is the first line of the APT version banner. |
+| `apt.plan` | `package`, `state` (`present` or `absent`), and optional exact `version` for `present` | `candidate` is the exact Debian version or null. `install` lists package names and exact versions. `remove` lists package names. |
+| `apt.index_refresh` | `source_list`, a plain system source file | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
+| `file.create_if_absent` | `path`, blob `content`, and `owner` as for `file.ensure` | Publishes the complete file with its owner and mode. An existing regular file with those bytes, owner and mode answers 0. |
+| `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
+| `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |
+
+Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`.
+
+Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error.
+
+Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
 #### One Debian package
 
@@ -785,6 +851,25 @@ Every PostgreSQL read and write names `public`. A snapshot holds at most 8 MiB, 
 `mysql.restore` and `postgres.restore` take `server`, `connection` and `source`. Those are the server slug, the connection slug and the database the dump read. The file is opened only after the SHA-256, the engine and those three match. A mismatch, a link, or a file that is not the snapshot fails before a client starts. Those failures are `mysql.source_mismatch`, `postgres.source_mismatch`, `mysql.engine_mismatch`, `postgres.engine_mismatch`, `mysql.digest_mismatch`, `postgres.digest_mismatch`, `mysql.artifact_corrupt` and `postgres.artifact_corrupt`.
 
 Restore loads staging tables and checks the admitted schema before it replaces the destination. MySQL creates each InnoDB stage with the source collation and reads it back before one rename. PostgreSQL uses one transaction and rolls it back on failure. A failure before the MySQL rename, or a PostgreSQL rollback, leaves the destination as it was, and a later restore can replace it. A repeat that already holds the snapshot answers 0. A client failure reports a status, or a SQLSTATE taken from the client error header. The log and the receipt copy no row text.
+
+##### Database actions bound to a container run
+
+Send these actions on the durable order stream. Each input names a `run` object with the full Docker `id`, its exact `started_at`, the container loopback `port` and the login `user`. The executor verifies the running container through the local Docker socket and connects from its network namespace. The executor needs access to the Docker socket and permission to enter the namespace. Host networking and joining another container's network namespace are refused. Each attempt has a 30-second budget.
+
+The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a root-owned file with mode `0600`. Store the 32 key bytes in standard base64. Seal the order's credentials with libsodium using the corresponding public key. Send the resulting box in `sealed`, encoded in standard base64. The box opens to JSON holding `binding` and `secret`. The binding contains the exact signed `action`, `operation`, `node`, `nonce` and `input` with `sealed` omitted. Node key provisioning and public-key enrollment are prerequisites for sending these orders.
+
+| Action | Additional input | Box's `secret` | JSON receipt output |
+| --- | --- | --- | --- |
+| `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
+| `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
+| `valkey.acl_user.ensure` | `acl_file`, the absolute configured ACL file inside the container. `run.user` is `default`. | `password`, `new_password` | `id`, `started_at`, `saved: true`. |
+| `valkey.config.read` | `key: "databases"` | `password` | `id`, `started_at`, positive integer `databases`. |
+
+PostgreSQL requires an authenticated login to the named database. The update requires PostgreSQL 14 or newer and locks an owned permanent heap table for the shape check and write. The integer primary key and writable integer column must be distinct. The guard refuses inheritance, partitioning, triggers, rewrite rules, row security, generated columns, foreign keys, checks and secondary unique or programmable indexes. Server settings that may log bind parameters fail with `postgres.parameter_logging`. A matched row counts even when it already holds the assigned value.
+
+Before COMMIT, the executor journals the transaction ID, database OID, postmaster start and affected count. Recovery of an open order with that evidence checks PostgreSQL transaction status on the pinned run. A committed transaction yields the original count. An aborted transaction fails `postgres.query_failed`. Missing authoritative status after a possible COMMIT fails `postgres.write_outcome_unknown`. Recovery never sends the UPDATE again.
+
+The Valkey ACL change requires an enabled passwordless default user in both live state and the ACL file. It checks that its own session is the only default session. A competing session fails `valkey.acl_in_use`. It records intent, replaces the default user's password list with the new credential's SHA-256 hash, saves the ACL and reads back the live and persisted default entry. It then kills other default sessions while keeping its own. Recovery verifies the saved state and absence of other default sessions using the new login. An unconfirmed effect fails `valkey.acl_outcome_unknown`.
 
 #### One nftables table
 
@@ -1091,6 +1176,10 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 
 A failed unit is cleared only while it is `failed`, and the final read must be off `failed`. `try-restart` runs only when the read immediately before it is still `from_invocation`. It is not conditional on that invocation. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
 
+#### Download an immutable file
+
+`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected: absent`. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with different content or metadata returns `owned_revision_conflict`.
+
 #### One line of a file
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
@@ -1107,6 +1196,7 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
+| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
 
@@ -1149,7 +1239,7 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 `resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
 
-`fleet.peer_dns` keeps two steps on the file primitives. The PostUp line in the WireGuard configuration stays on `file.line.ensure`. The DNS marker file stays on `file.ensure`. That workflow applies the peer as file content. It does not run `wg set` for one peer of one interface, so the catalogue has no `wireguard.peer.ensure`. The live resolver settings are this primitive. The workflow's later resolution check reads two names. It is not a link setting, and this primitive does not query a name. No flow sends `resolved.link.ensure` yet. The Gateway admits it only on Nodes that report it.
+`fleet.peer_dns` keeps two steps on the file primitives. The PostUp line in the WireGuard configuration stays on `file.line.ensure`. The DNS marker file stays on `file.ensure`. That workflow applies the peer as file content. The live resolver settings are this primitive. The workflow's later resolution check reads two names. It is not a link setting, and this primitive does not query a name. No flow sends `resolved.link.ensure` yet. The Gateway admits it only on Nodes that report it.
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 
@@ -1230,6 +1320,8 @@ They meet the [five conditions](#what-a-primitive-may-be):
 - Typed input: the commands are fixed in the Rust code, and the order supplies only checked values.
 
 They join the host family and the Gateway's signable actions. No flow sends them yet, and none answers `conn.pairing_create`. The Gateway admits a kind only on Nodes that report it, from agent 0.42.0.
+
+With feature `file.ensure_metadata`, state `metadata` takes an absolute Node path and `owner` with `user`, `group` and `mode`. The path must resolve without symlinks to an existing regular file owned by the named user. The executor changes group and mode through the open file descriptor and checks that the live entry still has the same device, inode and UID and the requested group and mode. File content and hard links stay in place. The action answers 1 for a repair and 0 when the metadata already matches. An absent path, symlink, other file type, wrong owner or failed read-back answers `file.ensure_failed`.
 
 A `file.ensure` file with `from_sha256` that holds neither that digest nor the desired content refuses `owned_revision_conflict` and changes nothing.
 
@@ -1481,6 +1573,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
+| `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
@@ -1712,6 +1805,10 @@ A URL fetch's credential is a blob reference to a `store` credential line, `http
 Git's askpass is the fixed `/usr/bin/printenv`, and the answers sit in two environment entries named exactly as Git's prompts, `Username for 'https://<host>': ` and `Password for 'https://<user>@<host>': `. So Git sends the credential only when the server asks for it, never as a header up front. Nothing reaches the argument list or a file. A credentialed call keeps none of Git's own messages, and every failure detail masks the password, its encoded form and all URL user information.
 
 On the Node, Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on on the Node belongs to root. Inside an instance, each call trusts only the order's own path; see [Git inside an instance](#git-inside-an-instance).
+
+#### Read a blob at a pinned commit
+
+`git.blob.read` takes the local `repository`, a full `commit` ID, a repository-relative `path`, optional byte `offset` (default 0), `max_bytes` (1–4096) and `budget_ms` (1–10000). The regular blob may be at most 1 MiB. The result gives `text`, the full blob's `sha256` and its byte `size`. Select a range that begins and ends on UTF-8 character boundaries. Git ignores replacement refs and reads only local objects.
 
 #### Writing a bundle
 
@@ -2610,6 +2707,12 @@ With `labels`, the answer must fit one reply. Its JSON string encoding, escapes 
 
 The read still meets the [five conditions](#what-a-primitive-may-be). It reads one container and changes nothing. The order sends the name and the label names. The request stays the one fixed inspect.
 
+#### Fenced container removal
+
+Send `presence: true` to `docker.container.read` for an authoritative presence check. Docker HTTP 404 returns JSON `null`. HTTP 200 must identify the exact name and return its full container ID. The order can include `labels` for ownership checks and `replay: "first"` to keep the first observation across retries.
+
+Send that full ID as `expected_id` on an `absent` order to `docker.container.ensure`. The executor requires the name to resolve to that ID before deletion, deletes by ID, and retains volumes. Success requires Docker HTTP 404 for both the ID and the name. An explicit `expected_id: null` checks name absence without deleting a container. A different container at the name fails with `docker.container_id_mismatch`. A container still present at either selector after the removal check fails with `docker.readback_mismatch`.
+
 #### Restart parity
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
@@ -2698,6 +2801,8 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
+| `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
+| `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 
 ### The instance family

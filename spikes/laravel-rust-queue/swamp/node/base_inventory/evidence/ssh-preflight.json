@@ -1,0 +1,12 @@
+{
+  "case_id": "base-inventory-services-ssh-preflight",
+  "collector_sha256": "602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417",
+  "elapsed_seconds": 2,
+  "fixture_leftovers": 0,
+  "fixture_secret_unchanged": true,
+  "host_key_mismatch_rejected": true,
+  "private_material_absent_from_stdout": true,
+  "private_secret_match": true,
+  "source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "stock_collector_executions": 1
+}

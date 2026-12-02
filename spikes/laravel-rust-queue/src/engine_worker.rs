@@ -1,4 +1,6 @@
 //! PHP is the machine bus subscriber. These routes exist only on the private worker socket.
+use std::os::unix::fs::MetadataExt;
+
 use laravel::axum::{
     Json,
     http::StatusCode,
@@ -52,4 +54,13 @@ fn settled(result: laravel::Result<()>) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
+}
+
+pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(serde_json::json!({
+        "plans": [crate::families::core_ops::metrics_exporter::METRICS_EXPORTER],
+        "store": {"device": store.dev(), "inode": store.ino()},
+    })))
 }

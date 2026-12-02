@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
-  %% status: draft
+  %% status: approved
   %% command: node:base-inventory
   %% kind: node.base_inventory
   autonumber
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - The public active-peer target POST binds caller for replay and accepts only the URL Node ID. No query or body.
   Note over GW: Qualify pinned services<br/>before private capture
   %%> Requirements:
-  %%> - Preserve the exact stock ID/profile allowlist, managed Linux eligibility, recorded host pin and verifier, and bounds on the observed names and port. Select only when a narrow authenticated collector read transport is deployed.
+  %%> - Stock maps IDs 4/17/209 to router/services/swamp before replay. Qualify only ID 17 (services) and preserve the stock allowlist, managed Linux eligibility, recorded host pin and verifier, and bounds on the observed names and port. Select only when a narrow authenticated collector read transport is deployed.
   GW->>EN: Bind inventory and owner
   %%> How:
   %%> - Freeze the Node, profile, expected public digests, backing names, port, verifier reference and source hash. Keep the verifier private and target-bound. No host write hold is taken.
@@ -41,6 +41,11 @@ sequenceDiagram
   Note over EN: Validate and project<br/>inventory · Doctor evidence
   %%> Result:
   %%> - Replace Publish the inventory with the pinned parser and matching profile/Node checks. Attach Gateway Doctor freshness from independently ingested facts. Remove private input at terminal state and retain only bounded public evidence.
+  opt Collection fails or expires
+    Note over EN: Settle the read<br/>discard private input
+    %%> Result:
+    %%> - Cancellation or expiry suppresses late inventory. Retire the bound verifier and expose only the safe failure code.
+  end
   CLI->>GW: operation:show ID
   %%> Result:
   %%> - Return the authorized status and bounded inventory. A wholesale collection or schema failure projects the safe failure only.

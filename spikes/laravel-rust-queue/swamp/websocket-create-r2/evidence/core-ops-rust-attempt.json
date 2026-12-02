@@ -1,0 +1,59 @@
+{
+  "scenario": "websocket-create-r2",
+  "owner": "rust",
+  "id": "0fc305a8-e16d-49c9-9dac-0ec1360179aa",
+  "status": "failed",
+  "duration": 9633,
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "failed",
+          "duration": 3517
+        }
+      ]
+    },
+    {
+      "name": "observe",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "skipped",
+          "duration": null
+        },
+        {
+          "name": "confirmed",
+          "status": "skipped",
+          "duration": null
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration": 4797
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "duration": 62
+        }
+      ]
+    }
+  ],
+  "observed": "Fixture setup failed before operation parity assertions.",
+  "expected": "The operation assertions and teardown succeed on both PHP and Rust.",
+  "cleanup_verified": {
+    "fixture_directory_removed": true,
+    "scope_inactive": true,
+    "staging_directory_removed": true
+  }
+}

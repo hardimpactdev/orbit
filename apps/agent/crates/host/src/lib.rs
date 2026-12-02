@@ -56,6 +56,12 @@ mod conn;
 mod config;
 mod mysql;
 mod dotenv;
+mod apt;
+mod conditional;
+mod observe;
+mod private_file;
+mod wireguard;
+mod download;
 mod file;
 mod fs;
 mod package;
@@ -73,7 +79,10 @@ mod trust;
 mod unit;
 mod unit_once;
 mod unit_parity;
+mod database_run;
 mod postgres;
+mod postgres_managed;
+mod valkey;
 mod snapshot;
 
 #[cfg(test)]
@@ -135,8 +144,14 @@ pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
+pub use download::download_ensure;
 pub use file::file_ensure;
-pub use package::package_ensure;
+pub use apt::{apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
+pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
+pub use observe::{platform_read, private_dns_query, symlink_digest_read};
+pub use private_file::{authorized_key_ensure, private_file_match, sealed_file_ensure};
+pub use wireguard::{wireguard_key_read, wireguard_peers_ensure, wireguard_peers_read};
+pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use machine::{boot_read, machine_reboot, BootId, Reboot};
@@ -148,6 +163,8 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
+pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
+pub use valkey::{valkey_acl_user_ensure, valkey_config_read};
 pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
@@ -708,6 +725,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
+        (5, "file.ensure", &["file.ensure_metadata"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.
@@ -717,7 +735,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
-        (5, "file.line.ensure", &["file.line.ensure_at"]),
+        (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
         (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
