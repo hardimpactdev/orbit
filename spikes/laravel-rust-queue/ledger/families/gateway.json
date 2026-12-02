@@ -20,7 +20,6 @@
       "implementation": {
         "commit": null,
         "missing_primitives": [
-          "Bounded immutable Git blob read",
           "Cross-process release-generation lease with authoritative preparation and switch state"
         ],
         "rust_modules": [],
@@ -46,5 +45,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:28:31Z"
+  "updated_at": "2026-12-02T16:31:38Z"
 }
