@@ -179,6 +179,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
+| `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
@@ -2468,6 +2469,12 @@ Absent sends `DELETE` for that snapshot only. A missing snapshot answers 0. Anot
 `incus.instance.read` already lists snapshot names and creation times. This action creates or deletes one of them. A rename and a restore are not desired state of one snapshot. A retake of the seed for the PHP index stages the new snapshot under `next-` and keeps the old seed until both halves succeed. Deleting the old seed first loses that recovery point if the new snapshot fails. The old seed stays until the new snapshot is whole. Staged promotion remains the caller's step.
 
 It meets the [five conditions](#what-a-primitive-may-be): one instance snapshot, no Orbit name, the project, instance, name and flag from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.snapshot.rename
+
+`incus.snapshot.rename` takes `project`, `instance`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.instance.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks both names and the source identity before sending an Incus snapshot rename request. An occupied destination, missing source or mismatched creation time fails with `incus.snapshot_conflict`. A parent with an expanded dependent disk fails with `incus.device_dependent` before the rename.
+
+After Incus settles the request, the executor verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes. The Gateway orders staged promotion and recovery.
 
 #### incus.volume.snapshot.ensure
 
