@@ -739,6 +739,7 @@ mod tests {
             "file.ensure_metadata",
             "file.ensure.path_guard",
             "file.ensure.guest_move",
+            "file.ensure.account",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

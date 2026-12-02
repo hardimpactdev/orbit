@@ -47,6 +47,7 @@
 
 mod account;
 mod account_ensure;
+mod account_file;
 mod acl;
 mod archive;
 mod at;
@@ -784,6 +785,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
         (5, "file.ensure", &["file.ensure.guest_move"]),
+        (5, "file.ensure", &["file.ensure.account"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.

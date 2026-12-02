@@ -39,6 +39,8 @@ enum Input {
         #[serde(default)]
         expect_absent: bool,
     },
+    /// Converge one file through the named account, preserving an existing file's group.
+    AccountFile { path: String, content: BlobRef, user: String, uid: u32, mode: String },
     /// Change the group and mode of an existing plain file owned by the named user.
     Metadata { path: String, owner: Owner },
     /// A folder, made with its parents when missing.
@@ -154,6 +156,10 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
                 _ => return Err(failed(format!("{path} read-back"))),
             }
             Ok(u32::from(changed))
+        }
+        Input::AccountFile { path, content, user, uid, mode } => {
+            let mode = crate::mode(&mode).filter(|mode| mode & !0o777 == 0).ok_or_else(|| invalid("account file mode"))?;
+            crate::account_file::ensure(system, &path, &user, uid, mode, &content)
         }
         Input::Metadata { path, owner } => {
             if !absolute(&path) || !owner.valid() {
