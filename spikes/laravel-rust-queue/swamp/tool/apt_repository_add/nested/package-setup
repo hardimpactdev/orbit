@@ -8,6 +8,7 @@ rmdir /etc/apt/sources.list.d
 install -d -m 0755 /etc/apt/keyrings
 install -m 0644 "$base/public/repository.gpg" /etc/apt/keyrings/proof.gpg
 printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/proof.gpg] https://fixture.test/apt resolute main\n' >/etc/apt/sources.list
+chmod 0644 /etc/apt/sources.list
 apt-get -o APT::Update::Error-Mode=any update
 apt-get install -y --no-remove orbit-proof-neighbor=1.0.0
 apt-mark hold orbit-proof-neighbor
