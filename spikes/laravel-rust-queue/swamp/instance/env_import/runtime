@@ -29,6 +29,9 @@ fi
 export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_HOME="$base/swamp-home" DENO_DIR="$base/deno"
 if [[ $phase == provision ]]; then
+    if [[ $case_name == env_import && $owner == rust ]]; then
+        touch "$base/executor.log"
+    fi
     cd "$base/source/swamp"
     sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
     umask 077

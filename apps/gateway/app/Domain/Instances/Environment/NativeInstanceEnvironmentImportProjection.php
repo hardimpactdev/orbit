@@ -195,7 +195,10 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
         return $this->importContents($operation, $run, $contents);
     }
 
-    /** @param array<string,mixed> $run */
+    /**
+     * @param  array<string,mixed>  $run
+     * @return array<string,mixed>
+     */
     private function importContents(Operation $operation, array $run, #[\SensitiveParameter] string $contents): array
     {
         if (($run['size'] ?? null) !== strlen($contents) || ! is_string($run['sha256'] ?? null) || hash('sha256', $contents) !== $run['sha256']) {
