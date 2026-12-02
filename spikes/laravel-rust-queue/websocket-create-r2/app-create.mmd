@@ -1,0 +1,80 @@
+sequenceDiagram
+  %% Optimized R2 for App Create on the shared Sync and Destroy admission path with PHP preparing the stock encrypted value.
+  %% R1 99bd8560a478bd035420e76947db2c4c5c43bfe3, chart 85e3e97875a8a36b5bf21d4aa662ac3a92107a7b, brief 9e36646440cbfaaa237c060422e3d198fe20cc79.
+  %% Stock 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4, Existing docs/cli/websocket/app-create.mmd c5f86d5143a04121bb65f96f7e89d1db03b2307c.
+  %% Shared admission c10770b75172abe816cd13df23c397be250261e4. Retain app-create-serves-key. Exact dependencies in the brief.
+  %% status: draft
+  %% command: websocket:app:create
+  %% kind: websocket.app_create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane RS icon=gateway pill=admission tone=purple
+  %% lane RV icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant PHP as PHP Gateway<br/>ingress and closer
+  participant RS as Rust Gateway<br/>scoped admission
+  participant RV as Reverb<br/>serving runtime
+  CLI->>PHP: websocket:app:create<br/>NAME
+  %%> Command:
+  %%> - `orbit websocket:app:create NAME`
+  %%> - syntax: `<name> [--operation-key=KEY] [--json]`
+  %%> - POST /api/v1/websocket-apps through ordinary Gateway ingress. MCP sends the same authenticated API request.
+  Note over PHP: Authorize and prepare<br/>scope · exact Laravel cast
+  %%> Requirements:
+  %%> - Authenticate the active WireGuard peer and enforce Gateway access. Look up the generic caller-bound key and original-body fingerprint before Form Request validation. An exact keyed replay already returns the original Operation, even after deletion. A mismatch returns operation.idempotency_conflict.
+  %%> - Run StoreWebSocketAppRequest's strict name validation and select Create v1 independently before effects. Stock serves disabled or out-of-scope requests. Gate the selected path on shared SQLite, the existing relay and its serving consumer.
+  %%> - Use the issuer's Str::random lengths 20, 20 and 40. Assign only the credential to an unsaved WebSocketApp's encrypted secret attribute and take the raw current value via getAttributes()['secret']. No app write, key export, external call or second exchange to prepare it.
+  PHP->>RS: Forward selected Create<br/>one private exchange
+  %%> How:
+  %%> - Add POST /v1/websocket-apps to the pinned shared private listener. Reuse trusted PhpIngress, PHP actor, validated name, public request identity and exact policy. Send only app_id, key and opaque secret_ciphertext as prepared material. The Gateway encryption key and plaintext secret stay in PHP.
+  %%> - The override cannot accept caller-supplied material. Exclude plaintext and ciphertext from diagnostics, query binds in traces and response bodies. A failed preparation can carry only the absence of prepared material. Never retry under a second owner after an uncertain reply.
+  Note over RS: Guard registry admission<br/>writer · name · count
+  %%> Requirements:
+  %%> - Acquire the stock SQLite writer. Check actor/key first, and replay the recorded create/name or return websocket.idempotency_conflict. For a new intent refuse the reserved or existing name before the issuer's 10,000-app limit. Count under the writer and require strictly fewer than 10,000 rows.
+  %%> - Use recorded app data on replay. A fresh intent alone needs prepared material. A preparation failure surfaces at issuance only after the name and capacity checks. Keep APP_KEY and APP_PREVIOUS_KEYS out of the Create Rust launch.
+  alt Admission commits or replays
+    Note over RS: Issue, advance and record<br/>one atomic SQLite commit
+    %%> Result:
+    %%> - Stage the public ID/key and raw ciphertext verbatim, retaining app generation 1 and schema uniqueness. Advance once and save the UUID receipt. A fresh app has instance_ids=[] without an attachment query.
+    %%> - Check the active Gateway root, late generic replay and version fence in stock order. Record the numeric Operation with the five-field app, websocket_revision, target revision, queued sequence 1 and exact operation version. Save the redacted snapshot via firewall_notices::operation(tx, id, true, true). A late replay or refusal rolls back any staged issue.
+    RS-->>PHP: Return durable receipt<br/>commit before private 202
+    %%> Returns:
+    %%> - Serialize the numeric row with the shared Operation helper. Validate actor, kind, app and stored registry UUID/version correlation. A replay can be terminal and keeps its original app identity and revision. A fresh receipt contains no secret material.
+    PHP-->>CLI: 202 Accepted<br/>numeric ID · request ID
+    %%> What it does:
+    %%> - The existing PHP engine consumer claims the committed sequence-1 notice and delivers operation.created on orbit through the ordinary broadcaster. The relay is separate from runtime confirmation and sends no registry refresh or execution event.
+  else Refused or unavailable
+    PHP--xCLI: Public refusal<br/>stock API error
+    %%> Result:
+    %%> - Preserve strict input and stock reserved and duplicate validation before capacity. Preserve the actor/key conflict, app limit, Gateway root and deprecated version outcomes. Selected transport unavailability returns 503. Refusal leaves no app, revision, receipt or notice write.
+  end
+  opt Reverb process boots independently
+    RV->>PHP: Register runtime boot<br/>WireGuard + bearer · 204
+    %%> Requirements:
+    %%> - PHP binds the required runtime token to the active peer and matching process ID. A new boot resets report evidence. Reverb waits for its first snapshot before serving. The comparison starts on an already serving process.
+  end
+  loop Reconcile every 30 s
+    RV->>PHP: Pull registry snapshot<br/>epoch:revision ETag · 200/304
+    %%> Result:
+    %%> - Stock PHP reads the saved ciphertext with the same model cast and serves the authorized runtime snapshot. Reverb installs the new app, accepts a connection on its key and verifies its signed events. The original unrelated socket keeps serving.
+    %%> - Reverb retains its last applied snapshot on transient errors and retries after 5 s. Changed epoch, lower revision or changed same-version contents requires a fresh process boot.
+  end
+  loop Report after pull and every 5 s
+    RV->>PHP: Report applied revision<br/>current boot + sequence · 204
+    %%> Requirements:
+    %%> - Require current registered boot and epoch and reject future revisions. Ignore older or repeated sequence without refreshing time. Reject regression for a higher sequence. Require a real accepted report at the exact new revision on the pinned runtime and boot for the proof case.
+  end
+  Note over PHP: Settle from reports<br/>or the minute queue job
+  %%> Result:
+  %%> - One stock closer runs after accepted report commit or on the existing Redis Operations job. Success needs the original app_id and all required fresh serving reports in the same epoch at the requested revision or later, with no uncovered serving Node.
+  %%> - Fail with websocket.registry_superseded if the original app identity is gone, or websocket.registry_pending at age 300 s on the next closer invocation. Applied or superseded status wins over expiry. Cancellation stops tracking and leaves the committed app.
+  %%> - Gateway-job registration leaves no native run to recover or cancel. Zero executor orders and runtime Swamp, Vault/control or repair calls on the selected path. Status reads do not settle it.
+  loop Follow the admitted Operation
+    CLI->>PHP: operation:show ID<br/>recorded status read
+    %%> How:
+    %%> - Numeric Operation state is durable. Separate GET /api/v1/websocket-operations/UUID returns saved redacted app data and live required-runtime coverage.
+    PHP-->>CLI: Status and result<br/>durable Operation record
+    %%> Requirements:
+    %%> - Plan app-create-serves-key through the ordinary local native Swamp driver in matched isolated fixtures. Verify the new app's real handshake and signed event, reject an unregistered key, and receive a second signed event on the original unrelated socket on the same established Reverb PID and boot. Verify cleanup independently.
+  end
