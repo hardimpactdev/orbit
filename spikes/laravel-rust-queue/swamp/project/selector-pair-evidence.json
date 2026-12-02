@@ -1,0 +1,25 @@
+{
+  "assert_step": "captures-and-cleanup",
+  "assert_step_status": "succeeded",
+  "duration_ms": 1708,
+  "expected": {
+    "detect_capture_matches": true,
+    "fixture_disposed": true,
+    "routine_capture_matches": true
+  },
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "job": "captures",
+  "observed": {
+    "detect_capture_matches": true,
+    "fixture_disposed": true,
+    "routine_capture_matches": true,
+    "workflow_status": "succeeded"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "cc6837ea-955f-45bf-853b-b4d97f4445db",
+  "runner": "nested-gateway Swamp",
+  "rust_source_commit": "84890b0c143acb59cc17e8b6e50eb9e8fa900dfb",
+  "rust_test_binary_sha256": "1260e86c47a47e3ae5af600656462d954e03afda6ea53d4c691bf7bc156fad07",
+  "scenario_id": "project-selector-pair",
+  "verified_at": "2026-12-02T14:00:46.064Z"
+}
