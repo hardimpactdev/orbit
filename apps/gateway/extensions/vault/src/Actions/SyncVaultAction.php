@@ -37,7 +37,9 @@ final readonly class SyncVaultAction
                 'cipher' => ['name' => $item->cipher->name, 'notes' => $item->cipher->notes, 'fields' => $item->cipher->fields]];
         }
 
-        $ledger = VaultItem::query()->orderBy('id')->get(['source', 'cipher_id', 'revision_date', 'fingerprint'])->toArray();
+        $ledger = VaultItem::query()->orderBy('id')->get(['source', 'cipher_id', 'revision_date', 'fingerprint'])
+            ->map(static fn (VaultItem $item): array => ['source' => $item->source, 'cipher_id' => $item->cipher_id,
+                'revision_date' => $item->revision_date, 'fingerprint' => $item->fingerprint])->all();
 
         return $this->operations->execute('sync', [
             ...$configuration->toStoredArray(), 'wanted' => $wanted,
