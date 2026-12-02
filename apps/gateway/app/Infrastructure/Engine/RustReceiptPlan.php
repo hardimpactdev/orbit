@@ -69,6 +69,17 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, null);
     }
 
+    /** Analytics builds its guarded Route graph from the immutable publication plan in the Rust worker. */
+    public function bindAnalyticsPublication(Operation $operation): void
+    {
+        if ($operation->kind !== 'analytics.enable') {
+            throw new RuntimeException('engine.plan_kind_invalid');
+        }
+        if ($operation->wasRecentlyCreated) {
+            $this->bindSteps($operation, [], null, deferred: true);
+        }
+    }
+
     /** A native parent remains bound to its Swamp run when its member takes signed steps.
      * @param  array<string, array<string, mixed>>  $steps
      */
@@ -83,9 +94,9 @@ final readonly class RustReceiptPlan
     }
 
     /** @param array<string, array<string, mixed>> $steps */
-    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun): void
+    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, bool $deferred = false): void
     {
-        if ($operation->lock_key === null || $steps === []) {
+        if ($operation->lock_key === null || ($steps === [] && ! $deferred)) {
             throw new RuntimeException('engine.fence_missing');
         }
         $after = [];

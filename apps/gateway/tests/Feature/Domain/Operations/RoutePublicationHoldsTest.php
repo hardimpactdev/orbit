@@ -124,7 +124,8 @@ it('holds every Analytics publication Node until its operation settles', functio
 it('projects an Analytics receipt only while it retains the admitted publication hold', function (): void {
     $analytics = routeWrite([], 'analytics.enable');
     $time = now()->getTimestampMs();
-    $analytics->update(['target_type' => 'instance', 'input' => ['tracking' => ['caddy_node_ids' => [5]], 'site' => []],
+    $analytics->update(['target_type' => 'instance', 'lock_key' => 'instance_analytics:'.$analytics->target_id,
+        'input' => ['tracking' => ['caddy_node_ids' => [5]], 'site' => []],
         'state' => ['swamp_run_id' => 'engine-'.$analytics->id, 'engine' => [
             'owner' => 'rust', 'receipt_plan' => ['kind' => 'analytics.enable'], 'started_ms' => $time, 'finished_ms' => $time,
             'receipt_outcome' => ['status' => 'failed', 'failed_step' => 'probe-0'],

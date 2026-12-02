@@ -86,6 +86,11 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
 }
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    super::EngineHandler {
+        supports: |kind| kind == analytics_enable::KIND,
+        advance: |id, deadline| Box::pin(analytics_enable::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
     super::EngineHandler {
@@ -123,3 +128,4 @@ pub(crate) const PROCESS_LIFECYCLE_PLANS: &[&str] = process_lifecycle::PLANS;
 pub(crate) fn host_control(kind: &str) -> bool {
     process_control::for_kind(kind) || kind == schedule_enable::KIND
 }
+pub(crate) mod analytics_enable;

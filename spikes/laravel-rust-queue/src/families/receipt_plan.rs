@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::core_ops::analytics_enable;
 
 use crate::{
     activity_http::gateway_db,
@@ -117,6 +118,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
             let plan = plan(&row, &state)?;
+            let analytics = row.kind == analytics_enable::KIND;
+            if analytics {
+                analytics_enable::assert_hold(&mut tx, &row).await?;
+            }
             let now = engine::now_ms();
             if row.status == "queued" {
                 state["engine"]["started_ms"] = json!(now);
@@ -185,25 +190,50 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             };
             let work = if let Some(step) = next {
                 let spec = spec(step);
+                let local = analytics && step.node_id == 0;
+                let target = if local {
+                    "gateway".to_owned()
+                } else {
+                    step.node_id.to_string()
+                };
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != step.node_id.to_string()
+                    || step.target != target
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
                 if let Some(parent) = spec["requires"].as_str() {
-                    let prerequisite = steps.iter().find(|other| other.name == parent)
+                    let prerequisite = steps
+                        .iter()
+                        .find(|other| other.name == parent)
                         .ok_or_else(|| engine::fail("engine.steps_missing"))?;
                     if prerequisite.status != "done" {
-                        engine::step_update(&mut tx, step.id,
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
                             "status='failed', done_ms=?, error_code='engine.prerequisite_failed'",
-                            vec![json!(now)]).await?;
+                            vec![json!(now)],
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     }
                 }
-                let Some(mut spec) = prepare(spec, step, &steps)? else {
+                let prepared = prepare(spec, step, &steps)?;
+                let prepared = if analytics && !local {
+                    match analytics_enable::prepare_host(&row, step, &steps, prepared) {
+                        Err(_) if step.first_order_expires_ms.is_none() => {
+                            analytics_enable::fail_preparation(&mut tx, step.id, now).await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                        prepared => prepared?,
+                    }
+                } else {
+                    prepared
+                };
+                let Some(mut spec) = prepared else {
                     if step.status != "pending" {
                         return Err(engine::fail("engine.order_invalid"));
                     }
@@ -252,6 +282,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         spec,
                         conn_restart,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
+                        local.then_some((row, steps)),
                     ))
                 }
             } else {
@@ -298,10 +329,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, fence, local)) = work else {
             return Ok(());
         };
-        if spec["expect"].is_null() {
+        if let Some((row, steps)) = local {
+            let result = analytics_enable::execute_local(id, &row, &step, &steps).await?;
+            record_read(id, &step, Some(result), None).await?;
+        } else if spec["expect"].is_null() {
             let mut input = spec["input"].clone();
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
@@ -360,6 +394,20 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
     let result_recorded = result.is_some();
     let poll = conn_restart && step.name == "label" && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
+    record_read(id, step, result, poll.then_some(poll_at)).await?;
+    if poll {
+        // Keep the 10-second watchdog separate from the next normal poll.
+        engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
+    }
+    Ok(result_recorded)
+}
+
+async fn record_read(
+    id: i64,
+    step: &StepRow,
+    result: Option<receipt_bound::Receipt>,
+    poll_at: Option<i64>,
+) -> laravel::Result<()> {
     {
         let _writer = WRITER.lock().await;
         let mut tx = gateway_db()?.begin().await?;
@@ -373,18 +421,14 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         if let Some(current) = current {
             if let Some(result) = result {
                 receipt_bound::record(&mut tx, &current, result).await?;
-            } else if poll {
+            } else if let Some(poll_at) = poll_at {
                 engine::step_update(&mut tx, current.id, "resend_at_ms=?", vec![json!(poll_at)])
                     .await?;
             }
         }
         tx.commit().await?;
     }
-    if poll {
-        // Keep the 10-second watchdog separate from the next normal poll.
-        engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
-    }
-    Ok(result_recorded)
+    Ok(())
 }
 
 pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
@@ -438,7 +482,9 @@ fn mutation_result(
         identity,
         if output { "output" } else { "applied" },
         |stdout| {
-            if spec["receipt_expect"]["restart_receipt"] == true {
+            if spec["receipt_expect"]["certificate_request"] == true {
+                analytics_enable::csr_receipt(&step.action, stdout)
+            } else if spec["receipt_expect"]["restart_receipt"] == true {
                 restart::guard(steps).is_ok_and(|guard| {
                     restart::restart_evidence(stdout, &guard["expect_invocation"])
                 })

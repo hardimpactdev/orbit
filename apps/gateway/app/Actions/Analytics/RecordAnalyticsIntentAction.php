@@ -13,6 +13,9 @@ use App\Domain\Analytics\AnalyticsPublicationHold;
 use App\Domain\Analytics\AnalyticsTrackingHosts;
 use App\Domain\Analytics\AnalyticsTrackingIntent;
 use App\Domain\Analytics\AnalyticsTrackingUpstream;
+use App\Domain\Analytics\RustAnalyticsEnable;
+use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Routes\PrivateDnsPublicationNodes;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
@@ -56,14 +59,25 @@ final readonly class RecordAnalyticsIntentAction
         }
 
         return DB::transaction(function () use ($instance, $enabled, $desired, $timezone, $goals, $owner, $analytics): Operation {
+            $kind = $enabled ? 'analytics.enable' : 'analytics.disable';
+            if (($replay = app(OperationIdempotency::class)->replay($kind)) !== null) {
+                return $replay;
+            }
+            EngineTargetFence::free(RustAnalyticsEnable::fence($instance->id));
             $existing = $this->tracking->snapshot($instance);
             if (Route::query()->whereIn('domain', array_diff($desired, array_map(static fn (array $route): string => ValidatedData::string($route['domain']), $existing)))->exists()) {
                 throw new ResourceOperationException('analytics.host_taken', 'A tracking hostname belongs to another Route.', 409);
             }
             $binding = $this->settings->get(new SettingScope(SettingScopeType::Gateway), "analytics.site.{$instance->id}");
             $nodeId = $analytics->id ?? $instance->node_id;
-            $kind = $enabled ? 'analytics.enable' : 'analytics.disable';
             $input = $this->capture($instance, $analytics, $owner, $binding, $existing, $enabled, $desired, $timezone, $goals);
+
+            if ($enabled) {
+                $rust = app(RustAnalyticsEnable::class);
+                if (($plan = $rust->plan($owner, $analytics, $input)) !== null) {
+                    return $rust->admit($instance, $nodeId, $input, $plan);
+                }
+            }
 
             // R1: an Instance without tracking hosts has nothing to withdraw, so disabling ends at once with no run.
             if (! $enabled && $existing === []) {
