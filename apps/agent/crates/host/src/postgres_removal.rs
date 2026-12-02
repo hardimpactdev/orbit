@@ -1,0 +1,322 @@
+//! Guarded reads and removals in a single authenticated PostgreSQL cluster.
+
+use std::path::Path;
+
+use orbit_executor_core::order::VerifiedOrder;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio_postgres::{error::SqlState, Client};
+
+use crate::database_run::{self, Login, Run, Target};
+use crate::postgres_managed::{check_login, login, query_failed, validate_names, within};
+use crate::{invalid, Failure};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    run: Target,
+    database: String,
+    owner: String,
+    #[serde(default)]
+    identity: Option<Identity>,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    system_id: String,
+    epoch: i64,
+    database_oid: u32,
+    role_oid: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resource {
+    Database,
+    Role,
+}
+
+fn stale() -> Failure {
+    Failure::new(
+        "postgres.identity_mismatch",
+        "the PostgreSQL resource identity did not match",
+    )
+}
+
+fn in_use() -> Failure {
+    Failure::new("postgres.in_use", "the PostgreSQL resource has blockers")
+}
+
+fn load(order: &VerifiedOrder, key: &Path) -> Result<(Input, Login), Failure> {
+    let input: Input = database_run::input(order)?;
+    validate_names(&[&input.database, &input.owner])?;
+    let database = input.database.to_ascii_lowercase();
+    let owner = input.owner.to_ascii_lowercase();
+    if input.run.user != "postgres"
+        || [
+            "postgres",
+            "mysql",
+            "sys",
+            "information_schema",
+            "performance_schema",
+        ]
+        .contains(&database.as_str())
+        || database.starts_with("template")
+        || owner == "postgres"
+        || owner == "default"
+        || owner.starts_with("pg_")
+    {
+        return Err(invalid("protected PostgreSQL resource"));
+    }
+    let login = database_run::secret(order, key)?;
+    Ok((input, login))
+}
+
+async fn cluster(client: &Client) -> Result<(String, i64), Failure> {
+    check_login(client, "postgres", "postgres").await?;
+    let row = client.query_one(
+        "SELECT system_identifier::text, (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint
+         FROM pg_catalog.pg_control_system() WHERE NOT pg_catalog.pg_is_in_recovery()",
+        &[],
+    ).await.map_err(|_| stale())?;
+    Ok((
+        row.try_get(0).map_err(|_| stale())?,
+        row.try_get(1).map_err(|_| stale())?,
+    ))
+}
+
+async fn owner_oid(client: &Client, owner: &str) -> Result<Option<u32>, Failure> {
+    let row = client
+        .query_opt(
+            "SELECT oid, oid >= 16384 AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+             AND NOT EXISTS (SELECT FROM pg_auth_members WHERE roleid=pg_roles.oid OR member=pg_roles.oid)
+             FROM pg_roles WHERE rolname=$1",
+            &[&owner],
+        )
+        .await
+        .map_err(|_| query_failed())?;
+    row.map(|row| {
+        if row.try_get(1).map_err(|_| stale())? {
+            row.try_get(0).map_err(|_| stale())
+        } else {
+            Err(stale())
+        }
+    })
+    .transpose()
+}
+
+async fn database_oid(client: &Client, database: &str, owner: u32) -> Result<Option<u32>, Failure> {
+    let row = client
+        .query_opt(
+            "SELECT oid, oid >= 16384 AND datdba=$2 AND NOT datistemplate
+             FROM pg_database WHERE datname=$1",
+            &[&database, &owner],
+        )
+        .await
+        .map_err(|_| query_failed())?;
+    row.map(|row| {
+        if row.try_get(1).map_err(|_| stale())? {
+            row.try_get(0).map_err(|_| stale())
+        } else {
+            Err(stale())
+        }
+    })
+    .transpose()
+}
+
+async fn present(client: &Client, resource: Resource, oid: u32) -> Result<bool, Failure> {
+    let sql = match resource {
+        Resource::Database => "SELECT EXISTS (SELECT FROM pg_database WHERE oid=$1)",
+        Resource::Role => "SELECT EXISTS (SELECT FROM pg_roles WHERE oid=$1)",
+    };
+    client
+        .query_one(sql, &[&oid])
+        .await
+        .map_err(|_| query_failed())?
+        .try_get(0)
+        .map_err(|_| query_failed())
+}
+
+async fn blockers(client: &Client, identity: &Identity, database: &str) -> Result<(), Failure> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datid=$1)
+             OR EXISTS (SELECT FROM pg_replication_slots WHERE datoid=$1)
+             OR EXISTS (SELECT FROM pg_prepared_xacts WHERE database=$3)
+             OR EXISTS (SELECT FROM pg_subscription WHERE subdbid=$1)
+             OR EXISTS (SELECT FROM pg_shdepend WHERE refclassid='pg_authid'::regclass
+                 AND refobjid=$2 AND dbid<>$1 AND NOT
+                 (dbid=0 AND classid='pg_database'::regclass AND objid=$1))",
+            &[&identity.database_oid, &identity.role_oid, &database],
+        )
+        .await
+        .map_err(|_| query_failed())?;
+    if row.try_get(0).map_err(|_| query_failed())? {
+        return Err(in_use());
+    }
+    Ok(())
+}
+
+async fn admin(run: &Run<'_>, password: &str) -> Result<Client, Failure> {
+    let client = login(run, "postgres", password).await?;
+    client
+        .batch_execute("SET search_path = pg_catalog, pg_temp; SET lock_timeout = '3s'")
+        .await
+        .map_err(|_| query_failed())?;
+    Ok(client)
+}
+
+/// Attests a database and its dedicated login role, and checks server-side blockers.
+///
+/// # Errors
+///
+/// The exact run, live ownership, or absence of blockers could not be established.
+pub fn postgres_database_guard(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+    let (input, credential) = load(order, key)?;
+    if input.identity.is_some() {
+        return Err(invalid("unexpected PostgreSQL identity"));
+    }
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &credential.password).await?;
+        let (system_id, epoch) = cluster(&client).await?;
+        let role_oid = owner_oid(&client, &input.owner).await?.ok_or_else(stale)?;
+        let database_oid = database_oid(&client, &input.database, role_oid)
+            .await?
+            .ok_or_else(stale)?;
+        let identity = Identity {
+            system_id,
+            epoch,
+            database_oid,
+            role_oid,
+        };
+        blockers(&client, &identity, &input.database).await?;
+        run.check()?;
+        Ok(json!(identity))
+    })
+}
+
+/// Drops one previously attested database using PostgreSQL's native non-forced drop.
+///
+/// # Errors
+///
+/// The named object changed, is in use, or its absence could not be verified.
+pub fn postgres_database_drop(
+    order: &VerifiedOrder,
+    key: &Path,
+    note: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<Value, Failure> {
+    remove(order, key, note, Resource::Database)
+}
+
+/// Drops one previously attested login role with the role catalogue locked.
+///
+/// # Errors
+///
+/// The named role changed, has dependencies, or its absence could not be verified.
+pub fn postgres_role_drop(
+    order: &VerifiedOrder,
+    key: &Path,
+    note: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<Value, Failure> {
+    remove(order, key, note, Resource::Role)
+}
+
+fn remove(
+    order: &VerifiedOrder,
+    key: &Path,
+    note: &dyn Fn(&Value) -> Result<(), String>,
+    resource: Resource,
+) -> Result<Value, Failure> {
+    let (input, credential) = load(order, key)?;
+    let identity = input.identity.as_ref().ok_or_else(stale)?;
+    let journal = json!(identity);
+    let recovery = order.is_recovered() && order.note() == Some(&journal);
+    if identity.database_oid < 16384 || identity.role_oid < 16384 {
+        return Err(stale());
+    }
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &credential.password).await?;
+        if cluster(&client).await? != (identity.system_id.clone(), identity.epoch) {
+            return Err(stale());
+        }
+
+        let oid = match resource {
+            Resource::Database => {
+                if owner_oid(&client, &input.owner).await? != Some(identity.role_oid) {
+                    return Err(stale());
+                }
+                identity.database_oid
+            }
+            Resource::Role => {
+                client
+                    .batch_execute("BEGIN; LOCK TABLE pg_authid IN SHARE ROW EXCLUSIVE MODE")
+                    .await
+                    .map_err(|_| query_failed())?;
+                if database_oid(&client, &input.database, identity.role_oid)
+                    .await?
+                    .is_some()
+                    || present(&client, Resource::Database, identity.database_oid).await?
+                {
+                    return Err(stale());
+                }
+                identity.role_oid
+            }
+        };
+        let observed = match resource {
+            Resource::Database => database_oid(&client, &input.database, identity.role_oid).await?,
+            Resource::Role => owner_oid(&client, &input.owner).await?,
+        };
+        if observed == Some(oid) {
+            if resource == Resource::Database {
+                blockers(&client, identity, &input.database).await?;
+            }
+            run.check()?;
+            note(&journal).map_err(|_| {
+                Failure::new(
+                    "postgres.record_failed",
+                    "the drop intent could not be journaled",
+                )
+            })?;
+            run.check()?;
+            let sql = match resource {
+                Resource::Database => format!(r#"DROP DATABASE "{}""#, input.database),
+                Resource::Role => format!(r#"DROP ROLE "{}""#, input.owner),
+            };
+            // One statement in its own implicit transaction for DROP DATABASE. PostgreSQL's
+            // object lock and non-forced drop refuse concurrent sessions and prepared transactions.
+            client
+                .simple_query(&sql)
+                .await
+                .map_err(|error| match error.code() {
+                    Some(&SqlState::OBJECT_IN_USE | &SqlState::DEPENDENT_OBJECTS_STILL_EXIST) => {
+                        in_use()
+                    }
+                    _ => query_failed(),
+                })?;
+        } else if observed.is_some() || !recovery {
+            return Err(stale());
+        }
+        let replacement = match resource {
+            Resource::Database => database_oid(&client, &input.database, identity.role_oid).await?,
+            Resource::Role => owner_oid(&client, &input.owner).await?,
+        };
+        if replacement.is_some() || present(&client, resource, oid).await? {
+            return Err(Failure::new(
+                "postgres.drop_incomplete",
+                "the PostgreSQL object still exists",
+            ));
+        }
+        if resource == Resource::Role {
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|_| query_failed())?;
+        }
+        run.check()?;
+        Ok(json!({"absent": true, "identity": identity}))
+    })
+}

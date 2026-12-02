@@ -203,10 +203,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
+| `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
+| `postgres.role.drop` | One OID-bound PostgreSQL login role in one exact container run | Built | |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
@@ -866,9 +869,14 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
+| `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
+| `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
 | `valkey.acl_user.ensure` | `acl_file`, the absolute configured ACL file inside the container. `run.user` is `default`. | `password`, `new_password` | `id`, `started_at`, `saved: true`. |
 | `valkey.config.read` | `key: "databases"` | `password` | `id`, `started_at`, positive integer `databases`. |
+
+The PostgreSQL removal actions use the `postgres` login in the maintenance database. The guard checks the dedicated login role, live database ownership, active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The drop actions take the guard's `identity` fields `system_id`, `epoch`, `database_oid` and `role_oid`. Database drop uses PostgreSQL's native non-forced command, which refuses concurrent connections without changing the database's connection policy. Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
 
 PostgreSQL requires an authenticated login to the named database. The update requires PostgreSQL 14 or newer and locks an owned permanent heap table for the shape check and write. The integer primary key and writable integer column must be distinct. The guard refuses inheritance, partitioning, triggers, rewrite rules, row security, generated columns, foreign keys, checks and secondary unique or programmable indexes. Server settings that may log bind parameters fail with `postgres.parameter_logging`. A matched row counts even when it already holds the assigned value.
 

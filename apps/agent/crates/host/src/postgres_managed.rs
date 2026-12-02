@@ -341,7 +341,7 @@ fn committed_answer(record: &Evidence) -> Value {
     json!({"committed": true, "row_count": record.row_count})
 }
 
-fn validate_names(names: &[&str]) -> Result<(), Failure> {
+pub(crate) fn validate_names(names: &[&str]) -> Result<(), Failure> {
     if names.iter().all(|name| identifier(name, 63)) {
         Ok(())
     } else {
@@ -349,7 +349,7 @@ fn validate_names(names: &[&str]) -> Result<(), Failure> {
     }
 }
 
-async fn check_login(client: &Client, database: &str, user: &str) -> Result<(), Failure> {
+pub(crate) async fn check_login(client: &Client, database: &str, user: &str) -> Result<(), Failure> {
     let row = client
         .query_one(
             "SELECT current_database()::text, session_user::text, current_user::text",
@@ -417,7 +417,7 @@ BEGIN
 END $$ LANGUAGE plpgsql;")
 }
 
-fn within<T>(
+pub(crate) fn within<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, Failure> {
@@ -432,7 +432,7 @@ fn within<T>(
     })
 }
 
-async fn login(run: &Run<'_>, database: &str, password: &str) -> Result<Client, Failure> {
+pub(crate) async fn login(run: &Run<'_>, database: &str, password: &str) -> Result<Client, Failure> {
     database_run::validate_password(password)?;
     let client = connect(run.connect()?, database, &run.target.user, password).await?;
     run.check()?;
@@ -462,7 +462,7 @@ async fn connect(
     Ok(client)
 }
 
-fn query_failed() -> Failure {
+pub(crate) fn query_failed() -> Failure {
     Failure::new(QUERY_FAILED, "the guarded PostgreSQL query failed")
 }
 
