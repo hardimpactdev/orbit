@@ -10,7 +10,7 @@ use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Tests\Support\RelayTestClient;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -48,7 +48,7 @@ final class IdleTestClient extends Client
             throw new LogicException('end of the fixture');
         }
 
-        if (isset($this->handlers['relay.open.>'])) {
+        if (isset($this->handlers['nats.open.>'])) {
             throw new LogicException('end of the fixture');
         }
 
@@ -194,7 +194,7 @@ it('reports ready once it subscribed, also when a queued delivery arrives first'
 });
 
 it('provisions bounded replay streams and publishes the committed revocation envelope', function (): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     $bus = app(EngineBus::class);
     $bus->setup();
     foreach (['EVENTS' => ['orbit.events.>', 3600], 'TARGET_NOTICES' => ['orbit.conn.target.>', 600]] as $stream => [$subject, $age]) {
@@ -209,8 +209,8 @@ it('provisions bounded replay streams and publishes the committed revocation env
         ]);
 });
 
-it('skips a disabled relay quietly without opening a connection', function (): void {
-    $client = RelayTestClient::install();
+it('skips a disabled realtime bus quietly without opening a connection', function (): void {
+    $client = NatsTestClient::install();
     Log::spy();
     config(['orbit.engine.nats.seed' => null]);
     expect(app(EngineBus::class)->publishTargetRevocation('lab', 1, 2, [3]))->toBeFalse()
@@ -218,14 +218,14 @@ it('skips a disabled relay quietly without opening a connection', function (): v
     Log::shouldNotHaveReceived('warning');
 });
 
-it('provisions every machine stream before connecting to an unavailable relay account', function (): void {
-    $core = new RelayTestClient;
+it('provisions every machine stream before connecting to an unavailable realtime account', function (): void {
+    $core = new NatsTestClient;
     $attempts = 0;
     $bus = new EngineBus(function () use ($core, &$attempts): Client {
         if (++$attempts === 1) {
             return $core;
         }
-        throw new RuntimeException('Relay account unavailable');
+        throw new RuntimeException('Realtime account unavailable');
     });
     Log::spy();
     $bus->setup();
@@ -234,14 +234,14 @@ it('provisions every machine stream before connecting to an unavailable relay ac
         static fn (string $name): string => '$JS.API.STREAM.CREATE.'.$name,
         ['ORDERS', 'RECEIPTS', 'ENGINE', 'KV_CONTENT', 'KV_NODES'],
     ));
-    Log::shouldHaveReceived('warning')->with('engine.relay_setup_failed', ['exception' => RuntimeException::class])->once();
+    Log::shouldHaveReceived('warning')->with('engine.realtime_setup_failed', ['exception' => RuntimeException::class])->once();
 });
 
-it('replaces an idle relay connection before publishing the next event', function (): void {
+it('replaces an idle realtime connection before publishing the next event', function (): void {
     config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
     $made = [];
     $bus = new EngineBus(function () use (&$made): Client {
-        return $made[] = new RelayTestClient;
+        return $made[] = new NatsTestClient;
     });
     Log::spy();
 
@@ -282,7 +282,7 @@ it('backs off after dispatch on a cached connection fails', function (): void {
     $made = [];
     $outage = false;
     $bus = new EngineBus(function () use (&$made, &$outage): Client {
-        $client = new RelayTestClient;
+        $client = new NatsTestClient;
         $client->unreachable = $outage;
 
         return $made[] = $client;
@@ -326,9 +326,9 @@ it('contains a failed address lookup and skips further queries during backoff', 
     Log::shouldHaveReceived('warning')->once();
 });
 
-it('replaces an idle relay socket before the first consumer open', function (): void {
+it('replaces an idle realtime socket before the first consumer open, on the canonical and the conn-server 0.6.6 prefix', function (string $prefix): void {
     config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
-    $old = new RelayTestClient;
+    $old = new NatsTestClient;
     $listener = new IdleTestClient;
     $fresh = new IdleTestClient;
     $name = 'conn-c-NSERVER-42';
@@ -341,12 +341,144 @@ it('replaces an idle relay socket before the first consumer open', function (): 
     $old->alive = false;
     $this->travel(11)->seconds();
     try {
-        $bus->serveRelay();
+        $bus->serveClientConsumers();
     } catch (LogicException $exception) {
         expect($exception->getMessage())->toBe('end of the fixture');
     }
     $request = new Payload('{}');
-    $request->subject = "relay.open.EVENTS.{$name}.events";
-    expect(($listener->handlers['relay.open.>'])($request))->toBe(json_encode(['name' => $name]))
+    $request->subject = "{$prefix}.open.EVENTS.{$name}.events";
+    expect(array_keys($listener->handlers))->toBe(['nats.open.>', 'relay.open.>'])
+        ->and(($listener->handlers["{$prefix}.open.>"])($request))->toBe(json_encode(['name' => $name]))
+        ->and($fresh->requests)->toHaveKey("\$JS.API.CONSUMER.CREATE.EVENTS.{$name}")
         ->and($old->pings)->toBe(1);
+})->with(['nats', 'relay']);
+
+it('opens no consumer for a subject outside a client prefix or its open verb', function (string $subject): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $listener = new IdleTestClient;
+    $broker = new IdleTestClient;
+    $name = 'conn-c-NSERVER-42';
+    $broker->dispatched = new Payload(json_encode(['name' => $name, 'stream_name' => 'EVENTS', 'config' => ['filter_subject' => 'orbit.events.>']], JSON_THROW_ON_ERROR));
+    $connections = [$listener, $broker];
+    $bus = new EngineBus(function () use (&$connections): Client {
+        return array_shift($connections);
+    });
+    try {
+        $bus->serveClientConsumers();
+    } catch (LogicException $exception) {
+        expect($exception->getMessage())->toBe('end of the fixture');
+    }
+    $open = static function (string $subject) use ($listener): mixed {
+        $request = new Payload('{}');
+        $request->subject = $subject;
+
+        return ($listener->handlers['nats.open.>'])($request);
+    };
+
+    expect($open(sprintf($subject, $name)))->toBe('{}')
+        ->and($connections)->toBe([$broker])
+        ->and($broker->requests)->toBe([])
+        // The same handler opens a well-formed request, so the refusal above is the prefix or verb alone.
+        ->and($open("nats.open.EVENTS.{$name}.events"))->toBe(json_encode(['name' => $name]))
+        ->and($broker->requests)->toHaveKey("\$JS.API.CONSUMER.CREATE.EVENTS.{$name}");
+})->with([
+    'another prefix' => 'other.open.EVENTS.%s.events',
+    'an empty prefix' => '.open.EVENTS.%s.events',
+    'a prefix that only starts like one' => 'natsx.open.EVENTS.%s.events',
+    'another verb' => 'nats.close.EVENTS.%s.events',
+    'a pull verb' => 'relay.INFO.EVENTS.%s.events',
+    'an uppercase verb' => 'nats.OPEN.EVENTS.%s.events',
+]);
+
+it('opens a consumer through a fresh connection when nats-server restarted under the cached one', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $listener = new IdleTestClient;
+    $stale = new IdleTestClient;
+    $fresh = new IdleTestClient;
+    $name = 'conn-c-NSERVER-42';
+    $created = new Payload(json_encode(['name' => $name, 'stream_name' => 'EVENTS', 'config' => ['filter_subject' => 'orbit.events.>']], JSON_THROW_ON_ERROR));
+    $stale->dispatched = $created;
+    $fresh->dispatched = $created;
+    $connections = [$listener, $stale, $fresh];
+    $bus = new EngineBus(function () use (&$connections): Client {
+        return array_shift($connections);
+    });
+    try {
+        $bus->serveClientConsumers();
+    } catch (LogicException $exception) {
+        expect($exception->getMessage())->toBe('end of the fixture');
+    }
+    $open = static function () use ($listener, $name): mixed {
+        $request = new Payload('{}');
+        $request->subject = "relay.open.EVENTS.{$name}.events";
+
+        return ($listener->handlers['relay.open.>'])($request);
+    };
+    expect($open())->toBe(json_encode(['name' => $name]));
+
+    // The broker restarts within the idle window, so the cached socket is used without a ping and fails.
+    $stale->refuseDispatch = true;
+    expect($open())->toBe(json_encode(['name' => $name]))
+        ->and($stale->requests["\$JS.API.CONSUMER.CREATE.EVENTS.{$name}"])->toHaveCount(2)
+        ->and($fresh->requests["\$JS.API.CONSUMER.CREATE.EVENTS.{$name}"])->toHaveCount(1)
+        ->and($connections)->toBe([])
+        ->and($stale->pings)->toBe(0);
+});
+
+it('answers a failed consumer open on a fresh connection once, without another connection', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $listener = new IdleTestClient;
+    $down = new IdleTestClient;
+    $down->refuseDispatch = true;
+    $spare = new IdleTestClient;
+    $connections = [$listener, $down, $spare];
+    $bus = new EngineBus(function () use (&$connections): Client {
+        return array_shift($connections);
+    });
+    try {
+        $bus->serveClientConsumers();
+    } catch (LogicException $exception) {
+        expect($exception->getMessage())->toBe('end of the fixture');
+    }
+    $request = new Payload('{}');
+    $request->subject = 'nats.open.EVENTS.conn-c-NSERVER-42.events';
+
+    expect(($listener->handlers['nats.open.>'])($request))->toBe('{}')
+        ->and($down->requests['$JS.API.CONSUMER.CREATE.EVENTS.conn-c-NSERVER-42'])->toHaveCount(1)
+        ->and($connections)->toBe([$spare]);
+});
+
+it('answers a failed consumer open on the socket that replaced an idle one, without another connection', function (): void {
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    $listener = new IdleTestClient;
+    $idle = new IdleTestClient;
+    $replacement = new IdleTestClient;
+    $replacement->refuseDispatch = true;
+    $spare = new IdleTestClient;
+    $name = 'conn-c-NSERVER-42';
+    $idle->dispatched = new Payload(json_encode(['name' => $name, 'stream_name' => 'EVENTS', 'config' => ['filter_subject' => 'orbit.events.>']], JSON_THROW_ON_ERROR));
+    $connections = [$listener, $idle, $replacement, $spare];
+    $bus = new EngineBus(function () use (&$connections): Client {
+        return array_shift($connections);
+    });
+    try {
+        $bus->serveClientConsumers();
+    } catch (LogicException $exception) {
+        expect($exception->getMessage())->toBe('end of the fixture');
+    }
+    $open = static function () use ($listener, $name): mixed {
+        $request = new Payload('{}');
+        $request->subject = "nats.open.EVENTS.{$name}.events";
+
+        return ($listener->handlers['nats.open.>'])($request);
+    };
+    expect($open())->toBe(json_encode(['name' => $name]));
+
+    // Past the idle window the cached socket is pinged, fails the ping and is replaced before the request.
+    $idle->alive = false;
+    $this->travel(11)->seconds();
+    expect($open())->toBe('{}')
+        ->and($idle->pings)->toBe(1)
+        ->and($replacement->requests["\$JS.API.CONSUMER.CREATE.EVENTS.{$name}"])->toHaveCount(1)
+        ->and($connections)->toBe([$spare]);
 });

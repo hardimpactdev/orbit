@@ -7,8 +7,8 @@ namespace App\Domain\Engine;
 use App\Models\Node;
 use SensitiveParameter;
 
-interface RelayTargetAuthenticator
+interface NatsTargetAuthenticator
 {
     /** Refuses unless this peer holds the current generation's credential. */
-    public function authorizeRelay(Node $peer, string $environment, int $generation, #[SensitiveParameter] string $credential): void;
+    public function authorizeNats(Node $peer, string $environment, int $generation, #[SensitiveParameter] string $credential): void;
 }

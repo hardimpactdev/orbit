@@ -15,7 +15,7 @@ use Basis\Nats\NKeys\Base32;
 use Basis\Nats\NKeys\SecretKey;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
-use Tests\Support\RelayTestClient;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -76,8 +76,8 @@ it('sends every connection but the Gateway\'s user to the auth callout', functio
     $config = (string) GatewayBus::config();
     $gateway = NatsCredentials::publicKey(GatewayBus::gatewaySeed());
 
-    $relay = NatsCredentials::publicKey(GatewayBus::relaySeed());
-    expect($config)->toContain('issuer: '.NatsCredentials::publicKey($this->seed).", account: ORBIT, auth_users: [ {$gateway}, {$relay} ]")
+    $realtime = NatsCredentials::publicKey(GatewayBus::realtimeSeed());
+    expect($config)->toContain('issuer: '.NatsCredentials::publicKey($this->seed).", account: ORBIT, auth_users: [ {$gateway}, {$realtime} ]")
         ->and($config)->toContain("users: [ { nkey: {$gateway}, allowed_connection_types: [ STANDARD ] } ]")
         ->and($config)->not->toContain($this->seed);
 });
@@ -153,7 +153,7 @@ it('reads back a seed whose last byte, the CRC high byte, is zero', function ():
 });
 
 it('grants a websocket peer only the record stream and its own consumer', function (): void {
-    $client = RelayTestClient::install();
+    $client = NatsTestClient::install();
     app(ExtensionStore::class)->set('conn', true);
     $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest('10.44.0.2', transport: 'websocket')));
     $jwt = NatsCredentials::claims($reply['nats']['jwt']);
@@ -161,7 +161,11 @@ it('grants a websocket peer only the record stream and its own consumer', functi
     expect($jwt['name'])->toBe($name)
         ->and($jwt['aud'])->toBe('RELAY_CLIENTS')
         ->and($jwt['nats']['sub']['allow'])->toBe(["_INBOX.{$name}.>"])
-        ->and($jwt['nats']['pub']['allow'])->toBe(["relay.open.EVENTS.{$name}.events", "relay.INFO.EVENTS.{$name}", "relay.MSG.NEXT.EVENTS.{$name}"])
+        ->and($jwt['nats']['pub']['allow'])->toBe([
+            "nats.open.EVENTS.{$name}.events", "nats.INFO.EVENTS.{$name}", "nats.MSG.NEXT.EVENTS.{$name}",
+            // The temporary alias for conn-server 0.6.6, fixed to the same stream, consumer and scope.
+            "relay.open.EVENTS.{$name}.events", "relay.INFO.EVENTS.{$name}", "relay.MSG.NEXT.EVENTS.{$name}",
+        ])
         ->and($jwt['nats'])->not->toHaveKey('resp')
         ->and($client->requests)->toBe([]);
     app(ExtensionStore::class)->set('conn', false);
@@ -179,7 +183,33 @@ it('only enables the websocket port with both TLS files', function (): void {
     expect(GatewayBus::config())->not->toContain('websocket {');
     config(['orbit.engine.nats.ws_key' => '/etc/nats/key.pem']);
     expect(GatewayBus::config())->toContain('same_origin: true, listen: 10.44.0.1:4223, tls { cert_file: "/etc/nats/cert.pem", key_file: "/etc/nats/key.pem"')
-        ->and(app(ShowRealtimeConfigAction::class)->execute()->toArray()['relay_url'])->toBe('wss://10.44.0.1:4223');
+        ->and(app(ShowRealtimeConfigAction::class)->execute()->toArray())
+        ->toMatchArray(['nats_url' => 'wss://10.44.0.1:4223', 'relay_url' => 'wss://10.44.0.1:4223']);
+    config(['orbit.engine.nats.ws_key' => '']);
+    expect(app(ShowRealtimeConfigAction::class)->execute()->toArray())->not->toHaveKeys(['nats_url', 'relay_url']);
+});
+
+it('adds the canonical prefix beside the conn-server 0.6.6 prefix inside the accounts that hold the retained streams', function (): void {
+    $config = (string) GatewayBus::config();
+    $imports = [];
+    foreach (['nats', 'relay'] as $prefix) {
+        expect($config)->toContain("{ service: \"{$prefix}.open.>\", accounts: [RELAY_CLIENTS] }");
+        $imports[] = "{ service: { account: RELAY, subject: \"{$prefix}.open.>\" } }";
+    }
+    foreach (['EVENTS', 'TARGET_NOTICES'] as $stream) {
+        foreach (['INFO' => 'singleton', 'MSG.NEXT' => 'stream'] as $operation => $response) {
+            expect($config)->toContain("{ service: \"\$JS.API.CONSUMER.{$operation}.{$stream}.*\", accounts: [RELAY_CLIENTS], response_type: {$response} }");
+            foreach (['nats', 'relay'] as $prefix) {
+                $imports[] = "{ service: { account: RELAY, subject: \"\$JS.API.CONSUMER.{$operation}.{$stream}.*\" }, to: \"{$prefix}.{$operation}.{$stream}.*\" }";
+            }
+        }
+    }
+    // JetStream stores streams per account: the account names and the Gateway's user there are the ones deployed before
+    // `orbit-nats`, so neither an upgrade nor a rollback loses the retained streams or the user's key.
+    $user = NatsCredentials::publicKey(NatsCredentials::userSeed($this->seed, 'gateway-relay'));
+    expect($config)->toContain('  RELAY_CLIENTS { jetstream: disabled, imports: ['.implode(', ', $imports)."] }\n")
+        ->and($config)->toContain("  RELAY { jetstream: enabled, users: [ { nkey: {$user}, allowed_connection_types: [ STANDARD ] } ], exports: [")
+        ->and(GatewayBus::realtimeSeed())->toBe(NatsCredentials::userSeed($this->seed, 'gateway-relay'));
 });
 
 it('refuses websocket peers after removal and unknown addresses', function (string $host): void {

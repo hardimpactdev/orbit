@@ -167,6 +167,8 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
+    ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
@@ -193,6 +195,8 @@ actions! {
     DockerContainerRead = "docker.container.read", Docker, Node, read_only;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
+    /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
+    DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
     /// Converge one named Docker volume: present, or absent when it is unused (ADR 0271 N3). Its target is the Node.
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
@@ -234,6 +238,8 @@ actions! {
     /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
     /// Its target is the Node, because the ACL may not exist.
     IncusAclRead = "incus.acl.read", Incus, Node, read_only;
+    /// Selected configuration keys of one existing Incus instance, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusConfigEnsure = "incus.config.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
@@ -242,9 +248,21 @@ actions! {
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusNetworkEnsure = "incus.network.ensure", Incus, Node, fenced;
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
     /// is the Node.
     IncusPoolRead = "incus.pool.read", Incus, Node, read_only;
+    /// One Incus profile's description, configuration and devices, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusProfileEnsure = "incus.profile.ensure", Incus, Node, fenced;
+    /// Read one Incus profile's description, configuration, devices and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
+    IncusProfileRead = "incus.profile.read", Incus, Node, read_only;
+    /// Selected configuration of one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusProjectEnsure = "incus.project.ensure", Incus, Node, fenced;
+    /// Read one Incus project's description, configuration and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
+    IncusProjectRead = "incus.project.read", Incus, Node, read_only;
+    /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
@@ -254,6 +272,8 @@ actions! {
     /// Read the state, description, configuration, users and snapshots of one Incus storage volume through the Incus API (ADR
     /// 0271 N3). Read-only. Its target is the Node, because the volume may not exist.
     IncusVolumeRead = "incus.volume.read", Incus, Node, read_only;
+    /// One snapshot of one custom Incus storage volume, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusVolumeSnapshotEnsure = "incus.volume.snapshot.ensure", Incus, Node, fenced;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
@@ -296,18 +316,30 @@ actions! {
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
     /// Converge one `MySQL` database to present or absent. Its target is the Node.
     MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `MySQL` database. Its target is the Node.
+    MysqlDump = "mysql.dump", Host, Node, fenced;
     /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
     MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
+    /// Replace one `MySQL` database with a snapshot file. Its target is the Node.
+    MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
+    NftCounterRead = "nft.counter.read", Host, Node, read_only;
+    /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
+    NftTableEnsure = "nft.table.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
+    PostgresDump = "postgres.dump", Host, Node, fenced;
     /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
     PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Replace one `PostgreSQL` database with a snapshot file. Its target is the Node.
+    PostgresRestore = "postgres.restore", Host, Node, fenced;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.

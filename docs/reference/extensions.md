@@ -90,6 +90,7 @@ Core calls extensions exclusively through these typed interfaces:
 | `App\Domain\Instances\Power\InstanceAgentActivity` | Runtime hibernator sweep | Report live agent activity before sleeping a container clone (`conn`). |
 | `App\Domain\Instances\InstanceThreadContribution` | Task copy turn, container sleep | Record threads and refresh thread index before sleep (`conn`). |
 | `App\Domain\Nodes\NodeAccessRemovalTransactionHook`, `NodeAccessRemovalHook`, `NodeRemovalHook` | `node:access:remove`, `node:remove` | Record managed revocations, rotate profile event keys, and hand off held sessions (`conn`). |
+| `App\Domain\Engine\NatsTargetAuthenticator` | The machine bus auth callout for a WebSocket connection ([Authentication](/reference/gateway-engine#authentication)) | Refuse a managed target's connection unless the peer holds its generation's credential (`conn`). |
 
 Most extension contributions stay active while an extension is disabled so cleanup, secret redaction, reserved hostnames, deployed Caddy sites, and active Operations remain consistent. Contributions that implement the feature itself (such as `orbit:vault-sync` or `InstanceAgentActivity` reads) pause while the switch is off.
 

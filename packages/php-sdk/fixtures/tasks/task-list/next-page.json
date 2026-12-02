@@ -15,6 +15,7 @@
                 "title": "Absorb Commander",
                 "brief": "Run task groups on the Gateway.",
                 "status": "completed",
+                "mode": "automatic",
                 "reviewer_agent_thread_id": null,
                 "pr_url": "https://github.com/hardimpactdev/orbit/pull/450",
                 "watched_pr_url": null,

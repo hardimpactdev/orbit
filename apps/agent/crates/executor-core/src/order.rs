@@ -5,9 +5,9 @@
 
 use crate::action::{Action, Enabled, TargetKind};
 use crate::ids::{NodeId, Nonce, OperationId, TargetId};
-pub use orbit_relay::crypto::{PinnedKeys, PinnedKeysError};
-use orbit_relay::crypto::{verify_signature, verify_expiry, VerifyError};
-pub use orbit_relay::machine::{PowerCheck, MAX_EXPIRY_AHEAD_MS, MAX_ORDER_BYTES};
+pub use orbit_nats::crypto::{PinnedKeys, PinnedKeysError};
+use orbit_nats::crypto::{verify_signature, verify_expiry, VerifyError};
+pub use orbit_nats::machine::{PowerCheck, MAX_EXPIRY_AHEAD_MS, MAX_ORDER_BYTES};
 
 impl From<VerifyError> for OrderRefusal {
     fn from(error: VerifyError) -> Self {

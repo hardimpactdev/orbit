@@ -16,8 +16,8 @@
 //! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
 //! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the step reference the order carries,
 //!   recorded in the marker file the order names.
-//! - [`mysql_database_ensure`], [`mysql_role_ensure`], [`mysql_grant_ensure`]: one `MySQL` database, one `MySQL` role, or one
-//!   privilege set of one role on one database.
+//! - [`mysql_database_ensure`], [`mysql_dump`], [`mysql_role_ensure`], [`mysql_grant_ensure`], [`mysql_restore`]: one
+//!   `MySQL` database, its snapshot, one `MySQL` role, or one privilege set of one role on one database.
 //! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
@@ -36,8 +36,9 @@
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
 //!   namespace of one Incus instance on it.
 //! - [`cgroup_busy_read`] (`cgroup.busy.read`): whether one cgroup has a live member process, read only.
-//! - [`postgres_database_ensure`], [`postgres_role_ensure`], [`postgres_grant_ensure`]: one `PostgreSQL` database, one role,
-//!   or one privilege set of one role on one database.
+//! - [`postgres_database_ensure`], [`postgres_dump`], [`postgres_role_ensure`], [`postgres_grant_ensure`],
+//!   [`postgres_restore`]: one `PostgreSQL` database, its snapshot, one role, or one privilege set of one role on one
+//!   database.
 //! - [`tcp_listen_read`] (`tcp.listen.read`): the listeners on one address or one port, read only.
 //! - [`user_tty_read`] (`user.tty.read`): whether one session or one tty is active, read only.
 //!
@@ -63,6 +64,7 @@ mod json;
 mod machine;
 mod line;
 mod lock;
+mod nft;
 mod probe;
 mod read;
 mod resolved;
@@ -72,6 +74,7 @@ mod unit;
 mod unit_once;
 mod unit_parity;
 mod postgres;
+mod snapshot;
 
 #[cfg(test)]
 mod machine_tests;
@@ -93,6 +96,8 @@ mod at_tests;
 mod guest_tests;
 #[cfg(test)]
 mod line_json_at_tests;
+#[cfg(test)]
+mod dotenv_at_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -121,13 +126,14 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
-pub use archive::archive_unpack;
+pub use archive::{archive_pack, archive_unpack, Packed};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
-pub use mysql::{mysql_database_ensure, mysql_grant_ensure, mysql_role_ensure};
+pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use package::package_ensure;
@@ -142,7 +148,7 @@ pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
-pub use postgres::{postgres_database_ensure, postgres_grant_ensure, postgres_role_ensure};
+pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -312,6 +318,17 @@ pub trait System {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
         Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
+    }
+
+    /// The uid, gid and permission bits of an open file, in the caller's user namespace. The descriptor names the inode, so
+    /// a replaced directory entry is not consulted.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of_fd(&self, file: std::os::fd::BorrowedFd<'_>) -> Result<(u32, u32, u32), String> {
+        let stat = rustix::fs::fstat(file).map_err(|error| error.to_string())?;
+        Ok((stat.st_uid, stat.st_gid, stat.st_mode & 0o7777))
     }
 
     /// Every group id a user is in: its primary group and each supplementary group.
@@ -721,6 +738,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
+        // `dotenv.ensure` takes `at`: one regular file inside one local container. The user's id is that instance's own.
+        (5, "dotenv.ensure", &["dotenv.ensure_at"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),

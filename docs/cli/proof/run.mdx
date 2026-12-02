@@ -93,10 +93,11 @@ A proof puts its copies on free [CI places](/reference/node-settings#ci-places) 
 
 A Node offers places to a proof when it [offers proof places](/reference/node-provisioning#proof-copies-on-a-ci-node), records the [hold script](/reference/node-provisioning#proof-places-on-a-ci-node) that this release installs, and holds the default's current seed. The default's own Node holds the seed itself. A Node whose seed is behind offers no place, so one proof never mixes the fleets of two seeds. A Node whose `ci-runner` role has not installed this release's hold script offers no place until a `ci-runner` add or converge of the Node passes.
 
-The free places of a Node are the smaller of two counts:
+The free places of a Node are the smaller of three counts:
 
 - its `ci_places` minus its busy runners and minus the proof copies already on it, of any proof, and the warm copies of the pool (task copies take no place);
-- the number of whole copy peaks that its available memory holds. One copy's peak is the Gateway setting `proof.copy_memory`.
+- the number of whole copy peaks that its available memory holds. One copy's peak is the Gateway setting `proof.copy_memory`;
+- the Node's remaining tasks-in-motion capacity (`tasks_max`, defaulting to `12` on `beast`, minus tasks currently in motion on that Node). Cold proofs wait when a Node's tasks-in-motion slots are full; proof tasks always stay `manual`.
 
 The proof may also take the Node's [warm copies](#warm-copies): each already holds its place and its memory.
 

@@ -40,6 +40,19 @@ final class RetryTaskCopyCreate implements ShouldQueue
             // The start reads the default and its Node before its own transaction, so it runs outside any lock.
             $start->execute($group, Operation::query()->find($this->operationId)->triggered_by ?? 'tasks', null);
         } catch (ResourceOperationException $refusal) {
+            if ($refusal->errorCode === 'tasks.node_full') {
+                DB::transaction(function () use ($refusal): void {
+                    [$group] = $this->owed(lock: true) ?? [null];
+                    if ($group === null) {
+                        return;
+                    }
+                    $group->update(['capacity_wait_reason' => $refusal->getMessage()]);
+                });
+                // Horizon runs with tries=1; dispatch a fresh delayed job instead of calling ->release().
+                self::dispatch($this->groupId, $this->operationId)->delay(now()->addSeconds(30));
+
+                return;
+            }
             DB::transaction(function () use ($refusal): void {
                 [$group, $first] = $this->owed(lock: true) ?? [null, null];
                 if ($group === null || $first === null) {

@@ -3,9 +3,9 @@
     {
       "tab": "Decisions",
       "group": "Records",
-      "order": 275,
+      "order": 276,
       "pages": [
-        "decisions/0275-share-nats-relay-types-and-events-in-orbit-relay"
+        "decisions/0276-drive-every-task-from-todo-to-merged-by-itself"
       ]
     }
   ]

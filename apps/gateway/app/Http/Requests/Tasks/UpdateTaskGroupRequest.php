@@ -9,6 +9,7 @@ use App\Data\Tasks\UpdateTaskGroupData;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskStatus;
 use App\Http\Requests\TopLevelJsonObjectInspector;
@@ -61,6 +62,7 @@ final class UpdateTaskGroupRequest extends FormRequest
             'title' => ['sometimes', 'string', 'max:160'],
             'brief' => ['sometimes', 'string', 'max:8000'],
             'status' => ['sometimes', 'string', Rule::enum(TaskGroupStatus::class)],
+            'mode' => ['sometimes', 'string', Rule::enum(TaskMode::class)],
             'pr_mode' => ['sometimes', 'string', Rule::enum(TaskPrMode::class)],
             ...TaskAgent::rules(),
         ];
@@ -74,7 +76,7 @@ final class UpdateTaskGroupRequest extends FormRequest
                 // Each change of the work is a request of its own: its deliverables, or its status.
                 $this->addressesWork() => array_key_exists('deliverables', $this->json()->all()) ? ['deliverables', 'reason'] : ['work_status'],
                 $this->route('task') instanceof Task && $this->route('task')->parent_id !== null => ['title', 'brief', 'position', 'deliverables', 'topology', 'status', 'reason'],
-                default => ['title', 'brief', 'status', 'preview', 'pr_mode', 'reason', ...TaskAgent::fields()],
+                default => ['title', 'brief', 'status', 'mode', 'preview', 'pr_mode', 'reason', ...TaskAgent::fields()],
             });
         } catch (UnexpectedValueException $exception) {
             throw ValidationException::withMessages(['body' => [$exception->getMessage()]]);
@@ -115,6 +117,7 @@ final class UpdateTaskGroupRequest extends FormRequest
             preview: is_bool($this->validated('preview')) ? $this->validated('preview') : null,
             agents: TaskAgent::provided($this->validated()),
             prMode: is_string($this->validated('pr_mode')) ? TaskPrMode::from($this->validated('pr_mode')) : null,
+            mode: is_string($this->validated('mode')) ? TaskMode::from($this->validated('mode')) : null,
         );
     }
 

@@ -16,6 +16,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Infrastructure\Tools\ReleaseToolManager;
 use App\Models\Node;
+use RuntimeException;
 
 /**
  * The one mapping from a router provider to the Conn client that uses it (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#r1-one-mapping-in-the-ai-router-extension):
@@ -221,6 +222,52 @@ final readonly class AiRouterClientMap implements RoutedAgentClients
         }, $models);
 
         return hash('sha256', json_encode(['collected' => $snapshot?->collectedAt !== null, 'pools' => $pools, 'models' => $models], JSON_THROW_ON_ERROR));
+    }
+
+    public function offeredModels(): ?array
+    {
+        try {
+            $snapshot = $this->snapshots->authoritative();
+        } catch (RuntimeException) {
+            return null;
+        }
+        if ($snapshot === null) {
+            return null;
+        }
+        if ($snapshot->offered !== null) {
+            return $snapshot->offered;
+        }
+        // Only providers with at least one enabled account in the snapshot are offered; disabled pools and stale models are excluded.
+        $offered = [];
+        foreach ($snapshot->accounts as $account) {
+            if (! $account->disabled) {
+                $offered[$account->provider] ??= [];
+            }
+        }
+        $antigravityModels = [];
+        foreach (InstanceContainer::AntigravityModels as $base => $efforts) {
+            $antigravityModels[$base] = true;
+            foreach ($efforts as $effort) {
+                $antigravityModels[$base.'-'.$effort] = true;
+            }
+        }
+        foreach ($snapshot->models as $model) {
+            if (array_key_exists($model->provider, $offered)) {
+                $offered[$model->provider][] = $model->id;
+            }
+            // CLIProxyAPI reports Antigravity's Gemini models with owned_by `google`; map only Antigravity models onto the active `antigravity` pool.
+            if ($model->provider === 'google' && array_key_exists('antigravity', $offered) && isset($antigravityModels[$model->id])) {
+                $offered['antigravity'][] = $model->id;
+            }
+        }
+        foreach ($offered as $provider => $ids) {
+            $ids = array_values(array_unique($ids));
+            sort($ids);
+            $offered[$provider] = $ids;
+        }
+        ksort($offered);
+
+        return $offered;
     }
 
     /** The router's origin as the Node reaches it (AiRouterState::reachableOrigin). */

@@ -1,4 +1,4 @@
-//! Pulls from connection-scoped relay consumers through the Gateway service imports.
+//! Pulls from connection-scoped NATS consumers through the Gateway's `nats.*` service imports.
 use std::{marker::PhantomData, time::Duration};
 
 use crate::{
@@ -9,13 +9,13 @@ use crate::{
 use async_nats::{jetstream, Client, Request};
 
 /// Transport, metadata or payload error while opening or reading a subscription.
-pub type RelayError = Box<dyn std::error::Error + Send + Sync>;
+pub type NatsError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A relay connection using the caller's NATS credentials and TLS configuration.
+/// A NATS connection using the caller's credentials and TLS configuration.
 #[derive(Clone, Debug)]
-pub struct RelayClient(Client);
+pub struct NatsClient(Client);
 
-impl RelayClient {
+impl NatsClient {
     /// Uses an authenticated WebSocket connection. Each request supplies its private inbox.
     pub fn new(client: Client) -> Self {
         Self(client)
@@ -25,7 +25,7 @@ impl RelayClient {
     /// reconnect, and once after it disappears; the caller resumes by stream sequence.
     /// # Errors
     /// Returns provisioning or transport errors.
-    pub async fn events(&self) -> Result<EventSubscription, RelayError> {
+    pub async fn events(&self) -> Result<EventSubscription, NatsError> {
         Subscription::open(
             self.0.clone(),
             "c",
@@ -45,7 +45,7 @@ impl RelayClient {
         &self,
         environment: &EnvironmentId,
         generation: u64,
-    ) -> Result<RevocationSubscription, RelayError> {
+    ) -> Result<RevocationSubscription, NatsError> {
         let subscription = Subscription::open(
             self.0.clone(),
             "t",
@@ -142,7 +142,7 @@ impl<T> Subscription<T> {
         stream: &'static str,
         scope: String,
         on_loss: OnLoss,
-    ) -> Result<Self, RelayError> {
+    ) -> Result<Self, NatsError> {
         let mut subscription = Self {
             client,
             role,
@@ -175,24 +175,24 @@ impl<T> Subscription<T> {
         self.client.send_request(subject, request).await
     }
 
-    async fn provision(&mut self) -> Result<(), RelayError> {
+    async fn provision(&mut self) -> Result<(), NatsError> {
         let name = self.connection_name();
         let reply = self
             .request(
                 &name,
-                format!("relay.open.{}.{name}.{}", self.stream, self.scope),
+                format!("nats.open.{}.{name}.{}", self.stream, self.scope),
                 "",
             )
             .await?;
         let info: serde_json::Value = serde_json::from_slice(&reply.payload)?;
         if info["name"].as_str() != Some(&name) {
-            return Err("relay consumer provisioning failed".into());
+            return Err("consumer provisioning failed".into());
         }
         self.name = name;
         Ok(())
     }
 
-    async fn pull(&mut self) -> Result<Option<jetstream::Message>, RelayError> {
+    async fn pull(&mut self) -> Result<Option<jetstream::Message>, NatsError> {
         let mut recovery = Recovery::new(self.on_loss);
         loop {
             if self.name != self.connection_name() {
@@ -201,7 +201,7 @@ impl<T> Subscription<T> {
                 }
                 self.provision().await?;
             }
-            let subject = format!("relay.MSG.NEXT.{}.{}", self.stream, self.name);
+            let subject = format!("nats.MSG.NEXT.{}.{}", self.stream, self.name);
             let message = match self
                 .request(&self.name, subject, r#"{"batch":1,"expires":2000000000}"#)
                 .await
@@ -219,11 +219,11 @@ impl<T> Subscription<T> {
                 Reply::Idle => {}
                 Reply::Lost => {
                     if !recovery.lost() {
-                        return Err("relay consumer lost".into());
+                        return Err("consumer lost".into());
                     }
                     self.provision().await?;
                 }
-                Reply::Refused => return Err("relay pull refused".into()),
+                Reply::Refused => return Err("consumer pull refused".into()),
                 Reply::Delivered => {
                     return Ok(Some(jetstream::Message {
                         message,
@@ -251,7 +251,7 @@ impl EventSubscription {
     /// Reports delivery, metadata and JSON errors.
     pub async fn next(
         &mut self,
-    ) -> Result<Option<(SequencedEvent, jetstream::Message)>, RelayError> {
+    ) -> Result<Option<(SequencedEvent, jetstream::Message)>, NatsError> {
         let Some(message) = self.pull().await? else {
             return Ok(None);
         };
@@ -267,7 +267,7 @@ impl RevocationSubscription {
     /// another environment or generation. After an error, open a new subscription.
     pub async fn next(
         &mut self,
-    ) -> Result<Option<(AuthorityRevokedNotice, jetstream::Message)>, RelayError> {
+    ) -> Result<Option<(AuthorityRevokedNotice, jetstream::Message)>, NatsError> {
         let Some(message) = self.subscription.pull().await? else {
             return Ok(None);
         };
@@ -279,7 +279,7 @@ impl RevocationSubscription {
         payload: &[u8],
         environment: &EnvironmentId,
         generation: u64,
-    ) -> Result<AuthorityRevokedNotice, RelayError> {
+    ) -> Result<AuthorityRevokedNotice, NatsError> {
         let notice: AuthorityRevokedNotice = serde_json::from_slice(payload)?;
         if notice.environment_id != *environment || notice.generation != generation {
             return Err(
