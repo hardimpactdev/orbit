@@ -144,7 +144,9 @@
       ]
     },
     "tasks.copy_turn": {
-      "blockers": [],
+      "blockers": [
+        "The pinned T3 guest MCP endpoint accepted a scoped local session in a disposable probe. That session defaults to an approval-required runtime ceiling while stock copy turns use full-access. The candidate needs guest-local typed dispatch, exact message and run readback, and stop with the admitted runtime mode."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -674,5 +676,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:29:05.051Z"
+  "updated_at": "2026-12-02T22:45:36Z"
 }
