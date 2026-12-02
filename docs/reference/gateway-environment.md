@@ -53,6 +53,12 @@ To serve Firewall and Activity together, set both family sockets on PHP. Start t
 
 An unreachable socket returns HTTP 503 with `activity.gateway_unavailable`. Clear the PHP setting, rebuild the cache and reload the web workers to serve both reads in PHP. Neither read starts an Operation.
 
+## Analytics Disable in the development spike
+
+Set `ORBIT_RUST_ANALYTICS_DISABLE_SOCKET` in the disposable PHP Gateway to the private Unix socket that the Rust listener opens with `SPIKE_ANALYTICS_DISABLE_SOCKET`. PHP reads it as `orbit.rust_analytics_disable_socket`. Set `SPIKE_ANALYTICS_DISABLE_GATEWAY` on the Rust listener to the same PHP Gateway checkout. The PHP Gateway, notice consumer and Rust listener share the SQLite database. Set `ORBIT_RUST_ENGINE_SOCKET` in all three environments to enable the committed notice relay.
+
+The listener handles a root Disable request with an existing site binding and zero tracking Routes. PHP handles requests outside that scope.
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.

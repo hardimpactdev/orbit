@@ -5,6 +5,7 @@ covers:
   - apps/gateway/app/{Domain,Infrastructure,Actions}/Analytics/**
   - apps/gateway/app/Actions/Routes/ConvergeRouteAction.php
   - swamp/extensions/behaviors/operations/analytics/**
+  - spikes/laravel-rust-queue/src/analytics_disable_r2.rs
   - apps/cli/app/Commands/Analytics/**
   - apps/cli/app/Commands/Instances/*InstanceAnalyticsCommand.php
 ---
@@ -98,6 +99,8 @@ Analytics enable and disable Operations report these error codes:
 | `private_dns.publication_failed` | Private DNS update |
 | `route.withdraw_failed`, `route.removal_check_failed` | Withdraw tracking sites / verify removal |
 | `analytics.enable_failed`, `analytics.disable_failed` | Any other failure |
+
+In the disposable Rust Gateway, `analytics.gateway_unavailable` (HTTP 503) means the Gateway could not confirm a Disable admission. Retry with the same idempotency key to recover the recorded receipt.
 
 ## Why it works this way
 
