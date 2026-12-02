@@ -83,10 +83,22 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "schedule.create" | "schedule.destroy" | "schedule.enable" | "schedule.disable" | "schedule.run")
+        && state["engine"]["receipt_plan"]["kind"] == kind
+        && serde_json::from_str::<serde_json::Value>(input)
+            .is_ok_and(|input| input["container_schedule"] == true)
+}
+
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
     schedule_run::ENGINE,
+    super::EngineHandler {
+        supports: |kind| kind == "schedule.container",
+        advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
     super::EngineHandler {
         supports: metrics_exporter::for_kind,
         advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),
@@ -104,4 +116,23 @@ pub(crate) const PROCESS_LIFECYCLE_PLANS: &[&str] = process_lifecycle::PLANS;
 
 pub(crate) fn host_control(kind: &str) -> bool {
     process_control::for_kind(kind) || kind == schedule_enable::KIND
+}
+
+#[cfg(test)]
+mod container_schedule_dispatch_tests {
+    use serde_json::json;
+
+    use super::container_schedule_plan;
+
+    #[test]
+    fn only_a_bound_container_schedule_uses_the_container_handler() {
+        for kind in ["schedule.create", "schedule.destroy", "schedule.enable", "schedule.disable", "schedule.run"] {
+            let state = json!({"engine": {"receipt_plan": {"kind": kind}}});
+            assert!(container_schedule_plan(kind, r#"{"container_schedule":true}"#, &state));
+            assert!(!container_schedule_plan(kind, "{}", &state));
+            assert!(!container_schedule_plan(kind, r#"{"container_schedule":true}"#, &json!({})));
+        }
+        let state = json!({"engine": {"receipt_plan": {"kind": "process.start"}}});
+        assert!(!container_schedule_plan("process.start", r#"{"container_schedule":true}"#, &state));
+    }
 }
