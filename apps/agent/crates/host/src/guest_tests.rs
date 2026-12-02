@@ -548,6 +548,42 @@ fn guest_process_facts_are_bound_to_the_same_active_invocation() {
 }
 
 #[test]
+fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
+    fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(
+            argv.get(4..10),
+            Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
+        );
+        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&["/usr/bin/mv", "--no-copy", "-T", "--", "/srv/pending", "/srv/current"])));
+        std::fs::rename(guest.guest("/srv/pending"), guest.guest("/srv/current"))
+            .map_err(|error| error.to_string())?;
+        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(move_file);
+    guest.write("/proc/4242/root/srv/pending", b"v2");
+    guest.write("/proc/4242/root/srv/current", b"v1");
+    let info = guest.guest("/srv/pending").metadata().expect("metadata");
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", info.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", info.gid()).as_bytes());
+    let mut input = json!({"at": at(), "state": "move", "path": "/srv/current", "staged": "/srv/pending",
+        "sha256": crate::sha256(b"v2"), "uid": 1000, "gid": 1001});
+
+    input["sha256"] = json!(crate::sha256(b"wrong"));
+    assert_eq!(crate::file_ensure(&guest, &input).unwrap_err().code, "file.guest_move_failed");
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("old live"), b"v1");
+
+    input["sha256"] = json!(crate::sha256(b"v2"));
+    assert_eq!(crate::file_ensure(&guest, &input).expect("publish"), 1);
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("new live"), b"v2");
+    assert!(!guest.guest("/srv/pending").exists());
+    assert_eq!(crate::file_ensure(&guest, &input).expect("replay"), 0);
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/mv")).count(), 1);
+}
+
+#[test]
 fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use crypto_box::SecretKey;

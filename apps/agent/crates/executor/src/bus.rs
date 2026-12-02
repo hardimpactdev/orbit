@@ -714,6 +714,7 @@ mod tests {
         ]),
         ("host", &[
             "account.ensure_assigned",
+            "account.read_group",
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
@@ -737,6 +738,7 @@ mod tests {
             "file.read_at",
             "file.ensure_metadata",
             "file.ensure.path_guard",
+            "file.ensure.guest_move",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

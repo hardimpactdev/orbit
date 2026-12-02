@@ -52,6 +52,7 @@ mod archive;
 mod at;
 mod guest;
 mod guest_conn;
+mod guest_file_move;
 mod guest_task;
 mod busy;
 mod conn;
@@ -746,6 +747,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
         // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
         (5, "account.ensure", &["account.ensure_assigned"]),
+        (5, "account.read", &["account.read_group"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
@@ -781,6 +783,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
+        (5, "file.ensure", &["file.ensure.guest_move"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.

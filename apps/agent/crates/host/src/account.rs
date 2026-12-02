@@ -25,6 +25,12 @@ struct Input {
     at: Option<At>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupInput {
+    group: String,
+}
+
 /// What the account database holds for one user name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -32,6 +38,13 @@ struct Input {
 pub enum Account {
     /// NSS has no such user.
     Absent,
+    /// NSS resolves a standalone group.
+    Group {
+        /// The canonical name answered by NSS.
+        group: String,
+        /// The numeric id answered by NSS.
+        gid: u32,
+    },
     /// The user exists.
     Present {
         /// The name NSS answers, which may differ from the name asked for, such as a case-folded directory name.
@@ -48,14 +61,27 @@ pub enum Account {
 }
 
 /// Reads one account by name: `getent -- passwd <user>`, then `getent -- group <gid>`. With `at`, the line of that name in
-/// the instance's `/etc/passwd`, then the line of its gid in its `/etc/group`. Changes nothing.
+/// the instance's `/etc/passwd`, then the line of its gid in its `/etc/group`. For a standalone host group, reads
+/// `getent -- group <group>`. Changes nothing.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input other than `{"user": "<name>"}` with an optional `at`, and `account.read_failed` for a lookup that fails, times
-/// out or answers a line it cannot parse or that is not UTF-8, and for a primary group NSS cannot resolve: only `getent passwd`
-/// exiting 2 answers absent.
+/// `host.input_invalid` for an input other than `{"user": "<name>"}` with an optional `at` or `{"group": "<name>"}`.
+/// `account.read_failed` for a lookup that fails, times out or answers a line it cannot parse or that is not UTF-8,
+/// and for a primary group NSS cannot resolve. A missing user or standalone group answers absent.
 pub fn account_read(system: &impl System, input: &serde_json::Value) -> Result<Account, Failure> {
+    if input.get("group").is_some() {
+        let GroupInput { group } = parse(input)?;
+        if !NAME.is_match(&group) {
+            return Err(invalid("group"));
+        }
+        return group_entry(system, &group)
+            .map(|entry| match entry {
+                Some((group, gid)) => Account::Group { group, gid },
+                None => Account::Absent,
+            })
+            .map_err(|detail| Failure::new("account.read_failed", format!("{group}: {detail}")));
+    }
     if !crate::at::objects(input, &[&["at"], &["at", "instance"]]) {
         return Err(invalid("input"));
     }

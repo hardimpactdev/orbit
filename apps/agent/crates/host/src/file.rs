@@ -70,6 +70,8 @@ enum InInput {
     /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
     /// `source_sha256` when it is set.
     File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
+    /// Atomically publish one staged file under a sibling name as a numeric guest account.
+    Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
@@ -313,6 +315,9 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
                 return Err(failed(format!("{path} read-back")));
             }
             Ok(1)
+        }
+        InInput::Move { at, path, staged, sha256, uid, gid } => {
+            crate::guest_file_move::publish(system, &at, &path, &staged, &sha256, uid, gid)
         }
         InInput::Directory { at, path, owner } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
