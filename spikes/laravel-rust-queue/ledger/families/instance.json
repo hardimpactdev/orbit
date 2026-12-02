@@ -324,7 +324,7 @@
     },
     "instance.finalize": {
       "blockers": [
-        "Implement a guarded rename that binds HEAD and the expected source commit while preserving the branch config and reflog. Git 2.53 rejects a combined source deletion and conditional HEAD update; libgit2's ref transaction publishes each ref independently without guaranteed ordering.",
+        "Implement a guarded rename that binds HEAD and the expected source commit while preserving the branch config and reflog. Git 2.53 rejects a combined source deletion and conditional HEAD update; libgit2's ref transaction publishes each ref independently without guaranteed ordering. A separate native git commit advanced the source ref during an exclusive advisory repository lock, so this lock alone cannot enforce the guard.",
         "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
       ],
       "chart": {
@@ -531,8 +531,8 @@
     },
     "instance.php_index": {
       "blockers": [
-        "Connect the registered Phpactor build, guest reads, guarded snapshot deletion, and activity-only unit actions to a durable Gateway worker with receipt replay and unit resumption.",
-        "Preserve stock seed preparation, workspace cleanliness, and manifest and historical snapshot handling. Run the paired live proof after worker settlement is wired."
+        "Integrate durable dispatch, receipt replay, and PHP settlement with the Gateway admission for the tested Phpactor, seed and guest observations.",
+        "Qualify retained seed files, policy and the checkout within the Gateway delivery budget before mutations. Verify stock preparation, snapshot recovery and unit resumption through live paired Swamp execution."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -546,7 +546,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "90c161f9fc",
+        "commit": "665aa65ec2",
         "missing_primitives": [
           "Verify the remaining stock seed preparation and manifest requirements against the executor catalogue."
         ],
