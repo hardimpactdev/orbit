@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Proof;
 
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Process;
 use RuntimeException;
 
@@ -29,7 +30,10 @@ final class RustProofEvaluator
         return is_string($path) && str_starts_with($path, '/') ? [self::StateKey => $path] : [];
     }
 
-    /** @param array<string,mixed> $fields @return array<string,mixed> */
+    /**
+     * @param  array<string,mixed>  $fields
+     * @return array<string,mixed>
+     */
     private static function evaluate(Operation $operation, string $kind, string $command, array $fields): array
     {
         $binary = $operation->state[self::StateKey] ?? null;
@@ -46,7 +50,7 @@ final class RustProofEvaluator
             throw new RuntimeException('Rust proof verdict has a different Operation.');
         }
 
-        return $result;
+        return ValidatedData::object($result);
     }
 
     /** @return array<string,mixed> */
@@ -64,7 +68,10 @@ final class RustProofEvaluator
         return self::verdict($result, $run);
     }
 
-    /** @param list<array<string,mixed>> $assignments @return array<string,mixed> */
+    /**
+     * @param  list<array<string,mixed>>  $assignments
+     * @return array<string,mixed>
+     */
     public static function command(Operation $operation, string $run, array $assignments, string $report): array
     {
         $parent = $operation->parent_operation_id;
@@ -86,16 +93,25 @@ final class RustProofEvaluator
         return self::verdict($result, $run);
     }
 
+    /**
+     * @param  array<string,mixed>  $result
+     * @return array<string,mixed>
+     */
     private static function verdict(array $result, string $run): array
     {
         if (($result['run'] ?? null) !== $run || ! is_array($result['verdict'] ?? null)) {
             throw new RuntimeException('Invalid Rust proof report verdict.');
         }
 
-        return $result['verdict'];
+        return ValidatedData::object($result['verdict']);
     }
 
-    /** Use only after stock commit trust, ancestry and proof tree reads succeeded. */
+    /**
+     * Use only after stock commit trust, ancestry and proof tree reads succeeded.
+     *
+     * @param  array<string,mixed>  $history
+     * @param  list<string>  $paths
+     */
     public static function equalBase(Operation $operation, string $base, string $commit, array $history, array $paths): ProofSelectionResult
     {
         $result = self::evaluate($operation, 'proof.run', 'proof:equal-base', [

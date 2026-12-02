@@ -295,16 +295,16 @@ pub(super) async fn terminal(id: i64, run: &str) -> Result<Value, StatusCode> {
         .statement()
         .await
         .map_err(unavailable)?;
-    let (kind, state) = tx
+    let (kind, state, cancelled, created_at) = tx
         .query(
-            "select kind, state from operations
+            "select kind, state, cancel_requested_at, created_at from operations
         where id = ? and json_extract(state, '$.swamp_run_id') = ?
         and json_extract(state, '$.engine.owner') = 'rust'
         and status in ('queued', 'running')",
         )
         .bind(id)
         .bind(run)
-        .select_one_as::<(String, String)>()
+        .select_one_as::<(String, String, Option<String>, Option<String>)>()
         .await
         .map_err(unavailable)?
         .ok_or(StatusCode::CONFLICT)?;
@@ -319,6 +319,14 @@ pub(super) async fn terminal(id: i64, run: &str) -> Result<Value, StatusCode> {
         _ => return Err(StatusCode::CONFLICT),
     };
     let attempt = &attempts[effect.key()];
+    if attempt.is_null() && cancelled.is_some() {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(json!({
+            "operation_id": id, "run_id": run,
+            "started_at": created_at.unwrap_or_else(|| laravel::time::Timestamp::now().to_string()),
+            "status": "cancelled", "private_receipt": {},
+        }));
+    }
     if attempt["run"] != run {
         return Err(StatusCode::CONFLICT);
     }
@@ -331,7 +339,14 @@ pub(super) async fn terminal(id: i64, run: &str) -> Result<Value, StatusCode> {
             .ok_or(StatusCode::CONFLICT)?,
     };
     tx.commit().await.map_err(unavailable)?;
-    let error = terminal_error(effect, &receipt)?;
+    let error = if cancelled.is_some()
+        && matches!(effect, Effect::HoldLink)
+        && receipt["backend"] == "issued"
+    {
+        Some(Effect::HoldLink.unknown())
+    } else {
+        terminal_error(effect, &receipt)?
+    };
     let started_at = if matches!(effect, Effect::HoldRedeem) {
         &attempts["hold_link"]["started_at"]
     } else {
@@ -416,7 +431,7 @@ mod tests {
         app.scope(async || {
             let db = crate::activity_http::gateway_db().unwrap();
             db.query("create table operations (id integer primary key, kind text, target_type text,
-                target_id integer, status text, input text, state text, cancel_requested_at text)")
+                target_id integer, status text, input text, state text, cancel_requested_at text, created_at text)")
                 .statement().await.unwrap();
 
             let snapshot = crypt::encrypt_string("fixture-admin").unwrap();
@@ -427,8 +442,18 @@ mod tests {
             let state = json!({"swamp_run_id": "engine-42",
                 "engine": {"owner": "rust", "conn_admin_snapshot": snapshot}});
             db.query("insert into operations values (42, 'conn.gateway_sessions_revoke',
-                'conn_environment', 7, 'running', ?, ?, null)")
+                'conn_environment', 7, 'running', ?, ?, null, null)")
                 .bind(input.to_string()).bind(state.to_string()).statement().await.unwrap();
+
+            db.query("update operations set cancel_requested_at = '2026-12-02' where id = 42")
+                .statement().await.unwrap();
+            let cancelled = terminal(42, "engine-42").await.unwrap();
+            assert_eq!(cancelled["status"], "cancelled");
+            assert_eq!(execute(42, "engine-42", Effect::Cleanup, &request, || async {
+                panic!("cancelled attempt reached provider")
+            }).await, Err(StatusCode::CONFLICT));
+            db.query("update operations set cancel_requested_at = null where id = 42")
+                .statement().await.unwrap();
 
             let calls = AtomicUsize::new(0);
             let result = json!({"backend": "revoked", "revoked_sessions": 1});

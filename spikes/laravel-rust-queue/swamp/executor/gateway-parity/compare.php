@@ -3,14 +3,13 @@
 declare(strict_types=1);
 
 use App\Domain\Executor\ExecutorProofOperation;
-use App\Domain\Executor\RustExecutorProof;
 use App\Domain\Operations\OperationStore;
 use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Infrastructure\Executor\ExecutorWaitStatus;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 require 'vendor/autoload.php';
@@ -47,7 +46,6 @@ try {
         'platform' => 'linux', 'architecture' => 'x86_64', 'user' => 'orbit',
     ]));
     $stock = app(ExecutorProofOperation::class);
-    $rust = new RustExecutorProof($argv[1]);
     foreach ([
         ['proof.noop', ExecutorWaitStatus::Done, true, 'succeeded', null],
         ['proof.noop', ExecutorWaitStatus::Done, false, 'failed', 'executor.proof_not_accepted'],
@@ -65,20 +63,9 @@ try {
         $php = $create();
         app(OperationStore::class)->change($php, ['status' => App\Domain\Operations\OperationStatus::Running, 'started_at' => now()], onlyWhileOpen: true);
         $stock->finish($php, project($php, $action, $status, $accepted));
-        $candidate = DB::transaction(static function () use ($create, $power, $target, $node): Operation {
-            $row = $create();
-            $state = ['executor_proof_owner' => 'rust'];
-            if ($power) {
-                $state['executor_power_fixture'] = ['scope' => 'fixture-sleep-one-order', 'instance_id' => $target, 'node_id' => $node->id];
-            }
-            $row->update(['state' => $state]);
-
-            return $row;
-        });
-        if (! $rust->start($candidate)) {
-            throw new RuntimeException('Candidate start unexpectedly closed.');
-        }
-        $rust->finish($candidate, project($candidate, $action, $status, $accepted));
+        $fixture = $power ? (new Instance)->forceFill(['id' => $target, 'node_id' => $node->id]) : null;
+        $candidate = $stock->startManaged($node, $argv[1], $fixture);
+        $stock->finish($candidate, project($candidate, $action, $status, $accepted));
         $actual = snapshot($candidate);
         if ($actual !== snapshot($php) || array_slice($actual, 0, 5) !== [$expectedStatus, $expectedError, 3, true, true]) {
             fwrite(STDERR, json_encode([$actual, snapshot($php)], JSON_THROW_ON_ERROR)."\n");

@@ -7,6 +7,7 @@ namespace App\Domain\Executor;
 use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Infrastructure\Executor\ExecutorWaitStatus;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
@@ -32,15 +33,14 @@ final readonly class RustExecutorProof
             'accepted_ms' => $wait->acceptedMs,
             'line_json' => $wait->line === null ? null : json_encode($wait->line, JSON_THROW_ON_ERROR),
         ]);
-        if (! is_array($response) || ! is_string($response['status'] ?? null)
+        if ($response === null || ! is_string($response['status'] ?? null)
             || ($status = ExecutorWaitStatus::tryFrom($response['status'])) === null
             || ! array_key_exists('line_json', $response)) {
             throw new RuntimeException('Invalid Rust executor proof verdict.');
         }
-        $line = $response['line_json'] === null ? null : json_decode($response['line_json'], true, flags: JSON_THROW_ON_ERROR);
-        if ($line !== null && ! is_array($line)) {
-            throw new RuntimeException('Invalid Rust executor proof result.');
-        }
+        $line = $response['line_json'] === null ? null : ValidatedData::object(
+            json_decode(ValidatedData::string($response['line_json']), true, flags: JSON_THROW_ON_ERROR),
+        );
         $operation->refresh();
 
         return new ExecutorWaitResult($status, $wait->acceptedMs, $wait->elapsedMs, $line);
@@ -52,6 +52,10 @@ final readonly class RustExecutorProof
         $operation->refresh();
     }
 
+    /**
+     * @param  array<string,mixed>|null  $wait
+     * @return array<string,mixed>|null
+     */
     private function request(Operation $operation, string $transition, ?array $wait = null): ?array
     {
         if (($operation->state['executor_proof_owner'] ?? null) !== 'rust' || ! str_starts_with($this->socket, '/')) {
@@ -74,6 +78,6 @@ final readonly class RustExecutorProof
             throw new RuntimeException('Rust executor proof transition failed.', $reply->status());
         }
 
-        return json_decode($reply->body(), true, flags: JSON_THROW_ON_ERROR);
+        return ValidatedData::object(json_decode($reply->body(), true, flags: JSON_THROW_ON_ERROR));
     }
 }

@@ -31,7 +31,7 @@ for file in FixtureProvider.php evaluator isolate run.py seed.php; do
 done
 managed sh -c 'umask 077; cat > "$1"' _ "$fixture/workflow.yaml" < "$here/pair.yaml"
 managed sh -c 'umask 077; cat > "$1"' _ "$fixture/tls-front.php" < "$spike/swamp/fixture/tls-front.php"
-managed sh -c 'umask 077; cat > "$1"' _ "$fixture/rust/apps/gateway/app/Domain/Proof/RustProofEvaluator.php" < "$design/gateway-adapters/RustProofEvaluator.php"
+managed sh -c 'umask 077; cat > "$1"' _ "$fixture/rust/apps/gateway/app/Domain/Proof/RustProofEvaluator.php" < "$repo/apps/gateway/app/Domain/Proof/RustProofEvaluator.php"
 managed git -C "$fixture/rust" apply - < "$design/gateway-adapters/proof-run.patch"
 managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/rust-gateway" < "$binary"
 managed bash -euo pipefail -c '

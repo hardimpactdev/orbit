@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessions;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
@@ -57,7 +58,11 @@ final readonly class AdmitConnSessionHoldAction
             if ($open instanceof Operation) {
                 if ($renews !== null && $open->status === OperationStatus::Queued && $open->attempts === 0
                     && $open->cancel_requested_at === null && ($open->input['renews_pairing_id'] ?? null) === $renews->id) {
-                    app(SwampDispatch::class)->retry($open);
+                    if (RustConnOperations::owns($open)) {
+                        app(RustConnOperations::class)->enqueue($open);
+                    } else {
+                        app(SwampDispatch::class)->retry($open);
+                    }
                 }
 
                 return $open;
@@ -68,15 +73,22 @@ final readonly class AdmitConnSessionHoldAction
             $this->assertServer($environment);
             $pairing = ConnPairing::query()->create(['node_id' => $node->id, 'conn_environment_id' => $environment->id, 'held' => true,
                 'client_label' => $node->name.' via Orbit '.Str::lower(Str::random(8))]);
+            $rust = app(RustConnOperations::class);
+            $socket = $rust->socket();
             $reference = ['vault' => 'orbit-control-inputs', 'key' => 'conn-session-hold-'.Str::uuid()];
 
-            return $this->operations->execute(ConnHeldSessions::Kind, 'conn_pairing', $pairing->id, $gateway, [
+            $operation = $this->operations->execute(ConnHeldSessions::Kind, 'conn_pairing', $pairing->id, $gateway, [
                 'conn_environment_id' => $environment->id, 'caller_node_id' => $node->id, 'pairing_ids' => [$pairing->id],
                 'renews_pairing_id' => $renews?->id,
                 'intent' => ['url' => $environment->url, 'environment' => $environment->id, 'pairing_id' => $pairing->id, 'label' => $pairing->client_label,
                     'request_body' => json_encode(['label' => $pairing->client_label, 'scopes' => IssueConnPairingAction::Scopes, 'sessionTtl' => ConnSessionLifetime::UntilRevoked], JSON_THROW_ON_ERROR)],
                 'execution_secrets' => ['admin_session' => $reference],
-            ], $renews instanceof ConnPairing ? 'schedule' : 'operator', null);
+            ], $renews instanceof ConnPairing ? 'schedule' : 'operator', null, start: $socket === null);
+            if ($socket !== null && $operation->wasRecentlyCreated) {
+                $rust->bind($operation, $socket, $environment->admin_session);
+            }
+
+            return $operation;
         });
     }
 
