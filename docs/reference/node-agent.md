@@ -22,6 +22,8 @@ The executor's authenticated PostgreSQL and Valkey actions connect inside the na
 
 Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.database.drop` and `postgres.role.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
 
+For PostgreSQL reader creation, the host family also reports guarded role creation, credential assignment, ACL reads and grants, and fresh SCRAM login attestation. The executor checks the container PID and start time around these calls and suppresses PostgreSQL statement and parameter logging during credential assignment. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
+
 A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
 
 The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).

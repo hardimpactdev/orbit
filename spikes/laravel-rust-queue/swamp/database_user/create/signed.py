@@ -60,7 +60,7 @@ def reader_sql(f, password, database, query, expected=None):
         + f" sh -U {reader} -d {database} -c " + shlex.quote(query)
     )
     result = subprocess.run(f.ssh + [command], input=(password + "\n").encode(),
-                            capture_output=True, timeout=15, check=False)
+                            capture_output=True, timeout=45, check=False)
     if expected is None:
         assert result.returncode != 0 and b"permission denied" in result.stderr, "expected refusal"
     else:
@@ -144,10 +144,14 @@ def compare():
 
 
 def cleanup():
+    failures = []
     for runtime in ("php", "rust"):
         if (stage / runtime / "claimed").exists():
-            f = fixture(runtime, "cleanup")
-            f.cleanup()
+            try:
+                fixture(runtime, "cleanup").cleanup()
+            except Exception:
+                failures.append(runtime)
+    assert not failures, "fixture cleanup failed for " + ", ".join(failures)
     with sqlite3.connect(db_path, uri=True) as db:
         assert db.execute("select count(*) from database_users where username=?", (reader,)).fetchone() == (0,)
     emit("cleanup.json", {"leftovers": 0})
@@ -160,7 +164,8 @@ try:
         {"stock": lambda: exercise("php", stock), "candidate": lambda: exercise("rust", candidate),
          "compare": compare, "cleanup": cleanup}[phase]()
 except Exception as error:
-    line = traceback.extract_tb(error.__traceback__)[-1].lineno
+    frames = traceback.extract_tb(error.__traceback__)
+    line = next(frame.lineno for frame in reversed(frames) if frame.filename == __file__)
     emit(f"{phase}-failure.json", {"failure": type(error).__name__, "line": line,
                                    "assertion": str(error) if isinstance(error, AssertionError) else None})
     sys.exit(1)

@@ -70,6 +70,14 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
+remote bash -ec '
+    for port in "$@"; do
+        if ss -H -ltn "sport = :$port" | grep -q .; then
+            printf "Nested Gateway port is already in use: %s\n" "$port" >&2
+            exit 1
+        fi
+    done
+' bash "$stock_port" "$candidate_port" ${MDBD_NATS_PORT:+"$MDBD_NATS_PORT"}
 if [[ "$scenario" == user ]]; then
     remote tee "$stage/fixture.py" < "$proof/signed.py" >/dev/null
     remote tee "$stage/stock.py" < "$here/../../database/create/stock.py" >/dev/null
@@ -183,8 +191,8 @@ remote bash -ec '
         php "$stage/encryption.php" >"$stage/encryption.env"
         source "$stage/encryption.env"
         rm "$stage/encryption.env"
+        ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - "$4" recipient)"
         export ORBIT_DATABASE_RECIPIENTS
-        export ORBIT_DATABASE_RECIPIENTS="$(python3 "$stage/fixture.py" "$stage" - - managed recipient)"
     fi
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
     if [[ "$4" =~ ^(close|read|write|update)$ ]]; then
