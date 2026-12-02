@@ -20,6 +20,7 @@ jobs:
           behaviorName: '${{ "node-worker_known_hosts-paired-" + inputs.fixture }}'
           methodName: execute
           inputs:
+            timeout: 500000
             env: &env
               ADAPTER: '${{ inputs.adapter }}'
               FIXTURE: '${{ inputs.fixture }}'
@@ -90,6 +91,7 @@ jobs:
           behaviorName: '${{ "node-worker_known_hosts-paired-down-" + inputs.fixture }}'
           methodName: execute
           inputs:
+            timeout: 250000
             env: *env
             run: |-
               set -eu

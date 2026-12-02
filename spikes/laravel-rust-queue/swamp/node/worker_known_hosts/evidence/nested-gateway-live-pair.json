@@ -1,0 +1,51 @@
+{
+  "base_commit": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "case_id": "worker-known-hosts-first-pin-stable-worker",
+  "operation": "node.worker_known_hosts",
+  "runner": "nested-gateway",
+  "runner_account": "orbit",
+  "managed_key_file_used": true,
+  "fixture_isolation": "Separate product repositories, databases, NATS accounts and PID, mount and network namespaces. The fixture peer and SSH target use separate loopback addresses within each leg.",
+  "run_id": "63095bb2-5af7-4f75-9497-8dcff4de918f",
+  "status": "succeeded",
+  "comparison": {
+    "job": "compare",
+    "assert_step": "parity",
+    "status": "succeeded",
+    "expected": "Independent ordered file bytes and metadata, fresh pinned SSH login and no second publication on replay for both owners",
+    "observed": "Both owners matched the admitted ordered snapshot and independently calculated digest, passed strict SSH and reused the completed publication"
+  },
+  "legs": [
+    {
+      "owner": "stock-php",
+      "http_status": 200,
+      "operation_status": "succeeded",
+      "native_run_id": "fd21e1fa-b660-4c2c-bcca-f0389873de29",
+      "native_job": "known_hosts",
+      "native_steps": ["Write known hosts"],
+      "signed_orders": 0,
+      "correlated_receipts": 0,
+      "first_terminal_ms": 3752
+    },
+    {
+      "owner": "rust",
+      "http_status": 200,
+      "operation_status": "succeeded",
+      "native_run_id": null,
+      "gateway_connections_to_product_swamp": 0,
+      "signed_orders": 2,
+      "correlated_receipts": 2,
+      "receipt_order": ["file.ensure:applied", "file.read:output"],
+      "first_terminal_ms": 3898
+    }
+  ],
+  "cleanup": {
+    "job": "cleanup",
+    "assert_step": "zero leftovers",
+    "status": "succeeded",
+    "fixture_namespaces_left": 0,
+    "fixture_directories_left": 0,
+    "outer_repository_removed": true
+  },
+  "php_vs_rust_parity": true
+}

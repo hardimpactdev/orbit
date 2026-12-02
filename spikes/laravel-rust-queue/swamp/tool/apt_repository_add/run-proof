@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Run from a private stage containing two provisioned legs and a validated Swamp repository.
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+[[ $(id -un) == orbit && $PWD =~ ^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}$ ]]
+[[ ${SWAMP_API_KEY_FILE:-} == /home/orbit/.config/swamp/api-key && -s $SWAMP_API_KEY_FILE ]]
+case ${1:-} in
+    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release) case_id=$1 ;;
+    *) exit 2 ;;
+esac
+php_fixture=$2
+rust_fixture=$3
+[[ $php_fixture != "$rust_fixture" ]]
+for fixture in "$php_fixture" "$rust_fixture"; do
+    [[ $fixture =~ ^slice-a-[a-z0-9][a-z0-9-]{0,32}$ ]]
+done
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for fixture in "$php_fixture" "$rust_fixture"; do
+        if [[ -d fixtures/$fixture ]]; then
+            [[ $(fixtures/"$fixture"/fixture cleanup) == '{"leftovers":0}' ]] || status=1
+        fi
+        [[ ! -e fixtures/$fixture && ! -L fixtures/$fixture ]] || status=1
+    done
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+name=$(printf '%s' "$case_id" | tr '._' '--')-paired
+if ! swamp workflow run "$name" --repo-dir repo --input "proof_root=$PWD" \
+    --input "php_fixture=$php_fixture" --input "rust_fixture=$rust_fixture" --timeout 22m --json >run.json 2>run.log; then
+    printf 'Swamp did not complete the paired workflow for %s\n' "$case_id" >&2
+    exit 1
+fi
+# Check the workflow's always-run cleanup before the EXIT trap can retry it.
+test ! -e "fixtures/$php_fixture"
+test ! -e "fixtures/$rust_fixture"
+swamp data get "$name-exchange" result --repo-dir repo --json >exchange.json 2>exchange.log
+python3 - "$case_id" <<'PY'
+import json
+import sys
+import uuid
+from pathlib import Path
+
+
+def outputs(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "stdout" and isinstance(value, str):
+                yield value
+            else:
+                yield from outputs(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from outputs(value)
+
+
+case = sys.argv[1]
+run = json.loads(Path("run.json").read_text())
+run_id = uuid.UUID(run.get("runId") or run["id"])
+exchange, = outputs(json.loads(Path("exchange.json").read_text()))
+data = json.loads(exchange)
+assert data["case"] == case and data["paired"] is True
+observed = {}
+for owner in ("php", "rust"):
+    row = data[owner]
+    assert row["owner"] == owner and row["case"] == case and row["http"] == 202
+    assert row["terminal"] == "succeeded" and row["replay"] is True and row["effects_verified"] is True
+    assert type(row["elapsed_seconds"]) in (int, float) and 0 <= row["elapsed_seconds"] < 1000
+    observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds")}
+print(json.dumps({
+    "case": case, "run_id": str(run_id), "job": "pair", "assert_step": "parity",
+    "cleanup_assert_step": "retired", "fixture_leftovers": 0, "observed": observed,
+    "expected": {"http": 202, "terminal": "succeeded", "replay": True, "effects_verified": True},
+}, indent=2))
+PY
