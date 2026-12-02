@@ -1,29 +1,29 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:29:48Z",
+  "updated_at": "2026-12-02T21:35:45Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 76,
-    "proven_operations": 69,
-    "passed_swamp_baselines": 91,
-    "active_instances": 5,
-    "running_subagents": 6,
-    "in_progress_families_count": 6,
-    "in_progress_operations_count": 25
+    "implemented_operations": 77,
+    "proven_operations": 70,
+    "passed_swamp_baselines": 92,
+    "active_instances": 7,
+    "running_subagents": 5,
+    "in_progress_families_count": 15,
+    "in_progress_operations_count": 28
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "b02c51eb49",
+      "head_sha": "7d4e4a6d0a",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "12%",
       "inner_pool_pct": "57%",
       "owned_families": [
@@ -35,11 +35,19 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
+      "active_families": [
+        "firewall",
+        "route",
+        "websocket",
+        "analytics",
+        "metrics",
+        "vault",
+        "ai_router"
+      ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "nner-pool`**. I ran the first full check without isolating Composer\u2019s configuration, and Composer exposed a pre-existing GitHub OAuth credential in tool output. The isolated rerun passed docs lint. Revoke or rotate the exposed credential if it is still active."
+      "summary": "I\u2019ll verify the delivered commit and fast-forward `migration/core-ops`, then resume the two migration slices. I\u2019ll coordinate shared worker edits, builds, and nested fixture runs under Sabre\u2019s resource limits."
     },
     {
       "name": "mig-tasks-sabre",
@@ -51,8 +59,8 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "10%",
-      "inner_pool_pct": "57%",
+      "root_disk_pct": "11%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "tasks",
         "project",
@@ -119,20 +127,20 @@
         }
       ],
       "completed_subagents_count": 0,
-      "summary": "The database worker and PostgreSQL executor changes are in place, and the focused PHP routing suite passed all 23 tests. The paired Swamp workflow validated on `nested-gateway`. I\u2019ll run it once the updated Rust worker finishes building."
+      "summary": "The database workflow reached stock PHP setup, where the nested node timed out pulling PostgreSQL 18. I\u2019m loading the official image through the development instance\u2019s egress proxy so the stock workflow can use its existing image cache."
     },
     {
       "name": "mig-process-schedule",
       "instance_id": 4264,
       "branch": "migration/process-schedule",
-      "head_sha": "15ff9ae28c",
+      "head_sha": "8031a65243",
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "27%",
-      "inner_pool_pct": "60%",
+      "root_disk_pct": "28%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "process",
         "schedule"
@@ -144,19 +152,19 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "gents are working. The merged agent suite still has baseline failures, including the archive mount checks, so it remains separate from the Wave 3 verification. The new no-clobber directory publication primitive is committed, and its three focused tests passed."
+      "summary": "posed two separate issues: the stock input rejected a null `previous_version`, and the private systemd target lacked the system bus needed for the bounded version check. The projection now omits the null field, and I\u2019m wiring the fixture bus for the next pair."
     },
     {
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "1f7b9618ba",
+      "head_sha": "8e5111144f",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "14%",
+      "root_disk_pct": "15%",
       "inner_pool_pct": "56%",
       "owned_families": [
         "instance"
@@ -180,7 +188,7 @@
         }
       ],
       "completed_subagents_count": 0,
-      "summary": "Rust ownership and result projection. The standalone group read and guarded guest-file publication also passed focused tests and are committed. The private withdrawal bridge and disposable fixture are still being verified. The ledger remains at 6 of 25 proven."
+      "summary": "estroy proof can now reach a disposable driver on `nested-app-dev` through a short-lived SSH service. The transport smoke test verified teardown on both nested hosts, and I committed it as `8e5111144f`. Env Sync has the nested proof slot for its stock PHP run."
     },
     {
       "name": "mig-conn-shark",
@@ -193,7 +201,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "11%",
-      "inner_pool_pct": "58%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "conn",
         "proof",
@@ -233,72 +241,83 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "48d07719c5",
+      "head_sha": "7d4e4a6d0a",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "71%",
+      "status": "running",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "45%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
         "node"
       ],
-      "active_families": [],
-      "active_operations": [],
+      "active_families": [
+        "node"
+      ],
+      "active_operations": [
+        "node.add",
+        "node.agent_rekey",
+        "node.converge",
+        "node.remove",
+        "node.role_relocate"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 28,
-      "summary": "idation flagged existing errors on two Conn credential pages. On the combined branch, `git diff --check` passed and both families\u2019 receipt handlers are registered. I skipped a combined rebuild with `/` at 71% usage. The commits are ready for orchestrator sync."
+      "summary": "I\u2019ll verify the delivered base and resource caps, then merge and start the two Linux Node slices. Both will use the migration skill and isolated nested Swamp fixtures."
     },
     {
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "9070ebff95",
+      "head_sha": "91d72266c5",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "65%",
-      "inner_pool_pct": "60%",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "64%",
+      "inner_pool_pct": "56%",
       "owned_families": [
         "fleet",
         "gateway"
       ],
       "active_families": [
-        "fleet"
+        "fleet",
+        "gateway"
       ],
-      "active_operations": [
-        "fleet.reboot"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:87e71e15-8435-456f-8e25-0161856e9c0a:delegate-task:89f6c450-2376-40c1-824f-23177800e509",
-          "title": "Wave 7 \u2014 Held Fleet Reboot assessment",
-          "status": "running",
-          "families": [
-            "fleet"
-          ],
-          "operations": [
-            "fleet.reboot"
-          ]
-        }
-      ],
-      "completed_subagents_count": 23,
-      "summary": " merging. During integration I\u2019ll preserve `reboot::HANDLER`, `reboot::PLAN`, and the `RustFleetReboot` settlement branch.  The signed reads and verified teardown are recorded as progress. The Fleet ledger stays unchanged until both persistent Swamp legs pass."
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 24,
+      "summary": "The held Reboot pair passed with zero mutations and leftovers. I\u2019ll verify the committed evidence, merge the worker, and mark the scoped assessment proven."
     }
   ],
   "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
     "conn": {
       "instance": "mig-conn-shark",
       "branch": "migration/conn-proof",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "database": {
       "instance": "mig-tasks-sabre",
@@ -306,15 +325,47 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "firewall": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 7 \u2014 Held Fleet Reboot assessment",
+      "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "gateway": {
+      "instance": "mig-instance-fleet",
+      "branch": "migration/instance-fleet",
+      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
+      "activity": "Coordinator active on migration/instance-fleet",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "metrics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "node": {
+      "instance": "mig-node-tool",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Coordinator active on migration/node-tool",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "process": {
       "instance": "mig-process-schedule",
@@ -322,7 +373,15 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "Coordinator active on migration/process-schedule",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
@@ -330,7 +389,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "Coordinator active on migration/process-schedule",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks": {
       "instance": "mig-tasks-sabre",
@@ -338,7 +397,23 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "vault": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "websocket": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
     }
   },
   "in_progress_operations": {
@@ -363,7 +438,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "conn.environment_restart": {
       "instance": "mig-conn-shark",
@@ -372,7 +447,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "conn.launch": {
       "instance": "mig-conn-shark",
@@ -381,7 +456,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "conn.launch_dispatch": {
       "instance": "mig-conn-shark",
@@ -390,7 +465,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "conn.launch_inspect": {
       "instance": "mig-conn-shark",
@@ -399,7 +474,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "activity": "/root/conn",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "database.create": {
       "instance": "mig-tasks-sabre",
@@ -408,7 +483,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "executor.power_proof": {
       "instance": "mig-conn-shark",
@@ -416,15 +491,6 @@
       "branch": "migration/conn-proof",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "fleet.reboot": {
-      "instance": "mig-instance-fleet",
-      "family": "fleet",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Wave 7 \u2014 Held Fleet Reboot assessment",
-      "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -439,6 +505,42 @@
       "branch": "migration/node-tool",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "node.agent_rekey": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Coordinator active on migration/node-tool",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "node.converge": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Coordinator active on migration/node-tool",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "node.remove": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Coordinator active on migration/node-tool",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
+    },
+    "node.role_relocate": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Coordinator active on migration/node-tool",
+      "status": "running",
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "proof.command": {
       "instance": "mig-conn-shark",
@@ -461,7 +563,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.copy_turn": {
       "instance": "mig-tasks-sabre",
@@ -470,7 +572,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.dependency_merge": {
       "instance": "mig-tasks-sabre",
@@ -479,7 +581,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.maintenance_finish": {
       "instance": "mig-tasks-sabre",
@@ -488,7 +590,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.pr_merge": {
       "instance": "mig-tasks-sabre",
@@ -497,7 +599,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.pr_ready": {
       "instance": "mig-tasks-sabre",
@@ -506,7 +608,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.provision": {
       "instance": "mig-tasks-sabre",
@@ -515,7 +617,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.publish": {
       "instance": "mig-tasks-sabre",
@@ -524,7 +626,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "tasks.sync": {
       "instance": "mig-tasks-sabre",
@@ -533,7 +635,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_and_tasks",
       "status": "running",
-      "updated_at": "2026-12-02T21:29:48Z"
+      "updated_at": "2026-12-02T21:35:45Z"
     },
     "vault.setup": {
       "instance": "mig-core-ops-sabre",
