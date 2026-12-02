@@ -82,6 +82,46 @@ pub fn wireguard_key_read(
     Ok(PublicKey { public_key })
 }
 
+#[derive(Debug, Serialize)]
+pub struct LinkState {
+    public_key: Option<String>,
+    up: bool,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    ifname: String,
+    flags: Vec<String>,
+}
+
+/// Observes the administrative link state and installed public key of one live interface.
+/// # Errors
+/// Invalid interface, failed read or malformed link state.
+pub fn wireguard_link_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<LinkState, Failure> {
+    let Interface { interface } = object(input)?;
+    validate_interface(&interface)?;
+    let output = system
+        .run_clean(
+            Duration::from_secs(3),
+            &["/usr/sbin/ip", "-json", "link", "show", "dev", &interface].map(str::to_owned),
+        )
+        .map_err(|_| failure())?;
+    let links: Vec<Link> = serde_json::from_str(&output).map_err(|_| failure())?;
+    let [link] = links.as_slice() else {
+        return Err(failure());
+    };
+    if link.ifname != interface {
+        return Err(failure());
+    }
+    Ok(LinkState {
+        public_key: key(system, &interface)?,
+        up: link.flags.iter().any(|flag| flag == "UP"),
+    })
+}
+
 /// Reads public peer keys and allowed IPs independently of a write.
 ///
 /// # Errors
