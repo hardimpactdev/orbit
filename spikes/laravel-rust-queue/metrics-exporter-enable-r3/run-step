@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == /home/orbit/metrics-exporter-r3-enable-20dc5e3e && $(id -un) == orbit ]]
+name=$1 owner=$2 action=$3
+[[ $name =~ ^me3-[a-z0-9-]{1,23}$ && ( $owner == stock || $owner == rust ) ]]
+D="$base/runs/$name"
+E="$base/attempts/$name"
+unit="orbit-$name.scope"
+release="$base/stock"
+if [[ $owner == rust ]]; then release=$(cat "$base/candidate/php-path"); fi
+tools="$base/tools"
+holder() {
+    local group pid
+    group=$(systemctl show -p ControlGroup --value "$unit")
+    [[ $group == "/system.slice/$unit" ]] || return 1
+    while read -r pid; do
+        if [[ $(sudo -n awk '/^NSpid:/ {print $NF}' "/proc/$pid/status" 2>/dev/null) == 1 ]]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    done < <(sudo -n cat "/sys/fs/cgroup$group/cgroup.procs")
+    return 1
+}
+inside() {
+    sudo -n nsenter -t "$(holder)" --net --mount --pid -- runuser -u orbit --         env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin "$tools/runtime" "$D" "$release" "$owner" "$1"
+}
+case "$action" in
+setup)
+    ! systemctl is-active --quiet "$unit"
+    mkdir -m700 "$D" "$E"
+    mkdir -p "$D"/{home/cache,nats,cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions}
+    touch "$D/gateway.sqlite"
+    openssl rand -base64 32 >"$D/app-key"
+    (cd "$release/apps/gateway"; php -r '
+        require "vendor/autoload.php";
+        use App\Infrastructure\Engine\NatsCredentials as N;
+        $account = N::newSeed();
+        file_put_contents($argv[1], $account);
+        file_put_contents($argv[2], N::userSeed($account, "gateway"));
+    ' "$D/nats-account" "$D/nats-user")
+    if [[ $owner == stock ]]; then
+        (
+            cd "$release"
+            sha256sum --quiet -c source.sha256
+            cat source.json
+            sha256sum source.sha256 apps/gateway/public/index.php
+        ) | tee "$E/source-verification.txt"
+        export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+        export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+        cd "$D"
+        swamp repo init product-repo --tool none --no-vault --json >"$E/product-repo.json"
+        cp "$release"/swamp/workflows/workflow-*.yaml "$D/product-repo/workflows/"
+        cmp "$release/swamp/workflows/workflow-operation-metrics-exporter-enable.yaml"             "$D/product-repo/workflows/workflow-operation-metrics-exporter-enable.yaml"
+        sha256sum "$D/product-repo/workflows/workflow-operation-metrics-exporter-enable.yaml" >"$E/product-workflow.sha256"
+    else
+        cp "$base/candidate/ready.json" "$E/release.json"
+        sha256sum "$release/apps/gateway/public/index.php" >"$E/gateway-front.sha256"
+    fi
+    setsid sudo -n systemd-run --quiet --scope --collect --unit="$unit"         unshare --net --pid --fork --mount-proc --kill-child "$tools/namespace" "$D"         </dev/null >"$E/scope.log" 2>&1 &
+    for _ in {1..100}; do
+        if [[ -f $D/namespace-ready ]] && holder >/dev/null; then break; fi
+        sleep .1
+    done
+    test -f "$D/namespace-ready"
+    cp "$D/namespace" "$E/namespace"
+    inside setup | tee "$E/runtime-pins.txt"
+    ;;
+before|act|after|collect)
+    inside "$action"
+    ;;
+cleanup)
+    mkdir -p "$E"
+    restored=fixture-not-seeded
+    status=0
+    if [[ -f $D/seeded ]]; then
+        if inside restore >"$E/restore.txt" 2>&1; then
+            restored=disabled
+        else
+            restored=failed
+            status=1
+        fi
+    fi
+    if [[ -d $D ]]; then
+        for file in accepted.json after.json before.json bus.jsonl bus.log comparison.json consumer.log follow.log             gateway-row.json host-after host-before ingress.jsonl migrate.log native-history.json native-list.json             notices.jsonl polls.json php.log queue.log replay.json serve.log swamp-wire.jsonl target/sshd.log worker.log; do
+            if sudo -n test -f "$D/$file"; then
+                sudo -n cat "$D/$file" >"$E/${file//\//-}"
+            fi
+        done
+        if [[ -f $D/namespace ]]; then
+            cp "$D/namespace" "$E/namespace"
+        fi
+    fi
+    if systemctl is-active --quiet "$unit"; then
+        sudo -n systemctl stop "$unit"
+    fi
+    ! systemctl is-active --quiet "$unit"
+    test ! -d "/sys/fs/cgroup/system.slice/$unit"
+    if [[ -s $E/namespace ]]; then
+        sudo -n python3 "$tools/probe.py" "$E" "$owner" namespace-gone
+    fi
+    [[ $D == "$base/runs/$name" ]]
+    sudo -n rm -rf --one-file-system -- "$D"
+    test ! -e "$D"
+    printf 'fixture_disposed=yes scope_absent=yes namespace_absent=yes preference_restore=%s\n' "$restored" | tee "$E/cleanup"
+    exit "$status"
+    ;;
+*) exit 2 ;;
+esac

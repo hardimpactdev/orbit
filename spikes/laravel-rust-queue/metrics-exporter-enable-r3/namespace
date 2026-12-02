@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+ip link set lo up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+test -d /run/sshd
+mkdir "$D/target"
+chmod 700 "$D/target"
+ssh-keygen -q -t ed25519 -N '' -f "$D/target/host"
+runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$D/ssh"
+cp "$D/ssh.pub" "$D/target/authorized"
+printf 'unmanaged by exporter workflow\n' >"$D/target/state"
+cat >"$D/target/sshd.conf" <<SSH
+Port 22
+ListenAddress 127.0.0.2
+HostKey $D/target/host
+AuthorizedKeysFile $D/target/authorized
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PidFile $D/target/sshd.pid
+SSH
+/usr/sbin/sshd -D -E "$D/target/sshd.log" -f "$D/target/sshd.conf" &
+cat "$D/target/host.pub" >"$D/target.pub"
+ssh-keygen -lf "$D/target/host.pub" | cut -d' ' -f2 >"$D/fingerprint"
+chmod 644 "$D/target.pub" "$D/fingerprint"
+readlink /proc/self/ns/net >"$D/namespace"
+chmod 644 "$D/namespace"
+touch "$D/namespace-ready"
+wait

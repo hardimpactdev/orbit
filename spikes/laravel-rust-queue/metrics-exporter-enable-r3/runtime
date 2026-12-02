@@ -1,0 +1,108 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+release=$2
+owner=$3
+action=$4
+tools=$(cd "$(dirname "$0")" && pwd)
+base=$(dirname "$tools")
+A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+export PATH="$A/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export FIXTURE_DIR="$D" ORBIT_HOME="$D/home" HOME="$D/home" APP_ENV=testing APP_DEBUG=false
+export APP_URL=http://127.0.0.1:18443
+export APP_KEY="base64:$(cat "$D/app-key")" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php"
+export APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr LOG_LEVEL=info
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$D/swamp.crt"
+export ORBIT_SWAMP_RUN_TOKEN=private-namespace ORBIT_SWAMP_READ_TOKEN=private-namespace
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/ssh.pub")"
+export SWAMP_CONFIG_DIR=/home/orbit/.config/swamp SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_HOME=/home/orbit/.swamp SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+export ORBIT_NATS_PORT=14222
+export ORBIT_NATS_SEED="$(cat "$D/nats-account")"
+export SPIKE_NATS_SEED_FILE="$D/nats-user" SPIKE_NATS_URL=nats://127.0.0.1:14222
+export TOKIO_WORKER_THREADS=2
+cd "$release/apps/gateway"
+observe() { php "$tools/observe.php" "$@"; }
+php_observed() { php -d "auto_prepend_file=$tools/observe.php" "$@"; }
+launch() {
+    local service=$1
+    shift
+    setsid "$@" </dev/null >"$D/$service.log" 2>&1 &
+    echo $! >"$D/$service.pid"
+}
+wait_for() {
+    for _ in {1..120}; do
+        if "$@"; then return 0; fi
+        sleep .15
+    done
+    return 1
+}
+http() { curl --noproxy '*' -fsS --max-time 1 "$@" >/dev/null 2>&1; }
+fixture_exe() {
+    local service=$1 pid
+    pid=$(cat "$D/$service.pid")
+    printf '%s pid_in_namespace=%s ' "$service" "$pid"
+    sha256sum "/proc/$pid/exe"
+}
+host() {
+    printf '127.0.0.2 %s\n' "$(cat "$D/target.pub")" >"$D/known_hosts"
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -i "$D/ssh" root@127.0.0.2         "uname -s; sha256sum '$D/target/state'; ss -H -ltn | awk '\$4 ~ /:9100$|:9113$|:9253$/ {print \$4}' | sort;          for f in /etc/systemd/system/node_exporter.service /etc/systemd/system/php-fpm_exporter.service /etc/systemd/system/caddy_exporter.service; do
+            if test -f \"\$f\"; then sha256sum \"\$f\"; else printf 'absent %s\\n' \"\$f\"; fi
+         done"
+}
+case "$action" in
+setup)
+    php artisan migrate --force --no-ansi >"$D/migrate.log" 2>&1
+    mv "$D/cache/packages.php" "$D/cache/original-packages.php"
+    cat >"$D/cache/packages.php" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(FixtureObserver::class, false)) {
+    $packages['fixture/metrics-exporter-enable'] = ['providers' => [FixtureObserver::class]];
+}
+return $packages;
+PHP
+    observe seed
+    touch "$D/seeded"
+    observe nats-config | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+    printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
+    launch nats "$A/nats-server" -c "$D/nats.conf"
+    wait_for http http://127.0.0.1:18222/varz
+    launch bus php "$tools/observe.php" bus
+    wait_for grep -q '^ready$' "$D/bus.log"
+    if [[ $owner == stock ]]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit             -addext 'subjectAltName=DNS:swamp.orbit' -keyout "$D/swamp.key" -out "$D/swamp.crt" 2>"$D/tls.log"
+        launch serve swamp serve --repo-dir "$D/product-repo" --host 127.0.0.1 --port 443             --cert-file "$D/swamp.crt" --key-file "$D/swamp.key" --no-schedule --auth-mode none --trusted-hosts swamp.orbit
+        wait_for http --cacert "$D/swamp.crt" --resolve swamp.orbit:443:127.0.0.1 https://swamp.orbit/ready
+        fixture_exe serve
+        launch follow php "$tools/observe.php" follow
+    else
+        source "$base/candidate/launch"
+        launch worker "${worker[@]}"
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        fixture_exe worker
+    fi
+    launch consumer php -d "auto_prepend_file=$tools/observe.php" artisan orbit:engine-consume
+    wait_for grep -q 'consuming receipts' "$D/consumer.log"
+    launch queue php -d "auto_prepend_file=$tools/observe.php" artisan queue:work database         --queue=operation-starts,operations-prompt,operations --sleep=1 --tries=1 --timeout=90
+    launch php php -d "auto_prepend_file=$tools/observe.php" -S 127.0.0.1:18443 -t public
+    wait_for curl --noproxy '*' -sS --max-time 1 "$APP_URL/api/v1/operations/2147483647" -o /dev/null
+    for service in nats bus consumer queue php; do fixture_exe "$service"; done
+    printf 'fixture_releases_verified=yes gateway_ready=yes\n'
+    ;;
+before|after)
+    observe read >"$D/$action.json"
+    host >"$D/host-$action"
+    python3 "$tools/probe.py" "$D" "$owner" "$action"
+    ;;
+act|collect)
+    python3 "$tools/probe.py" "$D" "$owner" "$action"
+    ;;
+restore)
+    observe restore
+    ;;
+*) exit 2 ;;
+esac

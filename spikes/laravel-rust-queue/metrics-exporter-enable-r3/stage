@@ -19,9 +19,9 @@ git merge-base --is-ancestor "$approval" HEAD
 case ${1:-} in
 stock)
     remote bash -ec 'umask 077; mkdir -m700 -p "$1"; mkdir -p "$1"/{stock,tools,attempts,runs}' _ "$base"
-    git -C "$root" archive "$stock" apps/gateway packages/php-sdk "$workflow" |
+    git -C "$root" archive "$stock" apps/gateway packages/php-sdk "$workflow" swamp/workflows/workflow-metrics-exporter-node.yaml swamp/workflows/workflow-metrics-exporter-allows.yaml swamp/workflows/workflow-metrics-prometheus-publish.yaml |
         remote tar -xf - -C "$base/stock"
-    git -C "$root" archive "$stock" apps/gateway packages/php-sdk "$workflow" |
+    git -C "$root" archive "$stock" apps/gateway packages/php-sdk "$workflow" swamp/workflows/workflow-metrics-exporter-node.yaml swamp/workflows/workflow-metrics-exporter-allows.yaml swamp/workflows/workflow-metrics-prometheus-publish.yaml |
         python3 -c 'import hashlib,sys,tarfile
 with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
     for item in archive:
