@@ -18,17 +18,17 @@ sequenceDiagram
   %%> - syntax: `orbit database:tables <slug> [--json]`
   Note over GW: Select and bind read
   %%> Requirements:
-  %%> - Apply ordinary authorization and stock placement. Select the candidate only for an active managed PostgreSQL connection on a supported Docker Node.
+  %%> - Apply ordinary authorization and stock placement. Select the candidate only for a standalone active Docker-managed PostgreSQL Connection and the fixed tables mode.
   %%> - Bind the Connection revision, Server, Process, rendered container name, database and login. Keep the protected credential reference and backend choice with the Operation.
   GW-->>CLI: 202 Accepted<br/>OPERATION
   %%> Result:
   %%> - Commit the Operation before sending work. The caller follows its ID.
   GW->>R: Wake bound read
   %%> Inputs:
-  %%> - Pass the committed Operation ID. The worker loads the recorded target and dedicated steps.
+  %%> - Load the pinned target and worker owner. Use orbit-nats machine types and canonical subjects. Recover each step by its durable order identity.
   R->>N: Read container run<br/>docker.container.read
   %%> How:
-  %%> - Sign an exact-name read to the admitted Node, with first-answer replay. Require the expected image and a running container.
+  %%> - Sign the exact name with replay=first. Compare the signed configured image and running state before recording the run.
   N-->>R: Container observation
   %%> Returns:
   %%> - The receipt pins the full container ID and start instant. A different or missing run ends the attempt without opening a session.
@@ -43,6 +43,11 @@ sequenceDiagram
     N--xR: Bounded failure
     %%> Result:
     %%> - Refuse a stale run, wrong database or failed login. Keep diagnostics private and preserve the stock query failure envelope.
+  end
+  opt Cancel or deadline
+    Note over GW,R: Stop pinned read
+    %%> Result:
+    %%> - Cancel work where possible. Settle under the Operation deadline and cancellation rules, discard uncredited output, and release the protected copy.
   end
   Note over GW,R: Settle Operation
   %%> Result:
