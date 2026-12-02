@@ -177,6 +177,7 @@ impl Run for Families {
             Action::PostgresRoleEnsure => host(order, orbit_executor_host::postgres_role_ensure, applied),
             Action::PostgresRowUpdate => database(order, |key| orbit_executor_host::postgres_row_update(order, key, &|_| Err("no journal".to_owned()))),
             Action::ProofNoop => Outcome::Done,
+            Action::ResolvedQueryRead => host(order, orbit_executor_host::resolved_query_read, json),
             Action::ResolvedLinkEnsure => host(order, orbit_executor_host::link_ensure, applied),
             Action::Sleep => self.sleep(order),
             Action::SshAuthorizedKeyEnsure => host(order, orbit_executor_host::authorized_key_ensure, applied),
@@ -199,6 +200,7 @@ impl Run for Families {
             Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
             Action::WireguardLinkRead => host(order, orbit_executor_host::wireguard_link_read, json),
             Action::WireguardPeersEnsure => host(order, orbit_executor_host::wireguard_peers_ensure, applied),
+            Action::WireguardDnsHookEnsure => host(order, orbit_executor_host::wireguard_dns_hook_ensure, applied),
             Action::WireguardPeersRead => host(order, orbit_executor_host::wireguard_peers_read, json),
         }
     }

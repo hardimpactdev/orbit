@@ -126,6 +126,7 @@ final readonly class RustReceiptSettlement
                     'publish-link', 'verify-link' => 'tool.release_link_failed',
                     default => 'tool.release_failed',
                 },
+                'fleet.peer_dns' => 'operation.native_failed',
                 'cluster.router_set' => 'cluster.router_prepare_failed',
                 default => throw new RuntimeException('engine.receipt_outcome_invalid'),
             };
@@ -159,7 +160,16 @@ final readonly class RustReceiptSettlement
             } elseif ($timedOut) {
                 $data['error_code'] = 'operation.timed_out';
             } elseif (! $succeeded) {
-                $data['failure'] = ['failed_step' => 'Prepare the Router', 'stderr_recorded' => false];
+                $data['failure'] = ['failed_step' => match ($operation->kind) {
+                    'fleet.peer_dns' => match ($step) {
+                        'dns-hook' => 'Keep the DNS hook',
+                        'dns-marker' => 'Write the DNS marker',
+                        'dns-policy' => 'Set the DNS policy',
+                        'private-resolution', 'public-resolution' => 'Check resolution',
+                        default => null,
+                    },
+                    default => 'Prepare the Router',
+                }, 'stderr_recorded' => false];
             }
             $projection->apply($operation, $data);
         });

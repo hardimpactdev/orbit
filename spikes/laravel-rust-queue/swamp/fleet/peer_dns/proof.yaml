@@ -26,6 +26,9 @@ jobs:
       expr: >-
         steps.observe.outputs.stdout.contains('"http_status":202') &&
         steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"queued_duplicate_refused":true') &&
+        steps.observe.outputs.stdout.contains('"queued_same_key_same_operation":true') &&
+        steps.observe.outputs.stdout.contains('"terminal_fence_released":true') &&
         steps.observe.outputs.stdout.contains('"exact_server_and_domains":true') &&
         steps.observe.outputs.stdout.contains('"stale_hook_and_live_policy":true') &&
         steps.observe.outputs.stdout.contains('"hook_exact_with_unrelated_bytes_unchanged":true') &&

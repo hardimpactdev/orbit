@@ -388,6 +388,8 @@ actions! {
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
     ResolvedLinkEnsure = "resolved.link.ensure", Host, Node, fenced;
+    /// Observe the link used by an uncached DNS lookup.
+    ResolvedQueryRead = "resolved.query.read", Host, Node, read_only;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
     /// Ensure one entry in an SSH authorized keys file.
@@ -429,6 +431,8 @@ actions! {
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
+    /// Replace the managed split-DNS hook of a local peer under the peer writer lock.
+    WireguardDnsHookEnsure = "wireguard.dns_hook.ensure", Host, Node, fenced;
     /// Derive the public key of one `WireGuard` private key file.
     WireguardKeyRead = "wireguard.key.read", Host, Node, read_only;
     /// Read the administrative state and public key of one live `WireGuard` interface.

@@ -95,6 +95,8 @@ The private Rust Metrics exporter preference plan records `operation.timed_out` 
 
 When a bound Operation reaches its deadline, the reconciler marks it `failed` with `operation.timed_out`, sets `overdue_since` (queuing one `operation:overdue-alert` webhook on `tasks`), and forwards `workflow.cancel` to Swamp. Target holds stay locked until Swamp confirms the bound run is terminal or 60 minutes elapse (`native_terminal_status: unproven`). An Operation that timed out before Swamp bound its start to a run stays in every reconciler pass after its hold is released, until Swamp's lookup by its start key finds the run or verifies that none exists. If a bound run actually completed before its deadline and its terminal history arrives later, the reconciler reopens and projects the true outcome.
 
+Peer configuration writers keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
+
 A run that ended after its deadline stays timed out, but a projection that declares `DirectOperationLateResult` receives the run's terminal result and its verified history once, as the reconciler records that end, so its records keep what the run proved. It also learns when an Operation never ran: a cancel before its run, or a lost start Swamp has no run for. Tool Operations and Tool and Node convergence use it ([Ownership](/reference/tools#ownership)).
 
 A signed worker known-hosts publication keeps its file hold beyond its deadline while a published order is unsettled. The saved owner continues to receive its receipts and releases the hold with the terminal result. Competing worker publications and Node Add admissions return `operation.target_busy` during that window.

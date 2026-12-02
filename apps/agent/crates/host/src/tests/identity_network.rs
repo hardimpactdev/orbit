@@ -283,3 +283,47 @@ fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
         "host.input_invalid"
     );
 }
+
+#[test]
+fn wireguard_dns_hook_checks_the_live_key_and_pending_recovery_before_editing() {
+    let system = Fake::new();
+    let key = STANDARD.encode([1; 32]);
+    let path = "/etc/wireguard/orbit.conf";
+    let stale = b"[Interface]\nPostUp = resolvectl dns %i 10.44.0.9; resolvectl domain %i \\~obsolete.test\nPostUp = /usr/bin/true\n";
+    system.write(path, stale);
+    fs::create_dir_all(system.path("/run/lock")).expect("lock directory");
+    let pending = "/etc/wireguard/.orbit.native-network-transaction";
+    let input = json!({
+        "interface": "orbit", "configuration": path, "lock": "/run/lock/orbit-wireguard-peer.lock",
+        "recovery_markers": [pending], "public_key": key, "from_sha256": sha256(stale),
+        "server": "10.44.0.1", "domains": ["orbit", "private.test"]
+    });
+    system.write(pending, b"pending");
+    assert_eq!(
+        wireguard_dns_hook_ensure(&system, &input).unwrap_err().code,
+        "wireguard.peer_recovery_pending"
+    );
+    fs::remove_file(system.path(pending)).expect("clear marker");
+    system.answers.replace(vec![("/usr/bin/wg", STANDARD.encode([2; 32]))]);
+    assert!(wireguard_dns_hook_ensure(&system, &input).is_err());
+    assert_eq!(system.read(path), stale);
+    system.answers.replace(vec![("/usr/bin/wg", key)]);
+    assert_eq!(wireguard_dns_hook_ensure(&system, &input).expect("edit"), 1);
+    assert_eq!(system.read(path), b"[Interface]\nPostUp = resolvectl dns %i 10.44.0.1; resolvectl domain %i \\~orbit \\~private.test\nPostUp = /usr/bin/true\n");
+    assert_eq!(wireguard_dns_hook_ensure(&system, &input).expect("replay"), 0);
+}
+
+#[test]
+fn resolved_query_reports_the_link_on_an_uncached_lookup() {
+    let system = Fake::new();
+    system.answers.replace(vec![(
+        "resolvectl",
+        "gateway.orbit: 10.44.0.1 -- link: orbit\n\n-- Information acquired via protocol DNS\n".into(),
+    )]);
+    for (link, on_link) in [("orbit", true), ("uplink", false)] {
+        let reply = resolved_query_read(&system, &json!({"name": "gateway.orbit", "link": link}))
+            .expect("lookup");
+        assert_eq!(reply, json!({"on_link": on_link}));
+    }
+    assert!(system.ran.borrow().iter().all(|argv| argv.iter().any(|arg| arg == "--cache=no")));
+}

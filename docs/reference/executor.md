@@ -216,6 +216,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
+| `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
@@ -234,6 +235,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
 | `wireguard.link.read` | The administrative state and public key of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
 | `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
@@ -588,6 +590,8 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
 | `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
+| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
+| `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
@@ -1279,7 +1283,7 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 `resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
 
-`fleet.peer_dns` keeps two steps on the file primitives. The PostUp line in the WireGuard configuration stays on `file.line.ensure`. The DNS marker file stays on `file.ensure`. That workflow applies the peer as file content. The live resolver settings are this primitive. The workflow's later resolution check reads two names. It is not a link setting, and this primitive does not query a name. No flow sends `resolved.link.ensure` yet. The Gateway admits it only on Nodes that report it.
+`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to replace the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions.
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 

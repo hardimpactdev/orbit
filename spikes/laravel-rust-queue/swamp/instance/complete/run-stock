@@ -3,20 +3,28 @@ set -euo pipefail
 umask 077
 export CARGO_TARGET_DIR=/home/agent/cargo-target
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-case ${1:-} in
+scenario=${1:-}
+driver=${2:?Provide --validate or the coordinated disposable fleet driver}
+workflow_name="instance-$scenario-stock"
+case $scenario in
   complete-no-work) workflow="$here/proof.yaml" ;;
   complete-composed) workflow="$here/proof-composed.yaml" ;;
   create|finalize|fleet|register|unregister) workflow="$here/../$1/proof.yaml" ;;
+  destroy)
+    [[ $driver == --validate ]]
+    workflow="$here/../destroy/proof.yaml"
+    workflow_name=php-stock-destroy
+    ;;
   *) exit 2 ;;
 esac
-scenario=$1
-driver=${2:?Provide --validate or the coordinated disposable fleet driver}
 [[ $driver == --validate || -f $driver ]]
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
-df -P /home/agent | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'
+for volume in / /srv/inner-pool; do
+  df -P "$volume" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 75) }'
+done
 remote() { incus exec nested-gateway -- "$@"; }
-remote sh -ec 'df -P /home/orbit | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'\'''
+remote sh -ec 'df -P / | awk '\''NR == 2 { sub(/%/, "", $5); exit !($5 < 75) }'\'''
 as_orbit() { remote runuser -u orbit -- "$@"; }
 fixture=mig-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 base=/home/orbit/mig-complete-$fixture
@@ -38,10 +46,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 swamp() {
   as_orbit env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+    SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" \
     SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     sh -ec 'cd "$1"; shift; exec /usr/local/bin/swamp "$@"' _ "$base" "$@"
 }
 
+as_orbit mkdir -m 0700 "$base/swamp" "$base/config"
 if ! swamp repo init "$base/repo" --tool none --no-vault --json >/dev/null 2>&1; then
   printf '%s\n' "Unable to initialize the disposable Swamp repo." >&2
   exit 1
@@ -49,9 +59,9 @@ fi
 # Sibling workflows authored with the former staging path still use this launcher.
 sed 's@/var/tmp/mig-instance-fleet/"\$FIXTURE"@/home/orbit/mig-complete-"$FIXTURE"@g' "$workflow" |
   as_orbit sh -ec 'cat > "$1"' _ "$base/repo/workflows/workflow-stock.yaml"
-swamp workflow validate "instance-$scenario-stock" --repo-dir "$base/repo" >/dev/null 2>&1
+swamp workflow validate "$workflow_name" --repo-dir "$base/repo" >/dev/null 2>&1
 if [[ $driver == --validate ]]; then
-  printf '%s\n' "Validated instance-$scenario-stock"
+  printf '%s\n' "Validated $workflow_name"
   exit
 fi
 as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/step" < "$here/step"
@@ -59,7 +69,7 @@ as_orbit sh -ec 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$base/fleet-driver" <
 staged=yes
 run_status=0
 run_id=$(
-  swamp workflow run "instance-$scenario-stock" --repo-dir "$base/repo" --input "fixture=$fixture" \
+  swamp workflow run "$workflow_name" --repo-dir "$base/repo" --input "fixture=$fixture" \
     --skip-reports --timeout 20m --json 2>/dev/null |
     jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))'
 ) || run_status=$?

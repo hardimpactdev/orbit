@@ -156,7 +156,7 @@ pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, Manag
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use private_file::{authorized_key_ensure, private_file_match, sealed_file_ensure};
-pub use wireguard::{wireguard_key_read, wireguard_link_read, wireguard_peers_ensure, wireguard_peers_read};
+pub use wireguard::{wireguard_dns_hook_ensure, wireguard_key_read, wireguard_link_read, wireguard_peers_ensure, wireguard_peers_read};
 pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
@@ -164,7 +164,7 @@ pub use machine::{boot_read, machine_reboot, BootId, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
-pub use resolved::link_ensure;
+pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};

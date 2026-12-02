@@ -1,0 +1,101 @@
+{
+  "case_id": "peer-dns-split-policy",
+  "source_commit": "5727a2e76420291bfa7d2e01836da7ba2667c55b",
+  "run_id": "261ba144-a05f-43b4-85b9-d78919d47d68",
+  "status": "succeeded",
+  "duration_ms": 56335,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 48312
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 6
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 7967
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 8
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "1c645e2a-2b57-425f-9ce7-dd4435131fdd",
+    "native_workflow": {
+      "name": "operation-fleet-peer-dns",
+      "status": "succeeded",
+      "duration_ms": 7107,
+      "jobs": [
+        {
+          "name": "dns",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "Keep the DNS hook",
+              "status": "succeeded",
+              "duration_ms": 2023
+            },
+            {
+              "name": "Write the DNS marker",
+              "status": "succeeded",
+              "duration_ms": 1766
+            },
+            {
+              "name": "Set the DNS policy",
+              "status": "succeeded",
+              "duration_ms": 1751
+            },
+            {
+              "name": "Check resolution",
+              "status": "succeeded",
+              "duration_ms": 1489
+            }
+          ]
+        }
+      ]
+    },
+    "native_run_count": 1,
+    "queued_duplicate_refused": true,
+    "queued_same_key_same_operation": true,
+    "terminal_fence_released": true,
+    "exact_server_and_domains": true,
+    "terminal_policy": {
+      "server": "10.44.0.1",
+      "domains": [
+        "orbit",
+        "private.test"
+      ]
+    },
+    "stale_hook_and_live_policy": true,
+    "hook_exact_with_unrelated_bytes_unchanged": true,
+    "marker_exact_root_0600": true,
+    "live_per_link_policy": true,
+    "uncached_private_on_orbit": true,
+    "uncached_public_on_uplink": true,
+    "same_key_same_operation": true,
+    "no_second_run_or_writes": true
+  },
+  "leftovers": 0
+}

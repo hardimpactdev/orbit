@@ -4,8 +4,17 @@ export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32
 export DB_CONNECTION=sqlite DB_DATABASE=$state/data/gateway.sqlite ORBIT_HOME=$state/data ORBIT_GATEWAY_QUEUE_DRIVER=database
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$state/keys/worker.pub")"
 export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=unregister
+request_address=127.0.0.2
+bus_address=127.0.0.4
+endpoint=instances/1/unregister
+if [[ $case_name == peer_dns-rust ]]; then
+    export PROOF_SCENARIO=peer_dns ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns
+    request_address=10.44.0.1
+    bus_address=10.44.0.1
+    endpoint=fleet/nodes/1/peer-dns
+fi
 export SPIKE_NATIVE_DB=$state/data/native.sqlite SPIKE_NATS_SEED_FILE=$state/keys/nats-user
-export SPIKE_NATS_URL=nats://127.0.0.4:14222 ORBIT_NATS_PORT=14222
+export SPIKE_NATS_URL=nats://$bus_address:14222 ORBIT_NATS_PORT=14222
 export ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock ORBIT_RUST_INSTANCE_SOCKET=$state/data/instance.sock
 progress unregister-rust-migrate
 as_orbit touch "$DB_DATABASE"
@@ -14,8 +23,10 @@ as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1
 as_orbit php "$base/rust.php" keys "$base"
 export ORBIT_NATS_SEED="$(cat "$state/keys/nats-account")"
 export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$state/keys/signing-key")"
-ip route replace local 127.0.0.4/32 dev lo src 127.0.0.2 table local
-as_orbit php "$base/rust.php" nats "$base" >"$state/nats.conf"
+if [[ $case_name == unregister-rust ]]; then
+    ip route replace local 127.0.0.4/32 dev lo src 127.0.0.2 table local
+fi
+as_orbit php "$base/rust.php" nats "$base" "$bus_address" >"$state/nats.conf"
 printf 'http: 127.0.0.1:18222\n' >>"$state/nats.conf"
 chmod 0644 "$state/nats.conf"
 launch nats as_orbit "$base/nats-server" -c "$state/nats.conf"
@@ -45,22 +56,30 @@ printf '16\n' >"$guest/etc/orbit/executor/restore-threads"
 printf '{"url":"%s"}\n' "$SPIKE_NATS_URL" >"$guest/etc/orbit/executor/nats.json"
 touch "$guest/run/orbit-executor"
 mount --bind "$base/rust-executor" "$guest/run/orbit-executor"
-launch executor chroot "$guest" /run/orbit-executor serve
+if [[ $case_name == peer_dns-rust ]]; then
+    launch executor peer /run/orbit-executor serve
+else
+    launch executor chroot "$guest" /run/orbit-executor serve
+fi
 progress unregister-rust-node-report
 wait_for test -S "$guest/run/orbit-executor.sock"
-wait_for as_orbit php "$base/rust.php" report "$base"
+wait_for as_orbit php "$base/rust.php" report "$base" "$case_name"
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/
 public() {
-    as_orbit curl --interface 127.0.0.2 --max-time 10 --silent --show-error -w '%{http_code}' \
+    as_orbit curl --interface "$request_address" --max-time 10 --silent --show-error -w '%{http_code}' \
         -H 'Accept: application/json' "$@"
 }
 progress unregister-rust-request
 status=$(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}" -d '{}' \
-    -o "$state/data/http.json" http://127.0.0.1:8080/api/v1/instances/1/unregister)
+    -o "$state/data/http.json" "http://127.0.0.1:8080/api/v1/$endpoint")
 progress "http_status=$status"
-[[ $status == 202 ]]
+if [[ $status != 202 ]]; then
+    php -r '$x=json_decode(file_get_contents($argv[1]),true); echo ($x["error"]["code"] ?? "unknown"), PHP_EOL;' "$state/data/http.json" >>"$base/progress"
+    failure "$LINENO" 0
+    exit 1
+fi
 id=$(as_orbit php "$base/rust.php" id "$base")
 for _ in {1..75}; do
     [[ $(public -o "$state/data/public-operation.json" "http://127.0.0.1:8080/api/v1/operations/$id") == 200 ]]
@@ -70,14 +89,29 @@ for _ in {1..75}; do
         echo $status;
     ' "$state/data/public-operation.json")
     [[ $status != succeeded ]] || break
-    [[ $status == queued || $status == running ]]
+    if [[ $status != queued && $status != running ]]; then
+        as_orbit php "$base/stock.php" diagnostic >>"$base/progress"
+        as_orbit php "$base/rust.php" steps "$base" >>"$base/progress"
+        failure "$LINENO" 0
+        exit 1
+    fi
     sleep 2
 done
 [[ $status == succeeded ]]
-[[ $(public -o "$state/data/public-instance.json" http://127.0.0.1:8080/api/v1/instances/1) == 404 ]]
+if [[ $case_name == peer_dns-rust ]]; then
+    observe_peer_dns
+    peer_file_identity >"$state/peer-files.before"
+    [[ $(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}" -d '{}' \
+        -o "$state/data/replay.json" "http://127.0.0.1:8080/api/v1/$endpoint") == 202 ]]
+    as_orbit php "$base/stock.php" replay
+    peer_file_identity | cmp "$state/peer-files.before" -
+    observe_peer_dns
+else
+    [[ $(public -o "$state/data/public-instance.json" http://127.0.0.1:8080/api/v1/instances/1) == 404 ]]
 for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
     test ! -e "$guest/$path"
 done
+fi
 sha256sum --quiet -c "$state/data/checkout.sha256"
 [[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
 as_orbit php "$base/stock.php" observe-rust >"$base/observed.json"
