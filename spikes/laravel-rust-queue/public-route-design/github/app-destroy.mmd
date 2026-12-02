@@ -1,28 +1,39 @@
 sequenceDiagram
-  %% Target design: remove the Gateway-held GitHub App state and report the operator's GitHub follow-up.
+  %% Target design: GitHub App Destroy R2, with one private deletion of the bound App.
   %% status: draft
   %% command: github:app:destroy
   %% kind: github.app_destroy
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
   participant CLI as CLI / API<br/>orbit · clients
-  participant GW as Gateway<br/>App settings
-  CLI->>GW: github:app:destroy<br/>DELETE /github/app
+  participant PHP as PHP Gateway<br/>App custody
+  participant R as Rust Gateway<br/>private writer
+  CLI->>PHP: github:app:destroy<br/>DELETE /github/app
   %%> Command:
   %%> - orbit github:app:destroy
   %%> - syntax: github:app:destroy [--yes] [--json]
   %%> Requirements:
-  %%> - The CLI confirms removal before sending the request. The API requires Gateway authority.
+  %%> - The CLI confirms removal before sending the request.
+  Note over PHP: Admit and bind App
+  %%> How:
+  %%> - Check Gateway authority and resolve registered credentials through the existing custody helper.
   alt App registered and caller admitted
-    Note over GW: Delete local App state
+    PHP->>R: Delete bound App state<br/>only the selected App ID
+    %%> Input:
+    %%> - Keep the private key and the redacted removed identity in PHP.
+    Note over R: Commit local deletion
     %%> Result:
-    %%> - Delete App metadata, encrypted key, pending registration and installation observation in one transaction.
-    GW-->>CLI: Return removed identity
+    %%> - Within the shared writer boundary, check the selected identity and delete the four owned settings together.
+    R-->>PHP: Acknowledge commit
     %%> Result:
-    %%> - Return the redacted App identity and the GitHub settings URL for owner removal.
-  else Request refused
-    GW--xCLI: Return destroy error
+    %%> - Bind the acknowledgement to the admitted App ID.
+    PHP-->>CLI: Return removed identity
     %%> Result:
-    %%> - A missing registered App gives github.app_missing. Storage failures fail the request.
+    %%> - Return the PHP projection with the removed App's GitHub settings URL for owner removal.
+  else Request refused or fails
+    PHP--xCLI: Return destroy error
+    %%> Result:
+    %%> - Missing registered credentials give github.app_missing. A failed or unsettled writer exchange fails the request.
   end
