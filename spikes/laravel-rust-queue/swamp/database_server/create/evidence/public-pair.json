@@ -1,0 +1,185 @@
+{
+  "case_id": "database-public-pair-server-create",
+  "run_id": "81d23cbd-1f39-4d58-b13f-ae6798a7f01e",
+  "status": "succeeded",
+  "started_at": "2026-12-02T16:15:48.364Z",
+  "duration_ms": 40726,
+  "operation_owner": "php",
+  "php_vs_rust_parity": false,
+  "socket_control_http": 503,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 13553,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 10736,
+              "kind": "database_server.create",
+              "operation_id": 657,
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "acl_after_start": "999:0:600",
+              "docker_health": "healthy",
+              "private_bindings": [
+                "10.45.0.2"
+              ],
+              "named_data_volume": true
+            },
+            {
+              "published_noauth": true,
+              "published_authenticated_ping": true
+            },
+            {
+              "case": "server-create",
+              "effect_verified": true
+            },
+            {
+              "arm": "stock",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 8
+        }
+      ]
+    },
+    {
+      "name": "selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 16695,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 14789,
+              "kind": "database_server.create",
+              "operation_id": 658,
+              "owner": "php",
+              "result": {
+                "backend": "active"
+              },
+              "status": "succeeded"
+            },
+            {
+              "acl_after_start": "999:0:600",
+              "docker_health": "healthy",
+              "private_bindings": [
+                "10.45.0.2"
+              ],
+              "named_data_volume": true
+            },
+            {
+              "published_noauth": true,
+              "published_authenticated_ping": true
+            },
+            {
+              "case": "server-create",
+              "effect_verified": true
+            },
+            {
+              "arm": "selected",
+              "phase": "exercise",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-effect",
+          "status": "succeeded",
+          "duration": 2
+        }
+      ]
+    },
+    {
+      "name": "cleanup-stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 10414,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 8554,
+              "kind": "database_server.destroy",
+              "operation_id": 660,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-create",
+              "leftovers": 0
+            },
+            {
+              "arm": "stock",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 6
+        }
+      ]
+    },
+    {
+      "name": "cleanup-selected",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded",
+          "duration": 7884,
+          "observations": [
+            {
+              "admission_http": 202,
+              "elapsed_ms": 6464,
+              "kind": "database_server.destroy",
+              "operation_id": 659,
+              "result": {
+                "backend": "absent"
+              },
+              "status": "succeeded"
+            },
+            {
+              "case": "server-create",
+              "leftovers": 0
+            },
+            {
+              "arm": "selected",
+              "phase": "cleanup",
+              "verified": true
+            }
+          ]
+        },
+        {
+          "name": "verify-zero-leftovers",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    }
+  ]
+}

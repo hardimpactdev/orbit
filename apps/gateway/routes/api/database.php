@@ -13,10 +13,12 @@ Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
 ])->group(function (): void {
+    // Direct PHP admission for create, import, user creation, server creation and server close.
+    // These routes call their domain actions even when a Rust family socket is configured.
     Route::get('database-connections', [DatabaseConnectionsController::class, 'index'])
         ->middleware(RouteRustFamily::class.':database')->name('database:list');
     Route::post('database-connections', [DatabaseConnectionsController::class, 'store'])
-        ->middleware(RouteRustFamily::class.':database')->name('database:create');
+        ->name('database:create');
     Route::get('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'show'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database')->name('database:show');
@@ -25,7 +27,7 @@ Route::middleware([
         ->middleware(RouteRustFamily::class.':database_user')->name('database:user:list');
     Route::post('database-connections/{database_connection}/users', [DatabaseConnectionsController::class, 'storeUser'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_user')->name('database:user:create');
+        ->name('database:user:create');
     Route::patch('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'update'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database')->name('database:update');
@@ -51,13 +53,13 @@ Route::middleware([
     Route::get('database-servers', [DatabaseServersController::class, 'index'])
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:list');
     Route::post('database-servers', [DatabaseServersController::class, 'store'])
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:create');
+        ->name('database:server:create');
     Route::get('database-servers/{database_server}', [DatabaseServersController::class, 'show'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:show');
     Route::patch('database-servers/{database_server}', [DatabaseServersController::class, 'update'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:update');
+        ->name('database:server:update');
     Route::delete('database-servers/{database_server}', [DatabaseServersController::class, 'destroy'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:destroy');
