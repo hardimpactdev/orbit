@@ -8,11 +8,12 @@
         "The candidate needs protected Schedule material and immutable per-fire custody."
       ],
       "chart": {
-        "blob_sha": "69748e0d17a63b38170e9eb84251f39823b330fb",
+        "blob_sha": "dce3064c9ba5c610ec04a6c278ecbb5de16d537c",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/create.mmd",
-        "scope_notes": "Fresh Node-owned native cron or exact repeat under one candidate owner.",
-        "status": "draft"
+        "scope_notes": "Fresh Node-owned native cron and exact replay only. Candidate admission requires authoritative due ownership, atomic effective trigger publication and protected per-fire custody. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -31,11 +32,12 @@
         "The candidate cron owner and protected material store are absent. Destroy needs to share the fire-admission fence and verify exact definition, trigger and material removal."
       ],
       "chart": {
-        "blob_sha": "30e7f67144fd9a29a6408559e34b18c549b55e0f",
+        "blob_sha": "3028c7fac1adf5f3f9aca3274f012bd5c8594a59",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/destroy.mmd",
-        "scope_notes": "Candidate-owned Node-native definition only, with existing fires retaining their private snapshots and history.",
-        "status": "draft"
+        "scope_notes": "Candidate-owned Node-native definitions only. Retirement shares the fire-claim fence and preserves already-admitted fire snapshots and history. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -119,11 +121,12 @@
         "The empty set still needs a private wrapper admission and settlement seam plus a paired fixture that invokes ScheduleInstanceOperation::execute."
       ],
       "chart": {
-        "blob_sha": "33318471ddd72f492386724532b53324bf210237",
+        "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
-        "scope_notes": "Registered internal wrapper with a qualified non-container AppProd plan. Clone retains its own capture and projection.",
-        "status": "draft"
+        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Clone owns its own capture and projection. Non-empty admission requires expected-absent creation and revision-guarded unlink. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -145,11 +148,12 @@
         "The landed seal delivers private output to the Gateway. The candidate needs recipient-bound private input to the Node and signed transient execution that can identify, observe and stop the exact invocation."
       ],
       "chart": {
-        "blob_sha": "4c987bc3644367164bfbc3b35be67617d7dd1242",
+        "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
         "brief_path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/phase-1-brief.md",
         "path": "spikes/laravel-rust-queue/schedule-runtime-r2-4225/run.mmd",
-        "scope_notes": "Qualified ordinary Linux Node or retained app-dev host. Deferred release stays with its current migration owner.",
-        "status": "draft"
+        "scope_notes": "Ordinary authorized Linux Node or retained app-dev host only. Deferred release stays with its current owner. Candidate admission requires Node-bound private input and exact invocation start, observation and stop. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
       },
       "family": "schedule",
       "implementation": {
@@ -171,5 +175,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:41:17Z"
+  "updated_at": "2026-12-02T17:27:29Z"
 }
