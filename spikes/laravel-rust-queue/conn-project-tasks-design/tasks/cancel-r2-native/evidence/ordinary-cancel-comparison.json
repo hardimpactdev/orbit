@@ -1,0 +1,272 @@
+{
+  "result": "passed",
+  "rust": {
+    "counts": {
+      "php_cancel_sql": {
+        "activity_write": 2,
+        "identity_read": 1,
+        "insight_write": 2,
+        "node_version_read": 9,
+        "operation_read": 9,
+        "other_read": 6,
+        "qualification_read": 1,
+        "relay_read": 3,
+        "relay_write": 2,
+        "settings_read": 4,
+        "task_read": 8
+      },
+      "php_cancel_tx": {
+        "TransactionBeginning": 1,
+        "TransactionCommitted": 1
+      },
+      "php_replay_sql": {
+        "activity_write": 2,
+        "node_version_read": 8,
+        "operation_read": 1,
+        "settings_read": 3,
+        "task_read": 1
+      },
+      "private_exchanges": 1,
+      "rust_sql": {
+        "node_version_read": 1,
+        "operation_read": 2,
+        "operation_write": 5,
+        "qualification_read": 1,
+        "relay_write": 3,
+        "sqlite_transaction": 2,
+        "task_read": 1,
+        "task_write": 2
+      }
+    },
+    "elapsed_seconds": {
+      "cancel": 0.239322,
+      "replay": 0.034283,
+      "show": 0.046745
+    },
+    "file_pin": [
+      12583033,
+      6224820
+    ],
+    "fingerprint": "522770da1eed68a8fa8426a5bf9679b6541a7ab17f76fa4dc12b7b6380861b60",
+    "notices": [
+      [
+        "orbit",
+        "operation.created",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 1,
+          "status": "queued",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "operation.1",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "task_group.updated",
+        1,
+        {
+          "id": 1,
+          "line_diff": null,
+          "lines_added": null,
+          "lines_deleted": null,
+          "status": "cancelled"
+        }
+      ]
+    ],
+    "wire": {
+      "assistance": null,
+      "attempts": 0,
+      "caller_node_id": null,
+      "caller_node_name": null,
+      "cancel_requested": false,
+      "current_step": null,
+      "current_step_observed_at": null,
+      "current_step_started_at": null,
+      "error": null,
+      "error_code": null,
+      "failed_step": null,
+      "hold_wait_reason": null,
+      "id": 1,
+      "input": {
+        "group_id": 1,
+        "instance_id": null,
+        "project_id": 1
+      },
+      "kind": "tasks.cancel",
+      "overdue_since": null,
+      "poll_after_seconds": null,
+      "ready_at": null,
+      "result": {
+        "group_id": 1,
+        "instance_id": null,
+        "released": true
+      },
+      "sequence": 2,
+      "status": "succeeded",
+      "steps": [],
+      "target_id": 1,
+      "target_type": "task_group",
+      "triggered_by": "fixture-caller"
+    }
+  },
+  "stock": {
+    "counts": {
+      "php_cancel_sql": {
+        "activity_write": 2,
+        "insight_write": 2,
+        "node_version_read": 9,
+        "operation_read": 16,
+        "operation_write": 3,
+        "other_read": 7,
+        "settings_read": 4,
+        "task_read": 12,
+        "task_write": 3
+      },
+      "php_cancel_tx": {
+        "TransactionBeginning": 5,
+        "TransactionCommitted": 5
+      },
+      "php_replay_sql": {
+        "activity_write": 2,
+        "node_version_read": 8,
+        "operation_read": 1,
+        "settings_read": 3,
+        "task_read": 1
+      },
+      "private_exchanges": 0,
+      "rust_sql": {}
+    },
+    "elapsed_seconds": {
+      "cancel": 0.26342,
+      "replay": 0.082866,
+      "show": 0.099437
+    },
+    "file_pin": [
+      12583033,
+      6224738
+    ],
+    "fingerprint": "522770da1eed68a8fa8426a5bf9679b6541a7ab17f76fa4dc12b7b6380861b60",
+    "notices": [
+      [
+        "orbit",
+        "operation.created",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 1,
+          "status": "queued",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "operation.1",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "task_group.updated",
+        1,
+        {
+          "id": 1,
+          "line_diff": null,
+          "lines_added": null,
+          "lines_deleted": null,
+          "status": "cancelled"
+        }
+      ]
+    ],
+    "wire": {
+      "assistance": null,
+      "attempts": 0,
+      "caller_node_id": null,
+      "caller_node_name": null,
+      "cancel_requested": false,
+      "current_step": null,
+      "current_step_observed_at": null,
+      "current_step_started_at": null,
+      "error": null,
+      "error_code": null,
+      "failed_step": null,
+      "hold_wait_reason": null,
+      "id": 1,
+      "input": {
+        "group_id": 1,
+        "instance_id": null,
+        "project_id": 1
+      },
+      "kind": "tasks.cancel",
+      "overdue_since": null,
+      "poll_after_seconds": null,
+      "ready_at": null,
+      "result": {
+        "group_id": 1,
+        "instance_id": null,
+        "released": true
+      },
+      "sequence": 2,
+      "status": "succeeded",
+      "steps": [],
+      "target_id": 1,
+      "target_type": "task_group",
+      "triggered_by": "fixture-caller"
+    }
+  }
+}
