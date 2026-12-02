@@ -24,6 +24,8 @@ mod control_ssh;
 #[cfg(test)]
 mod ssh_fixture_tests;
 mod roles;
+#[allow(dead_code, reason = "removal candidate remains private until fleet qualification")]
+mod remove;
 mod scope;
 pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
