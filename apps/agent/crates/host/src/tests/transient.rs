@@ -70,6 +70,7 @@ fn transient_read_matches_the_exact_invocation_and_records_manager_results() {
         wanted["boot_id"] = json!(BOOT);
         wanted["launch_id"] = json!(LAUNCH);
         wanted["invocation_id"] = json!(INVOCATION);
+        wanted["active_state"] = json!(active);
         assert_eq!(transient_exec_read(&host, &input), Ok(wanted));
     }
     assert!(host
@@ -159,4 +160,81 @@ fn transient_read_refuses_mismatched_or_unproved_invocations() {
         4,
         "invalid input never reaches systemd"
     );
+}
+
+struct StopSystem {
+    host: Fake,
+    calls: RefCell<Vec<&'static str>>,
+    output: RefCell<std::collections::VecDeque<(&'static str, String)>>,
+}
+
+impl System for StopSystem {
+    fn root(&self) -> &Path {
+        self.host.root()
+    }
+
+    fn run(&self, _: u32, _: &[String]) -> Result<String, String> {
+        Err("use the bounded runner".to_owned())
+    }
+
+    fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
+        Err("use the bounded runner".to_owned())
+    }
+
+    fn status(&self, _: u32, _: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err("use the bounded runner".to_owned())
+    }
+
+    fn run_clean(&self, _: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        let (verb, response) = self
+            .output
+            .borrow_mut()
+            .pop_front()
+            .expect("expected command");
+        assert_eq!(argv[0], "/usr/bin/systemctl");
+        assert_eq!(argv[1], verb);
+        assert_eq!(argv[argv.len() - 2..], ["--", "fixed-test.service"]);
+        self.calls.borrow_mut().push(verb);
+        Ok(response)
+    }
+
+    fn blob(&self, _: &str) -> Result<Vec<u8>, String> {
+        Err("no blobs".to_owned())
+    }
+}
+
+#[test]
+fn transient_stop_requires_an_exact_match_and_confirms_absence_after_stop() {
+    let (host, mut input) = setup();
+    input["budget_ms"] = json!(5000);
+    answer(&host, "active", "running", "", "success", 0, 0, 0);
+    let running = host.answers.borrow()[0].1.clone();
+    let script = StopSystem {
+        host,
+        calls: RefCell::default(),
+        output: RefCell::new(std::collections::VecDeque::from([
+            ("show", running.clone()),
+            ("show", running),
+            ("stop", String::new()),
+            (
+                "show",
+                "LoadState=not-found\nActiveState=inactive\nJob=\n".to_owned(),
+            ),
+        ])),
+    };
+    let mut stale = input.clone();
+    stale["invocation_id"] = json!(LAUNCH);
+    assert_eq!(
+        transient_exec_stop(&script, &stale)
+            .expect_err("stale invocation")
+            .code,
+        "transient.identity_mismatch"
+    );
+    assert_eq!(
+        transient_exec_stop(&script, &input),
+        Ok(json!({
+            "state": "stopped", "boot_id": BOOT, "launch_id": LAUNCH, "invocation_id": INVOCATION,
+        }))
+    );
+    assert_eq!(*script.calls.borrow(), ["show", "show", "stop", "show"]);
 }

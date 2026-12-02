@@ -98,7 +98,7 @@ A Docker-enabled executor that supports guarded removal lists `docker.container.
 
 For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. [Host action contracts](/reference/executor#the-host-family)
 
-The `systemd.transient.exec.read` action checks the boot and launch identity of one transient systemd service before reporting its state. [Transient service observation](/reference/executor#transient-service-observation)
+The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 

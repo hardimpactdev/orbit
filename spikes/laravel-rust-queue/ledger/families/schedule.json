@@ -151,7 +151,7 @@
     },
     "schedule.run": {
       "blockers": [
-        "The signed transient read checks the boot, launch and optional invocation ID before it reports manager evidence. The candidate still needs recipient-bound private input, transient start and exact stop."
+        "The host executor now supports protected stdin and signed transient start, read and stop. Schedule Run still needs trusted recipient and profile provisioning, admission and custody integration, a durable Rust worker and a live paired operation proof."
       ],
       "chart": {
         "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
@@ -163,11 +163,7 @@
       },
       "family": "schedule",
       "implementation": {
-        "missing_primitives": [
-          "Node-bound protected stdin",
-          "systemd.transient.exec.start",
-          "systemd.transient.exec.stop"
-        ],
+        "missing_primitives": [],
         "rust_modules": [],
         "status": "blocked",
         "uses_laravel_rust_012": false,

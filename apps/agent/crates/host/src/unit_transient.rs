@@ -1,6 +1,9 @@
 //! Reports one exact transient service invocation and its manager evidence.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -68,7 +71,10 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
     {
         return Err(changed());
     }
-    let invocation = get("InvocationID")?;
+    let invocation = match get("InvocationID")? {
+        "00000000000000000000000000000000" => "",
+        id => id,
+    };
     if (!invocation.is_empty() && !identity(invocation))
         || input
             .invocation_id
@@ -77,13 +83,14 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
     {
         return Err(changed());
     }
-    let mut observation =
-        json!({"boot_id": boot, "launch_id": input.launch_id, "invocation_id": invocation});
+    let mut observation = json!({"boot_id": boot, "launch_id": input.launch_id, "invocation_id": invocation, "active_state": active});
     let sub = get("SubState")?;
     if !job.is_empty() || matches!(active, "activating" | "deactivating" | "reloading") {
         observation["state"] = json!("pending");
     } else if active == "active" && sub == "running" && !invocation.is_empty() {
         observation["state"] = json!("running");
+    } else if active == "inactive" && invocation.is_empty() {
+        observation["state"] = json!("quiescent");
     } else if matches!(active, "inactive" | "failed") || (active == "active" && sub == "exited") {
         terminal(
             &mut observation,
@@ -99,7 +106,63 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
     Ok(observation)
 }
 
-fn boot_id(system: &impl System) -> Result<String, Failure> {
+/// Stop the currently matched transient invocation, then observe manager quiescence. The service name must be exclusive
+/// to the launch. The signed target fence serializes all executor writes to that name.
+///
+/// # Errors
+///
+/// Missing exact invocation identity, a pending or mismatched invocation, or an unconfirmed stop or read-back.
+pub fn transient_exec_stop(system: &impl System, input: &Value) -> Result<Value, Failure> {
+    let stop: Read = parse(input)?;
+    let Some(invocation) = stop.invocation_id.as_deref().filter(|id| identity(id)) else {
+        return Err(invalid("expected exact invocation"));
+    };
+    if !(3000..=300_000).contains(&stop.budget_ms) {
+        return Err(invalid("transient stop budget"));
+    }
+    let deadline = Instant::now() + Duration::from_millis(stop.budget_ms);
+    let before = transient_exec_read(system, input)?;
+    if matches!(before["state"].as_str(), Some("absent" | "boot_changed")) {
+        return Ok(before);
+    }
+    if before["state"] == "pending" {
+        return Err(stop_unconfirmed());
+    }
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| *left >= Duration::from_millis(1001))
+        .ok_or_else(stop_unconfirmed)?;
+    system
+        .run_clean(left, &strings(&[SYSTEMCTL, "stop", "--job-mode=fail", "--", &stop.unit]))
+        .map_err(|_| stop_unconfirmed())?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(stop_unconfirmed)?;
+    let remaining_ms = u64::try_from(left.as_millis()).map_err(|_| stop_unconfirmed())?;
+    let after = transient_exec_read(system, &json!({
+        "unit":stop.unit, "boot_id":stop.boot_id, "launch_id":stop.launch_id, "budget_ms":remaining_ms,
+    })).map_err(|_| stop_unconfirmed())?;
+    let state = after["state"].as_str();
+    if matches!(state, Some("absent" | "boot_changed" | "quiescent"))
+        || (matches!(after["active_state"].as_str(), Some("inactive" | "failed"))
+            && matches!(state, Some("exited" | "signalled" | "timed_out"))
+            && after["invocation_id"] == invocation)
+    {
+        return Ok(
+            json!({"state":"stopped", "boot_id":stop.boot_id, "launch_id":stop.launch_id, "invocation_id":invocation}),
+        );
+    }
+    Err(stop_unconfirmed())
+}
+
+fn stop_unconfirmed() -> Failure {
+    Failure::new(
+        "transient.stop_unconfirmed",
+        "the transient stop was not confirmed".to_owned(),
+    )
+}
+
+pub(crate) fn boot_id(system: &impl System) -> Result<String, Failure> {
     let boot = crate::boot_read(system, &json!({}))
         .map_err(|_| failed())?
         .boot_id
@@ -110,7 +173,7 @@ fn boot_id(system: &impl System) -> Result<String, Failure> {
     Ok(boot)
 }
 
-fn identity(value: &str) -> bool {
+pub(crate) fn identity(value: &str) -> bool {
     value.len() == 32
         && !value.bytes().all(|byte| byte == b'0')
         && value
