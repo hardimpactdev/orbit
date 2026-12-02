@@ -1,0 +1,88 @@
+{
+  "scenario": "route.caddy_converge",
+  "run_id": "d6693e97-7d99-4a96-b048-61cbca2274c6",
+  "status": "failed",
+  "duration_ms": 148456,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 144484
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 30708
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "skipped",
+          "duration_ms": null
+        },
+        {
+          "name": "same live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 3388
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 43
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "php_baseline": {
+      "run_id": "02b18c80-b3bc-4801-a01c-2fde6b2aec7d",
+      "terminal": "succeeded",
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B"
+    },
+    "php_paired_leg": "Stock Swamp run ended with operation.native_failed.",
+    "rust": "The Node has not reported the required Caddy publication capability.",
+    "staged_caddy_publication": false
+  },
+  "expected": "Both backends publish the captured Caddyfile and serve backend B over trusted HTTPS.",
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

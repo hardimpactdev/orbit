@@ -88,7 +88,7 @@ Creation reserves a `pending` Route and starts an Operation. It generates a Node
 
 When `route.create` is enabled in `ORBIT_ENGINE_KINDS` and the Route needs only site publication and private DNS (no Ingress edge or LAN rules), the [Gateway engine](/reference/gateway-engine#routecreate) composes it from host catalogue primitives. A Route with Caddy access rows runs there too, when its Node reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links`. A private Route's `--domain` change runs there too, from the same primitives and checks, as [route.update](/reference/gateway-engine#routeupdate): the Gateway commits the cutover as its own step, and a retry after it runs only the post-cutover steps and never starts on Swamp.
 
-Development Gateways can select Rust for a private single-Node Route create, hostname update or secondary Route withdrawal. See the supported request shapes and socket settings in [Rust development worker](/reference/gateway-engine#rust-development-worker).
+Development Gateways can select Rust for a private single-Node Route create, hostname update, secondary Route withdrawal, or web-root target change. See the supported request shapes and socket settings in [Rust development worker](/reference/gateway-engine#rust-development-worker).
 
 | Creation refusal | Meaning |
 | --- | --- |

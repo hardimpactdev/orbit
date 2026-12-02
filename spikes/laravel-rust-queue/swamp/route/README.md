@@ -11,3 +11,15 @@ incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_
 ```
 
 Use a fresh bundle name for staging and a fresh fixture name on every run. The other workflows are `core-route-update-paired` and `core-route-destroy-paired`. The update starts from a published primary site. The destroy starts from two published sites, removes the secondary one and checks that the sibling still serves. The final job removes both fixture trees and checks that their process scopes have stopped.
+
+## Manual Caddy publication and web-root retargeting
+
+These workflows use separate Gateway and target namespaces for both legs. The PHP leg runs the stock Swamp workflow with a private worker. The Rust leg starts the private Route listener and the Rust engine. A target for either Rust operation must report `config.caddy_staged_publication`. The current executor does not report that feature.
+
+```sh
+bash spikes/laravel-rust-queue/swamp/route/caddy_converge/stage-parity core-cc-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue
+incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+  bash -c 'cd "$1/repo"; exec swamp workflow run core-route-caddy-converge-paired --timeout 150 --input bundle="$1" --input fixture=ccexample --json' _ /home/orbit/core-cc-example
+```
+
+For retargeting, pass `target_set` as the fourth staging argument and run `core-route-target-set-paired` with `--timeout 275`. Use a new bundle name and a new fixture name for each run. These two fixture names accept only lowercase letters and digits. After the run, save sanitized evidence and remove the staged bundle.
