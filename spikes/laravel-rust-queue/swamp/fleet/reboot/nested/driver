@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $1 =~ ^mf-[a-f0-9]{24}$ && $base == "/home/orbit/$1" ]]
+phase=$2
+source "$base/driver.env"
+[[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
+printf "%s\n" "$phase" >"$base/phase"
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"; }
+observe() {
+    for octet in 2 3; do
+        ssh -n -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" \
+            'cat /proc/sys/kernel/random/boot_id && uname -r && sudo -n systemctl show -p InvocationID --value orbit-agent.service fleet-reboot-executor.service | grep -v "^$" | paste -s -d: -; stat -c %Y /run/reboot-required 2>/dev/null || echo absent' | awk 'NF'
+    done
+}
+cd "$base/source/apps/gateway"
+case "$phase" in
+create) test -e "$base/ready" ;;
+before)
+    observe >"$base/before" 2>"$base/before-ssh.log"
+    python3 -c 'import re,sys; s=open(sys.argv[1]).read().splitlines(); assert len(s)==8 and all(re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{32}",s[i]) for i in [2,6]) and all(s[i] for i in [0,1,4,5]) and s[3]=="1796097906" and s[7]=="absent", ([len(x) for x in s], ["due" if x=="1796097906" else "absent" for x in s if x in {"1796097906","absent"}])' "$base/before" 2>"$base/before-check.log"
+    php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); exit((int) (App\Models\Node::query()->whereIn("id", [2,3])->where("reboot_hold", true)->count() !== 2));' 2>"$base/before-holds.log"
+    echo held_ordinary_nodes
+    echo due_and_absent_markers
+    ;;
+request)
+    status=$(api /api/v1/fleet/reboot -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: $1" \
+        --data '{"node_ids":[3,2]}' -o "$base/accepted.json" -w '%{http_code}')
+    [[ $status == 202 ]]
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kind"]=="fleet.reboot" and type(d["id"]) is int; print(d["id"])' "$base/accepted.json" >"$base/operation"
+    echo http_202
+    echo one_manual_reboot_operation
+    ;;
+terminal)
+    id=$(<"$base/operation")
+    for ((attempt=0; attempt<75; attempt++)); do
+        if [[ $(cat "$base/owner") == stock-php ]]; then php "$base/seed.php" reconcile "$base" >"$base/reconcile.log" 2>&1; fi
+        api "/api/v1/operations/$id" >"$base/terminal.json"
+        status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
+        [[ $status == succeeded ]] && break
+        [[ $status == queued || $status == running || $status == waiting ]] || exit 1
+        sleep 2
+    done
+    [[ $status == succeeded ]]
+    php "$base/seed.php" inspect "$base" >"$base/operation-audit.json"
+    python3 - "$base" <<'PY'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rows = json.loads((base / "terminal.json").read_text())["data"]["result"]["nodes"]
+assert [(r["node_id"], r["outcome"], r["reboot_hold"]) for r in rows] == [(2, "deferred", True), (3, "not_due", True)]
+assert rows[0]["reason"] == "operator_hold" and rows[0]["due_since"] == "2026-12-01T04:05:06Z"
+b = (base / "before").read_text().splitlines()
+assert rows[0]["kernel_before"] == b[1] and rows[0]["boot_id_before"] == b[0] and rows[1]["kernel_before"] == b[5]
+audit = json.loads((base / "operation-audit.json").read_text())
+assert audit["holds"] == 2 and audit["owner"] == ("rust" if (base / "owner").read_text().strip() == "rust" else "php")
+if audit["owner"] == "rust":
+    assert len(audit["observations"]) == 2 and all("failed_units" in item for item in audit["observations"])
+PY
+    echo succeeded
+    echo ordered_deferred_and_not_due
+    echo operator_hold_due_time_matches
+    ;;
+observe)
+    observe >"$base/after"
+    cmp "$base/before" "$base/after"
+    echo boot_kernel_and_units_unchanged
+    if grep -Eq 'PUB orbit\.node\.[0-9]+\.orders' "$base/nats.log"; then exit 1; fi
+    expected_reads=0
+    if [[ $(cat "$base/owner") == rust ]]; then expected_reads=5; fi
+    for node in 2 3; do
+        reads=$(grep -Ec "PUB orbit\.node\.$node\.reads " "$base/nats.log" || true)
+        [[ $reads == "$expected_reads" ]]
+    done
+    for octet in 2 3; do
+        ssh -n -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" sudo -n test ! -s /run/fleet-reboot-mutations
+    done
+    echo no_drain_or_reboot
+    ;;
+cleanup)
+    touch "$base/cleanup-requested"
+    for attempt in {1..100}; do
+        if [[ -e $base/hosts-removed ]]; then break; fi
+        sleep 1
+    done
+    test -e "$base/hosts-removed"
+    echo leftovers=0
+    ;;
+*) exit 2 ;;
+esac

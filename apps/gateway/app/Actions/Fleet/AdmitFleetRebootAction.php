@@ -6,6 +6,7 @@ namespace App\Actions\Fleet;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Fleet\FleetReboot;
+use App\Domain\Fleet\RustFleetReboot;
 use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
@@ -73,12 +74,18 @@ final readonly class AdmitFleetRebootAction
             throw new ResourceOperationException('fleet.reboot_not_ready', 'No managed Linux Node to visit.', 409);
         }
 
-        // Its steps run on the Swamp Node, which owns the pass, as it owns a rollout. One pass runs at a time.
-        return $this->start->execute(FleetReboot::Kind, 'fleet', $root, SwampNode::node()->id, [
+        $assessment = app(RustFleetReboot::class);
+        $rust = $nodeIds !== null && ! $window && $assessment->available($members, $nodes);
+        $operation = $this->start->execute(FleetReboot::Kind, 'fleet', $root, SwampNode::node()->id, [
             'intent' => ['window' => [...FleetReboot::Window, 'enforced' => $window], 'drain_seconds' => Config::integer('fleet.reboot_drain_seconds'),
                 'order' => $order, 'nodes' => $nodes, 'ci_repositories' => FleetReboot::ciRepositories()],
             'execution_secrets' => [],
             'participant_node_ids' => array_values(array_unique([$root, SwampNode::id(), ...$order])),
-        ], 'swamp', null, lockKey: OperationStore::lockKey('fleet_reboot', $root));
+        ], 'swamp', null, lockKey: OperationStore::lockKey('fleet_reboot', $root), start: ! $rust);
+        if ($rust) {
+            $assessment->bind($operation);
+        }
+
+        return $operation;
     }
 }
