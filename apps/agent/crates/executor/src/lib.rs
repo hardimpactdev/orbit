@@ -102,6 +102,7 @@ impl Run for Families {
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusAclRead => incus_read(order, orbit_executor_incus::acl_read),
+            Action::IncusConfigEnsure => incus(order, orbit_executor_incus::config_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
