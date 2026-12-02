@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Fleet;
 
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
@@ -45,7 +46,7 @@ final readonly class RustPeerDnsAdmission
         $domains = ValidatedData::stringList($intent['domains']);
         $marker = "orbit\n".$server."\n".implode("\n", $domains)."\n";
 
-        return [
+        $steps = [
             'dns-hook' => ['action' => 'wireguard.dns_hook.ensure', 'input' => [
                 'interface' => 'orbit', 'configuration' => self::Configuration,
                 'lock' => '/run/lock/orbit-wireguard-peer.lock',
@@ -64,6 +65,17 @@ final readonly class RustPeerDnsAdmission
             'private-resolution' => ['action' => 'resolved.query.read', 'input' => ['name' => $intent['probe'], 'link' => 'orbit'], 'expect' => ['on_link' => true]],
             'public-resolution' => ['action' => 'resolved.query.read', 'input' => ['name' => 'example.com', 'link' => 'orbit'], 'expect' => ['on_link' => false]],
         ];
+        // Reserve wire space for the largest Operation ID and expiry before binding the signed path.
+        foreach (['dns-hook', 'dns-policy'] as $name) {
+            $step = $steps[$name];
+            $payload = ExecutorOrderSigner::payload($step['action'], (string) $node, (string) $node,
+                PHP_INT_MAX.':'.$name, str_repeat('0', 32), PHP_INT_MAX, input: $step['input']);
+            if (strlen(base64_encode($payload)) + 1 + strlen(base64_encode(str_repeat('0', SODIUM_CRYPTO_SIGN_BYTES))) > ExecutorOrderSigner::MaxWireBytes) {
+                return null;
+            }
+        }
+
+        return $steps;
     }
 
     /** @param array<string,array<string,mixed>> $plan */

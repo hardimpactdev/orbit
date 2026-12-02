@@ -3,10 +3,12 @@
 declare(strict_types=1);
 
 use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\Nodes\NodeProvisioningException;
 use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\WireGuard\NativeWireGuardPeerDnsRepairer;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Tests\Support\SwampNodeFixture;
@@ -14,7 +16,8 @@ use Tests\Support\SwampNodeFixture;
 uses(LazilyRefreshDatabase::class);
 
 it('fences occupied peers through terminal settlement', function (string $kind): void {
-    $id = SwampNodeFixture::ensure()->id;
+    $node = SwampNodeFixture::ensure();
+    $id = $node->id;
     $operation = Operation::query()->create([
         'kind' => $kind, 'operation_version' => 1, 'target_type' => 'node',
         'target_id' => $id, 'node_id' => $id, 'status' => OperationStatus::Running,
@@ -25,6 +28,8 @@ it('fences occupied peers through terminal settlement', function (string $kind):
     $fence = app(PeerConfigurationFence::class);
     expect(fn () => $fence->hold([42], fn () => null))->toThrow(ResourceOperationException::class, 'Another Operation owns');
     expect($fence->hold([43], fn () => 'independent'))->toBe('independent');
+    expect(fn () => app(NativeWireGuardPeerDnsRepairer::class)->repair($node))
+        ->toThrow(NodeProvisioningException::class, 'Another Operation owns');
 
     $operation->forceFill(['status' => OperationStatus::Failed, 'error_code' => 'operation.timed_out',
         'finished_at' => now()->subHours(2), 'state' => ['native_timeout' => []]])->save();

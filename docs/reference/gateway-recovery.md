@@ -532,7 +532,7 @@ A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel
 
 Every 5 minutes, the Gateway confirms `scheduled` Swamp Node reboots via agent `metrics` uptime and raises `reboot_unconfirmed` after 30 minutes without a new boot. Doctor reports `node.reboot_due` and raises `reboot_overdue` when a Node stays reboot-due for more than 3 days (even with a reboot hold).
 
-A timed-out peer configuration writer keeps its peer fence until the bound run settles. Reconcile the existing Operation before admitting another writer on the peer. See [Operation timeouts](/reference/operations).
+When a peer configuration write times out, its fence stays in place until the bound run settles. Reconcile the existing Operation before admitting another writer on the peer. See [Operation timeouts](/reference/operations).
 
 ### CI jobs lost at the freeze
 

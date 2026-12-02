@@ -56,10 +56,13 @@ final readonly class PeerConfigurationFence
     /** @return list<int> */
     private static function previousScope(Operation $operation): array
     {
+        $node = $operation->node_id;
+        $target = $node === null ? [] : [$node];
+
         return match ($operation->kind) {
-            'node.remove' => ValidatedData::integerList($operation->input['participant_node_ids'] ?? [$operation->node_id]),
-            'node.converge' => data_get($operation->input, '_converge.network.base') === true ? [] : [$operation->node_id],
-            default => [$operation->node_id],
+            'node.remove' => ValidatedData::integerList($operation->input['participant_node_ids'] ?? $target),
+            'node.converge' => data_get($operation->input, '_converge.network.base') === true ? [] : $target,
+            default => $target,
         };
     }
 }
