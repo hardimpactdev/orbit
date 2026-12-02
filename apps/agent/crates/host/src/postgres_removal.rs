@@ -172,6 +172,70 @@ pub(crate) async fn admin(run: &Run<'_>, password: &str) -> Result<Client, Failu
     Ok(client)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleRead {
+    run: Target,
+    role: String,
+    #[serde(rename = "sealed")]
+    _sealed: String,
+}
+
+impl RoleRead {
+    fn validate(&self) -> Result<(), Failure> {
+        validate_names(&[&self.role])?;
+        let normalized = self.role.to_ascii_lowercase();
+        if self.run.user != "postgres"
+            || normalized.starts_with("pg_")
+            || matches!(
+                normalized.as_str(),
+                "postgres"
+                    | "public"
+                    | "none"
+                    | "current_user"
+                    | "session_user"
+                    | "current_role"
+                    | "system_user"
+            )
+        {
+            return Err(invalid("protected PostgreSQL role"));
+        }
+        Ok(())
+    }
+}
+
+/// Reads a named role and its cluster identity on the exact container run.
+///
+/// # Errors
+///
+/// The order, credential, container run or PostgreSQL cluster could not be verified.
+pub fn postgres_role_read(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+    let input: RoleRead = database_run::input(order)?;
+    input.validate()?;
+    let credential: Login = database_run::secret(order, key)?;
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &credential.password).await?;
+        let (system_id, epoch) = cluster(&client).await?;
+        let row = client
+            .query_opt(
+                "SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$1",
+                &[&input.role],
+            )
+            .await
+            .map_err(|_| query_failed())?;
+        let role_oid: Option<u32> = row
+            .map(|row| row.try_get(0).map_err(|_| query_failed()))
+            .transpose()?;
+        run.check()?;
+        Ok(json!({
+            "system_id": system_id,
+            "epoch": epoch,
+            "role_oid": role_oid,
+        }))
+    })
+}
+
 /// Attests a database and its dedicated login role, and checks server-side blockers.
 ///
 /// # Errors
@@ -323,4 +387,31 @@ fn remove(
         run.check()?;
         Ok(json!({"absent": true, "identity": identity}))
     })
+}
+
+#[cfg(test)]
+mod role_read_tests {
+    use serde_json::json;
+
+    use super::RoleRead;
+
+    #[test]
+    fn preflight_accepts_only_named_non_system_roles_with_the_admin_login() {
+        for (role, login, allowed) in [
+            ("Reader_1", "postgres", true),
+            ("Reader_1", "reader", false),
+            ("PG_Read_All_Data", "postgres", false),
+            ("postgres", "postgres", false),
+            ("CURRENT_USER", "postgres", false),
+            ("x y", "postgres", false),
+        ] {
+            let input: RoleRead = serde_json::from_value(json!({
+                "run": {"id": "0".repeat(64), "started_at": "fixture", "port": 5432, "user": login},
+                "role": role,
+                "sealed": ""
+            }))
+            .expect("role read input");
+            assert_eq!(input.validate().is_ok(), allowed, "{role} as {login}");
+        }
+    }
 }

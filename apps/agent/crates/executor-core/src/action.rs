@@ -380,6 +380,8 @@ actions! {
     PostgresRoleDrop = "postgres.role.drop", Host, Node, fenced, once_per_order;
     /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
     PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
+    /// Read one PostgreSQL role identity on an exact container run.
+    PostgresRoleRead = "postgres.role.read", Host, Node, fenced, once_per_order;
     /// Assign one integer column of one PostgreSQL row with durable commit evidence.
     PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
     /// Does nothing and reports `done`. Its target is the Node itself.
@@ -571,6 +573,7 @@ mod tests {
             Action::PostgresDatabaseGuard,
             Action::PostgresPlainLoad,
             Action::PostgresRoleDrop,
+            Action::PostgresRoleRead,
             Action::PostgresRowUpdate,
             Action::ValkeyAclUserEnsure,
             Action::ValkeyConfigRead,

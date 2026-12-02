@@ -212,6 +212,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `postgres.role.drop` | One OID-bound PostgreSQL login role in one exact container run | Built | |
 | `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
@@ -875,6 +876,7 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
 | `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
+| `postgres.role.read` | `role`. `run.user` is `postgres`. | `password` | `system_id`, postmaster `epoch` in microseconds, and `role_oid`. A null OID records absence at the time of the read. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
 | `valkey.acl_user.ensure` | `acl_file`, the absolute configured ACL file inside the container. `run.user` is `default`. | `password`, `new_password` | `id`, `started_at`, `saved: true`. |
 | `valkey.config.read` | `key: "databases"` | `password` | `id`, `started_at`, positive integer `databases`. |
