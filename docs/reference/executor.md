@@ -2241,7 +2241,7 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image`; with `create` (feature `docker.container.create`) `image`, `mounts` and `env` | Converges one container to the state, reads it back, and answers its changes (`applied`). Without `create` it does not create a container. See below for `parity` and for `create`. |
-| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal unless `replay` asks for it. See below. |
+| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"`; with `labels` (feature `docker.container.read_membership`) the label names to return | Answers `{"id", "started_at", "status", "image"}`, and with `labels` also `labels` and `networks`. Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
@@ -2339,6 +2339,20 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 With `"replay": "first"` (feature `docker.container.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
+`labels` (feature `docker.container.read_membership`) is the list of label names to return. An order without it answers only `id`, `started_at`, `status` and `image`. An executor reports the feature. An older executor refuses the field, so a flow sends it only to a Node that reports it.
+
+The list holds 0 to 32 names. Each name is 1 to 256 bytes, with no whitespace or control character, and no name is repeated. Any other shape fails `docker.input_invalid` before any request. An explicit `null` fails the same way. A positional order has no slot for `labels`, and an added element is still refused.
+
+With `labels`, the same inspect also answers `labels` and `networks`. `labels` holds each named label the container has, and no other. A named label that is missing or `null` is left out. `networks` is the network names the container is attached to, sorted by name. No attachment answers `[]`.
+
+Nothing else from the inspect is copied. Environment, other labels, addresses and the remaining fields stay out of the result. They also stay out of a failure's detail, which is the only line the executor logs. A `Labels` value that is not an object, a named label that is not a string, or a `Networks` value that is not an object fails `docker.container_missing`.
+
+With `labels`, the answer must fit one reply. Its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the relay's 64 KiB reply bound less 4 KiB for the reply's other fields). A larger answer fails `docker.output_too_large` and returns none of the label values or network names.
+
+`replay: "first"` journals that answer, including `labels` and `networks` when the order names `labels`. A later delivery returns the recorded answer and does not inspect again. The two fields may be set together. Without `labels`, a replay still answers the four fields above.
+
+The read still meets the [five conditions](#what-a-primitive-may-be). It reads one container and changes nothing. The order sends the name and the label names. The request stays the one fixed inspect.
+
 #### Restart parity
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
@@ -2427,6 +2441,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
+| `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 
 ### The instance family
 

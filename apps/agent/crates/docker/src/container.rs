@@ -1,6 +1,7 @@
 //! `docker.container.ensure`, `docker.container.restart` and `docker.container.read`: one existing Docker container, by its
 //! exact name.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -20,14 +21,23 @@ const PAUSE: Duration = Duration::from_millis(250);
 /// How many reads a parity restart's read-back makes at most.
 const SETTLE_READS: u32 = 30;
 /// How long a parity restart's read-back waits between two reads; the tests wait less.
-const SETTLE_PAUSE: Duration = if cfg!(test) { Duration::from_millis(5) } else { Duration::from_secs(1) };
+const SETTLE_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(1)
+};
+/// The most label names one `labels` order may name.
+const MOST_LABELS: usize = 32;
+/// The most bytes in one label name.
+const LABEL_NAME_BYTES: usize = 256;
 
 /// A container name as Docker admits it: no wildcard, no separator, nothing to escape in a URL.
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$").expect("a valid pattern"));
 /// A `State.StartedAt` as Docker writes it: UTC, with an optional fraction of up to nine digits.
 static STARTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$").expect("a valid pattern")
+    Regex::new(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$")
+        .expect("a valid pattern")
 });
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +130,45 @@ struct RunConfig {
     image: Option<String>,
 }
 
+/// A read that also keeps the named labels and the network names. Every other inspect field is ignored, so it is never
+/// copied into the answer or a failure.
+#[derive(Debug, Deserialize)]
+struct MembershipRun {
+    #[serde(rename = "Id", default)]
+    id: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "State", default)]
+    state: Option<RunState>,
+    #[serde(rename = "Config", default)]
+    config: Option<MembershipConfig>,
+    #[serde(rename = "NetworkSettings", default)]
+    network_settings: Option<NetworkSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MembershipConfig {
+    #[serde(rename = "Image", default)]
+    image: Option<String>,
+    #[serde(rename = "Labels", default)]
+    labels: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NetworkSettings {
+    #[serde(rename = "Networks", default)]
+    networks: Option<Value>,
+}
+
+/// The parts of a run [`assemble`] checks. `config` is whether `Config` was present. `image` is `Config.Image`.
+struct RunFields {
+    id: Option<String>,
+    name: Option<String>,
+    state: Option<RunState>,
+    config: bool,
+    image: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestartInput {
@@ -170,14 +219,55 @@ struct ReadInput {
 /// read's own slots and no more, so an added slot, `"first"` included, is refused as any extra element is.
 fn without_replay(input: &Value) -> Result<Value, Failure> {
     let mut input = input.clone();
-    match input.as_object_mut().and_then(|fields| fields.remove("replay")) {
+    match input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("replay"))
+    {
         Some(Value::String(replay)) if replay == "first" => Ok(input),
         Some(_) => Err(invalid("replay")),
         None => Ok(input),
     }
 }
 
-/// The answer of `docker.container.read`: one container's run, status and image.
+/// Removes `labels` from an object order. `None` when the field is absent, including a positional order, which has no slot
+/// for it. The list is 0 to [`MOST_LABELS`] names, each 1 to [`LABEL_NAME_BYTES`] bytes, with no whitespace, control
+/// character or duplicate.
+fn take_labels(input: &mut Value) -> Result<Option<Vec<String>>, Failure> {
+    let Some(raw) = input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("labels"))
+    else {
+        return Ok(None);
+    };
+    let Value::Array(names) = raw else {
+        return Err(invalid("labels"));
+    };
+    if names.len() > MOST_LABELS {
+        return Err(invalid("labels"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut labels = Vec::with_capacity(names.len());
+    for name in names {
+        let Value::String(name) = name else {
+            return Err(invalid("labels"));
+        };
+        if !label_name(&name) || !seen.insert(name.clone()) {
+            return Err(invalid("labels"));
+        }
+        labels.push(name);
+    }
+    Ok(Some(labels))
+}
+
+/// One label name: non-empty, bounded, and free of whitespace and control characters.
+fn label_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= LABEL_NAME_BYTES
+        && name.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// The answer of `docker.container.read`: one container's run, status and image. `labels` and `networks` are set only when
+/// the order names `labels`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Container {
     /// `Id`.
@@ -188,6 +278,12 @@ pub struct Container {
     pub status: String,
     /// `Config.Image`.
     pub image: String,
+    /// The named labels the container has. A name it does not have is left out. Absent when the order names no `labels`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeMap<String, String>>,
+    /// The networks the container is attached to, sorted by name. Absent when the order names no `labels`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub networks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -254,8 +350,14 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     if input.get("create").is_some() {
         return crate::create::ensure(input);
     }
-    let input: EnsureInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
+    let input: EnsureInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    check(
+        input.socket.as_deref(),
+        &input.name,
+        input.timeout_seconds,
+        input.stop_seconds,
+    )?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let stop = input.stop_seconds.unwrap_or(10);
     let found = read(&docker, &input.name)?;
@@ -264,9 +366,19 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         let Some(container) = found else { return Ok(0) };
         // Docker may already be removing it, and a delete would race that removal: whatever its status, with or without
         // `force`, the order refuses it like a start or a stop.
-        refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
+        refuse_auto_remove(
+            &input.name,
+            if container.auto_remove {
+                WhenStopped::Removed
+            } else {
+                WhenStopped::Kept
+            },
+        )?;
         if container.status != "exited" && container.status != "created" && !input.force {
-            return Err(Failure::new("docker.container_running", format!("{} is {}", input.name, container.status)));
+            return Err(Failure::new(
+                "docker.container_running",
+                format!("{} is {}", input.name, container.status),
+            ));
         }
         // `v=false`: the container's volumes stay, so one order never removes a second resource.
         let url = format!("/containers/{}?v=false&force={}", container.id, input.force);
@@ -278,20 +390,43 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         };
         return match read(&docker, &input.name)? {
             None => Ok(changes),
-            Some(_) => Err(Failure::new("docker.readback_mismatch", format!("{} is still there", input.name))),
+            Some(_) => Err(Failure::new(
+                "docker.readback_mismatch",
+                format!("{} is still there", input.name),
+            )),
         };
     }
 
-    let container = found.ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
+    let container = found.ok_or_else(|| {
+        Failure::new(
+            "docker.container_missing",
+            format!("{} is missing", input.name),
+        )
+    })?;
     let (want, url) = match (input.state, container.status.as_str()) {
         (State::Running, "running") | (State::Stopped, "exited") => return Ok(0),
-        (State::Running, "exited" | "created") => ("running", format!("/containers/{}/start", container.id)),
-        (State::Stopped, "running") => ("exited", format!("/containers/{}/stop?t={stop}", container.id)),
+        (State::Running, "exited" | "created") => {
+            ("running", format!("/containers/{}/start", container.id))
+        }
+        (State::Stopped, "running") => (
+            "exited",
+            format!("/containers/{}/stop?t={stop}", container.id),
+        ),
         (_, status) => {
-            return Err(Failure::new("docker.container_state_unsupported", format!("{} is {status}", input.name)));
+            return Err(Failure::new(
+                "docker.container_state_unsupported",
+                format!("{} is {status}", input.name),
+            ));
         }
     };
-    refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
+    refuse_auto_remove(
+        &input.name,
+        if container.auto_remove {
+            WhenStopped::Removed
+        } else {
+            WhenStopped::Kept
+        },
+    )?;
     // 304: Docker found the container already in that state, so this order changed nothing.
     let changes = match docker.request("POST", &url)? {
         Answer { status: 204, .. } => 1,
@@ -300,7 +435,10 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     };
     match read(&docker, &input.name)? {
         Some(after) if after.id == container.id && after.status == want => Ok(changes),
-        other => Err(Failure::new("docker.readback_mismatch", format!("{} reads {other:?}, not {want}", input.name))),
+        other => Err(Failure::new(
+            "docker.readback_mismatch",
+            format!("{} reads {other:?}, not {want}", input.name),
+        )),
     }
 }
 
@@ -318,10 +456,14 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
 /// it stops a container that Docker deletes when it stops, and its read-back then fails `docker.readback_failed`.
 fn ensure_parity(input: &Value) -> Result<u32, Failure> {
     // A `null` is a present field, not an omitted one.
-    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+    if input
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
         return Err(invalid("an explicit null"));
     }
-    let input: ParityInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    let input: ParityInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     if !input.parity {
         return Err(invalid("parity must be true"));
     }
@@ -329,7 +471,11 @@ fn ensure_parity(input: &Value) -> Result<u32, Failure> {
         Converge::Running => "running",
         Converge::Stopped => "exited",
     };
-    if input.image.as_deref().is_some_and(|image| !image_valid(image)) {
+    if input
+        .image
+        .as_deref()
+        .is_some_and(|image| !image_valid(image))
+    {
         return Err(invalid("image"));
     }
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
@@ -338,25 +484,57 @@ fn ensure_parity(input: &Value) -> Result<u32, Failure> {
     let phase = |code: &'static str| move |failure: Failure| Failure::new(code, failure.detail);
     let container = inspect(&docker(), &input.name)
         .map_err(phase("docker.container_missing"))?
-        .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
+        .ok_or_else(|| {
+            Failure::new(
+                "docker.container_missing",
+                format!("{} is missing", input.name),
+            )
+        })?;
     let mut changes = 0;
     if container.state.status != want {
-        let verb = if input.state == Converge::Running { "start" } else { "stop" };
+        let verb = if input.state == Converge::Running {
+            "start"
+        } else {
+            "stop"
+        };
         let url = format!("/containers/{}/{verb}", container.id);
         // `docker container start` and `stop` exit 0 on a 304 too, and the base counted every command that exited 0.
         match docker().request("POST", &url).map_err(phase(API_FAILED))? {
-            Answer { status: 204 | 304, .. } => changes = 1,
+            Answer {
+                status: 204 | 304, ..
+            } => changes = 1,
             other => return Err(Failure::new(API_FAILED, unexpected(&url, &other).detail)),
         }
     }
     let after = inspect(&docker(), &input.name)
         .map_err(phase("docker.readback_failed"))?
-        .ok_or_else(|| Failure::new("docker.readback_failed", format!("{} is missing", input.name)))?;
+        .ok_or_else(|| {
+            Failure::new(
+                "docker.readback_failed",
+                format!("{} is missing", input.name),
+            )
+        })?;
     if after.state.status != want {
-        return Err(Failure::new("docker.readback_mismatch", format!("{}: State.Status={}, not {want}", input.name, after.state.status)));
+        return Err(Failure::new(
+            "docker.readback_mismatch",
+            format!(
+                "{}: State.Status={}, not {want}",
+                input.name, after.state.status
+            ),
+        ));
     }
-    if let Some(image) = input.image.as_deref().filter(|image| after.config.image != *image) {
-        return Err(Failure::new("docker.image_mismatch", format!("{}: Config.Image={}, not {image}", input.name, after.config.image)));
+    if let Some(image) = input
+        .image
+        .as_deref()
+        .filter(|image| after.config.image != *image)
+    {
+        return Err(Failure::new(
+            "docker.image_mismatch",
+            format!(
+                "{}: Config.Image={}, not {image}",
+                input.name, after.config.image
+            ),
+        ));
     }
     Ok(changes)
 }
@@ -377,30 +555,75 @@ fn ensure_parity(input: &Value) -> Result<u32, Failure> {
 /// refuses or answers unexpectedly; `docker.restart_unverified` when no newer run shows within the budget,
 /// `docker.restart_unresolved` when none shows after an earlier attempt, or a recovered order has no record. An order with
 /// a `parity` field, whatever its value, is a parity order: see [`restart_parity`].
-pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -> Result<(), String>) -> Result<Restart, Failure> {
+pub fn container_restart(
+    input: &Value,
+    attempt: Attempt<'_>,
+    record: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<Restart, Failure> {
     if input.get("parity").is_some() {
         return restart_parity(input, attempt, record);
     }
-    let input: RestartInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
+    let input: RestartInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    check(
+        input.socket.as_deref(),
+        &input.name,
+        input.timeout_seconds,
+        input.stop_seconds,
+    )?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let (id, before, restarted, unverified) = if let Attempt::Recovered(Some(recorded)) = attempt {
-        let field = |key: &str| recorded.get(key).and_then(Value::as_str).filter(|value| !value.is_empty());
-        let (Some(id), Some(before)) = (field("id"), field("started_at").and_then(started)) else {
-            return Err(Failure::new("docker.record_invalid", format!("{}: the record {recorded}", input.name)));
+        let field = |key: &str| {
+            recorded
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
         };
-        (id.to_owned(), before, "recovered", "docker.restart_unresolved")
+        let (Some(id), Some(before)) = (field("id"), field("started_at").and_then(started)) else {
+            return Err(Failure::new(
+                "docker.record_invalid",
+                format!("{}: the record {recorded}", input.name),
+            ));
+        };
+        (
+            id.to_owned(),
+            before,
+            "recovered",
+            "docker.restart_unresolved",
+        )
     } else if attempt != Attempt::Fresh {
-        return Err(Failure::new("docker.restart_unresolved", format!("{}: a recovered order without a record", input.name)));
+        return Err(Failure::new(
+            "docker.restart_unresolved",
+            format!("{}: a recovered order without a record", input.name),
+        ));
     } else {
-        let container = read(&docker, &input.name)?
-            .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
-        refuse_auto_remove(&input.name, if container.auto_remove { WhenStopped::Removed } else { WhenStopped::Kept })?;
-        let before = started(&container.started_at)
-            .ok_or_else(|| Failure::new(API_FAILED, format!("{}: StartedAt {}", input.name, container.started_at)))?;
+        let container = read(&docker, &input.name)?.ok_or_else(|| {
+            Failure::new(
+                "docker.container_missing",
+                format!("{} is missing", input.name),
+            )
+        })?;
+        refuse_auto_remove(
+            &input.name,
+            if container.auto_remove {
+                WhenStopped::Removed
+            } else {
+                WhenStopped::Kept
+            },
+        )?;
+        let before = started(&container.started_at).ok_or_else(|| {
+            Failure::new(
+                API_FAILED,
+                format!("{}: StartedAt {}", input.name, container.started_at),
+            )
+        })?;
         record(&json!({"id": container.id, "started_at": container.started_at}))
             .map_err(|detail| Failure::new("docker.record_failed", detail))?;
-        let url = format!("/containers/{}/restart?t={}", container.id, input.stop_seconds.unwrap_or(10));
+        let url = format!(
+            "/containers/{}/restart?t={}",
+            container.id,
+            input.stop_seconds.unwrap_or(10)
+        );
         match docker.request("POST", &url)? {
             Answer { status: 204, .. } => {}
             other => return Err(unexpected(&url, &other)),
@@ -410,12 +633,25 @@ pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&V
     loop {
         let after = read(&docker, &input.name)?;
         if let Some(after) = &after {
-            if after.id == id && after.status == "running" && started(&after.started_at).is_some_and(|run| run > before) {
-                return Ok(Restart { restarted, id: None, started_at: after.started_at.clone() });
+            if after.id == id
+                && after.status == "running"
+                && started(&after.started_at).is_some_and(|run| run > before)
+            {
+                return Ok(Restart {
+                    restarted,
+                    id: None,
+                    started_at: after.started_at.clone(),
+                });
             }
         }
         if docker.remaining().is_none_or(|left| left <= PAUSE) {
-            return Err(Failure::new(unverified, format!("{}: no run of {id} newer than the record: {after:?}", input.name)));
+            return Err(Failure::new(
+                unverified,
+                format!(
+                    "{}: no run of {id} newer than the record: {after:?}",
+                    input.name
+                ),
+            ));
         }
         std::thread::sleep(PAUSE);
     }
@@ -436,18 +672,29 @@ pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&V
 /// failure of a later read; `docker.restart_unverified` when the expected run is still in place, `docker.restart_unresolved`
 /// for that after an earlier attempt; then `docker.readback_mismatch` for a new run that is not `running`, and
 /// `docker.image_mismatch` for one with another image.
-fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -> Result<(), String>) -> Result<Restart, Failure> {
-    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+fn restart_parity(
+    input: &Value,
+    attempt: Attempt<'_>,
+    record: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<Restart, Failure> {
+    if input
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
         return Err(invalid("an explicit null"));
     }
-    let input: RestartParityInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    let input: RestartParityInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     if !input.parity {
         return Err(invalid("parity must be true"));
     }
     if !image_valid(&input.image) {
         return Err(invalid("image"));
     }
-    if [&input.expect.id, &input.expect.started_at].iter().any(|field| field.is_empty() || field.chars().any(|c| c.is_whitespace() || c.is_control())) {
+    if [&input.expect.id, &input.expect.started_at]
+        .iter()
+        .any(|field| field.is_empty() || field.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
         return Err(invalid("expect"));
     }
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
@@ -455,7 +702,8 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
         return Err(invalid("restart_seconds"));
     }
     let name = input.name.as_str();
-    let read = |code: &'static str| run_of(input.socket.as_deref(), name, input.timeout_seconds, code);
+    let read =
+        |code: &'static str| run_of(input.socket.as_deref(), name, input.timeout_seconds, code);
     let pinned = format!("{}@{}", input.expect.id, input.expect.started_at);
     let run = |found: &Container| format!("{}@{}", found.id, found.started_at);
     let current = read("docker.container_missing")?;
@@ -471,8 +719,14 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
         // As the Docker client of `docker container restart`: any 2xx or 3xx answer succeeds, whatever its body, except a
         // redirect it would follow, which it refuses for a POST.
         match system(input.socket.as_deref(), input.restart_seconds).status("POST", &url) {
-            Ok((status @ 200..=399, location)) if !(location && matches!(status, 301 | 302 | 303 | 307 | 308)) => {}
-            Ok((status, location)) => return Err(Failure::new(API_FAILED, format!("POST {url}: HTTP {status}, Location {location}"))),
+            Ok((status @ 200..=399, location))
+                if !(location && matches!(status, 301 | 302 | 303 | 307 | 308)) => {}
+            Ok((status, location)) => {
+                return Err(Failure::new(
+                    API_FAILED,
+                    format!("POST {url}: HTTP {status}, Location {location}"),
+                ))
+            }
             Err(failure) => return Err(Failure::new(API_FAILED, failure.detail)),
         }
         "now"
@@ -488,10 +742,22 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
         std::thread::sleep(SETTLE_PAUSE);
         after = read("docker.readback_failed")?;
     }
-    let detail = format!("{name}: {} State.Status={} Config.Image={}", run(&after), after.status, after.image);
+    let detail = format!(
+        "{name}: {} State.Status={} Config.Image={}",
+        run(&after),
+        after.status,
+        after.image
+    );
     if !new(&after) {
-        let code = if restarted == "recovered" { "docker.restart_unresolved" } else { "docker.restart_unverified" };
-        return Err(Failure::new(code, format!("the expected run {pinned} is still in place: {detail}")));
+        let code = if restarted == "recovered" {
+            "docker.restart_unresolved"
+        } else {
+            "docker.restart_unverified"
+        };
+        return Err(Failure::new(
+            code,
+            format!("the expected run {pinned} is still in place: {detail}"),
+        ));
     }
     if after.status != "running" {
         return Err(Failure::new("docker.readback_mismatch", detail));
@@ -499,23 +765,50 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
     if after.image != input.image {
         return Err(Failure::new("docker.image_mismatch", detail));
     }
-    Ok(Restart { restarted, id: Some(after.id), started_at: after.started_at })
+    Ok(Restart {
+        restarted,
+        id: Some(after.id),
+        started_at: after.started_at,
+    })
 }
 
-/// Reads one container's run, status and image by its exact name, and changes nothing.
+/// Reads one container's run, status and image by its exact name, and changes nothing. With `labels`, it also answers
+/// those labels and the networks the container is attached to.
 ///
 /// # Errors
 ///
 /// `docker.input_invalid` for an input outside the admitted shape, which refuses an explicit `null` for any field;
 /// `docker.container_missing` for any failure of the read: a missing container, an answer for another name, a refused or
-/// late request, or a run that `docker container inspect` would not give as five fields (see [`run_of`]).
+/// late request, or a run that `docker container inspect` would not give as five fields (see [`run_of`]). With `labels`,
+/// the same code covers a `Labels` or `Networks` value of the wrong shape. The detail names the field, not its value.
+/// `docker.output_too_large` when that membership answer does not fit one reply. Its detail is the encoded size, not a
+/// copied value.
 pub fn container_read(input: &Value) -> Result<Container, Failure> {
-    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+    if input
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
         return Err(invalid("an explicit null"));
     }
-    let input: ReadInput = serde_json::from_value(without_replay(input)?).map_err(|error| invalid(&error.to_string()))?;
+    let mut input = without_replay(input)?;
+    let labels = take_labels(&mut input)?;
+    let input: ReadInput =
+        serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
-    run_of(input.socket.as_deref(), &input.name, input.timeout_seconds, "docker.container_missing")
+    match labels {
+        None => run_of(
+            input.socket.as_deref(),
+            &input.name,
+            input.timeout_seconds,
+            "docker.container_missing",
+        ),
+        Some(labels) => read_membership(
+            input.socket.as_deref(),
+            &input.name,
+            input.timeout_seconds,
+            &labels,
+        ),
+    }
 }
 
 /// One read of a container's run by its exact name, within its own `timeout` seconds, as the process family's
@@ -523,37 +816,198 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
 /// needed exactly five whitespace-separated fields. Any failure is `code`: a failed request, an answer the Docker client
 /// would not read, a missing container, another `Name`, no `State` or `Config`, or an `Id`, `StartedAt`, `Status` or
 /// `Image` that is empty or holds whitespace.
-fn run_of(socket: Option<&str>, name: &str, timeout: u64, code: &'static str) -> Result<Container, Failure> {
+fn run_of(
+    socket: Option<&str>,
+    name: &str,
+    timeout: u64,
+    code: &'static str,
+) -> Result<Container, Failure> {
     let url = format!("/containers/{name}/json");
     let fail = |detail: String| Failure::new(code, detail);
     // As the Docker client of `docker container inspect`: a 2xx or 3xx answer, a redirect included, carries the inspect.
     // A 204 or a 304 has no body, so it fails as the client's decode of an empty body does.
-    let found = match system(socket, timeout).read_fields_when::<InspectedRun>(&url, |status| (200..400).contains(&status) && status != 204 && status != 304) {
+    let found = match system(socket, timeout).read_fields_when::<InspectedRun>(&url, |status| {
+        (200..400).contains(&status) && status != 204 && status != 304
+    }) {
         Ok((_, Some(found))) => found,
         Ok((status, None)) => return Err(fail(format!("{url}: HTTP {status}"))),
         Err(failure) => return Err(fail(failure.detail)),
     };
-    let (Some(state), Some(config)) = (found.state, found.config) else {
+    let (config, image) = match found.config {
+        Some(config) => (true, config.image),
+        None => (false, None),
+    };
+    assemble(
+        &url,
+        name,
+        RunFields {
+            id: found.id,
+            name: found.name,
+            state: found.state,
+            config,
+            image,
+        },
+        code,
+    )
+}
+
+/// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
+/// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
+fn read_membership(
+    socket: Option<&str>,
+    name: &str,
+    timeout: u64,
+    wanted: &[String],
+) -> Result<Container, Failure> {
+    let url = format!("/containers/{name}/json");
+    let fail = |detail: String| Failure::new("docker.container_missing", detail);
+    let found = match system(socket, timeout).read_fields_when::<MembershipRun>(&url, |status| {
+        (200..400).contains(&status) && status != 204 && status != 304
+    }) {
+        Ok((_, Some(found))) => found,
+        Ok((status, None)) => return Err(fail(format!("{url}: HTTP {status}"))),
+        Err(failure) => return Err(fail(failure.detail)),
+    };
+    let labels = found
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.clone());
+    let networks = found
+        .network_settings
+        .and_then(|settings| settings.networks);
+    let (config, image) = match found.config {
+        Some(config) => (true, config.image),
+        None => (false, None),
+    };
+    let mut container = assemble(
+        &url,
+        name,
+        RunFields {
+            id: found.id,
+            name: found.name,
+            state: found.state,
+            config,
+            image,
+        },
+        "docker.container_missing",
+    )?;
+    container.labels = Some(named_labels(labels, wanted, &url)?);
+    container.networks = Some(network_names(networks, &url)?);
+    // A label value or a network name has no input limit. The relay copies at most one reply, and a cut reply is not
+    // JSON, so an answer that does not fit fails and nothing of it is returned.
+    within_reply(&container, &url)?;
+    Ok(container)
+}
+
+/// Refuses an answer whose JSON, encoded again as the reply's string, does not fit one relay reply
+/// ([`orbit_executor_core::relay::output_fits`]).
+///
+/// # Errors
+///
+/// `docker.output_too_large` when the answer does not fit. The detail is that encoded size, never a label value or a
+/// network name.
+fn within_reply(container: &Container, url: &str) -> Result<(), Failure> {
+    // `json` in the executor sorts the object, which is the stdout the reply carries.
+    let stdout = serde_json::to_value(container)
+        .map_err(|_| {
+            Failure::new(
+                "docker.output_too_large",
+                format!("{url}: the answer is not JSON"),
+            )
+        })?
+        .to_string();
+    if orbit_executor_core::relay::output_fits(&stdout) {
+        Ok(())
+    } else {
+        let bytes = serde_json::to_string(&stdout).map_or(stdout.len(), |encoded| encoded.len());
+        Err(Failure::new(
+            "docker.output_too_large",
+            format!("{url}: {bytes} bytes"),
+        ))
+    }
+}
+
+/// The run [`run_of`] answers. A missing `Config` fails before `Config.Image` is read.
+fn assemble(
+    url: &str,
+    name: &str,
+    fields: RunFields,
+    code: &'static str,
+) -> Result<Container, Failure> {
+    let fail = |detail: String| Failure::new(code, detail);
+    let RunFields {
+        id,
+        name: found_name,
+        state,
+        config,
+        image,
+    } = fields;
+    let Some(state) = state.filter(|_| config) else {
         return Err(fail(format!("{url}: no State or Config")));
     };
-    if found.name.as_deref() != Some(format!("/{name}").as_str()) {
-        return Err(fail(format!("{url}: an answer for {:?}", found.name)));
+    if found_name.as_deref() != Some(format!("/{name}").as_str()) {
+        return Err(fail(format!("{url}: an answer for {found_name:?}")));
     }
     let field = |value: Option<String>, key: &str| match value {
         Some(value) if !value.is_empty() && !value.chars().any(char::is_whitespace) => Ok(value),
         other => Err(fail(format!("{url}: {key} {other:?}"))),
     };
     Ok(Container {
-        id: field(found.id, "Id")?,
+        id: field(id, "Id")?,
         started_at: field(state.started_at, "State.StartedAt")?,
         status: field(state.status, "State.Status")?,
-        image: field(config.image, "Config.Image")?,
+        image: field(image, "Config.Image")?,
+        labels: None,
+        networks: None,
     })
+}
+
+/// The labels `wanted` names, and no others. A missing or `null` label is left out. The detail does not include a value.
+fn named_labels(
+    labels: Option<Value>,
+    wanted: &[String],
+    url: &str,
+) -> Result<BTreeMap<String, String>, Failure> {
+    let fail = |detail: String| Failure::new("docker.container_missing", detail);
+    let map = match labels {
+        None | Some(Value::Null) => return Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(fail(format!("{url}: Config.Labels is not an object"))),
+    };
+    let mut kept = BTreeMap::new();
+    for name in wanted {
+        match map.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) => {
+                kept.insert(name.clone(), value.clone());
+            }
+            Some(_) => return Err(fail(format!("{url}: label {name} is not a string"))),
+        }
+    }
+    Ok(kept)
+}
+
+/// The names of the networks the container is attached to, sorted by name. Endpoint fields are dropped, not formatted.
+fn network_names(networks: Option<Value>, url: &str) -> Result<Vec<String>, Failure> {
+    let fail = |detail: String| Failure::new("docker.container_missing", detail);
+    match networks {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(map)) => {
+            let mut names: Vec<String> = map.into_iter().map(|(name, _value)| name).collect();
+            names.sort();
+            Ok(names)
+        }
+        Some(_) => Err(fail(format!(
+            "{url}: NetworkSettings.Networks is not an object"
+        ))),
+    }
 }
 
 /// An image reference as an order may name it: no whitespace or control character, at most 512 bytes.
 fn image_valid(image: &str) -> bool {
-    !image.is_empty() && image.len() <= 512 && !image.chars().any(|c| c.is_whitespace() || c.is_control())
+    !image.is_empty()
+        && image.len() <= 512
+        && !image.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A `State.StartedAt` as a value that orders runs: its seconds, then its fraction in nanoseconds.
@@ -582,7 +1036,10 @@ pub(crate) enum WhenStopped {
 /// deletion.
 pub(crate) fn refuse_auto_remove(name: &str, when_stopped: WhenStopped) -> Result<(), Failure> {
     match when_stopped {
-        WhenStopped::Removed => Err(Failure::new("docker.container_auto_remove", format!("{name} is removed when it stops"))),
+        WhenStopped::Removed => Err(Failure::new(
+            "docker.container_auto_remove",
+            format!("{name} is removed when it stops"),
+        )),
         WhenStopped::Kept => Ok(()),
     }
 }
@@ -618,7 +1075,10 @@ pub(crate) fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(
 
 /// The Docker Engine for one order, on its one deadline.
 pub(crate) fn system(socket: Option<&str>, timeout: u64) -> NodeSystem {
-    NodeSystem::new(socket.unwrap_or(DEFAULT_SOCKET), Instant::now() + Duration::from_secs(timeout))
+    NodeSystem::new(
+        socket.unwrap_or(DEFAULT_SOCKET),
+        Instant::now() + Duration::from_secs(timeout),
+    )
 }
 
 /// The container of exactly that name, or `None` when Docker holds none. Docker also resolves an ID prefix, so an answer
@@ -631,16 +1091,41 @@ fn read(docker: &NodeSystem, name: &str) -> Result<Option<Found>, Failure> {
         404 => return Ok(None),
         _ => return Err(unexpected(&url, &answer)),
     }
-    let text = |pointer: &str| answer.body.pointer(pointer).and_then(Value::as_str).map(str::to_owned);
+    let text = |pointer: &str| {
+        answer
+            .body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     if text("/Name").as_deref() != Some(format!("/{name}").as_str()) {
-        return Err(Failure::new(API_FAILED, format!("{url}: an answer for {:?}", text("/Name"))));
+        return Err(Failure::new(
+            API_FAILED,
+            format!("{url}: an answer for {:?}", text("/Name")),
+        ));
     }
-    let auto_remove = answer.body.pointer("/HostConfig/AutoRemove").and_then(Value::as_bool);
-    match (text("/Id"), text("/State/Status"), text("/State/StartedAt"), auto_remove) {
+    let auto_remove = answer
+        .body
+        .pointer("/HostConfig/AutoRemove")
+        .and_then(Value::as_bool);
+    match (
+        text("/Id"),
+        text("/State/Status"),
+        text("/State/StartedAt"),
+        auto_remove,
+    ) {
         (Some(id), Some(status), Some(started_at), Some(auto_remove)) if !id.is_empty() => {
-            Ok(Some(Found { id, status, started_at, auto_remove }))
+            Ok(Some(Found {
+                id,
+                status,
+                started_at,
+                auto_remove,
+            }))
         }
-        _ => Err(Failure::new(API_FAILED, format!("{url}: no Id, State or HostConfig.AutoRemove"))),
+        _ => Err(Failure::new(
+            API_FAILED,
+            format!("{url}: no Id, State or HostConfig.AutoRemove"),
+        )),
     }
 }
 
@@ -654,13 +1139,26 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
         (status, _) => return Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
     };
     if found.name != format!("/{name}") || found.id.is_empty() {
-        return Err(Failure::new(API_FAILED, format!("{url}: an answer for {:?} with Id {:?}", found.name, found.id)));
+        return Err(Failure::new(
+            API_FAILED,
+            format!(
+                "{url}: an answer for {:?} with Id {:?}",
+                found.name, found.id
+            ),
+        ));
     }
     Ok(Some(found))
 }
 
 /// A Docker answer this primitive does not accept.
 pub(crate) fn unexpected(url: &str, answer: &Answer) -> Failure {
-    let code = if answer.status == 408 { TIMEOUT } else { API_FAILED };
-    Failure::new(code, format!("{url}: HTTP {} {}", answer.status, answer.body))
+    let code = if answer.status == 408 {
+        TIMEOUT
+    } else {
+        API_FAILED
+    };
+    Failure::new(
+        code,
+        format!("{url}: HTTP {} {}", answer.status, answer.body),
+    )
 }
