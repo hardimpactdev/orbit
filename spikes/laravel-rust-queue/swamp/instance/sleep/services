@@ -39,6 +39,10 @@ php "$base/seed.php" websocket "$base" "$id"
 export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing")"
 cp "$base/public" /etc/orbit/executor/gateway.pub
 printf 'power\n' >/etc/orbit/executor/enabled
+if [[ $case_name == container-schedule ]]; then
+    printf 'host\nincus\n' >>/etc/orbit/executor/enabled
+    export ORBIT_RUST_RECEIPT_PLANS=schedule.container
+fi
 printf '2\n' >/etc/orbit/executor/node
 printf '16\n' >/etc/orbit/executor/restore-threads
 
@@ -89,7 +93,11 @@ if [[ $owner == rust ]]; then
 fi
 if [[ -x $base/fixture-executor ]]; then
     install -m755 "$base/fixture-executor" /run/fixture-executor
-    launch executor /run/fixture-executor serve
+    if [[ $case_name == container-schedule ]]; then
+        launch executor /run/fixture-executor execute serve
+    else
+        launch executor /run/fixture-executor serve
+    fi
 else
     launch executor /usr/local/bin/orbit-agent execute serve
 fi

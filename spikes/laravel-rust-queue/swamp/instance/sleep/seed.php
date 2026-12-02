@@ -78,7 +78,7 @@ $project = Project::withoutEvents(static fn (): Project => Project::query()->for
     'default_branch' => 'main', 'root' => '.', 'source_facts_captured_at' => now(),
 ]));
 $instance = Instance::query()->forceCreate(['id' => (int) $id, 'node_id' => 2, 'project_id' => $project->id, 'name' => 'power-proof',
-    'checkout_path' => "/home/orbit/$id", 'root' => '.', 'status' => 'active', 'first_setup_pending' => false]);
+    'checkout_path' => "/home/orbit/$id", 'root' => '.', 'status' => 'active', 'provisioning_step' => 'active', 'first_setup_pending' => false]);
 InstanceRuntime::query()->create(['instance_id' => $instance->id, 'node_id' => 2, 'incus_project' => 'orbit-instances',
     'container_name' => "instance-$id", 'bridge_address' => '10.253.99.2', 't3_port' => null,
     'runtime_version' => 'fixture', 'agent_version' => 'fixture', 'power_state' => InstanceRuntimePowerState::Running]);

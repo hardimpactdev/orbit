@@ -11,7 +11,7 @@ unit=$fixture.service
 project=orbit-instances
 image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
 read -r case_name step extra <<<"${SSH_ORIGINAL_COMMAND:-$*}"
-[[ $case_name =~ ^(sleep|wake)$ && -z $extra ]]
+[[ $case_name =~ ^(sleep|wake|container-schedule)$ && -z $extra ]]
 exec 2>>"$base/driver.stderr"
 inc() { incus --project "$project" "$@"; }
 inside() {
@@ -76,7 +76,15 @@ case "$step" in
             done
             inside curl --noproxy "*" -fsS --max-time 1 http://10.253.99.2:8080/ >/dev/null
         fi
+        if [[ $case_name == container-schedule ]]; then
+            printf '%s\n' guest_ready
+        else
         inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
+        fi
+        ;;
+    schedule)
+        [[ $case_name == container-schedule ]]
+        inside python3 "$base/container-schedule.py" "$base" "$id" 2>>"$base/observe.log"
         ;;
     request-and-poll|observe)
         inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
