@@ -68,7 +68,9 @@ A definitive failure releases the server fence. An uncertain mutation keeps the 
 
 ## Managed PostgreSQL removal in the development spike
 
-`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server and binds an ordered Docker inspection, PostgreSQL identity and blocker read, database drop, and role drop. The worker completes role cleanup after receiving the database drop receipt, even if cancellation arrives. The Gateway deletes the connection record and publishes its deletion after both absence receipts.
+`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
+
+Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
 
 Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
 

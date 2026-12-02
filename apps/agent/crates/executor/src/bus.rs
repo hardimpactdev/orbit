@@ -761,6 +761,8 @@ mod tests {
             "file.private.match_numeric_owner",
             "postgres.role.create_attempt",
             "postgres.database.create_attempt",
+            "postgres.database.guard_create_binding",
+            "postgres.role.drop_create_binding",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",

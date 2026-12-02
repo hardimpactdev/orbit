@@ -137,7 +137,7 @@ fn unknown() -> Failure {
     )
 }
 
-fn attempt_tag(attempt: Option<&str>) -> Result<Option<&str>, Failure> {
+pub(crate) fn attempt_tag(attempt: Option<&str>) -> Result<Option<&str>, Failure> {
     if attempt.is_some_and(|tag| tag.len() != 32 || !tag.bytes().all(|byte|
         byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))) {
         return Err(invalid("invalid PostgreSQL creation attempt"));
@@ -145,7 +145,7 @@ fn attempt_tag(attempt: Option<&str>) -> Result<Option<&str>, Failure> {
     Ok(attempt)
 }
 
-async fn tagged_role(client: &Client, role: &str, attempt: &str) -> Result<Option<u32>, Failure> {
+pub(crate) async fn tagged_role(client: &Client, role: &str, attempt: &str) -> Result<Option<u32>, Failure> {
     client.query_opt(
         "SELECT oid FROM pg_roles WHERE rolname=$1 AND shobj_description(oid, 'pg_authid')=$2",
         &[&role, &attempt],

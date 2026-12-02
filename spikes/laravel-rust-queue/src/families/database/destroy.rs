@@ -128,9 +128,9 @@ async fn destroy(
             return Ok(ownership_unproven());
         }
         let fence = format!("database_server:{server}");
-        if tx.query("select id from operations where status in ('queued','running','waiting')
-            and (lock_key in (?, ?, ?) or (target_type='database_connection' and target_id=?)
-                 or (target_type='database_server' and target_id=?)) limit 1")
+        if tx.query("select id from operations where lock_key=? or (status in ('queued','running','waiting')
+            and (lock_key in (?, ?) or (target_type='database_connection' and target_id=?)
+                 or (target_type='database_server' and target_id=?))) limit 1")
             .bind(&fence).bind(format!("process:{process}")).bind(format!("database_connection:{}", target.id))
             .bind(target.id).bind(server).scalar::<i64>().await?.is_some() {
             return Ok(problem(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
@@ -153,13 +153,25 @@ async fn destroy(
                and dropped.output is not null order by operation.id desc limit 1")
             .bind(server).bind(node).bind(target.id).bind(process).bind(database).bind(&owner)
             .scalar::<String>().await?;
-        let (definition, actions) = if let Some(previous_drop) = previous_drop {
+        let (definition, actions, feature) = if let Some(previous_drop) = previous_drop {
             intent["recovery_binding"] = serde_json::from_str::<Value>(&previous_drop).map_err(|_| intent_invalid())?;
-            (&RECOVERY, RECOVERY_ACTIONS.as_slice())
+            (&RECOVERY, RECOVERY_ACTIONS.as_slice(), None)
+        } else if let Some(created) = failed_create(&mut tx, server, node, &intent).await? {
+            let Some((binding, original_run)) = created.binding() else {
+                return Ok(ownership_unproven());
+            };
+            let before_database = binding["database_oid"].is_null();
+            intent["create_binding"] = binding;
+            intent["create_run"] = original_run;
+            if before_database {
+                (&CREATE_RECOVERY, RECOVERY_ACTIONS.as_slice(), Some("postgres.role.drop_create_binding"))
+            } else {
+                (&ENGINE, ACTIONS.as_slice(), Some("postgres.database.guard_create_binding"))
+            }
         } else {
-            (&ENGINE, ACTIONS.as_slice())
+            (&ENGINE, ACTIONS.as_slice(), None)
         };
-        if recipient.is_none() || !executor_ready(node, actions).await {
+        if recipient.is_none() || !executor_ready_with(node, actions, feature).await {
             tx.rollback().await?;
             drop(writer);
             let action_names = actions.iter().map(|action| action.name()).collect::<Vec<_>>();
@@ -185,6 +197,83 @@ async fn destroy(
         Ok(accepted(data, &request))
     }.await;
     finish("database.destroy", &request, result)
+}
+
+#[derive(laravel::db::FromRow)]
+struct FailedCreate {
+    same_target: i64,
+    attempt: Option<String>,
+    inspected: Option<String>,
+    role_absence: Option<String>,
+    role: Option<String>,
+    database: Option<String>,
+}
+
+impl FailedCreate {
+    fn binding(&self) -> Option<(Value, Value)> {
+        if self.same_target != 1 {
+            return None;
+        }
+        let attempt = self.attempt.as_deref().filter(|attempt| attempt.len() == 32
+            && attempt.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))?;
+        let parse = |text: Option<&str>| match text {
+            Some(text) => serde_json::from_str::<Value>(text).ok(),
+            None => Some(Value::Null),
+        };
+        let inspected = parse(self.inspected.as_deref())?;
+        let original_run = if inspected.is_null() {
+            Value::Null
+        } else {
+            json!({"id":inspected["id"].as_str()?,"started_at":inspected["started_at"].as_str()?,
+                "port":5432,"user":"postgres"})
+        };
+        let role_absence = parse(self.role_absence.as_deref())?;
+        let role = parse(self.role.as_deref())?;
+        let database = parse(self.database.as_deref())?;
+        let cluster = &role_absence["cluster"];
+        if (!role.is_null() && (role["cluster"] != *cluster || role["role_oid"].as_u64()? < 16384))
+            || (!database.is_null() && (database["cluster"] != *cluster || role.is_null()
+                || database["role_oid"] != role["role_oid"] || database["database_oid"].as_u64()? < 16384))
+            || (!cluster.is_null() && original_run.is_null())
+        {
+            return None;
+        }
+        Some((json!({"attempt":attempt,"cluster":cluster,"role_oid":role["role_oid"],
+            "database_oid":database["database_oid"]}), original_run))
+    }
+}
+
+async fn failed_create(
+    tx: &mut AnyTransaction<'_>,
+    server: i64,
+    node: i64,
+    intent: &Value,
+) -> laravel::Result<Option<FailedCreate>> {
+    tx.query(
+        "select coalesce(o.target_id=? and o.node_id=?
+            and json_extract(o.input,'$.process_id')=?
+            and json_extract(o.input,'$.container')=?
+            and json_extract(o.input,'$.database')=?
+            and json_extract(o.input,'$.owner')=?
+            and o.lock_key is null, 0) as same_target,
+         json_extract(o.input,'$.create_attempt') as attempt,
+         (select s.output from operation_engine_steps s where s.operation_id=o.id and s.name='inspect-container'
+            and s.action='docker.container.read' and s.status='done' and s.first_order_expires_ms is not null) as inspected,
+         (select s.output from operation_engine_steps s where s.operation_id=o.id and s.name='check-role-absence'
+            and s.action='postgres.role.read' and s.status='done' and s.first_order_expires_ms is not null) as role_absence,
+         (select s.output from operation_engine_steps s where s.operation_id=o.id and s.name in ('create-role','resume-create-role')
+            and s.action='postgres.role.create' and s.status='done' and s.first_order_expires_ms is not null) as role,
+         (select s.output from operation_engine_steps s where s.operation_id=o.id and s.name in ('create-database','resume-create-database')
+            and s.action='postgres.database.create' and s.status='done' and s.first_order_expires_ms is not null) as database
+         from operations o where o.kind='database.create' and o.target_type='database_server'
+          and o.status in ('cancelled','failed')
+          and json_extract(o.state,'$.engine.owner')='rust'
+          and json_extract(o.input,'$.connection_id')=?
+         order by o.id desc limit 1",
+    )
+    .bind(server).bind(node).bind(intent["process_id"].as_i64()).bind(intent["container"].as_str())
+    .bind(intent["database"].as_str()).bind(intent["owner"].as_str()).bind(intent["connection_id"].as_i64())
+    .select_one_as().await
 }
 
 pub(super) fn connection_missing() -> Answer {
@@ -271,6 +360,34 @@ mod tests {
         }
     }
     #[test]
+    fn failed_create_uses_only_bound_catalog_evidence() {
+        let mut failure = FailedCreate {
+            same_target: 1,
+            attempt: Some("0123456789abcdef0123456789abcdef".into()),
+            inspected: None,
+            role_absence: None,
+            role: None,
+            database: None,
+        };
+        let (binding, run) = failure.binding().unwrap();
+        assert!(run.is_null());
+        assert!(binding["role_oid"].is_null() && binding["database_oid"].is_null());
+
+        failure.inspected = Some(json!({"id":"docker", "started_at":"2026-12-02T00:00:00Z"}).to_string());
+        failure.role_absence = Some(json!({"cluster":{"system_id":"7","epoch":23}}).to_string());
+        failure.role = Some(json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16400}).to_string());
+        let (binding, run) = failure.binding().unwrap();
+        assert_eq!(binding["role_oid"], 16400);
+        assert!(binding["database_oid"].is_null());
+        assert_eq!(run["id"], "docker");
+        failure.database = Some(json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16401,
+            "database_oid":16402}).to_string());
+        assert!(failure.binding().is_none());
+        failure.database = None;
+        failure.same_target = 0;
+        assert!(failure.binding().is_none());
+    }
+    #[test]
     fn role_recovery_requires_the_original_container_run() {
         let id = "a".repeat(64);
         let mut observed = json!({
@@ -302,6 +419,10 @@ const ACTIONS: [Action; 4] = [
 ];
 
 pub(super) async fn executor_ready(node: i64, actions: &[Action]) -> bool {
+    executor_ready_with(node, actions, None).await
+}
+
+async fn executor_ready_with(node: i64, actions: &[Action], feature: Option<&str>) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))
         .await
         .ok()
@@ -316,6 +437,7 @@ pub(super) async fn executor_ready(node: i64, actions: &[Action]) -> bool {
                 "docker.container.read_replay",
             ]
             .iter()
+            .chain(feature.iter())
             .all(|name| report.features.iter().any(|feature| feature == name))
         })
 }
@@ -370,6 +492,26 @@ pub(super) static RECOVERY: worker::Definition = worker::Definition {
     ..ENGINE
 };
 
+pub(super) static CREATE_RECOVERY: worker::Definition = worker::Definition {
+    steps: &[
+        INSPECT_STEP,
+        worker::StepDefinition {
+            order_input: |intent, previous| {
+                let mut input = postgres_input(intent, previous)?;
+                input["create_binding"] = intent["create_binding"].clone();
+                Ok(input)
+            },
+            evidence: |intent, previous, outcome| {
+                let result = output(outcome)?;
+                (result["absent"] == true && result["create_binding"] == intent["create_binding"])
+                    .then_some(previous?).cloned()
+            },
+            ..DROP_ROLE_STEP
+        },
+    ],
+    ..ENGINE
+};
+
 pub(super) static ENGINE: worker::Definition = worker::Definition {
     kind: KIND,
     fence: |intent| Some(format!("database_server:{}", intent["server_id"].as_i64()?)),
@@ -383,6 +525,9 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
             order_input: |intent, previous| {
                 let mut input = postgres_input(intent, previous)?;
                 input["fence_before_check"] = json!(true);
+                if let Some(binding) = intent.get("create_binding") {
+                    input["create_binding"] = binding.clone();
+                }
                 Ok(input)
             },
             evidence: guard_evidence,
@@ -479,7 +624,11 @@ pub(super) fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) 
     {
         return None;
     }
-    Some(json!({"run":{"id":id,"started_at":start,"port":5432,"user":"postgres"}}))
+    let run = json!({"id":id,"started_at":start,"port":5432,"user":"postgres"});
+    if intent.get("create_run").is_some_and(|expected| !expected.is_null() && *expected != run) {
+        return None;
+    }
+    Some(json!({"run":run}))
 }
 
 pub(super) fn postgres_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value> {

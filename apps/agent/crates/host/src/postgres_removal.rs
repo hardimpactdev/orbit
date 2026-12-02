@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use tokio_postgres::{error::SqlState, Client};
 
 use crate::database_run::{self, Login, Run, Target};
+use crate::postgres_create::{attempt_tag, tagged_role, Cluster};
 use crate::postgres_managed::{check_login, login_service, query_failed, validate_names, within};
 use crate::{invalid, Failure};
 
@@ -24,8 +25,39 @@ struct Input {
     #[serde(default)]
     confirm_role_absence: bool,
     fence_journal: Option<Journal>,
+    create_binding: Option<CreateBinding>,
     #[serde(rename = "sealed")]
     _sealed: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBinding {
+    attempt: String,
+    cluster: Option<Cluster>,
+    role_oid: Option<u32>,
+    database_oid: Option<u32>,
+}
+
+impl CreateBinding {
+    fn validate(&self) -> Result<(), Failure> {
+        attempt_tag(Some(&self.attempt))?;
+        if self.role_oid.is_some_and(|oid| oid < 16384)
+            || self.database_oid.is_some_and(|oid| oid < 16384)
+            || (self.role_oid.is_some() && self.cluster.is_none())
+            || (self.database_oid.is_some() && self.role_oid.is_none())
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    async fn owns_role(&self, client: &Client, owner: &str, oid: u32) -> Result<(), Failure> {
+        if self.role_oid != Some(oid) || tagged_role(client, owner, &self.attempt).await? != Some(oid) {
+            return Err(stale());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -269,6 +301,14 @@ pub fn postgres_database_guard(order: &VerifiedOrder, key: &Path) -> Result<Valu
         let database_oid = database_oid(&client, &input.database, role_oid)
             .await?
             .ok_or_else(stale)?;
+        if let Some(binding) = input.create_binding.as_ref() {
+            binding.validate()?;
+            binding.cluster.as_ref().ok_or_else(stale)?.check(&client).await?;
+            binding.owns_role(&client, &input.owner, role_oid).await?;
+            if binding.database_oid != Some(database_oid) {
+                return Err(stale());
+            }
+        }
         let identity = Identity {
             system_id,
             epoch,
@@ -309,6 +349,56 @@ pub fn postgres_role_drop(
     remove(order, key, note, Resource::Role)
 }
 
+async fn database_name_exists(client: &Client, name: &str) -> Result<bool, Failure> {
+    client.query_one("SELECT EXISTS (SELECT FROM pg_database WHERE datname=$1)", &[&name])
+        .await.map_err(|_| query_failed())?.try_get(0).map_err(|_| query_failed())
+}
+
+fn remove_before_database(
+    input: &Input,
+    credential: &Login,
+    binding: &CreateBinding,
+    note: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<Value, Failure> {
+    binding.validate()?;
+    if binding.database_oid.is_some() || input.identity.is_some() || input.confirm_role_absence
+        || input.fence_before_check || input.fence_journal.is_some()
+    {
+        return Err(invalid("unexpected PostgreSQL removal mode"));
+    }
+    let run = Run::attach(&input.run)?;
+    within(run.deadline, async {
+        let client = admin(&run, &credential.password).await?;
+        if let Some(cluster) = binding.cluster.as_ref() {
+            cluster.check(&client).await?;
+        }
+        client.batch_execute("BEGIN; LOCK TABLE pg_authid, pg_database IN SHARE ROW EXCLUSIVE MODE")
+            .await.map_err(|_| query_failed())?;
+        if database_name_exists(&client, &input.database).await? {
+            return Err(stale());
+        }
+        if let Some(oid) = owner_oid(&client, &input.owner).await? {
+            binding.owns_role(&client, &input.owner, oid).await?;
+            run.check()?;
+            note(&json!(binding)).map_err(|_| Failure::new(
+                "postgres.record_failed", "the drop intent could not be journaled"))?;
+            run.check()?;
+            client.simple_query(&format!(r#"DROP ROLE "{}""#, input.owner))
+                .await.map_err(drop_error)?;
+        }
+        if let Some(oid) = binding.role_oid {
+            if present(&client, Resource::Role, oid).await? {
+                return Err(stale());
+            }
+        }
+        if owner_oid(&client, &input.owner).await?.is_some() {
+            return Err(stale());
+        }
+        crate::postgres_create::commit(&client, &run).await?;
+        Ok(json!({"absent":true,"create_binding":binding}))
+    })
+}
+
 fn remove(
     order: &VerifiedOrder,
     key: &Path,
@@ -316,6 +406,12 @@ fn remove(
     resource: Resource,
 ) -> Result<Value, Failure> {
     let (input, credential) = load(order, key)?;
+    if let Some(binding) = input.create_binding.as_ref() {
+        if resource != Resource::Role {
+            return Err(invalid("unexpected PostgreSQL creation binding"));
+        }
+        return remove_before_database(&input, &credential, binding, note);
+    }
     let fence = match (
         resource,
         input.fence_journal.as_ref(),

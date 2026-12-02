@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import sys
+from threading import Thread
 import time
 import traceback
 
@@ -51,6 +52,94 @@ def fixture(runtime, action):
     return loaded
 
 
+def request_operation(f, method, path, key, endpoint, body=None):
+    status, admitted = f.request(method, path, body, key=f"{f.name}-{key}", endpoint=endpoint)
+    assert status == 202, f"public {key} admission"
+    identifier = admitted["id"]
+    with (f.directory / "operations").open("a") as out:
+        print(identifier, file=out)
+    return identifier, f.wait(identifier, limit=120)
+
+
+@contextmanager
+def block_role_create(f):
+    label = f"{f.name}-role-lock"
+    def hold():
+        try:
+            f.sql(f"SET application_name='{label}'; BEGIN; "
+                  "LOCK TABLE pg_authid IN SHARE MODE; SELECT pg_sleep(30); ROLLBACK;")
+        except RuntimeError as error:
+            if str(error) != "Node fixture command":
+                raise
+    lock = Thread(target=hold, daemon=True)
+    lock.start()
+    try:
+        until = time.monotonic() + 10
+        while f.sql(f"SELECT EXISTS (SELECT FROM pg_locks l JOIN pg_stat_activity a USING(pid) "
+                    f"WHERE a.application_name='{label}' AND l.relation='pg_authid'::regclass "
+                    "AND l.mode='ShareLock' AND l.granted);") != "t":
+            assert time.monotonic() < until, "fixture role lock acquired"
+            time.sleep(.2)
+        yield
+    finally:
+        f.sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='{label}';")
+        lock.join(5)
+        assert not lock.is_alive(), "fixture role lock removed"
+
+
+def before_database_failure(f, endpoint, before_role):
+    label = "before-role" if before_role else "before-database"
+    if not before_role:
+        f.sql("ALTER ROLE postgres IN DATABASE postgres SET session_preload_libraries='auto_explain';")
+    try:
+        with block_role_create(f) if before_role else nullcontext():
+            create, receipt = request_operation(f, "POST", f.connections, label, endpoint,
+                                                 {"slug": f.slug, "server": f.server})
+            assert receipt["status"] == "failed" and receipt["error_code"] == "database.server_admin_failed", f"{label} failure"
+    finally:
+        if not before_role:
+            f.sql("ALTER ROLE postgres IN DATABASE postgres RESET session_preload_libraries;")
+    with sqlite3.connect(db_path, uri=True) as db:
+        attempt, lock = db.execute("select json_extract(input,'$.create_attempt'),lock_key from operations where id=?",
+                                   (create,)).fetchone()
+        assert lock is None and re.fullmatch(r"[a-f0-9]{32}", attempt), "definitive create attempt released"
+        boundary = {name: (status, output) for name, status, output in db.execute(
+            "select name,status,output from operation_engine_steps where operation_id=?", (create,))}
+    assert boundary["create-role"][0] == ("failed" if before_role else "done"), "role commit boundary"
+    assert boundary["create-database"][0] == "pending", "no database create dispatched"
+    assert f.sql(f"SELECT count(*) FROM pg_database WHERE datname='{f.target_db}';") == "0", "database absent before recovery"
+    if not before_role:
+        assert boundary["set-credential"][0] == "failed", "credential fence refused before database creation"
+        role_oid = json.loads(boundary["create-role"][1])["role_oid"]
+        assert f.sql(f"SELECT oid FROM pg_roles WHERE rolname='{f.target_db}';") == str(role_oid), "issued role exists"
+        f.sql(f"""COMMENT ON ROLE "{f.target_db}" IS 'different_fixture_attempt';""")
+        try:
+            refused, rejected = request_operation(f, "DELETE", f"{f.connections}/{f.slug}", "mismatched-role", endpoint)
+            assert rejected["status"] == "failed" and rejected["error_code"] == "database.ownership_unproven", "foreign marker refused"
+            assert f.sql(f"SELECT oid FROM pg_roles WHERE rolname='{f.target_db}';") == str(role_oid), "unqualified role preserved"
+        finally:
+            f.sql(f"""COMMENT ON ROLE "{f.target_db}" IS '{attempt}';""")
+    else:
+        role_oid = None
+        refused = None
+        assert f.sql(f"SELECT count(*) FROM pg_roles WHERE rolname='{f.target_db}';") == "0", "role absent before recovery"
+    removed, result = request_operation(f, "DELETE", f"{f.connections}/{f.slug}", f"remove-{label}", endpoint)
+    assert result["status"] == "succeeded" and result["result"] == {"backend": "absent"}, "public Rust removal settled absent"
+    with sqlite3.connect(db_path, uri=True) as db:
+        steps = db.execute("select action,status,first_order_expires_ms,output from operation_engine_steps "
+                           "where operation_id=? order by id", (removed,)).fetchall()
+        assert [step[0] for step in steps] == ["docker.container.read", "postgres.role.drop"], "signed role-only recovery"
+        assert all(step[1] == "done" and step[2] is not None for step in steps), "signed recovery completed"
+        seen = json.loads(steps[-1][3])["create_binding"]
+        assert seen["attempt"] == attempt and seen["role_oid"] == role_oid, "recovery returned exact attempt and OID"
+    assert f.request("GET", f"{f.connections}/{f.slug}")[0] == 404, "failed reservation removed"
+    assert f.sql(f"SELECT count(*) FROM pg_roles WHERE rolname='{f.target_db}';") == "0", "role absent after recovery"
+    assert f.sql("SELECT id FROM public.sentinel;", f.sibling_db) == "19", "sibling unchanged after recovery"
+    emit(f"{label}.json", {"create": create, "removal": removed, "mismatched_role_removal": refused,
+                           "database_absent_before_recovery": True, "exact_attempt_and_oid": True,
+                           "role_absent": True, "reservation_removed": True, "sibling_unchanged": True})
+
+
 def definitive_failure(f, endpoint):
     # A new database inherits template1's schema. This makes the first ACL step
     # fail its exact owner check after the managed role and database were created.
@@ -71,7 +160,11 @@ def definitive_failure(f, endpoint):
             assert boundary["revoke-database-public"] == "failed", "definitive ACL failure"
     finally:
         f.sql("ALTER SCHEMA public OWNER TO pg_database_owner;", "template1")
-    f.operation("DELETE", f"{f.connections}/{f.slug}", "database.destroy")
+    removal, absent = request_operation(f, "DELETE", f"{f.connections}/{f.slug}", "remove-after-acl", endpoint)
+    assert absent["status"] == "succeeded" and absent["result"] == {"backend":"absent"}, "public Rust removal of partial database"
+    with sqlite3.connect(db_path, uri=True) as db:
+        assert db.execute("select json_extract(state,'$.engine.owner') from operations where id=?",
+                          (removal,)).fetchone() == ("rust",), "partial database removal used Rust"
     assert f.request("GET", f"{f.connections}/{f.slug}")[0] == 404, "failed connection can be removed"
     assert f.sql("SELECT id FROM public.sentinel;", f.sibling_db) == "19", "failed create leaves sibling unchanged"
     emit("definitive-failure.json", {"operation": identifier, "error_code": receipt["error_code"],
@@ -126,6 +219,8 @@ def exercise(runtime, endpoint):
     f = fixture(runtime, "setup")
     f.setup()
     if runtime == "rust":
+        before_database_failure(f, endpoint, True)
+        before_database_failure(f, endpoint, False)
         definitive_failure(f, endpoint)
     key = f"{f.name}-create"
     payload = {"slug": f.slug, "server": f.server}
@@ -218,7 +313,7 @@ def cleanup():
 def evidence():
     run = json.load(sys.stdin)
     observations = {}
-    for name in ("comparison", "definitive-failure", "receipt-recovery", "cleanup", "stock-failure", "candidate-failure", "compare-failure", "cleanup-failure"):
+    for name in ("comparison", "before-role", "before-database", "definitive-failure", "receipt-recovery", "cleanup", "stock-failure", "candidate-failure", "compare-failure", "cleanup-failure"):
         path = stage / f"{name}.json"
         if path.exists():
             observations[name] = json.loads(path.read_text())
