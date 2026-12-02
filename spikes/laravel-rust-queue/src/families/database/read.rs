@@ -221,6 +221,10 @@ async fn admit(
     else {
         return Ok(outside_scope());
     };
+    let mut intent = match validate(&connection) {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
+    };
     let (Some(server), Some(process), Some(name), Some(database), Some(ciphertext)) = (
         connection.server_id,
         connection.process_id,
@@ -237,10 +241,6 @@ async fn admit(
             return Ok(outside_scope());
         };
         user
-    };
-    let mut intent = match validate(&connection) {
-        Ok(input) => input,
-        Err(answer) => return Ok(answer),
     };
     if credential(&ciphertext).is_none() {
         return Ok(executor_unavailable("credentials_unavailable"));

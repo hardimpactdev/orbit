@@ -8,10 +8,10 @@ Gateway database. Set `ORBIT_RUST_DATABASE_SOCKET` to an empty string on
 `stock` and to a deliberately absent private socket on `routed`.
 
 The workflow registers two unmanaged Valkey connection records through the
-stock public endpoint. It deletes one through each listener and compares the
-HTTP 200 projections and record absence. A repeat routed DELETE must return
-HTTP 503, confirming the configured socket is selected for the absent-target
-control. The final job removes any surviving fixture record and checks both
+stock public endpoint. Through each listener it patches the record, checks
+the stored fields, then deletes the record and compares the HTTP 200
+projection. A repeat routed DELETE must return the PHP 404 even with the
+configured socket unavailable. The final job removes any surviving fixture record and checks both
 slugs. No Valkey server or executor order is needed for record-only removal.
 
 # Signed managed PostgreSQL removal proof
