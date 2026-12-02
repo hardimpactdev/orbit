@@ -1644,3 +1644,27 @@ fn a_hard_link_keeps_its_mode_when_the_archive_mode_differs() {
     assert_eq!(inode(&root, "/work/also.tar"), linked);
     assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
 }
+
+#[test]
+fn archive_member_read_checks_exact_regular_member_and_pin() {
+    let root = root();
+    let data = b"executable";
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_size(data.len() as u64);
+    tar.append_data(&mut header, "release/program", data.as_slice()).unwrap();
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    write_file(&root, "/archive.tar.gz", &bytes);
+    let pin = sha256(&bytes);
+    let order = |member: &str, digest: &str| {
+        json!({"archive": "/archive.tar.gz", "member": member, "sha256": digest})
+    };
+    let read = |member, digest| super::archive_member_read(&root, &order(member, digest));
+    let receipt: Value = serde_json::from_str(&read("release/program", &pin).unwrap()).unwrap();
+    assert_eq!(receipt, json!({"member": "release/program", "sha256": pin}));
+    assert!(read("program", &pin).is_err());
+    assert!(read("release/program", &"0".repeat(64)).is_err());
+    assert_eq!(names(&root, "/"), ["archive.tar.gz"]);
+}

@@ -1,7 +1,7 @@
 id: ab17e046-b325-4197-a96c-ff11db5c90f9
-name: stock-fleet-conn-server-rollout
+name: fleet-conn-server-rollout-proof
 version: 1
-description: Stock PHP proof scaffold for conn-linux-explicit-dry-run.
+description: Exercise conn-linux-explicit-dry-run on one disposable enrolled Node.
 inputs:
   type: object
   properties:
@@ -14,22 +14,22 @@ jobs:
   - name: create
     task:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-create-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-create-" + inputs.fixture }}'
       inputs:
         env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" create'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" create'
 - name: check
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
   - name: before
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-before-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-before-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" before'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" before'
   - name: assert-before
     dependsOn: [{step: before, condition: *ok}]
     task:
@@ -43,11 +43,11 @@ jobs:
     dependsOn: [{step: assert-before, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-request-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-request-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" request'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" request'
   - name: assert-request
     dependsOn: [{step: request, condition: *ok}]
     task:
@@ -61,11 +61,11 @@ jobs:
     dependsOn: [{step: assert-request, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-terminal-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-terminal-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" terminal'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" terminal'
   - name: assert-terminal
     dependsOn: [{step: terminal, condition: *ok}]
     task:
@@ -79,11 +79,11 @@ jobs:
     dependsOn: [{step: assert-terminal, condition: *ok}]
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-observe-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-observe-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" observe'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" observe'
   - name: assert-observe
     dependsOn: [{step: observe, condition: *ok}]
     task:
@@ -102,15 +102,15 @@ jobs:
   - name: cleanup
     task:
       <<: *command
-      behaviorName: '${{ "stock-fleet-conn-server-rollout-cleanup-" + inputs.fixture }}'
+      behaviorName: '${{ "fleet-conn-server-rollout-proof-cleanup-" + inputs.fixture }}'
       inputs:
         env: *fixture
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-conn-server-rollout "$FIXTURE" cleanup'
+        run: '/home/orbit/"$FIXTURE"/driver "$FIXTURE" cleanup'
   - name: assert-empty
     dependsOn: [{step: cleanup, condition: *ok}]
     task:
       type: assert
-      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      expr: 'steps.cleanup.outputs.stdout.trim() == "service_leftovers=0"'
       message: Fixture cleanup did not establish zero leftovers.
       severity: high
