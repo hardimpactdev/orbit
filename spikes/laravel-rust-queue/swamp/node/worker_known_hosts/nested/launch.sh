@@ -38,10 +38,8 @@ if [[ $proof == base_inventory || $proof == ssh_access_converge || $proof == con
         fi
     fi
     if [[ $proof == converge ]]; then
-        DENO_DIR="$SWAMP_HOME/deno-cache" timeout 45 deno bundle --platform deno --no-lock \
-            "$base/product/extensions/behaviors/operations/ansible-input/write.ts" \
-            --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1
-        rm "$base/ansible-input.bundle.js"
+        bash "$base/stage-converge-bundle.sh" "$base/product" "$base/converge-bundle" \
+            >"$base/deno-prime.log" 2>&1
         if [[ $owner == stock-php ]]; then
             cp -a "$base/product/"{extensions,ansible,scripts,proof,manifest.yaml} .
         fi

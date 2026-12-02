@@ -176,9 +176,7 @@
       ]
     },
     "node.converge": {
-      "blockers": [
-        "The nested stock materializer qualified phase digest reuse and invalidation. The live pair still needs a fixture adapter for the five independent signed end checks and stock terminal comparison."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
         "approved_by": "delegated-parent",
@@ -201,7 +199,7 @@
         "uses_orbit_nats": true
       },
       "kind": "node.converge",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-converge-base-digests-unchanged",
@@ -221,6 +219,16 @@
           "run_id": null,
           "verdict": "planned",
           "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/converge/paired.yaml"
+        },
+        {
+          "case_id": "node-converge-base-digests-unchanged",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Keyed manual-base HTTP requests matched stock terminal results and preserved all five phase digests. The Rust worker independently checked platform, agent binary, agent service, CLI link and CLI artifact with five signed reads.",
+          "php_vs_rust_parity": true,
+          "run_id": "f8fda764-d0be-48fc-8b0b-6c3870bd2ce0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:46:34Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/converge/paired.yaml"
         }
       ]

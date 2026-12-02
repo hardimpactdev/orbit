@@ -57,6 +57,7 @@ if [[ $proof == converge ]]; then
     cp "$cli" "$stage/cli"
     cp "$proof_dir/nested/digests.php" "$stage/"
     cp "$proof_dir/nested/setup.sh" "$stage/converge-setup.sh"
+    cp "$proof_dir/nested/stage-bundle.sh" "$stage/stage-converge-bundle.sh"
     cat >"$stage/cli-manifest.json" <<JSON
 {"number":11115,"checksums_url":"https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11115.0/SHA256SUMS","assets":[{"platform":"linux-x86_64","url":"https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11115.0/orbit-0.11115.0-linux-x86_64","sha256":"$cli_digest"}]}
 JSON

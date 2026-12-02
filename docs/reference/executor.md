@@ -616,7 +616,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | Action | Signed input | Result and checks |
 | --- | --- | --- |
 | `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
-| `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential. An already matching file returns zero changes. |
+| `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
@@ -634,7 +634,7 @@ The WireGuard link read returns zero for a disabled mark and null for `public_ke
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner.
+The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
 
 Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
 

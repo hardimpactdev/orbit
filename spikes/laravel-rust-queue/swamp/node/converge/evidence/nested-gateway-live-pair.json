@@ -1,0 +1,196 @@
+{
+  "case_id": "node-converge-base-digests-unchanged",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "job": "cleanup",
+    "leftovers": 0,
+    "outer_repo_removed": true,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "succeeded"
+  },
+  "environment": "nested-gateway",
+  "expected": {
+    "replay_same_operation": true,
+    "rust_orders_receipts_reads": [
+      0,
+      0,
+      5
+    ],
+    "stock_orders_receipts_reads": [
+      0,
+      0,
+      0
+    ],
+    "terminal_status": "succeeded"
+  },
+  "gateway_source": "c324526f1d2d633e83bb0ad2af09c7d06866b1c8",
+  "observations": {
+    "rust": {
+      "agent_binary_matches": true,
+      "agent_unit_active": true,
+      "cli_pin_matches": true,
+      "held_digests_match": true,
+      "mutation_phases_unchanged": true,
+      "native_run_id": null,
+      "native_steps": [],
+      "neighbors_unchanged": true,
+      "no_secret_spill": true,
+      "normalized_result": {
+        "browser_trust": [],
+        "changed": 0,
+        "cleanup_complete": true,
+        "held_digest_phases": [
+          "agent",
+          "network",
+          "roles",
+          "software",
+          "tools"
+        ],
+        "outcome": "succeeded",
+        "phases": [
+          {
+            "changed": 0,
+            "name": "input",
+            "status": "succeeded"
+          },
+          {
+            "changed": 0,
+            "name": "agent",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "software",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "roles",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "tools",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "network",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "check",
+            "status": "succeeded"
+          }
+        ],
+        "repositories": [],
+        "t3_restart_deferred": [],
+        "tools": []
+      },
+      "owner": "rust",
+      "platform_matches": true,
+      "replay_same_operation": true,
+      "signed_checks": [
+        "verify-platform",
+        "verify-agent-file",
+        "verify-agent-unit",
+        "verify-cli-link",
+        "verify-cli-file"
+      ],
+      "signed_orders": 0,
+      "signed_reads": 5,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 3115
+    },
+    "stock-php": {
+      "agent_binary_matches": true,
+      "agent_unit_active": true,
+      "cli_pin_matches": true,
+      "held_digests_match": true,
+      "mutation_phases_unchanged": true,
+      "native_run_id": "43a1bd47-60d2-418c-b9e0-b3aa1e15a0d1",
+      "native_steps": [
+        "Write the intent",
+        "Write agent_verifier",
+        "Prepare private input",
+        "Converge input",
+        "Check the Node",
+        "Report Node converge"
+      ],
+      "neighbors_unchanged": true,
+      "no_secret_spill": true,
+      "normalized_result": {
+        "browser_trust": [],
+        "changed": 0,
+        "cleanup_complete": true,
+        "held_digest_phases": [
+          "agent",
+          "network",
+          "roles",
+          "software",
+          "tools"
+        ],
+        "outcome": "succeeded",
+        "phases": [
+          {
+            "changed": 0,
+            "name": "input",
+            "status": "succeeded"
+          },
+          {
+            "changed": 0,
+            "name": "agent",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "software",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "roles",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "tools",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "network",
+            "status": "unchanged"
+          },
+          {
+            "changed": 0,
+            "name": "check",
+            "status": "succeeded"
+          }
+        ],
+        "repositories": [],
+        "t3_restart_deferred": [],
+        "tools": []
+      },
+      "owner": "stock-php",
+      "platform_matches": true,
+      "replay_same_operation": true,
+      "signed_checks": [],
+      "signed_orders": 0,
+      "signed_reads": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 33050
+    }
+  },
+  "run_id": "f8fda764-d0be-48fc-8b0b-6c3870bd2ce0",
+  "sealed_file_source_blob": "b7d8a0af52162806a20601550e825d125698bbb2",
+  "secret_values_in_evidence": 0,
+  "verified_at": "2026-12-02T22:46:34Z"
+}
