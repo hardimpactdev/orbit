@@ -1,6 +1,22 @@
 # instance.seed_copy
 
-R2 draft for parent review. Nick’s approval is pending. [Optimized sequence](seed-copy.mmd).
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** Independent after-commit seed copy triggered by ci-runner role convergence, one eligible CI target, container and inner volume; preserve partial-copy and claim precedence.
+
+**Landed contracts.** Named base snapshot deletion is landed via incus.snapshot.ensure and incus.volume.snapshot.ensure (#4449/#4450). Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/seed_copy/proof.yaml) and [fixture contract](../swamp/instance/seed_copy/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
+R2 draft for parent review. Historical approval status at the draft pin. [Optimized sequence](seed-copy.mmd).
 
 **Actual caller and lineage.** The selected parent-side Operation is `node.role_converge`, through the public role-add command with `--converge` on an existing assignment. See [the pinned caller chart](../../../docs/cli/node/role-converge.mmd). A proven ci-runner role add/converge updates `seed_sender_id` and proof-place facts in `NodeRoleDirectProjection`, then calls `ProofSeeds::admit('node_role', node: $converged)` after commit. A successful roles phase in Node converge can trigger `node_converge`. The release of a deployment seed claim calls `admit('seed')`. After a copy, `admitAfter` can start another for an updated seed or as-yet-untried Nodes. The copy has its own durable ID, seeded default target and source Node. The normal callback passes neither `parent` nor a request ID. Never synthesize a parent_operation_id or expose an extra public endpoint. A newly eligible named Node is retained when the budget truncates the cohort. Once an eligible copy starts, a failed target preserves its previous `proof_seeds` row, if any. Its physical holder may already have a renamed snapshot or a refreshed volume alongside an old or incomplete container. Passed siblings can advance independently. A deployment claim has precedence over chaining another copy.
 

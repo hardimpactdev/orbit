@@ -1,6 +1,22 @@
 # instance.clone
 
-R2 draft for parent review. Nick’s approval is pending. [Optimized sequence](clone.mmd).
+## Phase 1 audit
+
+Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capability claims at the historical draft pin. Delegated chart approval covers the documented scoped sequence and its qualification gates.
+
+**Scope.** Fresh app-prod clone from an active candidate with a private same-Node preview. SQLite and Vite+ branches require separate qualification.
+
+**Landed contracts.** Git init and repository-local config (#4441), assigned account and standalone group (#4453), and host manager reload (#4451) are landed. MySQL/PostgreSQL snapshots (#4432) do not cover SQLite. Confirm required features on the actual participating Nodes before selecting the Rust owner.
+
+**Remaining dependencies.** App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.
+
+Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
+
+**Stock proof.** [Swamp workflow](../swamp/instance/clone/proof.yaml) and [fixture contract](../swamp/instance/clone/CASE.md). Planned pending isolated fixture driver and native validation.
+
+## Prior review
+
+R2 draft for parent review. Historical approval status at the draft pin. [Optimized sequence](clone.mmd).
 
 The ordinary writer creates an initial production **checkout** on an isolated app-prod placement. InstanceClonesController is the production admission caller of StartInstanceCloneAction at this pin. Its Process/Schedule capture happens inside that admission. Each member reuses the clone ID. A running seeded development default can supply the candidate. A candidate with database targets refuses, and the container variant also refuses an explicit SQLite snapshot. The stock `clone/Report the result` selector projects the Route, target and member records together. It creates no deployment or release record.
 

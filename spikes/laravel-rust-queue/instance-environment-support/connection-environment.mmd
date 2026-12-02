@@ -1,5 +1,6 @@
 sequenceDiagram
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: env:sync · container connection keys
   %% kind: instance.connection_environment
   autonumber
@@ -27,17 +28,17 @@ sequenceDiagram
     N-->>R: Running guest receipt
     %%> Correlate the Node, Operation, step and observed Instance.
   and Network rules
-    R->>B: Read owned rule scope<br/>ACL read gap
-    %%> Obtain the currently held ACL revision and relevant UFW rules if network changes are planned. Full Incus ACL read and an expected-revision update are missing. Firewall observation and per-tuple writes are existing primitives.
+    R->>B: Read owned rule scope<br/>incus.acl.read
+    %%> Obtain the currently held ACL revision and relevant UFW rules if network changes are planned. Use incus.acl.read and preserve unrelated rules in the replacement guarded by incus.acl.ensure_etag. Firewall observation and per-tuple writes are existing primitives.
     N-->>R: Rule observations
     %%> Preserve foreign ACL rows and any rule or endpoint still needed by another attachment.
   end
   R->>B: Reconcile owned paths<br/>orders per resource
-  %%> Plan one guarded Incus ACL change, bridge endpoint ownership updates, UFW tuple orders and guarded private name or NO_PROXY files as required. The shared bridge-owner withdrawal and ACL guard contracts are blocked. A diagram row is not a call count.
+  %%> Plan one guarded Incus ACL change, bridge endpoint ownership updates, UFW tuple orders and guarded private name or NO_PROXY files as required. The shared bridge-owner withdrawal still requires a contract. A diagram row is not a call count.
   N-->>R: Network receipts
   %%> Only continue from the required receipts. With no keys to write, the stock operation still reconciles paths.
   R->>B: Merge keys in place<br/>blocked at pin
-  %%> Keep values private. The pinned host dotenv.ensure lacks guest targeting and the stock all-occurrence, reference, multiline and byte-preservation rules. A sealed read with guarded whole-file replacement also lacks the guest metadata-preserving writer contract.
+  %%> Keep values private. dotenv.ensure_at targets the guest. The stock all-occurrence, reference, multiline and byte-preservation rules still require qualification. A sealed read with guarded whole-file replacement also lacks the guest metadata-preserving writer contract.
   N-->>R: Key outcome receipt
   %%> Record written, added, kept and unchanged key names. A refused file leaves the wait list intact.
   opt File changed
@@ -48,6 +49,8 @@ sequenceDiagram
   end
   R->>R: Project owned keys
   %%> Settle the durable result. Mark the successful key outcomes and clear the corresponding admitted env:update wait entries using the stock rules.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read Operation
   %%> Fetch the terminal result with the original caller's access.
   GW-->>CLI: Succeeded<br/>names · network · units

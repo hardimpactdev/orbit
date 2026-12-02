@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: instance:migrate
   %% kind: instance.migrate
   autonumber
@@ -26,10 +26,10 @@ sequenceDiagram
   %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
   GW-->>CLI: 202 Accepted<br/>data · meta.request_id
   %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
-  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
-  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
   par Live checkout identity
   EN->>N: Inspect the live checkout<br/>Git · paths · retention boundary
   %%> Bind source top-level, refs, index/stash/worktree identities, links and retirement boundaries. Validate a coherent source view before using it. Preserve another Instance's common store.
@@ -50,8 +50,8 @@ sequenceDiagram
   EN->>N: Install and verify units<br/>after verified guest copy
   %%> Apply optional mail after files, recording its warning independently. On a non-default, install the captured agent first. Install carried timer pairs disabled, then start desired app units as www-data. Read every moved running Process, wait the stock five seconds for the set and read the same MainPID/NRestarts active with no job. Each read is separate from the start receipt.
   alt Default checkout
-  EN->>N: Take the first seed<br/>blocked · snapshot creation
-  %%> After Process readiness require a creation receipt followed by an independent Incus read of seed-<commit>. The pinned snapshot inventory cannot create it. This case does not consume an existing default seed. Coordinate shared container/seed primitives with the create owner through the parent.
+  EN->>N: Take the first seed<br/>incus.snapshot.ensure
+  %%> After Process readiness require a creation receipt followed by an independent Incus read of seed-<commit>. Use the landed named snapshot action and verify the seed with incus.instance.read. This case does not consume an existing default seed. Coordinate shared container/seed primitives with the create owner through the parent.
   else Non-default checkout
   EN->>N: Start T3 and get sessions<br/>requires bound non-default guest
   %%> After agent installation and Process readiness, require T3 startup and protected session observations for this guest. Check the environment and both authenticated sessions.
@@ -68,5 +68,7 @@ sequenceDiagram
   %%> A late retirement failure leaves the moved container authoritative. Before cutover run the reverse Route if needed, discard only introduced guest resources, restore captured writers and awake marker if quiesced. Require explicit physical restoration evidence before freeing the reservation.
   Note over EN: Project the bound runtime<br/>moved · ready · restored
   %%> Lock Instance, runtime and Operation. Validate finish identity, commit and readiness, project Process definitions, Schedules, workspace and rewritten environment. Drop only moved SQLite attachments/unused owned records. Record running runtime and retention, plus the seed for the default or the registered server for a non-default. Keep unresolved reservations and settle unavailable output through the existing deadline rules.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read the Operation<br/>operation:show ID
   %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.

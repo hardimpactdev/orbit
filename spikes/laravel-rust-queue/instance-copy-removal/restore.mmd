@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
-  %% status: draft
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
   %% command: instance:restore
   %% kind: instance.restore
   autonumber
@@ -30,10 +30,10 @@ sequenceDiagram
   %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
   GW-->>CLI: 202 Accepted<br/>data · meta.request_id
   %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
-  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
   %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
   Note over EN: Bind each signed order<br/>Node · action · target · step
-  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
   par Captured database servers
   EN->>B: Read database availability<br/>spike blocker · SQL catalog read
   %%> One proposed read per server verifies that every admitted database name exists and accepts connections (datallowconn). Fan out across servers. Missing or closed names stop the plan. The spike has no such typed read.
@@ -53,5 +53,7 @@ sequenceDiagram
   %%> The spike lacks this transaction. After ready publication, recheck existence and datallowconn inside each server transaction, even with an earlier passing read. If the journal exists, delete only entries matching the live database OID and name in the captured name set. Await each committed result. Keep any unrelated rows.
   Note over EN: Abandon removal members<br/>after every clear commits
   %%> On the first successful terminal projection, lock and recheck all three records. Abandon members and removal, activate and mark published the same Route, then activate Instance and broadcast. Return restored=true and the three IDs, release holds. Failure leaves records recoverable even if physical publication succeeded.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
   CLI->>GW: Read the Operation<br/>operation:show ID
   %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
