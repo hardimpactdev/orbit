@@ -273,7 +273,7 @@ pub async fn advance(id: i64, observation: Option<Observation>) -> laravel::Resu
         let result = async {
             engine::ensure_node(order.node).await?;
             engine::publish(
-                format!("orbit.node.{}.orders", order.node),
+                orbit_nats::subjects::node_orders(&order.node),
                 engine::headers(&[("Nats-Msg-Id", order.nonce.clone())]),
                 order.wire.into_bytes(),
             )

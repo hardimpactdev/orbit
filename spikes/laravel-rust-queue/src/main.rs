@@ -1,4 +1,4 @@
-//! SendOperationOverdueAlert as a laravel-rust 0.1.1 application: a registered job on the framework's own Redis queue.
+//! SendOperationOverdueAlert as a laravel-rust 0.1.2 application: a registered job on the framework's own Redis queue.
 //!
 //!   orbit-alerts alert:dispatch < alert.json      the producer PHP runs after commit: one native `dispatch`
 //!   orbit-alerts alert:serve --socket PATH        a persistent producer: one native `dispatch` per JSON line
@@ -22,6 +22,7 @@ mod engine;
 mod engine_worker;
 mod extension_read;
 mod extension_write;
+mod families;
 mod gateway_sqlite_file;
 mod gateway_sqlite_write;
 mod firewall;
@@ -46,7 +47,7 @@ mod sanitizer;
 use std::io::Read as _;
 use std::process::ExitCode;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use laravel::Application;
 use laravel::config::database::ConnectionConfig as DatabaseConnection;
 use laravel::config::queue::{DatabaseFailedJobs, RedisQueue};
@@ -451,11 +452,15 @@ fn main() -> ExitCode {
     let write_boot = write_socket.clone().filter(|_| serving);
     let private_write = write_boot.is_some();
     let write_store = extension_store.clone();
+    let encryption_env = laravel::config::Env::from_iter(
+        ["APP_KEY", "APP_CIPHER", "APP_PREVIOUS_KEYS"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    );
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
-        // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
-        // environment and configure only what this binary names above.
-        .replace_env(laravel::config::Env::default())
+        // allowed values. Pass only the Gateway's encryption settings and configure other services explicitly.
+        .replace_env(encryption_env)
         .with_config(move |config, _| {
             config.redis.add_connection("default", ConnectionConfig::new(redis).database(database));
             let gateway = if private_extension {
@@ -549,11 +554,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_route {
-                routing.api(|route| {
-                    route.post("/v1/routes", route_create::admit);
-                    route.delete("/v1/routes/{route}", route_ingress::destroy);
-                    route.patch("/v1/routes/{route}", route_ingress::update);
-                });
+                families::core_ops::register_private_routes(routing);
                 return;
             }
             if private_activity {
@@ -567,11 +568,8 @@ fn main() -> ExitCode {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
                 route.get("/v1/operations/{operation}", operation_show::show);
-                route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
-                route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
-                route.post("/v1/nodes/{node}/firewall-rules/remove", firewall_remove::remove);
-                route.get("/v1/firewall-rules", firewall_list::list);
             });
+            families::register(routing);
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
             routing.routes(|route| {
                 route.post("/mcp", mcp::handle);

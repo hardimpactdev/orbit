@@ -5,6 +5,8 @@ covers:
   - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation}.php,Domain/Tasks/TaskSyncEngineFlow.php}
   - apps/gateway/app/Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php}
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
+  - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
+  - apps/gateway/app/Http/Middleware/RouteRustFamily.php
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -715,6 +717,12 @@ The Gateway creates a Node's `node-<node>` consumer before publishing its first 
 Once its durable consumers exist and its subscriptions were sent, the command sends systemd a ready notice when systemd asked for one. The release container's notify unit uses it, so a start succeeds only once the consumer consumes ([handover](/reference/gateway-recovery#handover-retire-and-preparation)).
 
 Because the PHP client only answers server pings while reading, `EngineBus::client()` pings any connection idle for 10 seconds and replaces it if the ping fails.
+
+### Rust development worker
+
+In a development Gateway, set `ORBIT_RUST_FIREWALL_SOCKET` or `ORBIT_RUST_ACTIVITY_SOCKET` to route that family to a Rust listener. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable.
+
+Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes.
 
 ### Where the consumer runs
 
