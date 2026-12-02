@@ -2,6 +2,7 @@ use laravel::routing::Routing;
 
 mod create;
 mod destroy;
+mod engine;
 mod import;
 mod read;
 mod server_close;
@@ -24,9 +25,52 @@ pub(super) fn register(routing: &mut Routing) {
     write::register(routing);
 }
 
-// Host-backed admission refuses before creating Rust-owned work. Record-only destroy
-// settles in its admission transaction and has no engine transition.
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[];
+// A definition becomes routable only alongside its guarded admission and host contract.
+const ENGINE_DEFINITIONS: &[&engine::Definition] = &[];
+
+fn engine_definition(kind: &str) -> Option<&'static engine::Definition> {
+    ENGINE_DEFINITIONS
+        .iter()
+        .copied()
+        .find(|definition| definition.kind == kind)
+}
+
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandler {
+    supports: |kind| engine_definition(kind).is_some(),
+    advance: |id, deadline| {
+        Box::pin(async move {
+            let definition = bound_definition(id).await?;
+            if let Some(definition) = definition {
+                engine::advance(definition, id, deadline).await?;
+            }
+            Ok(())
+        })
+    },
+    on_receipt: |node, line| {
+        Box::pin(async move {
+            let Some((id, _)) = crate::engine::receipt_step(&line)? else {
+                return Ok(());
+            };
+            let definition = bound_definition(id).await?;
+            if let Some(definition) = definition {
+                engine::on_receipt(definition, node, line).await?;
+            }
+            Ok(())
+        })
+    },
+}];
+
+async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::Definition>> {
+    let kind = crate::activity_http::gateway_db()?
+        .query("select kind from operations where id=?")
+        .bind(id)
+        .scalar::<String>()
+        .await?;
+    kind.map(|kind| {
+        engine_definition(&kind).ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
+    })
+    .transpose()
+}
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +80,10 @@ mod tests {
             .replace_env(laravel::config::Env::default())
             .with_routing(|routing, _| super::register(routing))
             .try_create();
-        assert!(app.is_ok(), "database family route registration failed: {:?}", app.err());
+        assert!(
+            app.is_ok(),
+            "database family route registration failed: {:?}",
+            app.err()
+        );
     }
 }
