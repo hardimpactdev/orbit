@@ -16,7 +16,7 @@ Standard output is the sanitized evidence JSON. Run metadata and observations co
 
 ## Paired Rust admission and PHP execution
 
-Build the integrated spike with Rust 1.99 and `CARGO_TARGET_DIR=/home/agent/cargo-target`. Pass the built executable as the third runner argument, for example:
+Build the integrated spike with Rust 1.99 and `CARGO_TARGET_DIR=/home/agent/cargo-target`. Pass the built executable as the third runner argument.
 
 ```bash
 ./spikes/laravel-rust-queue/swamp/database/create/run-stock create 47636 /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue
