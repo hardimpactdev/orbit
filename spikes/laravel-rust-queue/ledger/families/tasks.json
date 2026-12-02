@@ -102,7 +102,8 @@
     },
     "tasks.check": {
       "blockers": [
-        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner."
+        "Qualify signed snapshot evidence and keep hosted CI settlement on its stock owner.",
+        "The bounded guest service start, read and stop passed a direct nested guest probe. Qualify signed transport, capture command outcome and any required sanitized output, and prove Gateway admission, cancellation and result parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
@@ -116,11 +117,13 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
+        "commit": "a722ac9ab910ab2c221dd3681fb087d13f899dff",
         "missing_primitives": [
-          "Declared bounded guest-process start, observation and stop with invocation-bound output receipt."
+          "Invocation-bound output evidence for the declared bounded guest check."
         ],
-        "rust_modules": [],
+        "rust_modules": [
+          "apps/agent/crates/instance/src/guest_process.rs"
+        ],
         "status": "blocked",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
@@ -641,5 +644,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:50:45Z"
+  "updated_at": "2026-12-02T21:52:08Z"
 }
