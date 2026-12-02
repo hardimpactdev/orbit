@@ -167,6 +167,8 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
+    ArchiveUnpack = "archive.unpack", Host, Node, fenced;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
     /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
@@ -292,10 +294,22 @@ actions! {
     /// Request one reboot of this machine, at most once for the step reference the order carries (ADR 0271 N3).
     /// Its target is the Node.
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
+    /// Converge one `MySQL` database to present or absent. Its target is the Node.
+    MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
+    /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
+    MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
+    /// Converge one `MySQL` role to present or absent. Its target is the Node.
+    MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Converge one Debian package to one exact version, or to absent (ADR 0271 N3). Its target is the Node.
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
+    PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
+    /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
+    PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
+    /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
+    PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
