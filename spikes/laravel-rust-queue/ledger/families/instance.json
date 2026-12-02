@@ -525,7 +525,7 @@
     "instance.php_index": {
       "blockers": [
         "Complete the scoped Phpactor build action registration and guarded seed promotion/recovery.",
-        "Implement the Gateway orchestration and run the paired stock and Rust proof on a disposable fixture."
+        "Implement the Gateway orchestration and run the matching Rust proof on a disposable fixture."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
@@ -553,12 +553,12 @@
       "swamp_proofs": [
         {
           "case_id": "php-index-retakes-same-commit-seed",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/php_index/evidence/php-stock.json",
+          "notes": "The stock PHP leg passed live, including an independently verified symbol lookup from the booted seed copy. Teardown reported zero leftovers.",
           "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "run_id": "a7acc893-e23d-4a18-a119-5b5ab090d9b2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:02:19Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/php_index/proof.yaml"
         }
       ]
@@ -1150,5 +1150,5 @@
   },
   "owner_instance": "mig-instance-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:52:51Z"
+  "updated_at": "2026-12-02T23:02:19Z"
 }
