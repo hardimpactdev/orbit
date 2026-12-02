@@ -49,7 +49,14 @@ output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
         fi
-        jq -e --arg owner "$owner" '.owner == $owner and .status == "succeeded"' "$base/verdict.json" >/dev/null
+        python3 - "$owner" "$base/verdict.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[2]).read_text())
+sys.exit(result["owner"] != sys.argv[1] or result["status"] != "succeeded")
+PYTHON
         cp "$base/verdict.json" "$bundle/$owner.json"
         cat "$bundle/$owner.json"
         ;;

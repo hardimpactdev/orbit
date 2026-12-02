@@ -144,7 +144,7 @@ else
     as_orbit "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .2; done'
     curl --noproxy '*' -fsS --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans \
-        | jq -e '.plans | index("analytics.enable.r1") != null' >"$base/plans.log"
+        | python3 -c 'import json,sys; sys.exit("analytics.enable.r1" not in json.load(sys.stdin)["plans"])'
     as_orbit php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .2; done' _ "$base/consumer.log"
     "$bundle/agent" execute serve >"$base/executor.log" 2>&1 &
