@@ -4,8 +4,8 @@
   "operations": {
     "node.add": {
       "blockers": [
-        "Qualify a bounded control-side SSH host-key and pinned uname/ifconfig read adapter before target executor enrollment.",
-        "A disposable, already-authorized macOS WireGuard peer with the same bootstrap and managed account, approved public host pin, and existing tunnel keys is required for the live pair."
+        "The Rust transport is fixture-qualified. Gateway admission, worker ownership and terminal projection remain unbound.",
+        "The nested Gateway registry has zero active macOS Nodes. A disposable, already-authorized macOS WireGuard peer with the same bootstrap and managed account, approved host pin and existing tunnel keys is required for the live Operation pair."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -19,16 +19,30 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/add.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs"
+        ],
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
       "kind": "node.add",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/evidence/wave3-paired-ssh.json",
+          "notes": "Private Swamp transport proof exercised the approved SSH read sequence using synthetic Darwin responses on Linux loopback. Native enrollment parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:38:43Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
+        }
+      ]
     },
     "node.agent_rekey": {
       "blockers": [
@@ -77,8 +91,8 @@
     },
     "node.base_inventory": {
       "blockers": [
-        "The approved authenticated fixed-collector transport on the existing SSH identity holder is open.",
-        "The SSH fixture preflight passed. The stock Gateway admission, native Swamp vault lifecycle, and Doctor projection still need a disposable Operation fixture."
+        "The Rust transport is fixture-qualified. Gateway admission, worker ownership, strict receipt validation and terminal projection remain unbound.",
+        "The nested Gateway has no Node 17 record. A disposable services Operation fixture must exercise stock admission, native Swamp vault lifecycle and independent Doctor projection before the live pair can run."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
@@ -92,10 +106,13 @@
       },
       "family": "node",
       "implementation": {
-        "commit": null,
+        "commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/node_tool/base_inventory.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs"
+        ],
+        "status": "in_progress",
         "uses_laravel_rust_012": false,
         "uses_orbit_nats": false
       },
@@ -111,6 +128,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/proof.yaml"
+        },
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/evidence/wave3-paired-ssh.json",
+          "notes": "Private Swamp transport proof ran the source-pinned stock collector once per leg and matched the normalized observations. Native Gateway Operation parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:38:43Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
         }
       ]
     },
