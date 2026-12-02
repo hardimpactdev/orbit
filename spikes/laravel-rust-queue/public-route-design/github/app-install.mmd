@@ -1,70 +1,71 @@
 sequenceDiagram
-  %% Target design: App registration and installation on the ordinary Gateway. Reuses the existing app_register chart identity.
+  %% Target design: GitHub App Install R2. Keep the existing app_register kind label for this public chart.
   %% status: draft
   %% command: github:app:install
   %% kind: github.app_register
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
   %% lane B icon=terminal pill=caller tone=amber
   %% lane GH icon=server pill=target tone=purple
   participant CLI as CLI / API<br/>orbit · clients
-  participant GW as Gateway<br/>App registration
+  participant PHP as PHP Gateway<br/>App registration
+  participant R as Rust Gateway<br/>private projection
   participant B as Browser<br/>operator
   participant GH as GitHub<br/>App management
-  CLI->>GW: github:app:install<br/>POST /github/app/install
+  opt CLI preflight
+    CLI->>PHP: Read App state<br/>GET /github/app
+    %%> How:
+    %%> - The CLI uses the ordinary App Show route before sending install. Show has its own private invocation when selected.
+    PHP-->>CLI: Return App readiness
+    %%> Result:
+    %%> - A missing App allows the CLI to resolve a registration name. Other preflight errors stop it.
+  end
+  CLI->>PHP: github:app:install<br/>POST /github/app/install
   %%> Command:
   %%> - orbit github:app:install
   %%> - syntax: github:app:install [--name=NAME] [--owner=ORGANIZATION] [--json]
-  %%> How:
-  %%> - The CLI first uses App Show to decide whether to prompt for a name.
+  %%> Requirements:
+  %%> - PHP enforces Gateway access, validates the request and identifies the registered App.
   alt Authorized and App registered
-    GW-->>CLI: Return install URL<br/>pending operator action
+    PHP->>R: Project install step<br/>public App and observation
+    %%> Input:
+    %%> - Pass the redacted registered App and its matching public snapshot. PHP keeps all protected values.
+    R-->>PHP: Return install fields
     %%> Result:
-    %%> - Include observed accounts and their freshness. The CLI reports pending and leaves confirmation to the browser.
-    B->>GH: Choose installation
-    %%> How:
-    %%> - The operator chooses an account and repositories at GitHub. App Sync is a separate command.
+    %%> - Return the encoded URL, account list and observation freshness.
+    PHP-->>CLI: Return pending install
+    %%> Result:
+    %%> - Use the stock response fields and request ID.
+    opt Operator opens browser
+      B->>GH: Choose installation
+      %%> How:
+      %%> - The operator chooses an account and repositories at GitHub. Sync is separate.
+    end
   else Authorized and no App
-    Note over GW: Store pending registration
+    PHP-->>CLI: Return register URL
     %%> Result:
-    %%> - Bind a random state value, Gateway URL, name, optional owner and a one-hour expiry in protected settings.
-    GW-->>CLI: Return register URL
-    %%> Result:
-    %%> - The URL points to the authenticated Gateway page. The CLI reports pending.
-    B->>GW: Open registration page<br/>GET /github/app/register
+    %%> - Store the encrypted one-hour registration state and return the authenticated Gateway URL.
+    B->>PHP: Open registration page<br/>GET /github/app/register
     %%> Requirements:
-    %%> - Reach the Gateway over WireGuard with matching unexpired state.
+    %%> - Use Gateway access and matching unexpired state to get the App manifest.
     B->>GH: Confirm App manifest
     %%> How:
-    %%> - GitHub returns the browser to the Gateway with one-time conversion code and state.
-    B->>GW: Open App callback<br/>GET /github/app/callback
+    %%> - GitHub redirects the browser with the one-time conversion code and state.
+    B->>PHP: Open App callback<br/>GET /github/app/callback
     %%> Requirements:
-    %%> - Gateway access, matching unused state and a bounded nonempty code.
-    alt Callback admitted
-      Note over GW: Claim registration once
-      %%> Result:
-      %%> - Consume the pending state before any code exchange.
-      GW->>GH: Exchange one-time code
+    %%> - Check access, unused state and bounded code. Invalid or reused state gives github.registration_invalid.
+    opt Callback admitted
+      PHP->>GH: Exchange one-time code
       %%> How:
-      %%> - The trusted adapter validates the returned App metadata and RSA key.
-      alt Exchange and commit succeed
-        GW-->>B: Return redacted App<br/>after the settings commit
-        %%> Result:
-        %%> - Store App identity and encrypted key together. Clear displaced observation and pending state.
-        %%> - The operator can run install again to choose the account.
-      else Exchange or commit fails
-        GW--xB: Return registration error
-        %%> Result:
-        %%> - Provider refusal returns github.registration_failed. The consumed state cannot replay, and the operator starts again.
-      end
-    else Callback refused
-      GW--xB: Return callback error
+      %%> - Consume the pending state first. Check the returned App metadata and RSA key.
+      PHP-->>B: Return callback outcome
       %%> Result:
-      %%> - Invalid, expired or reused state gives github.registration_invalid.
+      %%> - Commit identity and encrypted key together and return redacted state. Provider refusal yields github.registration_failed, and the consumed state cannot replay.
     end
   else Request refused
-    GW--xCLI: Return request error
+    PHP--xCLI: Return request error
     %%> Result:
-    %%> - Preserve Gateway access and invalid input errors.
+    %%> - Keep the Gateway access and invalid input errors.
   end

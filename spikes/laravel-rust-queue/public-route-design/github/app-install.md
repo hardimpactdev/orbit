@@ -1,4 +1,4 @@
-# GitHub App Install
+# GitHub App Install R2
 
 [Annotated chart](app-install.mmd) · Draft for Instance 4225. `POST /api/v1/github/app/install` is the established `github.app_register` chart's front door. The CLI first calls [Show](app-show.md). The POST validates its optional name and owner and returns a pending browser step. When an App is registered it returns the App's GitHub installation URL, observed accounts and freshness. Otherwise it saves an encrypted, one-hour pending registration and returns the Gateway registration URL.
 
@@ -6,9 +6,11 @@ The same Gateway authority protects browser Register and Callback. Register serv
 
 ## Candidate and runtime replacement
 
-First scope is the registered-App branch of the authorized POST. Keep the existing PHP form validation and credential recognition. Supply Rust the same redacted App identity and matching public observation used by Show. Replace the registered branch of `InstallGitHubAppAction` with a read-only projector that emits the canonical encoded GitHub installation URL, ordered account names, the correct freshness and the stock response fields. The private key, pending registration state and provider token do not enter that projection. When no registered App is found, the existing PHP registration and its two browser routes own the entire exchange. Porting that branch would require a Gateway-held protected state store with atomic single-use claim, a one-time provider exchange and encrypted credential persistence. This candidate requires none of those writes.
+First scope is the registered-App branch of the authorized POST. Keep the existing PHP form validation and credential recognition. Supply Rust the redacted App identity and matching public observation read by the PHP custody adapter. It reads the public App JSON and decrypts the key locally to resolve credential presence. The POST calls its own projector once. Replace the registered branch of `InstallGitHubAppAction` with a read-only projector that emits the canonical encoded GitHub installation URL, ordered account names, the correct freshness and the stock response fields. The private key, pending registration state and provider token do not enter that projection. When no registered App is found, the existing PHP registration and its two browser routes own the entire exchange. Porting that branch would require a Gateway-held protected state store with atomic single-use claim, a one-time provider exchange and encrypted credential persistence. This candidate requires none of those writes.
 
-The selected POST has two chart steps and one ordinary exchange, plus one private Gateway-local read. The CLI Show preflight and optional human browser action retain their own exchanges. The selected POST calls no provider, starts no Operation and runs no worker.
+The selected POST has four numbered steps and adds one Gateway-local projection request/response to the ordinary request. The CLI adds a separate ordinary GET for Show before the POST. That GET may independently use the Show selector. On the interactive path the CLI invokes its platform browser launcher. The browser then makes its own requests. Registration uses the stock Gateway's fixed GitHub manifest-conversion POST after the browser callback, with a five-second connect timeout, a 15-second request timeout and redirects disabled. This conversion is outside the registered-App POST slice.
+
+The selected direct POST has zero browser, GitHub provider, signed order and worker calls. Ordinary PHP Activity still records the request, while the browser register and callback routes omit that middleware. These are source and design counts. Candidate measurements remain withheld.
 
 ## Proposed ordinary comparison
 
@@ -34,3 +36,6 @@ Stock checkout `1cb521c36259c51b1402d4e42b0bc3e070b19b23`.
 | `a00dbb8f93d0144f47b6aa6736319cfe9cc01c5f` | `docs/cli/github/app-install.mmd` |
 | `cbfe188d3bc7ba87716d22d687ffab169dfcbe98` | `docs/cli/github/app-install.mdx` |
 | `5cea647e64fa611aa7fb78463ba374b4fe54b4cc` | `docs/reference/github-app.md` |
+| `ca769badab251211136992c455f697d08745d062` | `apps/gateway/app/Domain/Settings/SettingRepository.php` |
+| `c123dbece9892091f943b38d81c8e03727f4ee15` | `apps/cli/app/Services/BrowserLauncher.php` |
+| `a964990a1bb2484b259c55bb081fd94a8c64020a` | `apps/gateway/app/Http/Middleware/RecordCommandActivity.php` |
