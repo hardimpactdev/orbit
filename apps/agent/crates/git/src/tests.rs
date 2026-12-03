@@ -2252,6 +2252,25 @@ fn at() -> serde_json::Value {
 }
 
 #[test]
+fn global_identity_read_reports_one_key_without_exposing_its_value() {
+    let order = json!({"at": at(), "key": "user.name"});
+    for (status, value, present) in [(0, "One Identity\n", true), (0, " \n", false), (1, "", false)] {
+        let system = recording(&[
+            ("/state?project=orbit-instances", Some(0), r#"{"status":"Running"}"#, ""),
+            ("getent passwd -- agent", Some(0), "agent:x:2750:2750::/home/agent:/bin/bash\n", ""),
+            ("config --global --get -- user.name", Some(status), value, ""),
+        ]);
+        let result = crate::config::config_read(&system, &order).unwrap();
+        assert_eq!(json!(result), json!({"present": present}));
+    }
+
+    let system = recording(&[]);
+    let unsupported = json!({"at": at(), "key": "credential.helper"});
+    assert_eq!(code(crate::config::config_read(&system, &unsupported)), "git.input_invalid");
+    assert!(system.script.unwrap().calls.lock().unwrap().is_empty());
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one recorded read, its every call checked"

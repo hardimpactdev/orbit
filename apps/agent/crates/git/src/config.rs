@@ -28,6 +28,43 @@ pub(crate) const CONDITIONAL_INCLUDE: &str = "include_if";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReadInput {
+    at: crate::At,
+    key: String,
+}
+
+/// Whether one global guest Git identity key has a nonblank value.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct IdentityPresent {
+    present: bool,
+}
+
+/// Check one admitted guest account's global Git identity without reading the whole configuration.
+///
+/// # Errors
+/// Refuses unsupported keys, unavailable guests and failed or oversized Git output.
+pub fn config_read(system: &NodeSystem, input: &Value) -> Result<IdentityPresent, Failure> {
+    let input: ReadInput = parse(input)?;
+    if !matches!(input.key.as_str(), "user.name" | "user.email") {
+        return Err(invalid("key is not user.name or user.email"));
+    }
+    let failed = || Failure::new(CODE, "cannot read the guest's global Git identity");
+    let system = system.capped(4096).limit_stderr(1024);
+    let guest = system.targeted(Some(&input.at), None).map_err(|_| failed())?;
+    let home = guest.home().map_err(|_| failed())?;
+    let ran = guest.with_home(&home)
+        .git(LOCAL_SECONDS, Path::new("/"), &["config", "--global", "--get", "--", &input.key])
+        .map_err(|_| failed())?;
+    let present = match ran.code {
+        Some(0) => !std::str::from_utf8(&ran.stdout).map_err(|_| failed())?.trim().is_empty(),
+        Some(1) => false,
+        _ => return Err(failed()),
+    };
+    Ok(IdentityPresent { present })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigInput {
     /// The configuration Git writes: the user's global one, which Git itself locates, or one file the order names.
     scope: Scope,

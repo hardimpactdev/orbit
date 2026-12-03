@@ -44,7 +44,7 @@ use serde::Deserialize;
 pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
-pub use config::config_ensure;
+pub use config::{config_ensure, config_read, IdentityPresent};
 pub use export::{bind_export, export_scan};
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};

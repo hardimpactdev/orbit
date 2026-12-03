@@ -55,6 +55,7 @@ final readonly class ExecutorOrderSigner
         'git.bundle.ensure',
         'git.checkout',
         'git.config.ensure',
+        'git.config.read',
         'git.export.scan',
         'git.fetch',
         'git.history.read',

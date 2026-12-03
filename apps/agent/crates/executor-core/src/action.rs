@@ -242,6 +242,8 @@ actions! {
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Check whether one global Git identity key is configured for a guest account.
+    GitConfigRead = "git.config.read", Git, Node, read_only;
     /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
     /// Its target is the Node.
     GitExportScan = "git.export.scan", Git, Node, read_only;
