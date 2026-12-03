@@ -46,7 +46,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Implement the composed guest execution and run the live paired composed completion proof."
+        "Finish composed workspace and runtime qualification and the Rust receipt graph, then run the paired composed live proof against the passing stock case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -62,7 +62,7 @@
       "implementation": {
         "commit": "ea52d09232",
         "missing_primitives": [
-          "Composed only: Guest inventory, workspace ownership traversal, runtime setup and PHP check, guest manager reload, and complete unit diagnostics"
+          "Composed only: Guest workspace ownership traversal and guest runtime setup/PHP verification."
         ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs"
@@ -103,6 +103,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:28:28Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-r5-retry.yaml"
+        },
+        {
+          "case_id": "instance-complete-composed-stock",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave5-composed-stock.json",
+          "notes": "The real stock clone handed off one captured Process to composed completion. Product Swamp succeeded, the guest unit matched its bytes and remained active, and the original T3 identity was preserved. Rust parity is pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "8b7880b0-1afa-48f1-ab68-607ff7ffabef",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:35:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed.yaml"
         }
       ]
     },
