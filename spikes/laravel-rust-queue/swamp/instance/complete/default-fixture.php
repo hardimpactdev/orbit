@@ -7,6 +7,7 @@ use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Instance;
+use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
@@ -40,6 +41,7 @@ if ($action === 'seed') {
         DB::table('node_roles')->insert(['node_id' => $id, 'role' => $role, 'status' => 'active']);
     }
     DB::table('node_roles')->insert(['node_id' => 1, 'role' => 'swamp', 'status' => 'active']);
+    Node::query()->findOrFail(2)->accessibleNodes()->syncWithoutDetaching([2]);
 
     // The existing app-dev guest uses the first bridge address. Record that allocation in the fixture DB only.
     DB::table('projects')->insert(['id' => 1, 'name' => 'Occupied bridge address', 'slug' => 'occupied-address',
