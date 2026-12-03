@@ -27,10 +27,20 @@ pub async fn stage(tx: &mut AnyTransaction<'_>, record: Completed<'_>) -> larave
         .bind(record.key.map(|(key, _)| key)).bind(record.key.map(|(_, fingerprint)| fingerprint))
         .insert_returning_id().await?.ok_or_else(|| laravel::abort_with(500, "Schedule control Operation missing"))?;
     committed_operation(tx, op, true, true).await?;
-    tx.query("update operations set status='succeeded', sequence=2, result='{\"ready\":true}',
-        state=json_object('swamp_start',json_object('key','operation:' || id,'workflow','operation-schedule-control')),
-        started_at=datetime('now'), finished_at=datetime('now') where id=?")
-        .bind(op).statement().await?;
+    let workflow = match record.kind {
+        "schedule.create" => "operation-schedule-create",
+        "schedule.destroy" => "operation-schedule-destroy",
+        _ => "operation-schedule-control",
+    };
+    tx.query(
+        "update operations set status='succeeded', sequence=2, result='{\"ready\":true}',
+        state=json_object('swamp_start',json_object('key','operation:' || id,'workflow',?)),
+        started_at=datetime('now'), finished_at=datetime('now') where id=?",
+    )
+    .bind(workflow)
+    .bind(op)
+    .statement()
+    .await?;
     committed_operation(tx, op, false, true).await?;
     Ok(op)
 }

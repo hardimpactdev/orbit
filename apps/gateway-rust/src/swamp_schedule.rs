@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
 use uuid::Uuid;
@@ -14,12 +14,13 @@ use uuid::Uuid;
 // Swamp can take 15 seconds to connect and 30 seconds to answer each request.
 const CLI_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const REMOVE_TRIGGER_TIMEOUT: Duration = Duration::from_secs(47);
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(184);
 
 pub(crate) const REMOVE_TRIGGER: &str = "/engine/schedule/remove-trigger";
 
 pub(crate) const CONTROL: &str = "/engine/schedule/workflow-control";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Control {
     Publish {
@@ -39,6 +40,21 @@ pub(crate) enum Control {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    CalendarInvalid,
+    Unavailable,
+}
+
+impl Failure {
+    fn status(self) -> laravel::axum::http::StatusCode {
+        match self {
+            Self::CalendarInvalid => laravel::axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Unavailable => laravel::axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
 pub(crate) async fn control(
     laravel::axum::Json(control): laravel::axum::Json<Control>,
 ) -> Result<laravel::axum::Json<Value>, laravel::axum::http::StatusCode> {
@@ -53,28 +69,30 @@ pub(crate) async fn control(
             content,
             command,
             calendar,
-        } => {
-            let workflow = worker
-                .publish(schedule, workflow, content, &command, calendar.as_deref())
-                .await;
-            workflow.map(|workflow| json!({"workflow": workflow}))
-        }
+        } => worker
+            .publish(schedule, workflow, content, &command, calendar.as_deref())
+            .await
+            .map(|workflow| json!({"workflow": workflow})),
         Control::SetTrigger { schedule, calendar } => worker
             .set_trigger(schedule, &calendar)
             .await
-            .then(|| json!({"ready": true})),
+            .map(|()| json!({"ready": true})),
         Control::Destroy {
             schedule,
             published,
         } => {
             let schedule = schedule.to_string();
-            (worker.remove_trigger(&schedule).await
+            if worker.remove_trigger(&schedule).await
                 && (!published || worker.delete_workflow(&schedule).await)
-                && worker.delete_command(&schedule).await)
-                .then(|| json!({"ready": true}))
+                && worker.delete_command(&schedule).await
+            {
+                Ok(json!({"ready": true}))
+            } else {
+                Err(Failure::Unavailable)
+            }
         }
     }
-    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    .map_err(Failure::status)?;
     Ok(laravel::axum::Json(result))
 }
 
@@ -121,9 +139,9 @@ impl Worker {
         .await
     }
 
-    async fn set_trigger(&self, id: Uuid, calendar: &str) -> bool {
+    async fn set_trigger(&self, id: Uuid, calendar: &str) -> Result<(), Failure> {
         let workflow = format!("schedule-{id}");
-        let Some(reply) = run(
+        let reply = run_checked(
             &[
                 "workflow",
                 "trigger",
@@ -135,13 +153,13 @@ impl Worker {
             None,
             None,
         )
-        .await
-        else {
-            return false;
-        };
-        serde_json::from_slice::<Value>(&reply).is_ok_and(|value| {
-            value["workflowName"] == workflow && value["entry"]["schedule"] == calendar
-        })
+        .await?;
+        serde_json::from_slice::<Value>(&reply)
+            .is_ok_and(|value| {
+                value["workflowName"] == workflow && value["entry"]["schedule"] == calendar
+            })
+            .then_some(())
+            .ok_or(Failure::Unavailable)
     }
 
     async fn publish(
@@ -151,10 +169,10 @@ impl Worker {
         mut content: serde_json::Map<String, Value>,
         command: &str,
         calendar: Option<&str>,
-    ) -> Option<Uuid> {
+    ) -> Result<Uuid, Failure> {
         let name = format!("schedule-{id}");
         let key = format!("schedule-command-{id}");
-        run(
+        run_checked(
             &["vault", "put", "orbit-control-inputs", &key, "--force"],
             Some(command.as_bytes()),
             None,
@@ -163,43 +181,61 @@ impl Worker {
         let workflow = match workflow {
             Some(id) => id,
             None => {
-                let reply = run(&["workflow", "create", &name], None, None).await?;
-                let record: Value = serde_json::from_slice(&reply).ok()?;
+                let reply = run_checked(&["workflow", "create", &name], None, None).await?;
+                let record: Value =
+                    serde_json::from_slice(&reply).map_err(|_| Failure::Unavailable)?;
                 if record["name"] != name {
-                    return None;
+                    return Err(Failure::Unavailable);
                 }
-                Uuid::parse_str(record["id"].as_str()?).ok()?
+                record["id"]
+                    .as_str()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or(Failure::Unavailable)?
             }
         };
         content.insert("id".into(), json!(workflow));
         content.insert("name".into(), json!(name));
-        let content = serde_json::to_vec(&content).ok()?;
-        run(
+        let content = serde_json::to_vec(&content).map_err(|_| Failure::Unavailable)?;
+        run_checked(
             &["workflow", "edit", &workflow.to_string()],
             Some(&content),
             None,
         )
         .await?;
-        let armed = match calendar {
-            Some(calendar) => self.set_trigger(id, calendar).await,
-            None => self.remove_trigger(&id.to_string()).await,
-        };
-        armed.then_some(workflow)
+        match calendar {
+            Some(calendar) => self.set_trigger(id, calendar).await?,
+            None => {
+                if !self.remove_trigger(&id.to_string()).await {
+                    return Err(Failure::Unavailable);
+                }
+            }
+        }
+        Ok(workflow)
     }
 
     async fn run(&self, args: &[&str], deleting_workflow: Option<&str>) -> bool {
-        run(args, None, Some(deleting_workflow)).await.is_some()
+        run_checked(args, None, Some(deleting_workflow))
+            .await
+            .is_ok()
     }
 }
 
-async fn run(args: &[&str], input: Option<&[u8]>, absent: Option<Option<&str>>) -> Option<Vec<u8>> {
-    let server = std::env::var_os("SWAMP_SERVE_URL").filter(|value| !value.is_empty())?;
-    let token = std::env::var_os("SWAMP_SERVER_TOKEN_FILE").filter(|value| !value.is_empty())?;
+async fn run_checked(
+    args: &[&str],
+    input: Option<&[u8]>,
+    absent: Option<Option<&str>>,
+) -> Result<Vec<u8>, Failure> {
+    let server = std::env::var_os("SWAMP_SERVE_URL")
+        .filter(|value| !value.is_empty())
+        .ok_or(Failure::Unavailable)?;
+    let token = std::env::var_os("SWAMP_SERVER_TOKEN_FILE")
+        .filter(|value| !value.is_empty())
+        .ok_or(Failure::Unavailable)?;
     let stdin = match input {
         Some(content) => {
-            let mut file = tempfile::tempfile().ok()?;
-            file.write_all(content).ok()?;
-            file.rewind().ok()?;
+            let mut file = tempfile::tempfile().map_err(|_| Failure::Unavailable)?;
+            file.write_all(content).map_err(|_| Failure::Unavailable)?;
+            file.rewind().map_err(|_| Failure::Unavailable)?;
             Stdio::from(file)
         }
         None => Stdio::null(),
@@ -216,23 +252,46 @@ async fn run(args: &[&str], input: Option<&[u8]>, absent: Option<Option<&str>>) 
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+        .map_err(|_| Failure::Unavailable)?;
+    let stdout = child.stdout.take().ok_or(Failure::Unavailable)?;
+    let stderr = child.stderr.take().ok_or(Failure::Unavailable)?;
     tokio::time::timeout(CLI_TIMEOUT, async {
-        let (reply, diagnostic) =
-            tokio::try_join!(read(stdout, 65_536), read(stderr, 8192)).ok()?;
-        if child.wait().await.ok()?.success() {
-            Some(reply)
+        let (reply, diagnostic) = tokio::try_join!(read(stdout, 65_536), read(stderr, 8192))
+            .map_err(|_| Failure::Unavailable)?;
+        if child
+            .wait()
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .success()
+        {
+            Ok(reply)
         } else if absent.is_some_and(|workflow| acceptable_absence(&diagnostic, workflow)) {
-            Some(Vec::new())
+            Ok(Vec::new())
+        } else if calendar_rejected(&diagnostic) {
+            Err(Failure::CalendarInvalid)
         } else {
-            None
+            Err(Failure::Unavailable)
         }
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(Err(Failure::Unavailable))
+}
+
+fn calendar_rejected(diagnostic: &[u8]) -> bool {
+    let Ok(diagnostic) = std::str::from_utf8(diagnostic) else {
+        return false;
+    };
+    let diagnostic = match diagnostic.split_once('\n') {
+        Some((banner, payload)) if banner.trim_start().starts_with("Remote ") => payload,
+        _ => diagnostic,
+    };
+    let Ok(error) = serde_json::from_str::<Value>(diagnostic) else {
+        return false;
+    };
+    matches!(
+        error["code"].as_str(),
+        Some("workflow_trigger_set_failed" | "workflow_edit_failed")
+    )
 }
 
 async fn read(stream: impl tokio::io::AsyncRead + Unpin, limit: u64) -> std::io::Result<Vec<u8>> {

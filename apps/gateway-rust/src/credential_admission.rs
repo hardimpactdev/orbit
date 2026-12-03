@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
-use crate::families::core_ops::vault_public;
-use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
+use crate::families::core_ops::{
+    analytics_http, analytics_update, metrics_credential_admission, schedule_create, vault_public,
+};
 use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
@@ -104,6 +105,9 @@ pub(crate) enum Operation {
     },
     Vault {
         input: vault_public::Admission,
+    },
+    ScheduleCronCreate {
+        input: schedule_create::CronCreateInput,
     },
 }
 
@@ -329,6 +333,15 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             Operation::Vault { input } => {
                 vault_public::commit(&request.request_id, request.caller, request.replay, input)
                     .await
+            }
+            Operation::ScheduleCronCreate { input } => {
+                schedule_create::commit_cron(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    input,
+                )
+                .await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

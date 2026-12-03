@@ -291,6 +291,25 @@ it('renders a selected Schedule listener timeout as an Orbit API error', functio
     expect(Activity::query()->where('request_id', $requestId)->count())->toBe(0);
 });
 
+it('passes Schedule creation through unchanged and leaves Activity to Rust', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/backend.sock']);
+    $body = '{"target_type":"node","target_id":'.$this->target->id.',"name":"nightly","calendar":"0 0 * * *","command":"echo hi"}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 91]], 202));
+
+    $this->call('POST', '/api/v1/schedules', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-create-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 91);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/schedules'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'schedule-create-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:create')->count())->toBe(0);
+});
+
 it('announces the cached desired CLI version on PHP firewall reads', function (): void {
     $peer = json_decode(file_get_contents(base_path('../../packages/php-sdk/fixtures/gateway/gateway-status/peer.json')), true, flags: JSON_THROW_ON_ERROR)['body']['data'];
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'app.version' => $peer['version']]);

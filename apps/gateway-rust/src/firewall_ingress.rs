@@ -296,10 +296,11 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && request.method() == laravel::axum::http::Method::POST
-        && path
-            .strip_prefix("/api/v1/schedules/")
-            .and_then(|path| path.strip_suffix("/disable"))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        && (path == "/api/v1/schedules"
+            || path
+                .strip_prefix("/api/v1/schedules/")
+                .and_then(|path| path.strip_suffix("/disable"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')));
     let public_conn_held_session = matches!(
         *request.method(),
         laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD

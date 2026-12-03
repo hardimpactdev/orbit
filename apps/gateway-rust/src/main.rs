@@ -758,6 +758,14 @@ fn main() -> ExitCode {
                         .middleware(laravel::http::middleware::Timeout::after(
                             std::time::Duration::from_secs(182),
                         ));
+                    route
+                        .post(
+                            schedule_admission::create_target::PATH,
+                            schedule_admission::create_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
                     route.post(
                         schedule_admission::disable_target::PATH,
                         schedule_admission::disable_target::qualify,

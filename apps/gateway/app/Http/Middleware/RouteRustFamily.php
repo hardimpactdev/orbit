@@ -50,6 +50,7 @@ final readonly class RouteRustFamily
             'conn:environment:session' => ['conn', 'conn.session_hold'],
         ],
         'POST' => [
+            'schedule:create' => ['schedule', 'schedule.create'],
             'schedule:disable' => ['schedule', 'schedule.disable'],
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],

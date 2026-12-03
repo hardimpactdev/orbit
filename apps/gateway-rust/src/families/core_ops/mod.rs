@@ -12,6 +12,7 @@ pub(crate) mod process_control;
 mod process_lifecycle;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
+pub(crate) mod schedule_create;
 pub(crate) mod schedule_cron;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
@@ -36,6 +37,9 @@ use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_creat
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
+        route
+            .post("/v1/schedules", schedule_create::public_create)
+            .middleware(Timeout::after(Duration::from_secs(229)));
         route
             .post(
                 "/v1/schedules/{schedule}/disable",

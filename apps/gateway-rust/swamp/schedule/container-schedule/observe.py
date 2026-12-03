@@ -139,6 +139,11 @@ def main():
         expected = "/api/v1" + path + "/disable"
         trace = (base / "rust-family.log").read_text().splitlines()
         assert any(
+            row[0] == "POST" and row[1] == "/api/v1/schedules" and row[3] == 202
+            for line in trace if line.startswith("family-ingress ")
+            for row in [json.loads(line.removeprefix("family-ingress "))]
+        )
+        assert any(
             row[0] == "POST" and row[1] == expected and row[3] == 202
             for line in trace if line.startswith("family-ingress ")
             for row in [json.loads(line.removeprefix("family-ingress "))]
@@ -147,6 +152,7 @@ def main():
         assert desired == ("disabled",)
         (base / "container-disable-evidence.json").write_text(json.dumps({
             "signed_controls": observed,
+            "create_listener": "rust",
             "disable_listener": "rust",
             "timer_active_state": state,
             "desired_timer_state": desired[0],
