@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace App\Domain\ConnServer;
 
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\MachineSoftware\ConnServerRelease;
 use App\Models\Operation;
 use Illuminate\Support\Str;
 
+/** @phpstan-import-type ConnServerNodeIntent from ConnServerRollout */
 final readonly class RustConnServerRollout
 {
     private const array Actions = ['archive.member.read', 'file.delete_if_digest', 'file.download.ensure',
@@ -15,21 +17,21 @@ final readonly class RustConnServerRollout
 
     public function __construct(private RustReceiptPlan $worker) {}
 
-    /** @param array<string, mixed> $intent
+    /** @param array<int, ConnServerNodeIntent> $nodes
      * @return array<string,array<string,mixed>>|null
      */
-    public function plan(array $intent): ?array
+    public function plan(ConnServerRelease $release, array $nodes): ?array
     {
-        $pin = $intent['linux'];
-        $version = $intent['version'];
-        $host = parse_url($pin['url'], PHP_URL_HOST);
-        if (! is_string($host) || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $pin['url']) !== 1
+        $pin = $release->linux;
+        $version = $release->version;
+        $host = parse_url($pin->location, PHP_URL_HOST);
+        if (! is_string($host) || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $pin->location) !== 1
             || preg_match('/\A[0-9][0-9A-Za-z.+-]{0,80}\z/D', $version) !== 1) {
             return null;
         }
         $qualified = config()->array('orbit.rust_conn_server_rollout_nodes');
         $steps = [];
-        foreach ($intent['nodes'] as $member) {
+        foreach ($nodes as $member) {
             $id = $member['node_id'];
             $server = $member['server'];
             if (! in_array((string) $id, $qualified, true) || ! isset($member['tool_id']) || $server['platform'] !== 'linux'
@@ -43,7 +45,7 @@ final readonly class RustConnServerRollout
             $prefix = $id.'-';
             $stage = dirname($server['path']).'/.stage-'.Str::uuid();
             $archive = $stage.'/conn-server.tar.gz';
-            $sha = $pin['sha256'];
+            $sha = $pin->digest;
             $entry = "conn-server-{$version}-linux-x64/conn-server";
             $absence = ['state' => 'absent'];
             $read = static fn (string $path, array $expect): array => ['action' => 'file.read', 'input' => ['path' => $path], 'expect' => $expect];
@@ -53,7 +55,7 @@ final readonly class RustConnServerRollout
                 'stage-before' => $read($stage, $absence),
                 'stage' => ['action' => 'file.ensure', 'input' => ['path' => $stage, 'state' => 'directory',
                     'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700']]],
-                'download' => ['action' => 'file.download.ensure', 'input' => ['path' => $archive, 'url' => $pin['url'],
+                'download' => ['action' => 'file.download.ensure', 'input' => ['path' => $archive, 'url' => $pin->location,
                     'redirect_hosts' => $host === 'github.com' ? ['release-assets.githubusercontent.com'] : [],
                     'expected' => 'absent', 'sha256' => $sha, 'max_bytes' => 134_217_728, 'budget_ms' => 90_000,
                     'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600']],

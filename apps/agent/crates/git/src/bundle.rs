@@ -77,6 +77,10 @@ pub struct Head {
 ///
 /// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.ref_missing` or
 /// `git.bundle_failed`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Failure> {
     let input: BundleInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;

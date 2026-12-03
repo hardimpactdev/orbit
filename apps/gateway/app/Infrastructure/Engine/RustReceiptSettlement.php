@@ -8,7 +8,6 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\InstanceFinalize;
 use App\Domain\Instances\RustInstanceFinalize;
 use App\Domain\Nodes\NodeSettingsProjection;
-use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Proof\ProofSeeds;
@@ -47,7 +46,8 @@ final readonly class RustReceiptSettlement
             && ($operation->kind !== ProofSeeds::Kind || $step->first_sent_ms === null || $now < $step->first_sent_ms + $step->budget_ms)) {
             return;
         }
-        $participants = $engine['receipt_plan']['participants'] ?? null;
+        $plan = $engine['receipt_plan'] ?? null;
+        $participants = is_array($plan) ? ($plan['participants'] ?? null) : null;
         if (is_array($participants) && (! in_array($step->node_id, $participants, true)
             || ($publication['node'] ?? null) !== $step->node_id || ($publication['target'] ?? null) !== $step->target)) {
             return;

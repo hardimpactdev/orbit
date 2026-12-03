@@ -24,6 +24,10 @@ pub(crate) struct GuardedRename {
     instance_uuid: String,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub(crate) fn invoke(
     system: &NodeSystem,
     tree: &Path,

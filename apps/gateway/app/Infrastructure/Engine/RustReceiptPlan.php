@@ -103,7 +103,7 @@ final readonly class RustReceiptPlan
             throw new RuntimeException('engine.plan_node_invalid');
         }
         foreach ($participants as $node) {
-            if (! is_int($node) || $node < 1) {
+            if ($node < 1) {
                 throw new RuntimeException('engine.plan_node_invalid');
             }
         }

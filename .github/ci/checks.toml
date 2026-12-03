@@ -266,8 +266,10 @@ inputs = [
   ".github/workflows/docs-site.yml",
   "!bin/docs-openapi",
 ]
-cost = 85 # ESTIMATE: previous 70s plus 15s for the PR impact gate (local max 6.17s × 2.1 + 1).
-ceiling = 120
+# Hosted setup took about 90s. With the split coverage glob, local index and
+# lint took 9s, impact took 3s, and Docs Pest took 67s.
+cost = 180
+ceiling = 300
 
 [check.api-reference]
 inputs = [

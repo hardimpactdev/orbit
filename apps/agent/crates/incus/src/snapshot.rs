@@ -326,11 +326,11 @@ fn refuse_dependent(
     project: &str,
     instance_name: &str,
 ) -> Result<(), Failure> {
-    let path = format!("/1.0/instances/{}?project={}", instance_name, project);
+    let path = format!("/1.0/instances/{instance_name}?project={project}");
     let Some((instance, _)) = client.get(&path)? else {
         return Err(Failure::new(
             "incus.instance_missing",
-            format!("{} in {}", instance_name, project),
+            format!("{instance_name} in {project}"),
         ));
     };
     if instance.get("name").and_then(Value::as_str) != Some(instance_name) {

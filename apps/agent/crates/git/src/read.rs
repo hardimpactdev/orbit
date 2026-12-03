@@ -46,9 +46,9 @@ struct ReadInput {
     /// branch.
     #[serde(default)]
     counts_only: bool,
-    /// Also return the committed tree of the HEAD reported by counts_only.
-    #[serde(default)]
-    head_tree: bool,
+    /// Also return the committed tree of the HEAD reported by `counts_only`.
+    #[serde(default, deserialize_with = "head_tree_requested")]
+    head_tree: HeadTree,
     /// Also tell whether an index entry has skip-worktree or assume-unchanged set.
     #[serde(default)]
     index_flags: bool,
@@ -57,8 +57,8 @@ struct ReadInput {
     source_identity: Option<String>,
     /// Decode paths, branch names and stash labels as UTF-8 with U+FFFD instead of failing, and answer `heads` as a list
     /// of pairs, so two names that decode alike stay two entries.
-    #[serde(default)]
-    lossy_names: bool,
+    #[serde(default, deserialize_with = "name_decoding")]
+    lossy_names: Decoding,
     /// Paths that `untracked` leaves out, compared after the read's own decoding: a list, or a blob of a JSON list.
     #[serde(default, deserialize_with = "crate::given")]
     untracked_except: Option<Except>,
@@ -75,6 +75,31 @@ struct ReadInput {
     /// `git.worktree.excludes_file`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum HeadTree {
+    #[default]
+    Omit,
+    Include,
+}
+
+fn head_tree_requested<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HeadTree, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        HeadTree::Include
+    } else {
+        HeadTree::Omit
+    })
+}
+
+fn name_decoding<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Decoding, D::Error> {
+    Ok(if bool::deserialize(deserializer)? {
+        Decoding::Lossy
+    } else {
+        Decoding::Exact
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +280,10 @@ pub enum Worktree {
 ///
 /// `git.input_invalid`, `git.ref_symbolic`, `git.repository_refused` or `git.read_failed`, also for a path that is there
 /// but is no work tree's own folder.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Failure> {
     let input: ReadInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
@@ -263,7 +292,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
     }
-    if input.head_tree && !input.counts_only {
+    if input.head_tree == HeadTree::Include && !input.counts_only {
         return Err(crate::invalid("head_tree requires counts_only"));
     }
     if input.index_flags && !input.counts_only {
@@ -316,11 +345,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only {
         return counted(system, &tree, &input);
     }
-    let decoding = if input.lossy_names {
-        Decoding::Lossy
-    } else {
-        Decoding::Exact
-    };
+    let decoding = input.lossy_names;
     let branch = head_branch_decoded(system, CODE, &tree, decoding)?;
     // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
     // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
@@ -423,7 +448,7 @@ fn fill_lists(
 impl ReadInput {
     /// Whether the order asks for any of `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`.
     fn optioned(&self) -> bool {
-        self.lossy_names
+        self.lossy_names == Decoding::Lossy
             || self.untracked_except.is_some()
             || self.heads_bound.is_some()
             || self.stashes_except.is_some()
@@ -525,12 +550,16 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
     let toplevel = system.text(CODE, tree, &["rev-parse", "--show-toplevel"])?;
     let status = system.bytes(CODE, tree, &status_args(input))?;
     let listed = listed(&status)?;
-    let head_tree = if input.head_tree {
-        listed.head.as_deref().map(|head| -> Result<String, Failure> {
-            let revision = format!("{}^{{tree}}", crate::commit(head)?);
-            let oid = system.text(CODE, tree, &["rev-parse", "--verify", &revision])?;
-            Ok(crate::commit(oid.trim_end_matches('\n'))?.to_owned())
-        }).transpose()?
+    let head_tree = if input.head_tree == HeadTree::Include {
+        listed
+            .head
+            .as_deref()
+            .map(|head| -> Result<String, Failure> {
+                let revision = format!("{}^{{tree}}", crate::commit(head)?);
+                let oid = system.text(CODE, tree, &["rev-parse", "--verify", &revision])?;
+                Ok(crate::commit(oid.trim_end_matches('\n'))?.to_owned())
+            })
+            .transpose()?
     } else {
         None
     };
@@ -898,7 +927,7 @@ fn shaped(
             }),
         ));
     }
-    if input.lossy_names {
+    if input.lossy_names == Decoding::Lossy {
         return Ok((Heads::Listed(heads), Stashes::Listed(stashes)));
     }
     let mut mapped = BTreeMap::new();

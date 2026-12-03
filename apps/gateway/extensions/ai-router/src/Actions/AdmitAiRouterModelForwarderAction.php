@@ -133,7 +133,7 @@ final readonly class AdmitAiRouterModelForwarderAction
     {
         return DB::transaction(function () use ($router, $node, $intent, $digest, $triggeredBy, $requestId): ?Operation {
             if ($this->guard->node()?->id !== $router->id || $this->guard->applied($router)
-                || $this->forwarder->last($router, $node) !== ['bridge' => $intent['forwarder']['bridge'], 'address' => $intent['forwarder']['address']]) {
+                || $this->forwarder->last($router, $node) !== ['bridge' => data_get($intent, 'forwarder.bridge'), 'address' => data_get($intent, 'forwarder.address')]) {
                 return null;
             }
             $steps = app(RustAiRouterModelForwarderAdmission::class)->plan($router, $node, $intent);

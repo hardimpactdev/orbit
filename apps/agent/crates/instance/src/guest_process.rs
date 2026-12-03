@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Failure, System, INCUS};
+use crate::{Failure, INCUS, System};
 
 const READ_PROPERTIES: &str =
     "LoadState,Description,InvocationID,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus";
@@ -149,7 +149,7 @@ impl Service {
         Ok(())
     }
 
-    fn exec(&self, system: &impl System, args: &[String]) -> Result<String, Failure> {
+    fn exec(&self, system: &impl System, command: &[String]) -> Result<String, Failure> {
         let mut argv = [
             INCUS,
             "exec",
@@ -162,7 +162,7 @@ impl Service {
         ]
         .map(str::to_owned)
         .to_vec();
-        argv.extend_from_slice(args);
+        argv.extend_from_slice(command);
         system.run(5, &argv, None).map_err(|_| unavailable())
     }
 
@@ -349,106 +349,6 @@ pub fn read(system: &impl System, input: &Value) -> Result<Value, Failure> {
     serde_json::to_value(observed).map_err(|_| unavailable())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, collections::VecDeque};
-
-    use serde_json::json;
-
-    use super::*;
-
-    const GENERATION: &str = "42f89616-bdb8-4ef6-81fc-db95020abad1";
-    const TOKEN: &str = "ba292110ba414ac6a11e39c77f04e136";
-    const INVOCATION: &str = "fa69087f017781b7ee3b6b18c3602c4a";
-
-    struct Guest {
-        replies: RefCell<VecDeque<String>>,
-        commands: RefCell<Vec<Vec<String>>>,
-    }
-
-    impl Guest {
-        fn new(replies: &[&str]) -> Self {
-            Self {
-                replies: RefCell::new(replies.iter().map(|reply| (*reply).to_owned()).collect()),
-                commands: RefCell::default(),
-            }
-        }
-    }
-
-    impl System for Guest {
-        fn run(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<String, String> {
-            assert!(stdin.is_none());
-            self.commands.borrow_mut().push(argv.to_vec());
-            self.replies
-                .borrow_mut()
-                .pop_front()
-                .ok_or("unexpected call".into())
-        }
-
-        fn blob(&self, _: &str) -> Result<Vec<u8>, String> {
-            unreachable!()
-        }
-
-        fn read(&self, _: &str) -> Result<Vec<u8>, String> {
-            unreachable!()
-        }
-    }
-
-    fn service() -> Value {
-        json!({"project":"instances", "name":"instance-27","generation":GENERATION,
-            "unit":format!("check-{TOKEN}.service"), "token":TOKEN})
-    }
-
-    fn status(invocation: &str) -> String {
-        format!("LoadState=loaded\nDescription=Guest process {TOKEN}\nInvocationID={invocation}\nActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n")
-    }
-
-    #[test]
-    fn launches_only_in_the_current_guest_and_reports_exit_of_its_invocation() {
-        let held = status(INVOCATION);
-        let guest = Guest::new(&[GENERATION, "", "", GENERATION, "present", &held]);
-        let input = json!({"service":service(), "uid":1001, "gid":1001, "directory":"/srv/workspace",
-            "argv":["/usr/bin/true"], "seconds":2});
-        assert_eq!(
-            start(&guest, &input).unwrap(),
-            json!({"invocation":INVOCATION, "state":"finished", "result":"success", "exit_code":0})
-        );
-        let commands = guest.commands.borrow();
-        assert!(commands[2].iter().any(|arg| arg == "--uid=1001"));
-        assert!(commands[2]
-            .iter()
-            .any(|arg| arg == "--property=RuntimeMaxSec=2s"));
-        assert!(commands[2]
-            .iter()
-            .any(|arg| arg == "--property=StandardOutput=null"));
-    }
-
-    #[test]
-    fn rejects_a_mismatched_invocation_without_stopping_it() {
-        let held = status(INVOCATION);
-        let guest = Guest::new(&[GENERATION, "present", &held]);
-        let input = json!({"service":service(), "invocation":TOKEN});
-        assert_eq!(
-            stop(&guest, &input).unwrap_err().code,
-            "systemd.guest_service_stale"
-        );
-        assert!(!guest
-            .commands
-            .borrow()
-            .iter()
-            .flatten()
-            .any(|arg| arg == "stop"));
-    }
-
-    #[test]
-    fn recovers_invocation_identity_after_an_ambiguous_start() {
-        let held = status(INVOCATION);
-        let guest = Guest::new(&[GENERATION, "present", &held, GENERATION]);
-        let input = json!({"service":service()});
-        assert_eq!(read(&guest, &input).unwrap()["invocation"], INVOCATION);
-    }
-}
-
 /// Stops and removes a transient service only if it still has the expected invocation.
 ///
 /// # Errors
@@ -478,4 +378,114 @@ pub fn stop(system: &impl System, input: &Value) -> Result<Value, Failure> {
         return Err(unavailable());
     }
     Ok(serde_json::json!({"invocation":input.invocation,"state":"removed"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::VecDeque};
+
+    use serde_json::json;
+
+    use super::*;
+
+    const GENERATION: &str = "42f89616-bdb8-4ef6-81fc-db95020abad1";
+    const TOKEN: &str = "ba292110ba414ac6a11e39c77f04e136";
+    const INVOCATION: &str = "fa69087f017781b7ee3b6b18c3602c4a";
+
+    struct Guest {
+        replies: RefCell<VecDeque<String>>,
+        commands: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl Guest {
+        fn new(replies: &[&str]) -> Self {
+            Self {
+                replies: RefCell::new(replies.iter().map(|reply| (*reply).to_owned()).collect()),
+                commands: RefCell::default(),
+            }
+        }
+    }
+
+    impl System for Guest {
+        fn run(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<String, String> {
+            if stdin.is_some() {
+                return Err("unexpected stdin".into());
+            }
+            self.commands.borrow_mut().push(argv.to_vec());
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .ok_or("unexpected call".into())
+        }
+
+        fn blob(&self, _: &str) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+
+        fn read(&self, _: &str) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+    }
+
+    fn service() -> Value {
+        json!({"project":"instances", "name":"instance-27","generation":GENERATION,
+            "unit":format!("check-{TOKEN}.service"), "token":TOKEN})
+    }
+
+    fn status(invocation: &str) -> String {
+        format!(
+            "LoadState=loaded\nDescription=Guest process {TOKEN}\nInvocationID={invocation}\nActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n"
+        )
+    }
+
+    #[test]
+    fn launches_only_in_the_current_guest_and_reports_exit_of_its_invocation() {
+        let held = status(INVOCATION);
+        let guest = Guest::new(&[GENERATION, "", "", GENERATION, "present", &held]);
+        let input = json!({"service":service(), "uid":1001, "gid":1001, "directory":"/srv/workspace",
+            "argv":["/usr/bin/true"], "seconds":2});
+        assert_eq!(
+            start(&guest, &input).unwrap(),
+            json!({"invocation":INVOCATION, "state":"finished", "result":"success", "exit_code":0})
+        );
+        let commands = guest.commands.borrow();
+        assert!(commands[2].iter().any(|arg| arg == "--uid=1001"));
+        assert!(
+            commands[2]
+                .iter()
+                .any(|arg| arg == "--property=RuntimeMaxSec=2s")
+        );
+        assert!(
+            commands[2]
+                .iter()
+                .any(|arg| arg == "--property=StandardOutput=null")
+        );
+    }
+
+    #[test]
+    fn rejects_a_mismatched_invocation_without_stopping_it() {
+        let held = status(INVOCATION);
+        let guest = Guest::new(&[GENERATION, "present", &held]);
+        let input = json!({"service":service(), "invocation":TOKEN});
+        assert_eq!(
+            stop(&guest, &input).unwrap_err().code,
+            "systemd.guest_service_stale"
+        );
+        assert!(
+            !guest
+                .commands
+                .borrow()
+                .iter()
+                .flatten()
+                .any(|arg| arg == "stop")
+        );
+    }
+
+    #[test]
+    fn recovers_invocation_identity_after_an_ambiguous_start() {
+        let held = status(INVOCATION);
+        let guest = Guest::new(&[GENERATION, "present", &held, GENERATION]);
+        let input = json!({"service":service()});
+        assert_eq!(read(&guest, &input).unwrap()["invocation"], INVOCATION);
+    }
 }

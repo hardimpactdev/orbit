@@ -14,6 +14,7 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Firewall\UfwRuleShape;
 use App\Infrastructure\Nodes\NodeAgentFootprint;
 use App\Models\Node;
+use App\Support\ValidatedData;
 
 final readonly class RustAiRouterModelForwarderApply
 {
@@ -42,13 +43,15 @@ final readonly class RustAiRouterModelForwarderApply
         $guard = $router->wireguard_ip;
         $witnessId = SwampNode::idOrNull();
         $witness = $witnessId === null ? null : Node::query()->find($witnessId);
-        $witnessIp = $witness?->wireguard_ip;
+        if ($witness === null || $witness->status !== LifecycleStatus::Active) {
+            return null;
+        }
+        $witnessIp = $witness->wireguard_ip;
         if (($intent['state'] ?? null) !== 'present' || data_get($intent, 'forwarder.state') !== 'present'
             || ! is_string($bridge) || preg_match('/\A[A-Za-z][A-Za-z0-9_.-]{0,14}\z/D', $bridge) !== 1
             || ! $this->ipv4($address) || ! $this->ipv4($source) || ! $this->ipv4($guard) || ! $this->ipv4($witnessIp)
             || $source === $guard || $source === $witnessIp || $guard === $witnessIp
             || in_array(self::ProbeAddress, [$address, $source, $guard, $witnessIp], true)
-            || ! $witness instanceof Node || $witness->status !== LifecycleStatus::Active
             || count(array_unique([$router->id, $node->id, $witness->id])) !== 3
             || Ipv4Subnet::from(WireGuardAddressAllocator::ReservedRange)->contains($witnessIp)
             || ! $this->eligibility->allows($router) || ! $this->eligibility->allows($node) || ! $this->eligibility->allows($witness)
@@ -60,7 +63,7 @@ final readonly class RustAiRouterModelForwarderApply
         if ($this->guard->appliedDigest($router) !== $this->guard->digest($prior)) {
             return null;
         }
-        $guardSha = hash('sha256', $prior['caddyfile']);
+        $guardSha = hash('sha256', ValidatedData::string($prior['caddyfile'] ?? null));
         $credentials = [
             'task-key' => ['path' => AiRouterTaskGuard::Directory.'/task.key', 'sha256' => hash('sha256', $this->secrets->task())],
             'anchor-key' => ['path' => AiRouterTaskGuard::Directory.'/anchor.key',
@@ -127,14 +130,19 @@ final readonly class RustAiRouterModelForwarderApply
      */
     public function steps(Node $router, Node $node, Node $witness, array $intent, string $guardSha, int $ifindex, array $credentials): array
     {
-        $forwarder = $intent['forwarder'];
-        $bridge = ['interface' => $forwarder['bridge'], 'address' => $forwarder['address']];
+        $forwarder = ValidatedData::object($intent['forwarder'] ?? null);
+        $bridge = [
+            'interface' => ValidatedData::string($forwarder['bridge'] ?? null),
+            'address' => ValidatedData::string($forwarder['address'] ?? null),
+        ];
+        $routerIp = $this->guard->address($router);
+        $witnessIp = $this->guard->address($witness);
         $directory = AiRouterModelForwarder::Directory;
         $unit = AiRouterModelForwarder::Unit;
         $tableUnit = AiRouterModelForwarder::TableUnit;
         $user = AiRouterModelForwarder::User;
         $guardConfig = AiRouterTaskGuard::Directory.'/Caddyfile';
-        $guard = $router->wireguard_ip.':'.AiRouterTaskGuard::Port;
+        $guard = $routerIp.':'.AiRouterTaskGuard::Port;
         $listener = $bridge['address'].':'.AiRouterModelForwarder::Port;
         $scope = ['node' => $node->id, 'target' => $node->id.':'.AiRouterModelForwarder::TableScope];
         $table = ['family' => 'inet', 'table' => AiRouterModelForwarder::Table];
@@ -149,20 +157,20 @@ final readonly class RustAiRouterModelForwarderApply
             'verify-guard-task-slot' => $this->step($router->id, 'file.private.match', $credentials['task-key'], ['matches' => true]),
             'verify-guard-anchor-slot' => $this->step($router->id, 'file.private.match', $credentials['anchor-key'], ['matches' => true]),
             'guard-current' => $credentialProbe,
-            'witness-ssh' => $this->connect($witness->id, $witness->wireguard_ip, $router->wireguard_ip.':22', 'connected'),
-            'witness-guard-before' => $this->connect($witness->id, $witness->wireguard_ip, $guard, 'timed_out'),
+            'witness-ssh' => $this->connect($witness->id, $witnessIp, $routerIp.':22', 'connected'),
+            'witness-guard-before' => $this->connect($witness->id, $witnessIp, $guard, 'timed_out'),
             'create-account' => $this->step($node->id, 'account.ensure', [
                 'state' => 'present', 'user' => $user, 'group' => $user, 'home' => '/nonexistent',
                 'shell' => '/usr/sbin/nologin', 'assign' => true,
             ]),
             'create-config-directory' => $this->step($node->id, 'file.ensure', RouteHostSteps::directory($directory, 'root', 'root', '0755')),
-            'install-ruleset' => ['node' => $node->id, ...RustReceiptPlan::createFile($directory.'/forwarder.nft', $forwarder['ruleset'])],
+            'install-ruleset' => ['node' => $node->id, ...RustReceiptPlan::createFile($directory.'/forwarder.nft', ValidatedData::string($forwarder['ruleset'] ?? null))],
             'install-table-unit' => ['node' => $node->id, ...RustReceiptPlan::createFile('/etc/systemd/system/'.$tableUnit, $this->unit('model-forwarder-table.service'))],
             'load-forwarder-protection' => [...$scope, 'action' => 'nft.table.ensure', 'input' => [
-                ...$table, 'state' => 'present', 'chains' => $this->chains($router->wireguard_ip, $bridge['interface'], $bridge['address']),
+                ...$table, 'state' => 'present', 'chains' => $this->chains($routerIp, $bridge['interface'], $bridge['address']),
             ]],
             'install-forwarder-config' => $this->step($node->id, 'config.apply', RouteHostSteps::apply('/etc/orbit/.ai-router-forwarder.lock', 'ai-router-forwarder',
-                [RouteHostSteps::file($directory.'/Caddyfile', $forwarder['caddyfile'], null, 'root', 'root', '0644')],
+                [RouteHostSteps::file($directory.'/Caddyfile', ValidatedData::string($forwarder['caddyfile'] ?? null), null, 'root', 'root', '0644')],
                 [['kind' => 'caddy', 'config' => $directory.'/Caddyfile', 'user' => $user]])),
             'install-forwarder-unit' => ['node' => $node->id, ...RustReceiptPlan::createFile('/etc/systemd/system/'.$unit, $this->unit('model-forwarder.service'))],
             'reload-service-manager' => $this->step($node->id, 'systemd.manager.ensure', ['reloaded' => true, 'force' => true, 'budget_ms' => 30_000]),
@@ -173,12 +181,12 @@ final readonly class RustAiRouterModelForwarderApply
             'verify-forwarder-listener' => $this->step($node->id, 'tcp.listen.read', ['address' => $listener], ['state' => 'listening']),
             'allow-forwarder-listener' => $this->rule($node->id, $this->forwarder->rule($bridge['interface'], $bridge['address'])->shape),
             'apply-guard-sources' => $this->step($router->id, 'config.apply', RouteHostSteps::apply('/etc/orbit/.ai-router-guard.lock', 'ai-router-guard',
-                [RouteHostSteps::file($guardConfig, $intent['caddyfile'], $guardSha, 'root', 'root', '0644')],
+                [RouteHostSteps::file($guardConfig, ValidatedData::string($intent['caddyfile'] ?? null), $guardSha, 'root', 'root', '0644')],
                 [['kind' => 'caddy', 'config' => $guardConfig, 'user' => 'root']],
                 [['unit' => AiRouterTaskGuard::Unit, 'load' => 'restart']])),
             'allow-forwarder-at-guard' => $this->rule($router->id, $this->guard->forwarderRule($router, $node)->shape, top: true),
             'guard-retains-credential-policy' => $credentialProbe,
-            'witness-guard-after' => $this->connect($witness->id, $witness->wireguard_ip, $guard, 'timed_out'),
+            'witness-guard-after' => $this->connect($witness->id, $witnessIp, $guard, 'timed_out'),
             ...$this->witnessSteps($node, $router, $bridge),
         ];
     }
@@ -204,7 +212,9 @@ final readonly class RustAiRouterModelForwarderApply
         $default = ['target' => ['kind' => 'namespace_veth', ...$peerTarget], 'owner' => $owner, 'gateway' => $bridge['address']];
         $return = ['target' => ['kind' => 'bridge', ...$bridge], 'owner' => $owner, 'destination' => self::ProbeAddress];
         $id = $node->id;
-        $guard = $router->wireguard_ip.':'.AiRouterTaskGuard::Port;
+        $routerIp = $this->guard->address($router);
+        $source = $this->guard->address($node);
+        $guard = $routerIp.':'.AiRouterTaskGuard::Port;
         $listener = $bridge['address'].':'.AiRouterModelForwarder::Port;
 
         return [
@@ -222,9 +232,9 @@ final readonly class RustAiRouterModelForwarderApply
                 'source' => self::ProbeAddress, 'destination' => $guard, 'budget_ms' => 4000, 'connect_ms' => 1500, 'namespace' => $namespace,
             ], ['state' => 'timed_out']), ...$namespaceFrom],
             'verify-forward-drop' => $this->counter($id, 'forward', 'read-forward-drop-counter'),
-            'probe-host-ssh' => $this->connect($id, $node->wireguard_ip, $router->wireguard_ip.':22', 'connected'),
+            'probe-host-ssh' => $this->connect($id, $source, $routerIp.':22', 'connected'),
             'read-output-reset-counter' => $this->counter($id, 'output'),
-            'probe-root-guard-refusal' => $this->connect($id, $node->wireguard_ip, $guard, 'refused'),
+            'probe-root-guard-refusal' => $this->connect($id, $source, $guard, 'refused'),
             'verify-output-reset' => $this->counter($id, 'output', 'read-output-reset-counter'),
             'read-input-reset-counter' => $this->counter($id, 'input'),
             'probe-root-forwarder-refusal' => $this->connect($id, $bridge['address'], $listener, 'refused'),
@@ -302,7 +312,7 @@ final readonly class RustAiRouterModelForwarderApply
         $receipt = match ($action) {
             'netns.ensure', 'veth.pair.ensure' => ['state' => $input['state']],
             'ipv4.address.ensure' => ['state' => $input['state'], 'address' => $input['address']],
-            'ipv4.route.ensure' => ['state' => $input['state'], 'destination' => isset($input['destination']) ? $input['destination'].'/32' : '0.0.0.0/0'],
+            'ipv4.route.ensure' => ['state' => $input['state'], 'destination' => isset($input['destination']) ? ValidatedData::string($input['destination']).'/32' : '0.0.0.0/0'],
             default => [],
         };
 
@@ -310,6 +320,7 @@ final readonly class RustAiRouterModelForwarderApply
             ...($receipt === [] ? [] : ['receipt_expect' => $receipt])];
     }
 
+    /** @phpstan-assert-if-true string $value */
     private function ipv4(mixed $value): bool
     {
         return is_string($value) && filter_var($value, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;

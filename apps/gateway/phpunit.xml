@@ -19,6 +19,7 @@
     <groups>
         <exclude>
             <group>privileged</group>
+            <group>project-forge-pair</group>
         </exclude>
     </groups>
     <source>

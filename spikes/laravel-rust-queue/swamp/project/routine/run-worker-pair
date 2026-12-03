@@ -29,8 +29,10 @@ trap 'exit 143' TERM
 mkdir -p "$fixture/tmp"
 tar -xf "$bundle/source.tar" -C "$fixture"
 suite=ProjectRustProviderTest
+pest_groups=()
 if [[ "$mode" == forge ]]; then
   suite=ProjectForgePairTest
+  pest_groups=(--group=project-forge-pair)
   export PATH="$bundle:$PATH"
   export DENO_DIR="${DENO_DIR:-$HOME/.cache/deno}"
   cp "$bundle/forge-fixture.py" "$fixture/"
@@ -92,6 +94,7 @@ if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp
   ${PROJECT_PROOF_FORGE:+PROJECT_PROOF_FORGE=$PROJECT_PROOF_FORGE} \
   ${DENO_DIR:+DENO_DIR=$DENO_DIR} \
   php vendor/bin/pest --colors=never --no-progress --default-time-limit 60 \
+  "${pest_groups[@]}" \
   tests/Feature/Domain/Projects/"$suite".php > "$fixture/pest.log" 2>&1; then
   tail -80 "$fixture/pest.log" >&2
   printf 'php_rust_pair=failed\n'

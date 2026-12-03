@@ -64,7 +64,7 @@ fn acquire(system: &impl System, file: File, path: &str, wait: Duration) -> Resu
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if system.now() < deadline => {
-                system.sleep(Duration::from_millis(200))
+                system.sleep(Duration::from_millis(200));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(Failure::new(

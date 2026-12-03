@@ -238,6 +238,10 @@ impl Expected {
 }
 
 /// Submit the signed first-message request once under the verified guest incarnation.
+///
+/// # Errors
+/// Returns an error when the signed request is invalid, the guest identity changes,
+/// or message submission and acceptance cannot be confirmed.
 pub fn guest_thread_send(
     system: &impl System,
     order: &VerifiedOrder,
@@ -269,6 +273,10 @@ pub fn guest_thread_send(
 }
 
 /// Read acceptance of the signed message identity without submitting a message.
+///
+/// # Errors
+/// Returns an error when the signed request or guest identity is invalid,
+/// or acceptance cannot be read.
 pub fn guest_thread_read(
     system: &impl System,
     order: &VerifiedOrder,
@@ -289,21 +297,20 @@ pub fn guest_thread_read(
                         &json!({"threadId": expected.thread_id}),
                     )
                     .await?;
-                let time = match expected.initial(&projection)? {
-                    Some(time) => time,
-                    None => {
-                        // Conn 0.7.0 indexes user messages by their turn-item ID.
-                        // IDs were validated above and cannot escape the path or query.
-                        let path = format!(
-                            "/api/orchestration/threads/{}/window?entryId=turn-item%3A{}",
-                            expected.thread_id, expected.message_id
-                        );
-                        let page = transport
-                            .http(Method::GET, &path, true)
-                            .await
-                            .map_err(|_| unconfirmed())?;
-                        expected.history_acceptance(&page)?
-                    }
+                let time = if let Some(time) = expected.initial(&projection)? {
+                    time
+                } else {
+                    // Conn 0.7.0 indexes user messages by their turn-item ID.
+                    // IDs were validated above and cannot escape the path or query.
+                    let path = format!(
+                        "/api/orchestration/threads/{}/window?entryId=turn-item%3A{}",
+                        expected.thread_id, expected.message_id
+                    );
+                    let page = transport
+                        .http(Method::GET, &path, true)
+                        .await
+                        .map_err(|_| unconfirmed())?;
+                    expected.history_acceptance(&page)?
                 };
                 inspect_descriptor(&transport, environment, version).await?;
                 Ok(time)
@@ -358,7 +365,7 @@ mod tests {
         );
         projection["messages"] = json!([]);
         assert_eq!(expected.initial(&projection).expect("bounded read"), None);
-        projection["messages"] = json!([message.clone(), message.clone()]);
+        projection["messages"] = json!([message.clone(), message]);
         assert!(expected.initial(&projection).is_err());
         projection["messages"] = json!([message]);
         projection["messages"][0]["text"] = json!("a different turn");

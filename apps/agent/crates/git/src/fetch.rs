@@ -128,6 +128,10 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
 /// # Errors
 ///
 /// The errors of [`fetch`], including `git.credential_missing` when private content is unavailable.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn fetch_with_private(
     system: &NodeSystem,
     input: &Value,
@@ -211,7 +215,8 @@ pub fn fetch_with_private(
         let branch = reference
             .strip_prefix("refs/heads/")
             .ok_or_else(|| invalid("tracking_heads ref"))?;
-        if into != Some(format!("refs/remotes/origin/{branch}").as_str())
+        let expected = format!("refs/remotes/origin/{branch}");
+        if into != Some(expected.as_str())
             || !matches!(source, Checked::Url(..))
             || input.user.is_none()
             || input
@@ -222,7 +227,7 @@ pub fn fetch_with_private(
                 "tracking_heads needs host user, HTTPS, and the matching origin ref",
             ));
         }
-        return mirror_heads(system, &repository, &source, into.unwrap(), input.create)
+        return mirror_heads(system, &repository, &source, &expected, input.create)
             .map_err(|failure| failure.without(&masks));
     }
     if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
@@ -446,6 +451,10 @@ fn converge(
 }
 
 /// Mirrors a repository's tracking namespace atomically and reads the requested ref back.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn mirror_heads(
     system: &NodeSystem,
     repository: &Path,

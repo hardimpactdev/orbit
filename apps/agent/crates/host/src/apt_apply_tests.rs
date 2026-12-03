@@ -50,6 +50,7 @@ impl System for Manager {
         unreachable!()
     }
 
+#[expect(clippy::panic_in_result_fn, reason = "This fake fails immediately if the implementation sends an unexpected command")]
     fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
         self.assert_frontend_locked();
         let program = argv
@@ -68,6 +69,7 @@ impl System for Manager {
         })
     }
 
+#[expect(clippy::panic_in_result_fn, reason = "This fake checks the exact package manager argv in the test")]
     fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
         self.assert_frontend_locked();
         if argv[4] == "/usr/bin/apt-get" {

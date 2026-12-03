@@ -418,6 +418,10 @@ fn archive_unpack_guest(
     )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn publish_new(
     input: &Input,
     parent: &OwnedFd,
@@ -1018,6 +1022,10 @@ fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
 /// directory or link, or the tree is past the size cap. `archive.pack_failed` when a read, a write
 /// or the read-back fails, a directory changes while the handles are acquired, or the source
 /// changes during the pack.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
     let input: PackInput = parse(input)?;
     let mode = mode_bits(&input.mode)?;
@@ -1197,29 +1205,26 @@ pub fn archive_checkout_read(
     }
     let source = &system.path(&order.source);
     let root = open_nofollow(source)?;
-    let config = match &order.common_dir {
-        Some(common) => {
-            let common = system.path(common);
-            let git = control_path(&root, ".git", "gitdir: ", source)?;
-            if git.parent() != Some(common.join("worktrees").as_path()) {
-                return Err(pack_failed(
-                    "the worktree is outside the admitted Git directory",
-                ));
-            }
-            let held = open_nofollow(&git)?;
-            if control_path(&held, "commondir", "", &git)? != common
-                || control_path(&held, "gitdir", "", &git)? != source.join(".git")
-            {
-                return Err(pack_failed("the Git layout control changed"));
-            }
-            (git, common)
+    let config = if let Some(common) = &order.common_dir {
+        let common = system.path(common);
+        let git = control_path(&root, ".git", "gitdir: ", source)?;
+        if git.parent() != Some(common.join("worktrees").as_path()) {
+            return Err(pack_failed(
+                "the worktree is outside the admitted Git directory",
+            ));
         }
-        None => {
-            let git = source.join(".git");
-            open_dir(&root, OsStr::new(".git"))
-                .map_err(|_| pack_failed("missing ordinary Git directory"))?;
-            (git.clone(), git)
+        let held = open_nofollow(&git)?;
+        if control_path(&held, "commondir", "", &git)? != common
+            || control_path(&held, "gitdir", "", &git)? != source.join(".git")
+        {
+            return Err(pack_failed("the Git layout control changed"));
         }
+        (git, common)
+    } else {
+        let git = source.join(".git");
+        open_dir(&root, OsStr::new(".git"))
+            .map_err(|_| pack_failed("missing ordinary Git directory"))?;
+        (git.clone(), git)
     };
     let (device, inode) = held_inode(&root)?;
     let report_path = |directory: &Path| {
@@ -1895,7 +1900,7 @@ fn write_tar<W: Write>(writer: W, parts: &[PackPart<'_>]) -> Result<W, Failure> 
                     }
                 }
                 ListedKind::Dir => {
-                    append_empty(&mut builder, &path, item.mode, tar::EntryType::Directory)?
+                    append_empty(&mut builder, &path, item.mode, tar::EntryType::Directory)?;
                 }
                 ListedKind::Symlink(target) => append_link(
                     &mut builder,
@@ -3776,8 +3781,10 @@ pub fn archive_member_read(
     let (parent, name, _) = open_parent(&system.path(&input.archive)).map_err(|_| failure())?;
     let file = open_archive_at(&parent, &name).map_err(|_| failure())?;
     let mut bytes = Vec::new();
-    file.take(COMPRESSED_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| failure())?;
-    if bytes.len() as u64 > COMPRESSED_LIMIT {
+    file.take(COMPRESSED_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failure())?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > COMPRESSED_LIMIT) {
         return Err(failure());
     }
     if crate::sha256(&bytes) != input.sha256 {

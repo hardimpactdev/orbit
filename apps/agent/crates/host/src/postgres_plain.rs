@@ -1,4 +1,4 @@
-//! Reconstructs a restricted plain pg_dump as typed table definitions and rows.
+//! Reconstructs a restricted plain `pg_dump` as typed table definitions and rows.
 //! Dump text is never submitted as SQL or run through a PostgreSQL shell.
 
 use std::{collections::BTreeMap, iter::Peekable, str::Lines};
@@ -72,6 +72,7 @@ fn columns<'a>(lines: &mut Peekable<Lines<'a>>) -> Option<Vec<(&'a str, &'static
     }
 }
 
+#[expect(clippy::option_option, reason = "Distinguish a malformed field from the explicit SQL NULL marker")]
 fn copy_value(field: &str) -> Option<Option<String>> {
     if field == r"\N" {
         return Some(None);

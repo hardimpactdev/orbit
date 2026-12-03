@@ -61,6 +61,7 @@ fn conflict() -> Failure {
 ///
 /// # Errors
 /// Refuses malformed names, a missing image, an unrelated existing container, or a failed read-back.
+#[expect(clippy::too_many_lines, reason = "Launch validates the image, conditionally creates the instance, and verifies its state under one budget")]
 pub fn instance_launch(raw: &Value) -> Result<u32, Failure> {
     let order: Input = input(raw)?;
     crate::instance::validate_target(
@@ -235,7 +236,7 @@ mod tests {
             instance_launch(&order).unwrap_err().code,
             "incus.input_invalid"
         );
-        assert!(fake.calls().is_empty());
+        assert_eq!(fake.calls(), []);
         fake.insert(
             TARGET,
             json!({"name": "guest", "status": "Stopped", "type": "container"}),

@@ -33,6 +33,7 @@ struct Input {
 /// The bounded index build outcome. The Gateway owns the fingerprint and the seed.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "index", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PhpactorIndex {
     /// The installed runtime predates Phpactor; nothing ran.
     Skipped,

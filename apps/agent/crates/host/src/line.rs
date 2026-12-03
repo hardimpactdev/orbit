@@ -357,6 +357,7 @@ fn field(line: &[u8]) -> Option<&[u8]> {
 
 /// The file's bytes with the target in its state, or `None` when it holds already. An error names why the file
 /// does not say where the target is.
+#[expect(clippy::too_many_lines, reason = "Preserve the line and block cases in one renderer")]
 fn render(current: &[u8], target: &Target<'_>, state: State) -> Result<Option<Vec<u8>>, &'static str> {
     // Each line with its own `\n`; the last one may have none.
     let lines: Vec<&[u8]> = current.split_inclusive(|byte| *byte == b'\n').collect();

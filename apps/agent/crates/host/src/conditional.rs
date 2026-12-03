@@ -157,6 +157,7 @@ pub fn file_create_if_absent(
     create_file(system, &path, &content, &owner, false)
 }
 
+#[expect(clippy::fn_params_excessive_bools, reason = "Exclusivity is a single flag carried across both guarded file checks")]
 pub(crate) fn create_file(
     system: &impl System,
     path: &str,
@@ -207,6 +208,7 @@ pub(crate) fn create_file(
     Ok(u32::from(changed))
 }
 
+#[expect(clippy::fn_params_excessive_bools, reason = "Exclusivity only controls the guarded link-count check")]
 fn file_present(
     path: &Path,
     ids: Ids,

@@ -53,6 +53,7 @@ impl GuestRevision {
 /// The modification time of one regular file, in UTC Unix seconds.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FileStat {
     /// The opened parent has no entry at this name.
     Absent,
@@ -164,6 +165,10 @@ pub fn file_stat(system: &impl System, input: &serde_json::Value) -> Result<File
     })
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn guest_revision(
     system: &impl System,
     at: &crate::at::At,

@@ -358,8 +358,18 @@ fn active_services(system: &impl System, at: Option<&At>, input: &Value) -> Resu
         SYSTEMCTL, "--system", "list-units", "--type=service", "--state=active",
         "--plain", "--full", "--no-legend", "--no-pager", "--", &input.active_services,
     ]);
-    let failed = || Failure::new("unit.read_failed", "cannot read a complete active service listing");
-    let exit = system.exec_bounded(input.budget_ms.div_ceil(1000) as u32, &at.exec_local(limit, &argv), 16 * 1024)
+    let failed = || {
+        Failure::new(
+            "unit.read_failed",
+            "cannot read a complete active service listing",
+        )
+    };
+    let exit = system
+        .exec_bounded(
+            u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?,
+            &at.exec_local(limit, &argv),
+            16 * 1024,
+        )
         .map_err(|_| failed())?;
     if exit.code != Some(0) {
         return Err(failed());
@@ -408,14 +418,17 @@ fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) 
         "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID,Job,Result,FragmentPath,DropInPaths,Listen",
         "--", &input.unit,
     ]);
-    let argv = if let Some(at) = at {
-        at.running(&At::query_local(system, limit, &at.state()).map_err(|_| failed())?).map_err(|_| failed())?;
+    let command_args = if let Some(at) = at {
+        at.running(&At::query_local(system, limit, &at.state()).map_err(|_| failed())?)
+            .map_err(|_| failed())?;
         at.exec_local(limit, &args)
     } else {
         args
     };
     let seconds = u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?;
-    let output = system.exec_bounded(seconds, &argv, 8192).map_err(|_| failed())?;
+    let output = system
+        .exec_bounded(seconds, &command_args, 8192)
+        .map_err(|_| failed())?;
     if output.code != Some(0) {
         return Err(failed());
     }

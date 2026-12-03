@@ -8,7 +8,7 @@
 pub mod bus;
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -465,8 +465,11 @@ pub fn main(args: &[String]) -> i32 {
     let result = match args.as_slice() {
         ["serve"] => serve(),
         ["git-guarded-branch-rename", input] => orbit_executor_git::guarded_branch_rename(input)
-            .map(|changed| println!("{}", u32::from(changed)))
-            .map_err(str::to_owned),
+            .map_err(str::to_owned)
+            .and_then(|changed| {
+                writeln!(io::stdout().lock(), "{}", u32::from(changed))
+                    .map_err(|error| error.to_string())
+            }),
         ["relay"] => relay::relay(
             Path::new(SOCKET_PATH),
             io::stdin().lock(),

@@ -304,6 +304,12 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Read one guest thread and the run attributed to a selected message.
+    T3ThreadRead = "guest.thread.read", Incus, Node, read_only;
+    /// Interrupt the run attributed to one exact guest thread message.
+    T3RunStop = "guest.thread.run.stop", Incus, Node, fenced, once_per_order;
+    /// Dispatch one message to an idle guest thread with matching admitted settings.
+    T3ThreadSend = "guest.thread.send", Incus, Node, fenced, once_per_order;
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
     /// the Node.
     HostnameEnsure = "hostname.ensure", Host, Node, fenced;
@@ -532,7 +538,7 @@ actions! {
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.
     SystemdUnitExecStartRead = "systemd.unit.exec_start.read", Host, Node, read_only;
-    /// Read the digest of one active service's MainPID executable, bound to its invocation.
+    /// Read the digest of one active service's `MainPID` executable, bound to its invocation.
     SystemdUnitExecutableRead = "systemd.unit.executable.read", Host, Node, read_only;
     /// List failed units from the local system manager within a time and size budget.
     SystemdUnitFailedList = "systemd.unit.failed_list", Host, Node, read_only;
@@ -545,12 +551,6 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
-    /// Interrupt the run attributed to one exact guest thread message.
-    T3RunStop = "t3.run.stop", Incus, Node, fenced, once_per_order;
-    /// Read one guest thread and the run attributed to a selected message.
-    T3ThreadRead = "t3.thread.read", Incus, Node, read_only;
-    /// Dispatch one message to an idle guest thread with matching admitted settings.
-    T3ThreadSend = "t3.thread.send", Incus, Node, fenced, once_per_order;
     /// Observe one TCP handshake from a local source. Its target is the Node.
     TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.

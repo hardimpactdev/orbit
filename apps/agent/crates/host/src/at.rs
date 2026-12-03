@@ -282,7 +282,17 @@ impl At {
     }
 
     /// Creates or replaces a link using Incus file operations, without guest execution.
-    pub(crate) fn make_link(&self, system: &impl System, path: &str, target: &str, replace: bool) -> Result<(), String> {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
+    pub(crate) fn make_link(
+        &self,
+        system: &impl System,
+        path: &str,
+        target: &str,
+        replace: bool,
+    ) -> Result<(), String> {
         let target_path = self.target(path);
         let mut args = vec!["create", "--type=symlink"];
         if replace {

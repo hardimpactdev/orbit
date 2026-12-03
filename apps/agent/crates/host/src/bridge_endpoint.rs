@@ -244,7 +244,7 @@ mod tests {
         let mut input = input();
         let target = Address { host: "172.25.0.4".parse().unwrap(), port: 1025 };
         let foreign = json!({"description":"manual"});
-        let (rows, first) = render(&[foreign.clone()], &input, target);
+        let (rows, first) = render(std::slice::from_ref(&foreign), &input, target);
         let rows = rows.unwrap();
         assert_eq!(rows[0], foreign);
         assert!(first);

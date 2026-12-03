@@ -244,7 +244,7 @@ fn interface_ipv4_any(tuple: &Tuple) -> bool {
         && tuple.port == "any"
         && tuple.protocol == "any"
         && matches!(address(&tuple.destination), Some(Side::Address(IpFamily::Four)))
-        && matches!(address(&tuple.source), Some(Side::Any) | Some(Side::Address(IpFamily::Four) | Side::Network(IpFamily::Four)))
+        && matches!(address(&tuple.source), Some(Side::Any | Side::Address(IpFamily::Four) | Side::Network(IpFamily::Four)))
 }
 
 /// An exact legacy inbound allow that has no comment, interface, or destination narrowing.

@@ -729,6 +729,7 @@ fn parity_refuses_fields_outside_their_shape_before_any_call() {
 }
 
 #[test]
+#[expect(clippy::similar_names, reason = "The stable and stale fixtures exercise distinct invocation pairs")]
 fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
     let properties = &[
         "show",

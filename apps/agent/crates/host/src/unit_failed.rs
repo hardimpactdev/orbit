@@ -93,7 +93,7 @@ mod tests {
             parse_list(listing).unwrap().units,
             ["fixture@two.service", "device\\x2dname.device"]
         );
-        assert!(parse_list(b"\n").unwrap().units.is_empty());
+        assert_eq!(parse_list(b"\n").unwrap().units.len(), 0);
     }
 
     #[test]

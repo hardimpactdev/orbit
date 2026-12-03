@@ -84,6 +84,7 @@ impl NamespacePin {
 /// Observed state of a network namespace pin.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Namespace {
     /// The pin and its private directory are absent.
     Absent,

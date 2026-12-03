@@ -171,7 +171,7 @@ mod tests {
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             && start.elapsed() < Duration::from_secs(2) =>
                     {
-                        std::thread::sleep(Duration::from_millis(5))
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("listener: {error}"),
                 }
@@ -181,7 +181,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut request = Vec::new();
-            for byte in (&mut stream).bytes().take(512) {
+            for byte in std::io::BufReader::new(&mut stream).bytes().take(512) {
                 request.push(byte.unwrap());
                 if request.ends_with(b"\r\n\r\n") {
                     break;

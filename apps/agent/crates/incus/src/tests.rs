@@ -20,6 +20,13 @@ enum Ops {
     Hang,
 }
 
+#[derive(PartialEq, Eq)]
+enum TransitionFault {
+    None,
+    StartDropsConfig,
+    GracefulStopTimesOut,
+}
+
 struct State {
     /// `(project, name)` to `(status, recorded source)`.
     instances: BTreeMap<(String, String), (String, Option<String>)>,
@@ -42,9 +49,7 @@ struct State {
     patch_ignored: bool,
     /// The `If-Match` of each `PATCH`.
     if_match: Vec<Option<String>>,
-    /// A start drops the instance's own configuration keys, so only the final read-back can see it.
-    start_drops_config: bool,
-    graceful_stop_times_out: bool,
+    transition_fault: TransitionFault,
     /// Storage pool names to their metadata.
     pools: BTreeMap<String, Value>,
     /// An instance name and the number of its reads still answered: the read after them finds it gone.
@@ -88,8 +93,7 @@ impl Fake {
             config: BTreeMap::new(),
             patch_ignored: false,
             if_match: Vec::new(),
-            start_drops_config: false,
-            graceful_stop_times_out: false,
+            transition_fault: TransitionFault::None,
             pools: BTreeMap::new(),
             vanish: None,
             barrier: None,
@@ -329,6 +333,7 @@ fn strings(config: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[expect(clippy::too_many_lines, reason = "The fixture implements the Incus requests used by the instance tests")]
 fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match: Option<&str>) -> (u16, Value) {
     state.requests.push(format!("{method} {target} {body}"));
     if let Some(reply) = before(state, method, target) {
@@ -391,7 +396,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
             accepted
         }
         ("PUT", ["instances", name, "state"]) => {
-            if body["action"] == "stop" && body["force"] == false && state.graceful_stop_times_out {
+            if body["action"] == "stop" && body["force"] == false && state.transition_fault == TransitionFault::GracefulStopTimesOut {
                 return error(500, "graceful shutdown timed out");
             }
             let key = (project, (*name).to_owned());
@@ -401,7 +406,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
                 "Stopped"
             };
             state.pending = Some(Box::new(move |state: &mut State| {
-                if status == "Running" && state.start_drops_config { state.config.remove(&key.1); }
+                if status == "Running" && state.transition_fault == TransitionFault::StartDropsConfig { state.config.remove(&key.1); }
                 if status == "Stopped" && state.ephemeral.contains(&key.1) {
                     state.instances.remove(&key);
                 } else if let Some(found) = state.instances.get_mut(&key) {
@@ -516,7 +521,7 @@ fn starts_and_stops_an_existing_instance() {
 fn a_graceful_stop_timeout_forces_the_instance_off() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Running", None);
-    fake.state.lock().expect("state").graceful_stop_times_out = true;
+    fake.state.lock().expect("state").transition_fault = TransitionFault::GracefulStopTimesOut;
     assert_eq!(instance_ensure(&fake.order(&json!({"state": "stopped"}))), Ok(1));
     assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"));
     let requests = fake.changing();
@@ -1291,13 +1296,13 @@ fn config_refuses_an_unknown_key() {
 #[test]
 fn config_lost_by_the_start_fails_the_final_read_back() {
     let fake = Fake::new();
-    fake.state.lock().expect("state").start_drops_config = true;
+    fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
     assert_eq!(
         instance_ensure(&config_order(&fake, "running", &json!({"limits.cpu": "2"}))).map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
     // Without config the same start reads back as ordered.
     let fake = Fake::new();
-    fake.state.lock().expect("state").start_drops_config = true;
+    fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
     assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
 }

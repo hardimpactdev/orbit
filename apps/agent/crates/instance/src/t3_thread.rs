@@ -106,6 +106,7 @@ fn generation(value: &str) -> bool {
         })
 }
 
+#[expect(clippy::too_many_lines, reason = "The exchange keeps the admitted identity checks and receipt validation together")]
 fn exchange(
     system: &impl System,
     value: &Value,
@@ -292,11 +293,17 @@ fn exchange(
 }
 
 /// Reads one thread and optionally waits for the admitted message's run.
+///
+/// # Errors
+/// Returns an error for invalid input or an unavailable guest thread.
 pub fn read(system: &impl System, value: &Value) -> Result<Value, Failure> {
     exchange(system, value, "read", None)
 }
 
 /// Dispatches one message when the exact thread is idle at the admitted settings.
+///
+/// # Errors
+/// Returns an error for invalid input, an unreadable sealed message, or a rejected guest exchange.
 pub fn send(system: &impl System, order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -366,6 +373,9 @@ fn read_recipient(path: &Path) -> Result<Zeroizing<[u8; 32]>, Failure> {
 }
 
 /// Interrupts only the run attached to the supplied thread message.
+///
+/// # Errors
+/// Returns an error for invalid input or an unavailable guest thread.
 pub fn stop(system: &impl System, value: &Value) -> Result<Value, Failure> {
     exchange(system, value, "stop", None)
 }
@@ -382,21 +392,30 @@ mod tests {
 
     impl System for Guest<'_> {
         fn run(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<String, String> {
-            if argv[1] == "config" {
-                assert!(stdin.is_none());
-                return Ok(self.0.to_owned());
+            if argv[1] == "config" || argv.iter().any(|arg| arg == "/usr/bin/getent") {
+                if stdin.is_some() {
+                    return Err("unexpected input to guest metadata read".to_owned());
+                }
+                return Ok(if argv[1] == "config" {
+                    self.0.to_owned()
+                } else {
+                    "runner:x:1000:1000::/home/runner:/bin/bash\n".to_owned()
+                });
             }
-            if argv.iter().any(|arg| arg == "/usr/bin/getent") {
-                assert!(stdin.is_none());
-                return Ok("runner:x:1000:1000::/home/runner:/bin/bash\n".to_owned());
+            if self.0 != GENERATION
+                || !argv.windows(2).any(|args| args == ["-u", "runner"])
+                || argv.iter().any(|arg| arg.contains("private prompt"))
+            {
+                return Err("unexpected guest command".to_owned());
             }
-            assert_eq!(self.0, GENERATION);
-            assert!(argv.windows(2).any(|args| args == ["-u", "runner"]));
-            assert!(argv.iter().all(|arg| !arg.contains("private prompt")));
-            let request: Value = serde_json::from_slice(stdin.unwrap()).unwrap();
-            assert_eq!(request["text"], "private prompt");
-            assert_eq!(request["workspace"], "/work");
-            assert_eq!(request["runtime_mode"], "full-access");
+            let request: Value = serde_json::from_slice(stdin.ok_or("missing guest input")?)
+                .map_err(|error| error.to_string())?;
+            if request["text"] != "private prompt"
+                || request["workspace"] != "/work"
+                || request["runtime_mode"] != "full-access"
+            {
+                return Err("unexpected guest input".to_owned());
+            }
             Ok(
                 json!({"thread_id":"thread-fixture", "private":{"reply":"private reply"}})
                     .to_string(),

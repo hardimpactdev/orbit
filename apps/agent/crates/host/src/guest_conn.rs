@@ -73,32 +73,74 @@ pub(crate) struct Server<'a, S> {
 }
 
 impl<'a, S: System> Server<'a, S> {
-    pub(crate) fn open(system: &'a S, at: &'a At, request: &'a SessionRequest) -> Result<Self, Failure> {
-        Self::open_identity(system, at, Identity {
-            binary: &request.binary, home: &request.home, uid: request.uid, gid: request.gid,
-            environment_id: &request.environment_id, resolve_links: request.resolve_links,
-        })
+    pub(crate) fn open(
+        system: &'a S,
+        at: &'a At,
+        request: &'a SessionRequest,
+    ) -> Result<Self, Failure> {
+        Self::open_identity(
+            system,
+            at,
+            &Identity {
+                binary: &request.binary,
+                home: &request.home,
+                uid: request.uid,
+                gid: request.gid,
+                environment_id: &request.environment_id,
+                resolve_links: request.resolve_links,
+            },
+        )
     }
 
-    pub(crate) fn open_project(system: &'a S, at: &'a At, request: &'a GuestTarget) -> Result<Self, Failure> {
-        Self::open_identity(system, at, Identity {
-            binary: &request.binary, home: &request.home, uid: request.uid, gid: request.gid,
-            environment_id: &request.environment_id, resolve_links: request.resolve_links,
-        })
+    pub(crate) fn open_project(
+        system: &'a S,
+        at: &'a At,
+        request: &'a GuestTarget,
+    ) -> Result<Self, Failure> {
+        Self::open_identity(
+            system,
+            at,
+            &Identity {
+                binary: &request.binary,
+                home: &request.home,
+                uid: request.uid,
+                gid: request.gid,
+                environment_id: &request.environment_id,
+                resolve_links: request.resolve_links,
+            },
+        )
     }
 
     pub(crate) fn open_target(
         system: &'a S, at: &'a At, binary: &'a str, home: &'a str, uid: u32, gid: u32, environment_id: &'a str,
     ) -> Result<Self, Failure> {
-        Self::open_identity(system, at, Identity { binary, home, uid, gid, environment_id, resolve_links: false })
+        Self::open_identity(
+            system,
+            at,
+            &Identity {
+                binary,
+                home,
+                uid,
+                gid,
+                environment_id,
+                resolve_links: false,
+            },
+        )
     }
 
     fn call(&self, operation: &'static str, words: &[&str]) -> Result<Vec<u8>, Failure> {
         self.command(operation, words, true)
     }
 
-    fn open_identity(system: &'a S, at: &'a At, identity: Identity<'a>) -> Result<Self, Failure> {
-        let Identity {binary, home, uid, gid, environment_id, resolve_links} = identity;
+    fn open_identity(system: &'a S, at: &'a At, identity: &Identity<'a>) -> Result<Self, Failure> {
+        let Identity {
+            binary,
+            home,
+            uid,
+            gid,
+            environment_id,
+            resolve_links,
+        } = *identity;
         let known_binary = matches!(
             Path::new(binary).file_name().and_then(|name| name.to_str()),
             Some("conn-server" | "t3")
@@ -333,7 +375,16 @@ impl<'a, S: System> Server<'a, S> {
         serde_json::from_slice(&bytes).map_err(|_| command_failed(operation))
     }
 
-    fn command(&self, operation: &'static str, words: &[&str], base_dir: bool) -> Result<Vec<u8>, Failure> {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
+    fn command(
+        &self,
+        operation: &'static str,
+        words: &[&str],
+        base_dir: bool,
+    ) -> Result<Vec<u8>, Failure> {
         let binary = self.checked_binary()?;
         self.check_environment()?;
         self.still()?;

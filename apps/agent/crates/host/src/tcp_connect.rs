@@ -121,7 +121,7 @@ fn observe_in_namespace(
                 if deadline.saturating_duration_since(connect_deadline) < Duration::from_secs(1) {
                     return Err(failed());
                 }
-                observe(&input, connect_deadline)
+                observe(input, connect_deadline)
             })
             .map_err(|_| failed())?
             .join()

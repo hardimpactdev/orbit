@@ -70,6 +70,7 @@ impl System for Host {
         Err(format!("unexpected command {argv:?}"))
     }
 
+#[expect(clippy::panic_in_result_fn, reason = "This fake checks the exact read command and limits in the test")]
     fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<super::Exit, String> {
         assert_eq!(seconds, 4);
         assert_eq!(limit, 64 * 1024);

@@ -124,6 +124,7 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
     }
 }
 
+#[expect(clippy::fn_params_excessive_bools, reason = "The verify-only flag is the admitted package request field")]
 fn present(
     system: &impl System,
     package: &str,

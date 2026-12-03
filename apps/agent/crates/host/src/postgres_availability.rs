@@ -101,7 +101,8 @@ async fn availability(client: &impl GenericClient, names: &[String]) -> Result<V
 }
 
 fn require_available(databases: &[Database]) -> Result<(), Failure> {
-    let refusals: [(fn(&Database) -> bool, &str, &str); 2] = [
+    type Refusal = (fn(&Database) -> bool, &'static str, &'static str);
+    let refusals: [Refusal; 2] = [
         (
             |database: &Database| database.oid.is_none(),
             "postgres.database_missing",

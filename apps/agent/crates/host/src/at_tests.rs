@@ -142,8 +142,16 @@ impl System for Incus {
     }
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
-        if argv == strings(&["/usr/bin/incus", "query", "local:/1.0/instances/copy-1/state?project=copies"]) {
-            assert_eq!(limit, std::time::Duration::from_secs(5));
+        if argv
+            == strings(&[
+                "/usr/bin/incus",
+                "query",
+                "local:/1.0/instances/copy-1/state?project=copies",
+            ])
+        {
+            if limit != std::time::Duration::from_secs(5) {
+                return Err(format!("unexpected query limit: {limit:?}"));
+            }
             return Ok(json!({"status": self.status.get()}).to_string());
         }
         Err(format!("unexpected {argv:?}"))
@@ -151,27 +159,74 @@ impl System for Incus {
 
     fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
         if let Some((check, refresh)) = self.config_cache.get() {
-            assert_eq!(seconds, 5);
-            assert_eq!(limit, 8192);
-            assert!(argv.windows(2).any(|fields| fields == ["--cwd", "/srv/workspace/current"]));
-            assert!(argv.windows(3).any(|fields| fields == ["/usr/sbin/runuser", "-u", "orbit"]));
-            let code = if argv.ends_with(&strings(&["/usr/bin/test", "-f", "bootstrap/cache/config.php"])) {
+            if seconds != 5
+                || limit != 8192
+                || !argv
+                    .windows(2)
+                    .any(|fields| fields == ["--cwd", "/srv/workspace/current"])
+                || !argv
+                    .windows(3)
+                    .any(|fields| fields == ["/usr/sbin/runuser", "-u", "orbit"])
+            {
+                return Err(format!(
+                    "unexpected config cache command: {argv:?} ({seconds}s, {limit} bytes)"
+                ));
+            }
+            let code = if argv.ends_with(&strings(&[
+                "/usr/bin/test",
+                "-f",
+                "bootstrap/cache/config.php",
+            ])) {
                 check
-            } else {
-                assert!(argv.ends_with(&strings(&["/runtime/php", "artisan", "config:cache", "--no-interaction"])));
+            } else if argv.ends_with(&strings(&[
+                "/runtime/php",
+                "artisan",
+                "config:cache",
+                "--no-interaction",
+            ])) {
                 refresh
+            } else {
+                return Err(format!("unexpected config cache arguments: {argv:?}"));
             };
             self.calls.borrow_mut().push(argv.to_vec());
             return Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() });
         }
-        assert_eq!(seconds, 10);
-        assert_eq!(limit, 32 * 1024);
-        assert_eq!(argv, strings(&[
-            "/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "local:copy-1", "--",
-            "/usr/bin/env", "-i", "/usr/bin/timeout", "10.000", "/usr/bin/find", "/etc/systemd/system/multi-user.target.wants",
-            "-mindepth", "1", "-maxdepth", "1", "-name", "app-*.service", "-printf", "%f\\0",
-        ]));
-        Ok(Exit { code: Some(0), stdout: self.directory_names.borrow().clone(), stderr: Vec::new() })
+        if seconds != 10
+            || limit != 32 * 1024
+            || argv
+                != strings(&[
+                    "/usr/bin/incus",
+                    "--project",
+                    "copies",
+                    "exec",
+                    "--disable-stdin",
+                    "local:copy-1",
+                    "--",
+                    "/usr/bin/env",
+                    "-i",
+                    "/usr/bin/timeout",
+                    "10.000",
+                    "/usr/bin/find",
+                    "/etc/systemd/system/multi-user.target.wants",
+                    "-mindepth",
+                    "1",
+                    "-maxdepth",
+                    "1",
+                    "-name",
+                    "app-*.service",
+                    "-printf",
+                    "%f\\0",
+                ])
+        {
+            return Err(format!(
+                "unexpected directory command: {argv:?} ({seconds}s, {limit} bytes)"
+            ));
+        }
+        Ok(Exit {
+            code: Some(0),
+            stdout: self.directory_names.borrow().clone(),
+            stderr: Vec::new(),
+        })
     }
 
     fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {

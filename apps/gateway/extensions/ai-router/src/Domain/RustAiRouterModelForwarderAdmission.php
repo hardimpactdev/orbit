@@ -80,7 +80,10 @@ final readonly class RustAiRouterModelForwarderAdmission
         }
 
         $user = AiRouterModelForwarder::User;
-        $account = $live['account'] ?? [];
+        $account = $live['account'] ?? null;
+        if (! is_array($account)) {
+            return null;
+        }
         $uid = is_int($account['uid'] ?? null) && $account['uid'] > 0 ? $account['uid'] : null;
         if ($account !== ['state' => 'absent'] && (($account['state'] ?? null) !== 'present'
             || ($account['user'] ?? null) !== $user || ($account['group'] ?? null) !== $user || $uid === null)) {
@@ -95,7 +98,7 @@ final readonly class RustAiRouterModelForwarderAdmission
             if ($file === ['state' => 'absent']) {
                 continue;
             }
-            if (($file['state'] ?? null) !== 'present' || ($file['type'] ?? null) !== 'file'
+            if (! is_array($file) || ($file['state'] ?? null) !== 'present' || ($file['type'] ?? null) !== 'file'
                 || ($file['uid'] ?? null) !== 0 || ($file['gid'] ?? null) !== 0 || ($file['mode'] ?? null) !== '0644'
                 || ! is_string($sha = $file['sha256'] ?? null) || preg_match('/\A[0-9a-f]{64}\z/D', $sha) !== 1) {
                 return null;
@@ -110,7 +113,7 @@ final readonly class RustAiRouterModelForwarderAdmission
                 continue;
             }
             $owner = $name === 'configuration' ? 0 : $uid;
-            if ($owner === null || ($directory['state'] ?? null) !== 'present'
+            if ($owner === null || ! is_array($directory) || ($directory['state'] ?? null) !== 'present'
                 || ($directory['type'] ?? null) !== 'directory' || ($directory['uid'] ?? null) !== $owner) {
                 return null;
             }

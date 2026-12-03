@@ -13,6 +13,7 @@ use App\Infrastructure\Ssh\SshExecutor;
 use App\Infrastructure\Ssh\SshKeyProvider;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -32,13 +33,13 @@ final readonly class RustRetainedRelease
         private KnownHostsStore $knownHosts,
     ) {}
 
-    /** @return array{live:string,inventory:string,node:int}|null */
+    /** @return array{live:string,inventory:string,node:int} */
     public function qualify(string $sha, string $previous, Node $host): array
     {
         $bytes = @file_get_contents($this->layout->containerInventoryPath(), length: 4097);
         $inventory = is_string($bytes) ? json_decode($bytes, true) : null;
-        $live = $inventory['live'] ?? null;
-        if (! is_string($bytes) || strlen($bytes) > 4096 || ! is_string($live) || ! GatewayReleaseCommit::isSha($live)
+        $live = is_array($inventory) ? ($inventory['live'] ?? null) : null;
+        if (! is_string($bytes) || strlen($bytes) > 4096 || ! is_array($inventory) || ! is_string($live) || ! GatewayReleaseCommit::isSha($live)
             || GatewayReleaseCommit::id($live) !== $previous || ($inventory['old'] ?? null) !== $sha
             || ($inventory['pending'] ?? null) !== null || ($inventory['earlier'] ?? null) !== null
             || ! $this->worker->available(self::Kind, $host->id, ['file.read', 'incus.instance.read', 'git.blob.read', 'http.probe'],
@@ -56,10 +57,11 @@ final readonly class RustRetainedRelease
 
     public function bind(Operation $operation): void
     {
-        $intent = $operation->input['retained_refusal'];
-        $live = $intent['live'];
-        $sha = $operation->input['sha'];
-        $lease = implode(' ', ['r2', $operation->id, $operation->target_id, $live, $sha, $intent['inventory']])."\n";
+        $intent = ValidatedData::object($operation->input['retained_refusal'] ?? null);
+        $live = ValidatedData::string($intent['live'] ?? null);
+        $sha = ValidatedData::string($operation->input['sha'] ?? null);
+        $inventory = ValidatedData::string($intent['inventory'] ?? null);
+        $lease = implode(' ', ['r2', $operation->id, $operation->target_id, $live, $sha, $inventory])."\n";
         $file = static fn (string $path, array $expect): array => ['action' => 'file.read', 'input' => ['path' => $path], 'expect' => $expect];
         $container = static fn (string $name, array $expect): array => ['action' => 'incus.instance.read',
             'input' => ['project' => 'orbit-releases', 'name' => $name, 'timeout_seconds' => 3],
@@ -72,7 +74,7 @@ final readonly class RustRetainedRelease
             'ca' => '/etc/caddy/orbit-cert-current/root-ca.pem',
         ], 'expect' => [], 'capture' => true];
         $leaseRead = $file(self::Journal.'retained-refusal', ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $lease)]);
-        $inventoryRead = $file(self::Inventory, ['state' => 'present', 'type' => 'file', 'sha256' => $intent['inventory']]);
+        $inventoryRead = $file(self::Inventory, ['state' => 'present', 'type' => 'file', 'sha256' => $inventory]);
         $steps = ['lease' => $leaseRead, 'inventory' => $inventoryRead];
         foreach (['operation', 'operation.next', 'rollback', 'rollback.next', 'prep-owed', 'reconcile', 'publication'] as $marker) {
             $steps['journal-'.$marker] = $file(self::Journal.$marker, ['state' => 'absent']);
@@ -98,12 +100,16 @@ final readonly class RustRetainedRelease
             // cannot recreate a lease after settlement has released it.
             DB::table('operations')->where('id', $operation->id)->update(['id' => $operation->id]);
             $current = Operation::query()->findOrFail($operation->id);
-            $state = $current->state;
-            if ($current->status->terminal() || ($state['engine']['retained_lease_acquired'] ?? false)) {
+            $state = $current->state ?? [];
+            if ($current->status->terminal()) {
+                return;
+            }
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            if ($engine['retained_lease_acquired'] ?? false) {
                 return;
             }
             $this->lease($current, 'retained-refusal-acquire');
-            $state['engine']['retained_lease_acquired'] = true;
+            $state['engine'] = [...$engine, 'retained_lease_acquired' => true];
             $current->forceFill(['state' => $state])->save();
         });
     }
@@ -111,7 +117,7 @@ final readonly class RustRetainedRelease
     public function settle(int $id): void
     {
         $operation = Operation::query()->findOrFail($id);
-        $engine = $operation->state['engine'];
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
         $outcome = $engine['receipt_outcome'] ?? null;
         if (! is_array($outcome)) {
             return;
@@ -119,15 +125,18 @@ final readonly class RustRetainedRelease
 
         if (! $operation->status->terminal()) {
             $confirmed = ($outcome['retained_refusal'] ?? null) === true;
+            $status = ValidatedData::string($outcome['status'] ?? null);
+            $finished = $engine['finished_ms'] ?? null;
             $code = match (true) {
                 $confirmed => 'gateway.release_recovery_incompatible',
-                $outcome['timed_out'] => 'operation.timed_out',
-                $outcome['status'] === 'cancelled' => 'operation.cancelled',
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $status === 'cancelled' => 'operation.cancelled',
                 default => 'gateway.release_prepare_failed',
             };
             app(GatewayReleaseRunProjection::class)->apply($operation, [
-                ...(new EngineRun($id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
-                'status' => $outcome['status'],
+                ...(new EngineRun($id, [], ValidatedData::integer($engine['started_ms'] ?? null),
+                    $finished === null ? null : ValidatedData::integer($finished)))->times(),
+                'status' => $status,
                 'error_code' => $code,
                 ...($confirmed ? ['failure' => [
                     'failed_step' => 'Build the release',
@@ -142,8 +151,9 @@ final readonly class RustRetainedRelease
     private function lease(Operation $operation, string $phase): void
     {
         $node = Node::query()->findOrFail($operation->node_id);
+        $intent = ValidatedData::object($operation->input['retained_refusal'] ?? null);
         $result = $this->ssh->execute(new SshConnection(
-            host: $node->wireguard_ip,
+            host: ValidatedData::string($node->wireguard_ip),
             user: $node->user,
             port: 22,
             identityFile: $this->keys->privateKeyPath(),
@@ -152,8 +162,8 @@ final readonly class RustRetainedRelease
             shareConnection: false,
         ), new RemoteCommand([
             'sudo', '-n', '/usr/bin/timeout', '8', '/usr/local/libexec/orbit-gateway-release-phase',
-            $phase, $operation->input['sha'], (string) $operation->id, (string) $operation->target_id,
-            $operation->input['retained_refusal']['live'],
+            $phase, ValidatedData::string($operation->input['sha'] ?? null), (string) $operation->id, (string) $operation->target_id,
+            ValidatedData::string($intent['live'] ?? null),
         ], maxOutputBytes: 4096, timeout: 12));
         if (! $result->succeeded()) {
             throw new RuntimeException('gateway.release_host_lease_unconfirmed');

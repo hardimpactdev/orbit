@@ -177,7 +177,7 @@ mod tests {
                     if mode == 10 {
                         assert_eq!(bytes, packet);
                     } else {
-                        assert!(bytes.is_empty());
+                        assert_eq!(bytes.len(), 0);
                     }
                 }
                 Ok(())

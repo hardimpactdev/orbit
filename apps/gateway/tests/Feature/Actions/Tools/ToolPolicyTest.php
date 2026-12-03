@@ -954,15 +954,15 @@ function policySharedSource(Node $node): AptRepository
     return $record;
 }
 
-/** A full Node converge admitted with the Tools and repositories StartNodeConvergeAction plans. */
-function policyNodeConverge(Node $node): Operation
+/** A Node converge fixture with admitted Tools and repositories. */
+function policyNodeConverge(Node $node, bool $writesPeerConfiguration = false): Operation
 {
     $intent = app(ToolConvergeIntent::class);
     $plans = $intent->capture($node);
 
     $repositories = $intent->repositories($plans);
     $operation = Operation::query()->create(['kind' => 'node.converge', 'target_type' => 'node_footprint', 'target_id' => $node->id, 'node_id' => $node->id,
-        'status' => 'queued', 'lock_key' => 'converge-'.uniqid(), 'input' => ['_converge' => ['intent' => ['tools' => $plans, 'repositories' => $repositories]]]]);
+        'status' => 'queued', 'lock_key' => 'converge-'.uniqid(), 'input' => ['peer_configuration_nodes' => $writesPeerConfiguration ? [$node->id] : [], '_converge' => ['intent' => ['tools' => $plans, 'repositories' => $repositories]]]]);
     AptRepositoryOutcomes::claim(array_column($repositories, 'id'), $operation->id);
 
     return $operation;
@@ -1150,7 +1150,7 @@ it('never lets an older convergence read late decide a repository that a newer a
     $node = policyNode('dev');
     $record = policySharedSource($node);
     $tools = Tool::query()->where('node_id', $node->id)->orderBy('id')->get();
-    $older = policyLapsed($kind === 'tool.converge' ? app(StartToolConvergeAction::class)->execute($node, 'test') : policyNodeConverge($node));
+    $older = policyLapsed($kind === 'tool.converge' ? app(StartToolConvergeAction::class)->execute($node, 'test') : policyNodeConverge($node, writesPeerConfiguration: true));
     $definition = policySignedRepository();
     unset($definition['name']);
     if ($kind === 'node.converge') {

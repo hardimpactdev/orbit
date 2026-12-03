@@ -276,7 +276,7 @@ if operation == 'install':
     def test_an_unknown_prerequisite_is_refused_without_running_commands(self):
         result = self.run_helper('unknown')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('Usage: ci-runner-prerequisites {nftables|valkey-server}', result.stderr)
+        self.assertIn('Usage: ci-runner-prerequisites {nftables|valkey-server|dpkg-dev}', result.stderr)
         self.assertEqual(self.calls, [])
 
 

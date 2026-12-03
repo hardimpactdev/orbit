@@ -93,6 +93,10 @@ impl Transport {
             .ok_or_else(failed)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
     pub(super) async fn http(
         &self,
         method: Method,
@@ -136,7 +140,7 @@ impl Transport {
             return Err(failed());
         }
         let mut url = self.origin.join("/ws").map_err(|_| failed())?;
-        url.set_scheme("ws").map_err(|_| failed())?;
+        url.set_scheme("ws").map_err(|()| failed())?;
         url.query_pairs_mut()
             .append_pair("orchestrationProtocol", "2")
             .append_pair("wsTicket", &ticket);

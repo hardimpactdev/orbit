@@ -1,6 +1,7 @@
 //! Native files-backend lock ownership for one typed Git mutation.
 //! Run as the workspace account. The caller verifies the repository and
 //! supplies the exact lock paths its publication will need.
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -32,7 +33,7 @@ impl PublishMode {
 
 pub(super) struct NativeLocks {
     gitdir: File,
-    _records_dir: File,
+    records_dir: File,
     records: PathBuf,
     /// Keeps retries of one exact operation from running concurrently.
     _owner: File,
@@ -99,7 +100,7 @@ impl NativeLocks {
         }
         Ok(Self {
             gitdir,
-            _records_dir: records_dir,
+            records_dir,
             records,
             _owner: owner,
         })
@@ -224,7 +225,7 @@ impl NativeLocks {
 
     pub(super) fn remove_record(&self, name: &str) -> io::Result<()> {
         remove_regular(&self.record_path(name)?)?;
-        self._records_dir.sync_all()
+        self.records_dir.sync_all()
     }
 
     pub(super) fn write_record(&self, name: &str, data: &[u8]) -> io::Result<()> {
@@ -272,7 +273,7 @@ impl NativeLocks {
     fn identities(&self, native: &Path) -> io::Result<(PathBuf, PathBuf, File)> {
         let text = native
             .to_str()
-            .filter(|name| name.ends_with(".lock") && name.len() <= 100)
+            .filter(|name| name.as_bytes().ends_with(b".lock") && name.len() <= 100)
             .ok_or_else(|| invalid("invalid native lock path"))?;
         let name = native
             .file_name()
@@ -285,11 +286,10 @@ impl NativeLocks {
         let lock = fd_path(&parent).join(name);
         let native_text = text;
         // Hex is injective and keeps slashes out of the flat record filenames.
-        let token = native_text
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let mut token = String::with_capacity(native_text.len() * 2);
+        for byte in native_text.bytes() {
+            write!(token, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         Ok((self.records.join(token), lock, parent))
     }
 }
@@ -321,6 +321,10 @@ pub(super) fn pin_directory(path: &Path) -> io::Result<File> {
     folders(&open_directory(Path::new("/"))?, relative, false)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 pub(super) fn folders(root: &File, relative: &Path, create: bool) -> io::Result<File> {
     let mut held = root.try_clone()?;
     for component in relative.components() {
@@ -360,7 +364,7 @@ fn bounded_file(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
         return Err(invalid("the Git file exceeded its read bound"));
     }
     Ok(Some(bytes))

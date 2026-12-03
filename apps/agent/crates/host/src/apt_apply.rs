@@ -80,7 +80,7 @@ pub fn apt_apply(system: &impl System, input: &serde_json::Value) -> Result<u32,
         || wanted.is_some_and(|version| !version_ok(version))
         || archive.is_some_and(|archive| {
             !absolute(&archive.path)
-                || !archive.path.ends_with(".deb")
+                || !archive.path.as_bytes().ends_with(b".deb")
                 || !DIGEST.is_match(&archive.sha256)
         })
     {
@@ -168,8 +168,8 @@ fn lock(system: &impl System, path: &str, deadline: Instant) -> Result<File, Fai
         return Err(busy());
     }
     let request = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
+        l_type: libc::c_short::try_from(libc::F_WRLCK).map_err(|_| busy())?,
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).map_err(|_| busy())?,
         l_start: 0,
         l_len: 0,
         l_pid: 0,
@@ -207,7 +207,7 @@ fn check_plan(
         Some(version) => {
             let mut argv = plan_install_argv(package, version);
             if let Some(archive) = archive {
-                *argv.last_mut().ok_or_else(apply_failed)? = archive.to_owned();
+                archive.clone_into(argv.last_mut().ok_or_else(apply_failed)?);
             }
             argv
         }
@@ -265,7 +265,9 @@ fn stage_local_archive(
     file.take(MAX_ARCHIVE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| bad())?;
-    if bytes.len() as u64 > MAX_ARCHIVE_BYTES || sha256(&bytes) != archive.sha256 {
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_ARCHIVE_BYTES)
+        || sha256(&bytes) != archive.sha256
+    {
         return Err(bad());
     }
     let dir = tempfile::Builder::new()

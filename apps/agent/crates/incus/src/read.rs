@@ -12,6 +12,20 @@ use crate::instance::{
 };
 use crate::Failure;
 
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "bool")]
+enum Readiness {
+    #[default]
+    Immediate,
+    Wait,
+}
+
+impl From<bool> for Readiness {
+    fn from(wait: bool) -> Self {
+        if wait { Self::Wait } else { Self::Immediate }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -34,7 +48,7 @@ struct Input {
     ipv4_interface: Option<String>,
     /// Wait, within `timeout_seconds`, until Incus answers `GET /internal/ready`, then read.
     #[serde(default)]
-    ready: bool,
+    ready: Readiness,
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
     #[serde(default, deserialize_with = "given")]
     socket_root: Option<String>,
@@ -66,7 +80,7 @@ pub enum InstanceRead {
         expanded: Option<Expanded>,
         /// With `devices` only: the expanded configuration and every expanded device.
         #[serde(flatten)]
-        devices: Option<Devices>,
+        devices: Option<Box<Devices>>,
     },
 }
 
@@ -159,7 +173,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     )?;
     let seconds = if input.devices { devices_budget(input.timeout_seconds) } else { input.timeout_seconds };
     let incus = client(socket, input.socket_root.as_deref(), seconds)?;
-    if input.ready {
+    if input.ready == Readiness::Wait {
         incus.wait_ready()?;
     }
     let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
@@ -183,7 +197,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         .ok_or_else(|| malformed(&url, "a config value that is not a string"))?;
     let expanded = if input.expanded { Some(expanded(&metadata).ok_or_else(|| malformed(&url, "no type, ephemeral or devices"))?) } else { None };
     let devices = if input.devices {
-        Some(devices(&metadata).ok_or_else(|| malformed(&url, "no expanded config or devices of strings"))?)
+        Some(Box::new(devices(&metadata).ok_or_else(|| malformed(&url, "no expanded config or devices of strings"))?))
     } else {
         None
     };
@@ -242,10 +256,10 @@ fn global_ipv4(value: &Value, interface: &str) -> Option<Vec<std::net::Ipv4Addr>
     let network = value["network"].as_object()?;
     let Some(interface) = network.get(interface) else { return Some(Vec::new()) };
     let entries = interface["addresses"].as_array()?;
-    entries.iter().filter_map(|entry| {
-        (entry["family"] == "inet" && entry["scope"] == "global")
-            .then(|| entry["address"].as_str()?.parse().ok())
-    }).collect()
+    entries.iter()
+        .filter(|entry| entry["family"] == "inet" && entry["scope"] == "global")
+        .map(|entry| entry["address"].as_str()?.parse().ok())
+        .collect()
 }
 
 /// The type, `ephemeral` and the expanded disk devices of one instance answer, or `None` when one of them is missing or a disk

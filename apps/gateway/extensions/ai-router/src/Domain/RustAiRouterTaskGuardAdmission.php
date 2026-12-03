@@ -76,7 +76,8 @@ final readonly class RustAiRouterTaskGuardAdmission
         $live = $this->worker->read($node->id, $reads);
         $trust = $live['trust']['rules'] ?? null;
         if (($live['forwarders']['rules'] ?? null) !== [] || ! is_array($trust) || count($trust) !== 1
-            || ($trust[0]['unaddressable'] ?? null) !== true || ($trust[0]['comment'] ?? null) !== 'orbit:wireguard-members') {
+            || ! is_array($rule = $trust[0] ?? null)
+            || ($rule['unaddressable'] ?? null) !== true || ($rule['comment'] ?? null) !== 'orbit:wireguard-members') {
             return null;
         }
 

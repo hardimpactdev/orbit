@@ -127,7 +127,7 @@ final readonly class RustEngineWorker
 
         $retainedRelease = RustRetainedRelease::owns($operation) ? app(RustRetainedRelease::class) : null;
         if ($retainedRelease !== null) {
-            if ($operation->status->terminal() || isset($operation->state['engine']['finished_ms'])) {
+            if ($operation->status->terminal() || isset(ValidatedData::object($operation->state['engine'] ?? [])['finished_ms'])) {
                 $retainedRelease->settle($operationId);
 
                 return true;

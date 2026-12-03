@@ -3061,7 +3061,7 @@ mod staged_caddy {
     const LIVE: &str = "/etc/caddy/site.conf";
     const LOCK: &str = "/etc/caddy/.publish.lock";
 
-    fn publication(fake: &mut Fake, guard: serde_json::Value, replace: &str) -> serde_json::Value {
+    fn publication(fake: &mut Fake, guard: &serde_json::Value, replace: &str) -> serde_json::Value {
         fs::set_permissions(fake.path("/etc/caddy"), fs::Permissions::from_mode(0o755)).unwrap();
         json!({"caddy_publication":{
             "path":LIVE,"lock":LOCK,"content":fake.put(b"new"),"guard":guard,
@@ -3084,14 +3084,14 @@ mod staged_caddy {
         fake.write(LIVE, b"new");
         let before = fs::File::open(fake.path(LIVE)).unwrap();
         let guard = json!({"state":"present","type":"file","sha256":sha256(b"new")});
-        let manual = publication(&mut fake, guard.clone(), "always");
-        let target = publication(&mut fake, guard, "if_different");
+        let manual = publication(&mut fake, &guard, "always");
+        let target = publication(&mut fake, &guard, "if_different");
         assert_eq!(config_apply(&fake, &target), Ok(0));
         assert_eq!(inode(&fake), before.metadata().unwrap().ino());
         assert_eq!(config_apply(&fake, &manual), Ok(1));
         assert_ne!(inode(&fake), before.metadata().unwrap().ino());
         assert!(!candidate(&fake).exists());
-        for calls in fake.ran.borrow().chunks_exact(2) {
+        for calls in fake.ran.borrow().as_chunks::<2>().0 {
             assert_eq!(calls[0][..7], ["/usr/sbin/runuser", "-u", "caddy", "--", "/usr/bin/caddy", "validate", "--config"]);
             assert!(calls[0][7].starts_with("/etc/caddy/.candidate-"));
             assert_eq!(calls[1], ["/usr/bin/systemctl", "reload", "caddy.service"]);
@@ -3107,10 +3107,10 @@ mod staged_caddy {
         let before = inode(&fake);
         let receipt = file_read(&fake, &json!({"path":LIVE,"link_revision":true})).unwrap();
         assert_eq!(serde_json::to_value(receipt).unwrap()["link_sha256"], sha256(b"referent"));
-        let wrong = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"other")}), "always");
+        let wrong = publication(&mut fake, &json!({"state":"present","type":"symlink","link_sha256":sha256(b"other")}), "always");
         assert_eq!(config_apply(&fake, &wrong).unwrap_err().code, "owned_revision_conflict");
         assert!(fake.ran.borrow().is_empty());
-        let signed = publication(&mut fake, json!({"state":"present","type":"symlink","link_sha256":sha256(b"referent")}), "always");
+        let signed = publication(&mut fake, &json!({"state":"present","type":"symlink","link_sha256":sha256(b"referent")}), "always");
         fake.fail.borrow_mut().push("/usr/sbin/runuser");
         assert_eq!(config_apply(&fake, &signed).unwrap_err().code, "config.validate_failed");
         assert_eq!(inode(&fake), before);
@@ -3133,7 +3133,7 @@ mod staged_caddy {
         fake.write("/etc/caddy/unrelated", b"unrelated");
         fs::write(candidate(&fake), b"unfinished").unwrap();
         fs::set_permissions(candidate(&fake), fs::Permissions::from_mode(0o600)).unwrap();
-        let signed = publication(&mut fake, json!({"state":"absent"}), "always");
+        let signed = publication(&mut fake, &json!({"state":"absent"}), "always");
         assert_eq!(config_apply(&fake, &signed), Ok(1));
         assert_eq!(fake.read(LIVE), b"new");
         assert_eq!(fake.read("/etc/caddy/unrelated"), b"unrelated");

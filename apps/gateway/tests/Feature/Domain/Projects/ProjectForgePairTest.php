@@ -27,6 +27,8 @@ use Tests\Support\HandshakeCountingServe;
 use Tests\Support\ProjectWorkerProof;
 use Tests\Support\SwampNodeFixture;
 
+pest()->group('project-forge-pair');
+
 /** @param array<string,string|false> $env */
 function projectForgeCommand(string $workflow, string $step, array $env, bool $shortenWait = false): Process
 {
@@ -73,7 +75,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
     $fixture = getenv('PROJECT_PROOF_FORGE');
     $socket = getenv('PROJECT_PROOF_WORKER_SOCKET');
     if ($fixture === false || $socket === false) {
-        $this->markTestSkipped('Run this proof with project/run-forge-pair.');
+        $this->markTestSkipped('Run this proof with project/run-public-pair.');
     }
 
     Queue::fake();

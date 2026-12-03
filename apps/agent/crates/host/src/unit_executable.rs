@@ -29,6 +29,7 @@ struct Invocation {
     pid: u32,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "Used directly as the adapter passed to Result::map_err")]
 fn failed(detail: impl ToString) -> Failure {
     Failure::new("unit.executable_unreadable", detail.to_string())
 }
@@ -56,7 +57,7 @@ impl Invocation {
     }
 }
 
-/// Read the SHA-256 of the current executable of one active service's MainPID.
+/// Read the SHA-256 of the current executable of one active service's `MainPID`.
 ///
 /// # Errors
 ///
@@ -130,6 +131,9 @@ pub fn unit_executable_read(system: &impl System, input: &Value) -> Result<Strin
     .to_string())
 }
 
+// systemd's ExecStart property has signature a(sasbttttuii).
+type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+
 fn remaining(deadline: Instant) -> Result<Duration, Failure> {
     deadline
         .checked_duration_since(Instant::now())
@@ -149,7 +153,7 @@ fn fingerprint(metadata: &Metadata) -> (u64, u64, u64, i64, i64) {
 
 fn hash(reader: impl Read, max_bytes: u64, deadline: Instant) -> Result<String, Failure> {
     let mut reader = reader.take(max_bytes + 1);
-    let mut buffer = [0; 32 * 1024];
+    let mut buffer = vec![0; 32 * 1024];
     let mut digest = Sha256::new();
     loop {
         remaining(deadline)?;
@@ -251,8 +255,6 @@ pub fn unit_exec_start_read(_system: &impl System, input: &Value) -> Result<Stri
                     .await
                     .map_err(|_| failure("loaded service unavailable"))?;
 
-                // systemd's ExecStart property has signature a(sasbttttuii).
-                type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
                 let commands: Vec<Command> = service
                     .get_property("ExecStart")
                     .await

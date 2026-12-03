@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
 use crate::Failure;
+use crate::api::{API_FAILED, Answer, NodeSystem, TIMEOUT};
 
 /// The socket of a system Docker Engine, used when the input names none.
 pub(crate) const DEFAULT_SOCKET: &str = "/var/run/docker.sock";
@@ -357,17 +357,7 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     let input: EnsureInput =
         serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
     if let Some(expected_id) = expected_id {
-        if input.state != State::Absent {
-            return Err(invalid("expected_id requires state absent"));
-        }
-        let expected_id = match expected_id {
-            Value::Null => None,
-            Value::String(id) if immutable_id(&id) => Some(id),
-            _ => return Err(invalid("expected_id")),
-        };
-        target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
-        let docker = system(input.socket.as_deref(), input.timeout_seconds);
-        return remove_expected(&docker, &input.name, expected_id.as_deref(), input.force);
+        return remove_expected(&input, &expected_id);
     }
     check(
         input.socket.as_deref(),
@@ -742,7 +732,7 @@ fn restart_parity(
                 return Err(Failure::new(
                     API_FAILED,
                     format!("POST {url}: HTTP {status}, Location {location}"),
-                ))
+                ));
             }
             Err(failure) => return Err(Failure::new(API_FAILED, failure.detail)),
         }
@@ -824,13 +814,17 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
             &input.name,
             input.timeout_seconds,
             &labels,
-            false,
+            MembershipRead::Required,
         )
         .and_then(|found| found.ok_or_else(|| Failure::new("docker.container_missing", "absent"))),
     }
 }
 
 /// Reads a named container with the requested labels. Only Docker's 404 establishes absence.
+///
+/// # Errors
+///
+/// Returns a failure for invalid input, an unexpected Docker response, or a reply too large for the relay.
 pub fn container_read_presence(input: &Value) -> Result<Option<Container>, Failure> {
     let mut input = without_replay(input)?;
     if input
@@ -852,7 +846,7 @@ pub fn container_read_presence(input: &Value) -> Result<Option<Container>, Failu
         &input.name,
         input.timeout_seconds,
         &labels,
-        true,
+        MembershipRead::Presence,
     )
 }
 
@@ -896,6 +890,12 @@ fn run_of(
     )
 }
 
+#[derive(Clone, Copy)]
+enum MembershipRead {
+    Required,
+    Presence,
+}
+
 /// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
 /// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
 fn read_membership(
@@ -903,8 +903,9 @@ fn read_membership(
     name: &str,
     timeout: u64,
     wanted: &[String],
-    presence: bool,
+    mode: MembershipRead,
 ) -> Result<Option<Container>, Failure> {
+    let presence = matches!(mode, MembershipRead::Presence);
     let url = format!("/containers/{name}/json");
     let code = if presence {
         API_FAILED
@@ -1216,12 +1217,20 @@ pub(crate) fn immutable_id(id: &str) -> bool {
 
 /// A null expected ID asserts absence without deleting anything. A full ID also fences
 /// removal against rename and replacement, and makes a retry verify both selectors.
-fn remove_expected(
-    docker: &NodeSystem,
-    name: &str,
-    expected_id: Option<&str>,
-    force: bool,
-) -> Result<u32, Failure> {
+fn remove_expected(input: &EnsureInput, expected_id: &Value) -> Result<u32, Failure> {
+    if input.state != State::Absent {
+        return Err(invalid("expected_id requires state absent"));
+    }
+    let expected_id = match expected_id {
+        Value::Null => None,
+        Value::String(id) if immutable_id(id) => Some(id.as_str()),
+        _ => return Err(invalid("expected_id")),
+    };
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    let system = system(input.socket.as_deref(), input.timeout_seconds);
+    let docker = &system;
+    let name = input.name.as_str();
+    let force = input.force;
     let mismatch = || Failure::new("docker.container_id_mismatch", name);
     let readback = || Failure::new("docker.readback_mismatch", name);
     // Docker resolves IDs ahead of names. A 200 for a different name cannot prove absence.

@@ -628,19 +628,20 @@ fn change(incus: &NodeSystem, input: &Input, change: Change) -> Result<(), Failu
         match read(incus, &instance_url)? {
             Some(instance) if instance.status == "Stopped" => return Ok(()),
             Some(instance) if !instance.ephemeral && matches!(instance.status.as_str(), "Running" | "Stopping") => {
-                return change_state(incus, &url, "stop", true);
+                return change_state(incus, &url, Change::Kill);
             }
             _ => return Err(Failure::new(API_FAILED, format!("{url}: graceful shutdown failed and force is unsafe"))),
         }
     }
-    if matches!(change, Change::Start) {
-        change_state(incus, &url, "start", false)
-    } else {
-        change_state(incus, &url, "stop", true)
-    }
+    change_state(incus, &url, change)
 }
 
-fn change_state(incus: &NodeSystem, url: &str, action: &str, force: bool) -> Result<(), Failure> {
+fn change_state(incus: &NodeSystem, url: &str, change: Change) -> Result<(), Failure> {
+    let (action, force) = match change {
+        Change::Start => ("start", false),
+        Change::Stop => ("stop", false),
+        Change::Kill => ("stop", true),
+    };
     let body = json!({"action": action, "force": force});
     settle(incus, incus.request("PUT", url, Some(&body))?, url)
 }

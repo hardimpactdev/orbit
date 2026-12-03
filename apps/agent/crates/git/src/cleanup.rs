@@ -160,7 +160,9 @@ fn entry(hex: &str) -> Result<Vec<u8>, Failure> {
     }
     let bytes = hex
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII hex"), 16))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid_entry())?;

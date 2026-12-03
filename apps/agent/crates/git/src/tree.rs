@@ -90,7 +90,7 @@ pub(crate) fn page(
     if !bytes.is_empty() && bytes.last() != Some(&0) {
         return Err(Failure::new(code, "listing ended inside a path"));
     }
-    let mut entries = crate::entries(&bytes).skip(skip).peekable();
+    let mut entries = crate::entries(bytes).skip(skip).peekable();
     let mut directories_hex = Vec::new();
     let mut used = 0;
     while let Some(entry) = entries.peek() {

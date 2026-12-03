@@ -1,0 +1,60 @@
+id: 39cbd56b-92ee-456d-a63a-98172afeee90
+name: operation-instance-register-rust-member
+autoContinue: false
+description: Install the single signed Process member of a host checkout registration.
+queueTimeout: 30
+inputs:
+  type: object
+  properties:
+    operation_id: {type: integer, minimum: 1}
+    node_id: {type: integer, minimum: 1}
+    kind: {type: string, const: instance.register}
+    intent:
+      type: object
+      properties:
+        processes:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            properties:
+              id: {type: integer, minimum: 1}
+            required: [id]
+            additionalProperties: false
+      required: [processes]
+      additionalProperties: false
+    execution_secrets: {type: object, additionalProperties: false}
+  required: [operation_id, node_id, kind, intent, execution_secrets]
+  additionalProperties: false
+jobs:
+  - name: register
+    labels: {role: swamp}
+    steps:
+      - name: input
+        labels: {role: swamp}
+        writes: true
+        task:
+          type: behavior
+          behaviorType: '@nckrtl/ansible-input'
+          behaviorName: '${{ "ansible-input" }}'
+          methodName: write
+          inputs:
+            intent: '${{ {"operation_id": inputs.operation_id, "process_id": inputs.intent.processes[0].id, "run_id": run.id} }}'
+            path: '${{ "/tmp/orbit-ansible-" + run.id + "/intent.json" }}'
+      - name: Create, start Processes-0
+        labels: {role: swamp}
+        queueTimeout: 30
+        dependsOn: [{step: input, condition: {type: succeeded}}]
+        writes: true
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: '${{ "register-rust-member-" + string(inputs.node_id) }}'
+          methodName: execute
+          inputs:
+            env:
+              ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
+              ORBIT_ANSIBLE: '${{ steps.input.outputs.assets }}'
+            run: timeout 235 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags install "$ORBIT_ANSIBLE/operation-instance-register-rust-member.yml"
+            timeout: 240000

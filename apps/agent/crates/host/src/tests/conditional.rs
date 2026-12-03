@@ -38,7 +38,7 @@ fn file_ensure_path_guard_publishes_and_unlinks_only_the_owned_file() {
     assert_eq!(file_ensure(&system, &remove), Ok(0));
     assert_eq!(fs::read_dir(system.root()).expect("root").count(), 0);
 
-    let mut missing = remove.clone();
+    let mut missing = remove;
     missing["path"] = json!("/missing/entry");
     assert_eq!(file_ensure(&system, &missing), Ok(0));
 }
