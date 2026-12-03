@@ -2824,6 +2824,7 @@ dependencies = [
  "orbit-nats",
  "pcre2",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

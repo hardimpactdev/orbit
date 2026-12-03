@@ -2,6 +2,7 @@
 
 mod admission;
 mod forge;
+mod merge_admission;
 mod observation;
 mod settlement;
 
@@ -11,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 pub(super) fn register(routing: &mut laravel::routing::Routing) {
     routing.api(|route| {
+        route.post("/v1/projects/{project}/pr-merge", merge_admission::merge);
         route.post(
             "/v1/projects/{project}/maintenance/inspect",
             admission::inspect,
