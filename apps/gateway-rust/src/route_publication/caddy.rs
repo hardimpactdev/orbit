@@ -2,6 +2,7 @@
 mod routes;
 #[cfg(test)]
 mod tests;
+pub mod tracking;
 
 use std::{borrow::Cow, net::Ipv4Addr};
 

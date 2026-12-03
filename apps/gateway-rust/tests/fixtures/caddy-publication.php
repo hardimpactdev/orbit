@@ -179,7 +179,7 @@ DB::table('settings')->insert([
     ['scope_type' => 'gateway', 'scope_id' => 0, 'key' => 'ai_router.node_id', 'value' => '10', 'is_secret' => 0],
     ['scope_type' => 'node', 'scope_id' => 10, 'key' => 'caddy.certificate.ai-router', 'value' => 'published', 'is_secret' => 0],
 ]);
-$trackingWithExtension = new DevelopmentSite(10, '10.44.0.10', 'route-58', '', '', null, 'analytics.checkout.orbit',
+$trackingWithExtension = new DevelopmentSite(10, '10.44.0.10', 'route-58-router', '', '', null, 'analytics.checkout.orbit',
     analyticsUpstream: '10.44.0.10:8000');
 $capture('analytics_tracking_before', 10, [$checkout], $roleView, $roleSources);
 $capture('analytics_tracking_after', 10, [$checkout, $trackingWithExtension], $roleView, $roleSources);
