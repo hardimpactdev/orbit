@@ -1,23 +1,14 @@
 //! Public admission for `POST /api/v1/conn/projects/{project}/instances` (`conn:instance:create`).
-use std::{collections::BTreeMap, net::SocketAddr, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use laravel::{
-    axum::{
-        body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
-    },
-    crypt::Encrypter,
-    db::AnyTransaction,
-};
+use laravel::{axum::http::StatusCode, crypt::Encrypter, db::AnyTransaction};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
 
 use crate::{
-    activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
+    activity_http::{Answer, active_peer, error, gateway_db},
     credential_admission::{self, Operation, Replay, Request, project_merge},
     families::instance::{
         admission::{default_for_conn, ready_default},
@@ -30,15 +21,15 @@ use crate::{
     firewall_swamp,
     node_work_admission::{self, Work},
     public_http::{
-        CommandAudit, PublicInput, accepted_operation, idempotency_key,
-        operation_fingerprint_preserving_fractions, replay_operation_answer,
+        accepted_operation, idempotency_key, operation_fingerprint_preserving_fractions,
+        replay_operation_answer,
     },
 };
 
 use super::{development_unit, readiness};
 
 const KIND: &str = "instance.create";
-const COMMAND: &str = "conn:instance:create";
+pub(super) const COMMAND: &str = "conn:instance:create";
 
 #[derive(laravel::db::FromRow)]
 struct ProjectRow {
@@ -84,80 +75,14 @@ struct SettingRow {
     is_secret: bool,
 }
 
-pub(super) async fn create(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path(selector): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let request_id = request_id(&headers);
-    let response_id = request_id.clone();
-    laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
-        let mut subject = None;
-        let answer =
-            match CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await {
-                Ok(audit) => {
-                    let answer = admit_http(
-                        peer,
-                        &selector,
-                        &headers,
-                        &input.bytes,
-                        &request_id,
-                        &mut subject,
-                    )
-                    .await
-                    .unwrap_or_else(|err| {
-                        crate::public_http::report_failure(
-                            &request_id,
-                            COMMAND,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Some("gateway.unhandled"),
-                            Some(&err),
-                        );
-                        unhandled()
-                    });
-                    if audit
-                        .finish_subject(subject, answer.0.as_u16(), &answer.1)
-                        .await
-                        .is_err()
-                    {
-                        tracing::error!(
-                            %request_id,
-                            "Conn Instance create Activity completion failed"
-                        );
-                    }
-                    answer
-                }
-                Err(err) => {
-                    crate::public_http::report_failure(
-                        &request_id,
-                        COMMAND,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Some("gateway.unhandled"),
-                        Some(&err),
-                    );
-                    unhandled()
-                }
-            };
-        respond(answer.0, &request_id, answer.1)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let answer = unhandled();
-        respond(answer.0, &response_id, answer.1)
-    })
-}
-
-async fn admit_http(
-    peer: SocketAddr,
-    selector: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    request_id: &str,
-    subject: &mut Option<(&'static str, i64, Option<i64>)>,
+pub(super) async fn admit_http(
+    request: &super::relay::Request<'_>,
+    subject: &mut Option<super::relay::Subject>,
 ) -> laravel::Result<Answer> {
+    let peer = request.peer;
+    let selector = request.selector;
+    let headers = request.headers;
+    let request_id = request.id;
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
@@ -190,6 +115,10 @@ async fn admit_http(
     if !super::collection_access(caller.id, super::active_gateway().await?).await? {
         return Ok(super::denied(&caller, None));
     }
+    let body = match request.body() {
+        Ok(body) => body,
+        Err(answer) => return Ok(answer),
+    };
     let key = match idempotency_key(headers) {
         Ok(key) => key.map(str::to_owned),
         Err(answer) => return Ok(answer),
@@ -216,6 +145,7 @@ async fn admit_http(
         caller: caller.id,
         replay,
         operation: Operation::ConnAliasCreate {
+            deadline: request.deadline,
             project_id,
             body: body.to_vec(),
         },
@@ -234,12 +164,14 @@ async fn admit_http(
 
 /// Private-worker admission entrypoint for `conn:instance:create`.
 pub(crate) async fn commit(
+    deadline: super::relay::Deadline,
     request_id: &str,
     caller: i64,
     replay: Option<Replay>,
     project_id: i64,
     body: Vec<u8>,
 ) -> laravel::Result<Answer> {
+    deadline.check()?;
     if project_id <= 0 {
         return Ok(error(
             StatusCode::BAD_REQUEST,
@@ -337,7 +269,7 @@ pub(crate) async fn commit(
         .await?;
         match outcome {
             Ok(answer) => {
-                tx.commit().await?;
+                deadline.commit(tx).await?;
                 answer
             }
             Err(answer) => {
@@ -1218,7 +1150,7 @@ async fn mint_github_read_token(
         .map(str::to_owned))
 }
 
-fn unhandled() -> Answer {
+pub(super) fn unhandled() -> Answer {
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "gateway.unhandled",

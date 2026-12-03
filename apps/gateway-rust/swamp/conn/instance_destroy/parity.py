@@ -9,6 +9,9 @@ import sqlite3
 import sys
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from relay_cases import check_rejections
+
 mode, root_arg, host, owner = sys.argv[1:]
 root = Path(root_arg)
 fixture = json.loads((root / "destroy-fixture.json").read_text())
@@ -164,6 +167,8 @@ def verify_peer_and_validation(leg):
     sa = fixture["standalone"]
     target_id = sa[leg]["instance_id"]
     path = f"/api/v1/conn/instances/{target_id}/destroy"
+    if leg == "rust":
+        check_rejections(host, db, path, "instance", target_id, db.execute("select node_id from instances where id=?", (target_id,)).fetchone()[0])
 
     # Unknown peer -> 403 peer.identity_unknown
     st, data, _ = http_req(

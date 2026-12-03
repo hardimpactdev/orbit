@@ -9,6 +9,9 @@ import sqlite3
 import sys
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from relay_cases import check_rejections
+
 mode, root_arg, host, owner = sys.argv[1:]
 root = Path(root_arg)
 fixture = json.loads((root / "alias-fixture.json").read_text())
@@ -181,6 +184,8 @@ def verify_peer_and_validation(leg):
 
     # Unknown peer -> 403 peer.identity_unknown on create
     path = f"/api/v1/conn/projects/{sa_pid}/instances"
+    if leg == "rust":
+        check_rejections(host, db, path, r"App\Models\Project", sa_pid, None)
     st, payload, _ = http_req("POST", path, {"name": f"unk-{leg}"}, {}, source_ip=unknown_ip)
     assert st == 403 and payload["error"]["code"] == "peer.identity_unknown", (leg, path, st, payload)
 

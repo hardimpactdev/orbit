@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
+use crate::families::conn_tasks::conn::public::relay::Deadline;
 use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{
@@ -73,14 +74,17 @@ pub(crate) enum Operation {
         input: conn::Request,
     },
     ConnAliasCreate {
+        deadline: Deadline,
         project_id: i64,
         body: Vec<u8>,
     },
     ConnAliasDestroy {
+        deadline: Deadline,
         instance_id: i64,
         acknowledge_unsaved: bool,
     },
     ConnEnvironmentRenew {
+        deadline: Deadline,
         environment_id: String,
     },
     ProjectMergeEvidence {
@@ -128,20 +132,13 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(
-            if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
-                120
-            } else if matches!(
-                request.operation,
-                Operation::ConnAliasCreate { .. }
-                    | Operation::ConnAliasDestroy { .. }
-                    | Operation::ConnEnvironmentRenew { .. }
-            ) {
-                14
-            } else {
-                8
-            },
-        ))
+        .timeout(match &request.operation {
+            Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+            Operation::ConnAliasCreate { deadline, .. }
+            | Operation::ConnAliasDestroy { deadline, .. }
+            | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+            _ => Duration::from_secs(8),
+        })
         .build()
         .ok()?;
     client
@@ -312,8 +309,13 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
-            Operation::ConnAliasCreate { project_id, body } => {
+            Operation::ConnAliasCreate {
+                project_id,
+                body,
+                deadline,
+            } => {
                 crate::families::conn_tasks::conn::public::create_alias::commit(
+                    deadline,
                     &request.request_id,
                     request.caller,
                     request.replay,
@@ -323,10 +325,12 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::ConnAliasDestroy {
+                deadline,
                 instance_id,
                 acknowledge_unsaved,
             } => {
                 crate::families::conn_tasks::conn::public::destroy_alias::commit(
+                    deadline,
                     &request.request_id,
                     request.caller,
                     request.replay,
@@ -335,8 +339,12 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
-            Operation::ConnEnvironmentRenew { environment_id } => {
+            Operation::ConnEnvironmentRenew {
+                environment_id,
+                deadline,
+            } => {
                 crate::families::conn_tasks::conn::public::renew::commit(
+                    deadline,
                     &request.request_id,
                     request.caller,
                     request.replay,

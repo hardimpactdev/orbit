@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from collections import Counter
 import json
 import pathlib
 import re
@@ -6,7 +7,9 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from collections import Counter
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from relay_cases import check_rejections
 
 mode, root_str, addr, owner = sys.argv[1:5]
 root = pathlib.Path(root_str)
@@ -105,6 +108,8 @@ def normalize(val):
 def verify_peer_and_validation(leg):
     target_env = fixture[f"{leg}_http"]["environment_id"]
     path = f"/api/v1/conn/environments/{target_env}/renew"
+    if leg == "rust":
+        check_rejections(addr, db, path, r"Orbit\Extensions\Conn\Models\ConnEnvironment", *db.execute("select id, node_id from conn_environments where environment_id=?", (target_env,)).fetchone())
     out = {}
 
     st, data, _ = http_req("POST", path, {}, {"Idempotency-Key": f"unk-{leg}"}, source_ip="10.45.0.242")

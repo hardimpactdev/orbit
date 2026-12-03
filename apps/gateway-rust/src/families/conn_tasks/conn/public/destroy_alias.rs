@@ -1,21 +1,11 @@
-use std::{net::SocketAddr, path::Path as FsPath};
+use std::path::Path as FsPath;
 
-use laravel::{
-    axum::{
-        body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
-    },
-    db::AnyTransaction,
-};
+use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    activity_http::{
-        Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond,
-    },
+    activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db},
     credential_admission::{self, Operation, Replay, Request},
     families::{
         database::public_destroy,
@@ -26,79 +16,22 @@ use crate::{
     },
     firewall_swamp,
     public_http::{
-        CommandAudit, PublicInput, accepted_operation, operation_fingerprint_preserving_fractions,
-        replay_operation_answer, required_idempotency_key,
+        accepted_operation, operation_fingerprint_preserving_fractions, replay_operation_answer,
+        required_idempotency_key,
     },
 };
 
 const KIND: &str = "instance.destroy";
-const COMMAND: &str = "conn:instance:destroy";
+pub(super) const COMMAND: &str = "conn:instance:destroy";
 
-pub(super) async fn destroy(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path(selector): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let request_id = request_id(&headers);
-    let response_id = request_id.clone();
-    laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
-        let answer =
-            match CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await {
-                Ok(audit) => {
-                    let answer = admit_http(peer, &selector, &headers, &input, &request_id)
-                        .await
-                        .unwrap_or_else(|err| {
-                            crate::public_http::report_failure(
-                                &request_id,
-                                COMMAND,
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Some("gateway.unhandled"),
-                                Some(&err),
-                            );
-                            unhandled()
-                        });
-                    if audit
-                        .finish(None, answer.0.as_u16(), &answer.1)
-                        .await
-                        .is_err()
-                    {
-                        tracing::error!(
-                            %request_id,
-                            "Conn Instance destroy Activity completion failed"
-                        );
-                    }
-                    answer
-                }
-                Err(err) => {
-                    crate::public_http::report_failure(
-                        &request_id,
-                        COMMAND,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Some("gateway.unhandled"),
-                        Some(&err),
-                    );
-                    unhandled()
-                }
-            };
-        respond(answer.0, &request_id, answer.1)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let answer = unhandled();
-        respond(answer.0, &response_id, answer.1)
-    })
-}
-
-async fn admit_http(
-    peer: SocketAddr,
-    selector: &str,
-    headers: &HeaderMap,
-    input: &PublicInput,
-    request_id: &str,
+pub(super) async fn admit_http(
+    request: &super::relay::Request<'_>,
+    subject: &mut Option<super::relay::Subject>,
 ) -> laravel::Result<Answer> {
+    let peer = request.peer;
+    let selector = request.selector;
+    let headers = request.headers;
+    let request_id = request.id;
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
@@ -127,10 +60,16 @@ async fn admit_http(
         .bind(instance_id)
         .select_one_as::<NodeRow>()
         .await?
-        && !allows_serving(caller.id, serving.id).await?
     {
-        return Ok(super::denied(&caller, Some(&serving)));
+        *subject = Some(("instance", instance_id, Some(serving.id)));
+        if !allows_serving(caller.id, serving.id).await? {
+            return Ok(super::denied(&caller, Some(&serving)));
+        }
     }
+    let body = match request.body() {
+        Ok(body) => body,
+        Err(answer) => return Ok(answer),
+    };
     let key = match required_idempotency_key(headers) {
         Ok(key) => key.to_owned(),
         Err(answer) => return Ok(answer),
@@ -141,9 +80,9 @@ async fn admit_http(
             r#"{{"instance_id":{}}}"#,
             crate::php_json::encode(&json!(selector))
         ),
-        &input.bytes,
+        body,
     );
-    let acknowledge_unsaved = match destruction::acknowledge_unsaved(&input.bytes) {
+    let acknowledge_unsaved = match destruction::acknowledge_unsaved(body) {
         Ok(value) => value,
         Err(answer) => return Ok(answer),
     };
@@ -152,6 +91,7 @@ async fn admit_http(
         caller: caller.id,
         replay: Some(Replay { key, fingerprint }),
         operation: Operation::ConnAliasDestroy {
+            deadline: request.deadline,
             instance_id,
             acknowledge_unsaved,
         },
@@ -225,12 +165,14 @@ impl DestroyRow {
 }
 
 pub(crate) async fn commit(
+    deadline: super::relay::Deadline,
     request_id: &str,
     caller_id: i64,
     replay: Option<Replay>,
     instance_id: i64,
     acknowledge_unsaved: bool,
 ) -> laravel::Result<Answer> {
+    deadline.check()?;
     let Some(replay) = replay else {
         return Ok(error(
             StatusCode::BAD_REQUEST,
@@ -388,6 +330,7 @@ pub(crate) async fn commit(
         .await?
         .is_some();
     if has_swamp_schedules {
+        deadline.check()?;
         let _ = worker_php_json("remove-instance-schedules", &[instance_id.to_string()]).await?;
     }
 
@@ -508,7 +451,7 @@ pub(crate) async fn commit(
     };
 
     let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
 
     if let Some(cancel_id) = post_commit_cancel {
         let _ = worker_php_json("cancel-operation", &[cancel_id.to_string()]).await;
@@ -1333,7 +1276,7 @@ async fn worker_php_json(command: &str, args: &[String]) -> laravel::Result<Valu
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "php".to_owned());
     let mut cmd = tokio::process::Command::new(php);
-    cmd.arg(&provider).arg(command);
+    cmd.kill_on_drop(true).arg(&provider).arg(command);
     for arg in args {
         cmd.arg(arg);
     }
@@ -1357,7 +1300,7 @@ fn gateway_unavailable() -> Answer {
     )
 }
 
-fn unhandled() -> Answer {
+pub(super) fn unhandled() -> Answer {
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "gateway.unhandled",

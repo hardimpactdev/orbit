@@ -1,31 +1,21 @@
 //! Public HTTP and worker admission for `POST /api/v1/conn/environments/{environment}/renew`.
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
-use laravel::{
-    axum::{
-        body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
-    },
-    db::AnyTransaction,
-};
+use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde_json::{Value, json};
 
 use crate::{
-    activity_http::{
-        Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond,
-    },
+    activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db},
     credential_admission::{self, Operation, Replay, Request},
     engine,
     public_http::{
-        CommandAudit, PublicInput, accepted_operation, idempotency_key,
-        operation_fingerprint_preserving_fractions, replay_operation_answer,
+        accepted_operation, idempotency_key, operation_fingerprint_preserving_fractions,
+        replay_operation_answer,
     },
 };
 
 const KIND: &str = "conn.environment_renew";
-const COMMAND: &str = "conn:environment:renew";
+pub(super) const COMMAND: &str = "conn:environment:renew";
 const WORKFLOW: &str = "operation-conn-environment-renew";
 const STEP_NAME: &str = "issue-session";
 const STEP_ACTION: &str = "conn.guest_session.issue";
@@ -92,59 +82,14 @@ struct PreparedReceiptStep {
     step_spec: Value,
 }
 
-pub(super) async fn renew(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path(selector): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-) -> Response {
-    let request_id = request_id(&headers);
-    let response_id = request_id.clone();
-    laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
-        let audit = CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await;
-        let answer = match audit {
-            Ok(audit) => {
-                let answer = admit_public(peer, &selector, &headers, &input.bytes, &request_id)
-                    .await
-                    .unwrap_or_else(|err| {
-                        crate::public_http::report_failure(
-                            &request_id,
-                            "conn_environment_renew",
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Some("http.500"),
-                            Some(&err),
-                        );
-                        unhandled()
-                    });
-                if audit
-                    .finish(None, answer.0.as_u16(), &answer.1)
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(%request_id, "Conn environment renew Activity completion failed");
-                }
-                answer
-            }
-            Err(_) => unhandled(),
-        };
-        respond(answer.0, &request_id, answer.1)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let answer = unhandled();
-        respond(answer.0, &response_id, answer.1)
-    })
-}
-
-async fn admit_public(
-    peer: SocketAddr,
-    selector: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    request_id: &str,
+pub(super) async fn admit_http(
+    request: &super::relay::Request<'_>,
+    subject: &mut Option<super::relay::Subject>,
 ) -> laravel::Result<Answer> {
+    let peer = request.peer;
+    let selector = request.selector;
+    let headers = request.headers;
+    let request_id = request.id;
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
@@ -172,6 +117,15 @@ async fn admit_public(
         .await?
     else {
         return Ok(super::missing());
+    };
+    *subject = Some((
+        r"Orbit\Extensions\Conn\Models\ConnEnvironment",
+        env.id,
+        env.node_id,
+    ));
+    let body = match request.body() {
+        Ok(body) => body,
+        Err(answer) => return Ok(answer),
     };
     let key = match idempotency_key(headers) {
         Ok(key) => key,
@@ -204,6 +158,7 @@ async fn admit_public(
         caller: caller.id,
         replay,
         operation: Operation::ConnEnvironmentRenew {
+            deadline: request.deadline,
             environment_id: selector.to_owned(),
         },
     })
@@ -219,11 +174,13 @@ async fn admit_public(
 }
 
 pub(crate) async fn commit(
+    deadline: super::relay::Deadline,
     request_id: &str,
     caller_id: i64,
     replay: Option<Replay>,
     environment_id: &str,
 ) -> laravel::Result<Answer> {
+    deadline.check()?;
     let db = gateway_db()?;
     let Some(actor) = db
         .query("select id, name from nodes where id = ? and status = 'active'")
@@ -458,7 +415,7 @@ pub(crate) async fn commit(
 
     crate::firewall_notices::operation(&mut tx, op_id, true, true).await?;
     let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
     drop(writer);
 
     if engine_owned && engine::publish_start(op_id).await.is_err() {
@@ -658,6 +615,7 @@ async fn resolve_renewal_binary(
     let output = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::process::Command::new(php)
+            .kill_on_drop(true)
             .arg(&script)
             .arg("conn-renewal-binary")
             .arg(node_id.to_string())
@@ -737,7 +695,7 @@ fn conflict(code: &'static str, detail: &str) -> Answer {
     error(StatusCode::CONFLICT, code, detail, json!({}))
 }
 
-fn unhandled() -> Answer {
+pub(super) fn unhandled() -> Answer {
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "http.500",

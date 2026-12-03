@@ -10,6 +10,7 @@ pub(crate) mod launch;
 mod pairing;
 mod provider;
 pub(crate) mod readiness;
+pub(crate) mod relay;
 pub(crate) mod renew;
 
 use laravel::axum::http::StatusCode;
@@ -22,11 +23,11 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
         route.post("/v1/conn/operations/{operation}/cancel", cancel::cancel);
         route.post(
             "/v1/conn/projects/{project}/instances",
-            create_alias::create,
+            async |parts, body| relay::Command::Create.handle(parts, body).await,
         );
         route.post(
             "/v1/conn/instances/{instance_id}/destroy",
-            destroy_alias::destroy,
+            async |parts, body| relay::Command::Destroy.handle(parts, body).await,
         );
         route.post("/v1/conn/launches", launch::create);
         route.post(
@@ -41,7 +42,10 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
             "/v1/conn/environments/{environment}/sessions/cleanup",
             cleanup::cleanup,
         );
-        route.post("/v1/conn/environments/{environment}/renew", renew::renew);
+        route.post(
+            "/v1/conn/environments/{environment}/renew",
+            async |parts, body| relay::Command::Renew.handle(parts, body).await,
+        );
         route.post(
             "/v1/conn/environments/{environment}/pairings",
             pairing::create,
