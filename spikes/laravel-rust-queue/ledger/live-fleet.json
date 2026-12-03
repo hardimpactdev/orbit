@@ -1,25 +1,25 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:24:20Z",
+  "updated_at": "2026-12-03T03:31:12Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 122,
-    "proven_operations": 119,
-    "passed_swamp_baselines": 122,
-    "active_instances": 5,
-    "running_subagents": 1,
-    "in_progress_families_count": 5,
+    "implemented_operations": 123,
+    "proven_operations": 120,
+    "passed_swamp_baselines": 123,
+    "active_instances": 4,
+    "running_subagents": 3,
+    "in_progress_families_count": 2,
     "in_progress_operations_count": 4,
-    "reviewed_families_approved": 19
+    "reviewed_families_approved": 22
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "32a57bea8c",
+      "head_sha": "0d5fa4e25f",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
@@ -36,18 +36,26 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [
-        "route",
-        "analytics",
-        "ai_router"
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [
+        {
+          "id": "node:provider:codex:native-item:call_4959ed8ac8034c3399601e47cee7c506%3A01a239ee-66a9-78b2-8cbc-6808145720d5",
+          "title": "/root/ai_host",
+          "status": "running",
+          "families": [],
+          "operations": []
+        },
+        {
+          "id": "node:provider:codex:native-item:call_f84ebb6202ca444e840a524e76354197%3A01a239ee-792a-77d2-84e4-81ed486a20ab",
+          "title": "/root/ai_settlement",
+          "status": "running",
+          "families": [],
+          "operations": []
+        }
       ],
-      "active_operations": [
-        "ai_router.model_forwarder",
-        "ai_router.task_guard"
-      ],
-      "running_subagents": [],
-      "completed_subagents_count": 6,
-      "summary": "I\u2019ll start the Analytics review first and keep the Opus reviews serial. I\u2019ll also check the AI Router implementation and fixture prerequisites against the existing proofs."
+      "completed_subagents_count": 8,
+      "summary": "The workspace is clean, and both filesystems are below the limit. I\u2019ll use the Gateway migration skill for the AI Router admission and proof work. The two Codex workers are handling host prerequisites and receipt recovery separately."
     },
     {
       "name": "mig-tasks-sabre",
@@ -100,13 +108,13 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "4ca6d1d5eb",
+      "head_sha": "a4d1d2d833",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "34%",
+      "root_disk_pct": "33%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
@@ -117,36 +125,34 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "eached the real executor and found that the repository-check budget exceeded its existing limit. That is corrected for the next build. The stock Conn fixture has a separate prerequisite: reserve requires an applied AI router task guard in the isolated Gateway."
+      "summary": " commit. Detaching the helper left an empty mode-0000 mountpoint, so the agent added cleanup for that exact file. Complete\u2019s first composed run stopped after its launcher changed mid-run. Cleanup passed, and the next attempt uses a frozen copy of the launcher."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "b38d58949d",
+      "head_sha": "e07526c478",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 3,
-      "summary": "s, 23 successful reads, and zero leftovers. The Operation settled at the absent inner-fleet socket after the PHP and T3 restarts and marker removal, then released its fence. I\u2019ve committed the evidence and will send this snapshot for the read-only Opus review."
+      "summary": "and a tunnel-ready seed. Shark provides 1,000,000 mapped IDs and 5 GiB each. Nine focused Rust tests, 93 serial Gateway tests, and the ordinary component regression passed. The worktree is clean, and disk usage ended at 25% on `/` and 60% on `/srv/inner-pool`."
     },
     {
       "name": "mig-instance-provision",
       "instance_id": 4277,
       "branch": "migration/instance-provision",
-      "head_sha": "3a995788a4",
+      "head_sha": "c1b4dc2da1",
       "env_id": "470f4f89-22f1-4e7f-a596-5dc5adb1d69e",
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
@@ -163,7 +169,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "ed Swamp case as stock PHP, including two distinct authenticated Conn sessions, completion, and zero leftovers. I\u2019m checking the Create commit\u2019s shared-file changes so it includes only Create work and leaves the in-progress Migrate changes in the working tree."
+      "summary": "I\u2019ll resume with the migrate-gateway-operation skill and check the current branch and subagent state before continuing Migrate. The Claude review remains gated on its paired live proof."
     },
     {
       "name": "mig-conn-shark",
@@ -247,37 +253,13 @@
     }
   ],
   "in_progress_families": {
-    "ai_router": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T03:24:20Z"
-    },
-    "analytics": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T03:24:20Z"
-    },
     "instance": {
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:24:20Z"
-    },
-    "route": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T03:24:20Z"
+      "updated_at": "2026-12-03T03:31:12Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -285,7 +267,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:24:20Z"
+      "updated_at": "2026-12-03T03:31:12Z"
     }
   },
   "in_progress_operations": {
@@ -319,6 +301,25 @@
     }
   },
   "family_reviews": {
+    "analytics": {
+      "schema_version": 1,
+      "family": "analytics",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T03:27:20Z",
+      "commit": "32a57bea8c2774000abb3c9ac89c0eb23f3017af",
+      "blocking_findings": [],
+      "notes": [
+        "Disable matched the stock detach and settlement path for an existing site without tracking Routes. The Rust transaction checks the binding, detaches it, settles the Operation and records both notices. Keyed replay and conflict use the shared idempotency contract.",
+        "Disable proof 738f3096-abde-44e6-81e4-39245e315454 verified identical results, Rust ownership, one private ingress admission and zero leftovers. The later stock instance_analytics fence remains a non-blocking follow-up: a pending enable creates a tracking Route that routes disable to the stock fence check.",
+        "Enable strips execution secrets, acquires the instance fence and publication hold, and checks both, the run ID and the Rust owner at advance. The provider client pins the trusted CA, forbids redirects and proxies, bounds responses and cookies, sanitizes errors, and logs out. The management password and Stats key are protected settings.",
+        "Enable proof 97514a4f-d6bf-4366-b485-85f09af47bad verified the actual owners, matching script and terminal result, provider Stats, unchanged original Route, replay, released locks and holds, terminal redaction and zero leftovers.",
+        "Update remains scoped to an already healthy container with the target image, labels and spec. The plan reuses the process fence and omits the SSH and environment execution copies. Proof 2c28681d-1fcf-46c1-b3c6-aa70980239b1 checked owner, steps, unchanged container identity and start time, health, projected version, replay and cleanup.",
+        "Later shared receipt-plan drift at the reviewed commit is limited to enable handling and an equivalent read extraction. The approval is pinned to 32a57bea8c and does not cover subsequent AI Router receipt infrastructure changes.",
+        "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking."
+      ],
+      "branch": "migration/core-ops"
+    },
     "cluster": {
       "schema_version": 1,
       "family": "cluster",
@@ -441,29 +442,25 @@
     "instance-deploy": {
       "schema_version": 1,
       "family": "instance-deploy",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T02:50:49.512Z",
-      "commit": "ee6d24114df32e4b2f323d891f2d595199c47960",
-      "blocking_findings": [
-        "Kept-fleet proxy/T3 restart and Doctor have no paired stock-fixture run. The review snapshot also lacks a T3 restart gate test.",
-        "Changed-PHP service restart was exercised with signed fixture orders. Execution of that sequence by the Gateway Rust worker remains unproven.",
-        "Nested app-account reconciliation was missing from the reviewed snapshot.",
-        "The stock ordinary phase and signed relay case do not admit or settle a Gateway NATS Operation."
-      ],
-      "notes": "The reviewed ordinary component pair independently verified PHP settings, a pinned active-worker replacement and preservation of private names with 23 correlated receipts and zero leftovers. The verdict applies to the pinned Start follow-up and preserves the earlier approval of the six proven operations.",
+      "reviewed_at": "2026-12-03T03:24:05.908Z",
+      "commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
+      "blocking_findings": [],
+      "notes": "Approved for the Rust-worker NATS execution scope through the kept-fleet boundary. The reviewer found no code or worker blockers and verified that production Rust admission stays disabled, the nftables guard precedes both group mutations, the planner drives both restarts, the failed terminal operation releases its fence, and the six proven operations are preserved. The sole remaining gate is the host UID/GID map, memory and swap limits, and absent tunnel-ready kept-fleet seed.",
       "followup_verification": {
-        "implementation_commit": "6af48359e8",
-        "evidence_commit": "dbdfa1081b",
-        "status": "in_progress",
-        "notes": "The later 25-receipt ordinary component pair verified app-group repair and an idempotent retry. Focused planner tests cover the proxy change count and Incus start-time gate and Doctor's operator and agent checks. The account plan checks the live nftables guard before granting the nested workspace group, with old images retained on stock Start. These subsequent changes are outside the pinned review. Gateway worker parity and the kept-fleet proof remain open."
+        "implementation_commit": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
+        "evidence_commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
+        "status": "verified_to_kept_fleet_boundary",
+        "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
+        "notes": "The disposable Gateway used internal receipt binding with real JetStream and the production Rust worker. The live proof observed 25 durable mutations, 23 successful reads, both restart changes, the expected unavailable inner socket and zero leftovers. The fixture binds its intent directly and does not exercise production admission or preparation. A subsequent evidence-only field rename preserves the observed terminal reason."
       },
       "slice": "instance-deploy",
       "provider_instance_id": "claudeAgent",
       "model": "claude-opus-5-5",
-      "reviewed_revision": "ee6d24114d",
-      "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:c05c696e-8d5c-42c3-8e09-2e765c405b4f:delegate-task:4d8f428d-1721-41ca-b4a5-7f4420d09294",
-      "review_verdict": "changes_requested",
+      "reviewed_revision": "fcc587b61e",
+      "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6d8db705-477b-4b1d-9871-4d7b13ea2730:delegate-task:de1d688e-18b6-4e7e-8f8b-e20ea47ce254",
+      "review_verdict": "approved",
       "blockers": [],
       "conditions": [
         {
@@ -487,8 +484,8 @@
           "scope": "Retained release on an already converted AppProd Node. The review verified the instance fence, admitted material recheck, and recovery during cancellation."
         },
         "instance.start": {
-          "disposition": "in_progress",
-          "scope": "Ordinary stopped-boot components, 14 correlated executor receipts and zero leftovers. Conn-owned kept-fleet admission remains disabled. The host maps 1,000,000 UIDs and GIDs and the converted guest needs 1,165,536."
+          "disposition": "blocked",
+          "scope": "Implemented and verified with real Rust-worker NATS execution through marker removal and terminal settlement at the unavailable inner fleet. Production admission stays disabled pending a tunnel-ready kept-fleet seed with 1,165,536 mapped IDs and 12 GiB memory and swap."
         },
         "instance.server_switch": {
           "disposition": "proven",
@@ -528,6 +525,16 @@
           "operation": "shared",
           "finding": "The review verified that later shared engine changes preserve the applicable fences and receipt behavior for the four Wave 1 proofs. Those proofs did not require a rerun.",
           "status": "verified"
+        },
+        {
+          "operation": "instance.start",
+          "finding": "Before enabling Rust Start admission, add direct contract coverage for the stored firewall preflight and the prepared app guard and admission time fields. The live fixture intentionally binds its private intent directly.",
+          "status": "open_before_activation"
+        },
+        {
+          "operation": "instance.start",
+          "finding": "Use the Gateway-owned account IDs in the admitted intent to avoid repeating the UID and GID constants in the Rust planner.",
+          "status": "open_before_activation"
         }
       ],
       "secret_handling": "The read-only review found no token, private key or plaintext secret pattern in the seven proof folders.",
@@ -553,7 +560,44 @@
           }
         ]
       },
+      "previous_start_review": {
+        "status": "changes_requested",
+        "reviewer": "claude-opus-5-5",
+        "reviewed_at": "2026-12-03T02:50:49.512Z",
+        "commit": "ee6d24114df32e4b2f323d891f2d595199c47960",
+        "blocking_findings": [
+          "Kept-fleet proxy/T3 restart and Doctor have no paired stock-fixture run. The review snapshot also lacks a T3 restart gate test.",
+          "Changed-PHP service restart was exercised with signed fixture orders. Execution of that sequence by the Gateway Rust worker remains unproven.",
+          "Nested app-account reconciliation was missing from the reviewed snapshot.",
+          "The stock ordinary phase and signed relay case do not admit or settle a Gateway NATS Operation."
+        ],
+        "notes": "The reviewed ordinary component pair independently verified PHP settings, a pinned active-worker replacement and preservation of private names with 23 correlated receipts and zero leftovers. The verdict applies to the pinned Start follow-up and preserves the earlier approval of the six proven operations.",
+        "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:c05c696e-8d5c-42c3-8e09-2e765c405b4f:delegate-task:4d8f428d-1721-41ca-b4a5-7f4420d09294"
+      },
       "branch": "migration/instance-deploy"
+    },
+    "metrics": {
+      "schema_version": 1,
+      "family": "metrics",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T03:29:32Z",
+      "commit": "32a57bea8c2774000abb3c9ac89c0eb23f3017af",
+      "blocking_findings": [],
+      "notes": [
+        "Read-only review at the pinned commit. No tests, builds or live fixtures were run, and uncommitted AI Router edits were ignored.",
+        "All five operations have a passing paired Swamp proof with php_vs_rust_parity true and zero leftovers: role 20705ecc-d068-47e7-99e8-d99a8f6b57f3 (enable and retain-data disable, candidate a817512445), credentials 967fac11-d74e-40f0-b261-3f38d755ce3d (candidate f5badbd4a5), exporter enable 26224869-36c6-44c0-9531-afc59b04ad87 and disable c961d153-8b1f-43c9-98d6-2375ec9928cb (code at 0d9d08601f). The Rust Metrics modules are unchanged since each proof, and 03f1536d55 touches no Metrics code.",
+        "metrics.enable: the Rust worker reads state, releases the writer for network work, then rechecks with state != before. The PHP projection holds a succeeded result until metrics_enable_phase is settled, so publication cannot be skipped. The Grafana password is sealed to the executor recipient and the executor step stores the ciphertext and verification digest, with no plaintext in operation state.",
+        "metrics.disable reuses the shared receipt plan. The PHP plan proceeds only when live readings match, deletes files only on matching digests, removes containers only by recorded ID, refuses purge_data and checks that both data volumes are kept.",
+        "metrics.credentials_reset writes to Grafana only after a definite 401, confirms with a second login and never repeats the password change. Promotion is one transaction that changes the setting only if the stored ciphertext is unchanged. A rerun after a crash settles as Verified. An unconfirmed change keeps the pending password, which matches stock.",
+        "Exporter operations only record the preference. Rust handles them only when no Metrics role exists and no role operation is open, checked under the first-Node lock that role admission also takes. Settlement checks the sequence number and start_pending.",
+        "The metrics:role lock covers enable, disable, credential reset and generic node.role_* Metrics mutations. Rust settlement releases it.",
+        "Follow-up, not blocking: the exporter proofs predate later shared engine.rs and dispatch changes. The exporter module and its admission are unchanged. Rerun the exporter pair on the routed commit before the family switches.",
+        "Follow-up, not blocking: the enable site_answers check accepts any HTTPS response under the pinned root for metrics.orbit. It proves TLS publication but checks no status or body.",
+        "Follow-up, not blocking: if finish_phase sees state change between its passes, it returns without settling and waits for the next advance or deadline event.",
+        "Limit accepted by the chart scope: Rust handles only clean singleton Linux x86_64 cases. Every other case returns a null plan and runs on the native PHP path."
+      ],
+      "branch": "migration/core-ops"
     },
     "process": {
       "schema_version": 1,

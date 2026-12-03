@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T03:24:20Z",
+  "updated_at": "2026-12-03T03:31:12Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -179,9 +179,7 @@
       ]
     },
     "instance.create": {
-      "blockers": [
-        "The disposable fixture driver must be implemented and staged under the shared fleet lock."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -195,29 +193,25 @@
       "family": "instance",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Stopped-guest links and inventory",
-          "Trust import",
-          "Guarded checkout and object transfer",
-          "Guarded environment merge",
-          "Guest Conn identity"
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/create.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.create",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
-          "case_id": "instance-create-stock",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "case_id": "development-create-prepared-seed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/create/evidence/prepared-seed-pair.json",
+          "notes": "Both owners used ordinary public admission and proved the stopped seed copy, protected Git and dotenv state, projected live Conn project and completion handoff. Both cleanups reported zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "398514b1-af45-447a-85ba-8b31d367314c",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:23:20Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/create/proof.yaml"
         }
       ]
