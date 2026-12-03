@@ -33,11 +33,19 @@
       loop_control: { label: "{{ item.name }}" }
     - name: Fetch the pinned artifacts
       orbit_artifact:
-        urls: ["{{ item.url }}"]
+        # The part's mirrors first, then the pin's own URL: a transport failure falls through to the next, a wrong digest stops the part.
+        urls: "{{ (item.mirrors | default([])) + [item.url] }}"
+        max_seconds: "{{ item.max_seconds | default(omit) }}"
         dest: "/var/cache/orbit/instance-folders/{{ item.sha256 | default(item.sha512) }}"
         sha256: "{{ item.sha256 | default(omit) }}"
         sha512: "{{ item.sha512 | default(omit) }}"
         transport_exit_codes: "{{ lookup('ansible.builtin.file', playbook_dir + '/transport-exit-codes.json') | from_json }}"
+      register: folder_fetched
+      # The tool's own retry (swamp/docs/swamp-shape.md, rule 6): the module keeps the bytes of a transport failure, and the next
+      # attempt resumes them. It stops at once for a failure that cannot pass, such as a 404, a wrong digest or a full disk.
+      retries: 3
+      delay: 5
+      until: folder_fetched is not failed or not (folder_fetched.retryable | default(false))
       loop: "{{ folder.parts }}"
       loop_control: { label: "{{ item.name }} {{ item.version }}" }
     - name: Unpack the artifacts

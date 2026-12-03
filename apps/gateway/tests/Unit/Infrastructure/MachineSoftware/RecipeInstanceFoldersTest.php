@@ -291,6 +291,77 @@ it('accepts the shapes that the Rust installer needs', function (string $argumen
 })->with(['a flag' => '--disable-verify', 'a path below the part' => '--bindir={part}/rust/bin', 'a relative value' => '--libdir=lib',
     'a list' => '--without=docs,rust-docs', 'a bare word' => 'nightly']);
 
+it('gives the Rust tarball, 211 MB, a time limit of its own, and leaves the other parts to the host\'s default', function (): void {
+    $recipe = new RecipeLoader()->decode(recipeWithInstances(static fn () => null));
+    $parts = array_column(InstanceFolderPlan::for($recipe->instances)['runtime']['parts'], null, 'name');
+
+    expect($recipe->instances->runtime['rust']->maxSeconds)->toBe(1800)
+        ->and($parts['rust']['max_seconds'])->toBe(1800)
+        ->and($recipe->instances->runtime['cargo-nextest']->maxSeconds)->toBeNull()
+        ->and($parts['cargo-nextest'])->not->toHaveKey('max_seconds')->not->toHaveKey('mirrors')
+        ->and($recipe->instances->runtime['rust']->mirrors)->toBe([]);
+});
+
+it('carries the mirrors and the time limit of a part into its plan, and into the folder version', function (): void {
+    $withMirror = static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = ['https://mirror.test/ripgrep.tar.gz', 'https://other.test/ripgrep.tar.gz'];
+        $recipe['instances']['runtime']['ripgrep']['max_seconds'] = 900;
+    };
+    $plain = new RecipeLoader()->decode(recipeWithInstances(static fn () => null));
+    $mirrored = new RecipeLoader()->decode(recipeWithInstances($withMirror));
+    $part = array_column(InstanceFolderPlan::for($mirrored->instances)['runtime']['parts'], null, 'name')['ripgrep'];
+
+    expect($mirrored->instances->runtime['ripgrep']->mirrors)->toBe(['https://mirror.test/ripgrep.tar.gz', 'https://other.test/ripgrep.tar.gz'])
+        ->and($mirrored->instances->runtime['ripgrep']->maxSeconds)->toBe(900)
+        // The pin's own URL stays the part's `url`; the host tries the mirrors before it.
+        ->and($part['url'])->toBe($plain->instances->runtime['ripgrep']->artifact->location)
+        ->and($part['mirrors'])->toBe(['https://mirror.test/ripgrep.tar.gz', 'https://other.test/ripgrep.tar.gz'])
+        ->and($part['max_seconds'])->toBe(900)
+        ->and(InstanceFolderPlan::for($mirrored->instances)['runtime']['version'])->not->toBe(InstanceFolderPlan::for($plain->instances)['runtime']['version']);
+});
+
+it('refuses a malformed mirror list or time limit', function (Closure $change, string $message): void {
+    expect(fn () => new RecipeLoader()->decode(recipeWithInstances($change)))
+        ->toThrow(InvalidArgumentException::class, $message);
+})->with([
+    'mirrors that are not a list' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = 'https://mirror.test/rg.tar.gz';
+    }, 'instances.runtime.ripgrep.mirrors: expected a list.'],
+    'an empty mirror list' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = [];
+    }, 'instances.runtime.ripgrep.mirrors: expected at least one URL, or no field.'],
+    'a mirror over plain HTTP' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = ['http://mirror.test/rg.tar.gz'];
+    }, 'is not an HTTPS URL other than the pin\'s own'],
+    'a mirror with credentials' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = ['https://user:secret@mirror.test/rg.tar.gz'];
+    }, 'is not an HTTPS URL other than the pin\'s own'],
+    'a mirror with a fragment' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = ['https://mirror.test/rg.tar.gz#x'];
+    }, 'is not an HTTPS URL other than the pin\'s own'],
+    'a mirror that is the pin\'s own URL' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = [$recipe['instances']['runtime']['ripgrep']['artifacts']['amd64']['url']];
+    }, 'is not an HTTPS URL other than the pin\'s own'],
+    'the same mirror twice' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['mirrors'] = ['https://mirror.test/rg.tar.gz', 'https://mirror.test/rg.tar.gz'];
+    }, 'instances.runtime.ripgrep.mirrors: duplicate list entry.'],
+    'a time limit under 30 seconds' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['max_seconds'] = 10;
+    }, 'instances.runtime.ripgrep.max_seconds: expected whole seconds from 30 to 7200.'],
+    'a time limit over two hours' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['max_seconds'] = 7201;
+    }, 'instances.runtime.ripgrep.max_seconds: expected whole seconds from 30 to 7200.'],
+    'a time limit that is text' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['max_seconds'] = '600';
+    }, 'instances.runtime.ripgrep.max_seconds: expected whole seconds from 30 to 7200.'],
+    'a time limit that is not whole' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['ripgrep']['max_seconds'] = 600.5;
+    }, 'instances.runtime.ripgrep.max_seconds: expected whole seconds from 30 to 7200.'],
+    'mirrors on a tool part, which has the tool\'s own pin' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['node']['mirrors'] = ['https://mirror.test/node.tar.gz'];
+    }, 'instances.runtime.node: expected exactly fields tool, bin'],
+]);
+
 it('reads a part without `bin` as files that give the folder no program', function (): void {
     $bridge = new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances->runtime['php-data-bridge'];
 

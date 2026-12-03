@@ -78,6 +78,16 @@ Each container has two application accounts:
 
 Incus mounts two recipe folders built on the host read-only into every container (`/opt/orbit-runtime` and `/opt/orbit-agent`, idmapped on real hosts and `shift=false` on third-level fleet Nodes).
 
+#### Fetching the pinned artifacts
+
+The host downloads each part with `curl` through the `orbit_artifact` module, verifies the part's pinned digest, and publishes the file only when it matches. A download that fails in transport keeps the bytes it had, beside the destination and for that URL alone, and the fetch task retries through the tool's own keywords: three more attempts, five seconds apart (`retries`, `delay` and `until`). Each attempt asks `curl` to continue (`--continue-at -`), so a dropped connection costs only what it had not yet fetched. A transfer that moves less than 10 KB/s for a minute counts as stalled and ends the same way.
+
+Only a failure that can pass is retried. The module reports `retryable` for a transport failure such as DNS, a refused or dropped connection or a timeout, and for an HTTP 408, 429 or 5xx. A 404, a wrong digest, a full disk or any other error stops the part at once, and its partial file goes. A server that cannot resume loses its partial file and starts the next attempt from nothing.
+
+A part may name `mirrors`, HTTPS URLs for the same bytes that the host tries before the pin's own URL. A mirror that fails in transport falls through to the next URL within the attempt, and another URL never resumes a partial file. A wrong digest stops the part, from any URL, so a mirror is trusted with nothing. A part also sets `max_seconds`, the longest one attempt may run, from 30 to 7200, where the host's 600 seconds is too short: the Rust release, 211 MB, has 1800.
+
+A failed fetch names every URL, curl's exit code and curl's own message, such as `All artifact candidates failed in transport: https://...: curl exit 18: curl: (18) transfer closed with 100 bytes remaining to read`, and for an error that is no transport failure, the URL, the code and the message. The Tool Manager's fetches share the module and its partial files, and retry only where their task sets the keywords.
+
 ### The pinned shape tools
 
 The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, Rust (`rustc`, `cargo`, Clippy, `rustfmt`), `cargo-nextest`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.

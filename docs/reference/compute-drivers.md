@@ -36,6 +36,7 @@ The loader accepts UTF-8 JSON with `schema_version: 1` only and rejects unknown 
 | `base` | Additional tool and PHP sets for the base profile (`deno`, `swamp`, `vp-cli`, `rust-std`, etc.; no Pi) |
 | `instances.agent.<part>.node_only` | `true` on an agent-folder pin that only agent Nodes install through its Tool, such as `grok` ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#r4-cli-installs)); the containers' agent folder leaves it out |
 | `instances.<folder>.<part>.install` | `{argv, remove}` for a tarball or ZIP part with its own installer: its argument vector, with `{part}` for the part's folder, and the records to delete ([details](/reference/development-containers#parts-that-ship-an-installer)) |
+| `instances.<folder>.<part>.mirrors`, `max_seconds` | Optional: HTTPS mirrors of the part's bytes, tried before its URL, and the longest seconds one download attempt may run, 30 to 7200 ([details](/reference/development-containers#fetching-the-pinned-artifacts)) |
 
 ### Show and validate the recipe
 

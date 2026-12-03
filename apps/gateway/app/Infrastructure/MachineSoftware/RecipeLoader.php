@@ -401,6 +401,7 @@ final readonly class RecipeLoader
                 $this->object($part, $field, [...($programless ? ['version', 'artifacts'] : ['version', 'artifacts', 'bin']),
                     ...(property_exists($part, 'trust_module') ? ['trust_module'] : []), ...(property_exists($part, 'dev_only') ? ['dev_only'] : []),
                     ...(property_exists($part, 'node_only') ? ['node_only'] : []), ...(property_exists($part, 'install') ? ['install'] : []),
+                    ...(property_exists($part, 'mirrors') ? ['mirrors'] : []), ...(property_exists($part, 'max_seconds') ? ['max_seconds'] : []),
                 ]);
                 // A CLI that only agent Nodes install, through its Tool: the container agent folder leaves it out.
                 $this->require(! property_exists($part, 'node_only') || ($part->node_only === true && $folder === 'agent'), "{$field}.node_only: expected true in the agent folder, or no field.");
@@ -413,7 +414,10 @@ final readonly class RecipeLoader
                 $artifact = $this->artifact($artifacts->{$architectures[0]}, "{$field}.artifacts.{$architectures[0]}", $name, 'artifact', $version);
                 $trustModule = property_exists($part, 'trust_module') ? $this->trustModule($part->trust_module, $folder, $artifact, $field) : null;
                 $install = property_exists($part, 'install') ? $this->install($part->install, $artifact, $field) : null;
-                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'), $install);
+                $mirrors = property_exists($part, 'mirrors') ? $this->mirrors($part->mirrors, $artifact, $field) : [];
+                $maxSeconds = property_exists($part, 'max_seconds') ? $this->maxSeconds($part->max_seconds, $field) : null;
+                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'), $install,
+                    $mirrors, $maxSeconds);
             }
             $this->require($parts !== [], "instances.{$folder}: expected at least one part.");
             // Chromium in every container loads the runtime folder's one trust module (docs/reference/development-containers.md#trust).
@@ -486,6 +490,35 @@ final readonly class RecipeLoader
         }
 
         return ['argv' => $argv, 'remove' => $remove];
+    }
+
+    /**
+     * The mirrors of a part: HTTPS URLs for the same bytes, which the host tries before the pin's own URL and which fall back to it on a
+     * transport failure only. The pin's digest decides for every URL, so a mirror is trusted with nothing.
+     *
+     * @return list<string>
+     */
+    private function mirrors(mixed $value, ArtifactPin $artifact, string $field): array
+    {
+        $mirrors = $this->strings($value, "{$field}.mirrors");
+        $this->require($mirrors !== [], "{$field}.mirrors: expected at least one URL, or no field.");
+        foreach ($mirrors as $mirror) {
+            $url = parse_url($mirror);
+            $this->require(is_array($url) && ($url['scheme'] ?? '') === 'https' && isset($url['host']) && ! isset($url['user']) && ! isset($url['pass']) && ! isset($url['fragment'])
+                && $mirror !== $artifact->location, "{$field}.mirrors: [{$mirror}] is not an HTTPS URL other than the pin's own.");
+        }
+
+        return $mirrors;
+    }
+
+    /** The longest one download attempt of a part, in seconds: from 30 seconds to two hours. */
+    private function maxSeconds(mixed $value, string $field): int
+    {
+        if (! is_int($value) || $value < 30 || $value > 7200) {
+            throw new InvalidArgumentException("{$field}.max_seconds: expected whole seconds from 30 to 7200.");
+        }
+
+        return $value;
     }
 
     /** @param array<string, ToolPin> $tools */
