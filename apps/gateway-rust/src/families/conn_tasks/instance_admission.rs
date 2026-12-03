@@ -768,8 +768,9 @@ mod tests {
             "name": "task-1", "container_destroy": payload,
         });
         assert!(
-            !crate::families::instance_fleet::instance_destroy::matches_admitted_clone(
-                &prepared, 41, 3,
+            !crate::families::instance_fleet::instance_destroy::validates_inner_steps(
+                &prepared,
+                &[],
             )
         );
         assert_eq!(

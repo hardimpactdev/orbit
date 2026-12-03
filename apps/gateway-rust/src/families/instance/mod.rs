@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+pub(in crate::families) mod ci_runner_hold;
 pub(crate) mod clone;
 mod completion;
 pub(crate) mod create;

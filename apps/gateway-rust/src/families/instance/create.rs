@@ -1,4 +1,4 @@
-//! Receipt graph for the admitted non-nested development seed copy.
+//! Receipt graph for an admitted development seed copy.
 
 use orbit_executor_core::action::Action;
 use serde_json::{Value, json};
@@ -94,11 +94,12 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
         .ok_or_else(invalid)?;
     let clone = &c["clone"];
     let t3 = &clone["t3"];
-    if c["project"] != "orbit-instances"
+    let nested = nested_volume_order(input)?.is_some();
+    if (!nested && c["project"] != "orbit-instances")
         || input["route_id"].is_number()
-        || c["inner_volume"].is_object()
         || clone["fleet"] == true
-        || clone["ci_hold"].is_object()
+        || (nested && (!c["allowed_devices"].is_object() || c["club_key"]["available"] == true))
+        || (!nested && clone["ci_hold"].is_object())
         || c["branch_selection"].is_object()
         || c["node_services"]
             .as_array()
@@ -117,13 +118,50 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
     let mut graph = Vec::new();
     host(&mut graph, node, POOL, Action::IncusPoolRead, &[]);
     host(&mut graph, node, VACANT, Action::IncusInstanceRead, &[]);
-    host(
-        &mut graph,
-        node,
-        COPY,
-        Action::IncusInstanceEnsure,
-        &[POOL, VACANT],
-    );
+    if nested {
+        let hold = clone["ci_hold"].is_object();
+        if hold {
+            let places = clone["ci_hold"]["places"].as_u64().unwrap_or_default();
+            if places == 0 || places > u64::from(u32::MAX) {
+                return Err(invalid());
+            }
+            let mut step = Step::local(
+                "create-ci-hold",
+                "instance.ci_hold",
+                vec![POOL.into(), VACANT.into()],
+                250_000,
+            );
+            step.resend_ms = 255_000;
+            graph.push(step);
+        }
+        let after = if hold {
+            &["create-ci-hold"][..]
+        } else {
+            &[POOL, VACANT][..]
+        };
+        host(&mut graph, node, COPY, Action::InstanceClone, after);
+        host(
+            &mut graph,
+            node,
+            "create-inner-volume",
+            Action::InstanceCopyVolume,
+            &[COPY],
+        );
+        graph.push(Step::local(
+            "create-check-inner-seed",
+            "create.seed.check",
+            vec![COPY.into(), "create-inner-volume".into()],
+            30_000,
+        ));
+    } else {
+        host(
+            &mut graph,
+            node,
+            COPY,
+            Action::IncusInstanceEnsure,
+            &[POOL, VACANT],
+        );
+    }
     host(
         &mut graph,
         node,
@@ -228,13 +266,26 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
         vec!["create-read-prepared".into()],
         30_000,
     ));
-    host(
-        &mut graph,
-        node,
-        BOOT,
-        Action::IncusInstanceEnsure,
-        &[PREPARED],
-    );
+    if nested {
+        let id = input["instance_id"].as_i64().ok_or_else(invalid)?;
+        graph.push(Step {
+            name: BOOT.into(),
+            node_id: node,
+            action: Action::InstanceStart.to_string(),
+            target: id.to_string(),
+            after: vec![PREPARED.into(), "create-check-inner-seed".into()],
+            budget_ms: 180_000,
+            resend_ms: 30_000,
+        });
+    } else {
+        host(
+            &mut graph,
+            node,
+            BOOT,
+            Action::IncusInstanceEnsure,
+            &[PREPARED],
+        );
+    }
     host(
         &mut graph,
         node,
@@ -424,6 +475,7 @@ pub(crate) fn order(input: &Value, step: &Step, outputs: &Outputs) -> laravel::R
     let t3 = &clone["t3"];
     let at = target(c);
     Ok(match step.name.as_str() {
+        "create-inner-volume" => nested_volume_order(input)?.ok_or_else(invalid)?,
         POOL => json!({"pool":c["root_disk_pool"],"timeout_ms":10_000}),
         COPY => {
             let pool = observation(outputs, POOL)?;
@@ -431,6 +483,30 @@ pub(crate) fn order(input: &Value, step: &Step, outputs: &Outputs) -> laravel::R
                 || !matches!(pool["driver"].as_str(), Some("btrfs" | "zfs"))
             {
                 return Err(invalid());
+            }
+            if step.action == Action::InstanceClone.name() {
+                let mut routes = Vec::new();
+                for rule in c["firewall"].as_array().ok_or_else(invalid)? {
+                    if rule["route"] != "yes" || rule["rule"] != "allow" || rule["proto"] != "tcp" {
+                        return Err(invalid());
+                    }
+                    let port = text(rule, "to_port")?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port > 0)
+                        .ok_or_else(invalid)?;
+                    routes.push(json!({"interface_in":rule["interface_in"],"interface_out":rule["interface_out"],
+                        "from":rule["from_ip"],"to":rule["to_ip"],"port":port,"comment":rule["comment"]}));
+                }
+                return Ok(json!({
+                    "project":c["project"],"name":c["name"],"source":clone["source"],"snapshot":clone["snapshot"],
+                    "acl":{"name":c["acl"],"rules":c["acl_rules"]},"nic_acl":c["nic_acl"],"address":c["address"],"config":c["config"],
+                    "root":{"pool":c["root_disk_pool"],"size":c["root_disk_size"]},"exact_seed":true,
+                    "filters":{"security.ipv4_filtering":"true","security.mac_filtering":"true"},
+                    "proxy":{"device":t3["device"],"listen":format!("tcp:{}:{}",text(t3,"listen")?,number(&t3["port"])?),
+                        "connect":format!("tcp:{}:{}",text(c,"address")?,number(&t3["internal_port"])?)},
+                    "routes":routes,
+                }));
             }
             let mut placed = instance(c);
             placed["state"] = json!("stopped");
@@ -672,6 +748,26 @@ pub(crate) fn order(input: &Value, step: &Step, outputs: &Outputs) -> laravel::R
             stop
         }
         BOOT => {
+            if step.action == Action::InstanceStart.name() {
+                let cloned = observation(outputs, COPY)?;
+                let volume = observation(outputs, "create-inner-volume")?;
+                check_nested_seed_pair(input, &cloned, &volume)?;
+                let inner = &c["inner_volume"];
+                let mut devices = c["allowed_devices"]
+                    .as_object()
+                    .ok_or_else(invalid)?
+                    .clone();
+                devices.insert("root".into(), json!({"type":"disk","path":"/","pool":c["root_disk_pool"],"size":c["root_disk_size"]}));
+                let mut config = inner["config"].as_object().ok_or_else(invalid)?.clone();
+                config.insert("size".into(), inner["size"].clone());
+                return Ok(json!({
+                    "project":c["project"],"name":c["name"],"source":clone["source"],"network":c["network"],"nic":"eth0",
+                    "hostname":c["machine_name"]["hostname"],"private_names":c["private_names"].as_array().cloned().unwrap_or_default(),
+                    "allowed":{"config":c["config"],"devices":devices,"volumes":{"inner-pool":config}},
+                    "volume":{"device":inner["device"],"name":inner["name"]},
+                    "seed_take":{"snapshot":clone["snapshot"],"clone":cloned["seed_taken_at"],"volume":volume["seed_taken_at"]},
+                }));
+            }
             let mut boot = instance(c);
             boot["state"] = json!("running");
             boot["unshift"] = json!({"project":c["project"],"instance":clone["source"]});
@@ -737,11 +833,21 @@ pub(crate) fn check_seed(input: &Value, outputs: &Outputs) -> laravel::Result<()
         text(clone, "source")?,
         text(clone, "snapshot")?
     );
+    let captured_source = if c["inner_volume"].is_null() {
+        copied["config"]["user.source_snapshot"] == expected
+    } else {
+        let clone_receipt = observation(outputs, COPY)?;
+        clone_receipt["seed_taken_at"]
+            .as_str()
+            .is_some_and(|take| !take.is_empty())
+            && (clone_receipt["snapshot"].is_null()
+                || clone_receipt["snapshot"] == clone["snapshot"])
+    };
     if copied["state"] != "present"
         || copied["status"] != "Stopped"
         || copied["type"] != "container"
         || copied["ephemeral"] != false
-        || copied["config"]["user.source_snapshot"] != expected
+        || !captured_source
     {
         return Err(invalid());
     }
@@ -840,10 +946,6 @@ fn conn_target(container: &Value, outputs: &Outputs) -> laravel::Result<Value> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::items_after_test_module,
-    reason = "Keep the migration module layout until the formatting follow-up"
-)]
 mod tests {
     use super::*;
 
@@ -992,6 +1094,41 @@ pub(crate) async fn plan(
     qualified_steps(&input).await.map(laravel::axum::Json)
 }
 
+fn mode(step: &Step) -> &'static str {
+    match step.action.parse::<Action>() {
+        _ if step.node_id == 0 => "local",
+        Ok(action) if action.read_only() => "read",
+        Ok(
+            Action::InstanceClone
+            | Action::InstanceCopyVolume
+            | Action::GitFetch
+            | Action::GitBundleEnsure
+            | Action::GitCheckout
+            | Action::ConnGuestSessionIssue
+            | Action::DotenvGuestMerge,
+        ) => "output",
+        _ => "applied",
+    }
+}
+
+pub(crate) fn validates_nested_steps(input: &Value, rows: &[Value]) -> laravel::Result<bool> {
+    if nested_volume_order(input)?.is_none() {
+        return Ok(true);
+    }
+    let expected = build(input)?;
+    Ok(rows.len() == expected.len()
+        && rows.iter().zip(expected).all(|(row, step)| {
+            row["name"] == step.name
+                && row["node"] == step.node_id
+                && row["action"] == step.action
+                && row["target"] == step.target
+                && row["after"] == json!(step.after)
+                && row["budget_ms"] == step.budget_ms
+                && row["resend_ms"] == step.resend_ms
+                && row["mode"] == mode(&step)
+        }))
+}
+
 pub(crate) async fn qualified_steps(
     input: &Value,
 ) -> Result<Value, laravel::axum::http::StatusCode> {
@@ -1011,7 +1148,9 @@ pub(crate) async fn qualified_steps(
         .filter(|step| step.node_id > 0)
         .map(|step| step.action.as_str())
     {
-        if !has("actions", action) || !has("node_targets", action) {
+        if !has("actions", action)
+            || (action != Action::InstanceStart.name() && !has("node_targets", action))
+        {
             return Err(StatusCode::PRECONDITION_FAILED);
         }
     }
@@ -1049,18 +1188,7 @@ pub(crate) async fn qualified_steps(
     let body = graph
         .iter()
         .map(|step| {
-            let mode = match step.action.parse::<Action>() {
-                _ if step.node_id == 0 => "local",
-                Ok(action) if action.read_only() => "read",
-                Ok(
-                    Action::GitFetch
-                    | Action::GitBundleEnsure
-                    | Action::GitCheckout
-                    | Action::ConnGuestSessionIssue
-                    | Action::DotenvGuestMerge,
-                ) => "output",
-                _ => "applied",
-            };
+            let mode = mode(step);
             let cleanup = match step.name.as_str() {
                 "create-stop-failed" => Some(COPY),
                 "create-discard-bundle-guest" => Some(BUNDLE_PUSH),
@@ -1098,7 +1226,41 @@ pub(in crate::families) async fn execute(
     }
     let result = if mode == "local" {
         let checked = match step.name.as_str() {
+            "create-ci-hold" => {
+                let c = container(plan);
+                let instance = plan["instance_id"].as_i64().ok_or_else(invalid)?;
+                let node = plan["rust_create"]["node_id"]
+                    .as_i64()
+                    .ok_or_else(invalid)?;
+                let places = c["clone"]["ci_hold"]["places"]
+                    .as_u64()
+                    .and_then(|places| u32::try_from(places).ok())
+                    .ok_or_else(invalid)?;
+                if c["project"] != "orbit-instances-nested"
+                    || c["name"] != format!("instance-{instance}")
+                    || observation(outputs, VACANT)?["state"] != "absent"
+                    || !matches!(
+                        observation(outputs, POOL)?["driver"].as_str(),
+                        Some("btrfs" | "zfs")
+                    )
+                {
+                    Err(invalid())
+                } else {
+                    super::ci_runner_hold::Hold::Take { places }
+                        .execute(node, instance)
+                        .await
+                }
+            }
             "create-check-seed" => check_seed(plan, outputs),
+            "create-check-inner-seed" => {
+                match (
+                    observation(outputs, COPY),
+                    observation(outputs, "create-inner-volume"),
+                ) {
+                    (Ok(clone), Ok(volume)) => check_nested_seed_pair(plan, &clone, &volume),
+                    _ => Err(invalid()),
+                }
+            }
             PREPARED => check_prepared(plan, outputs),
             "create-check-worktree" => check_worktree(plan, outputs),
             "create-check-conn" => report(plan, outputs).map(drop),
@@ -1107,7 +1269,12 @@ pub(in crate::families) async fn execute(
         match checked {
             Ok(()) => Receipt::Done(String::new()),
             Err(_) => Receipt::Failed {
-                code: "instance.create_evidence_mismatch".into(),
+                code: if step.name == "create-ci-hold" {
+                    "instance.ci_hold_unavailable"
+                } else {
+                    "instance.create_evidence_mismatch"
+                }
+                .into(),
             },
         }
     } else {
@@ -1169,4 +1336,171 @@ async fn record(
     }
     tx.commit().await?;
     Ok(recorded)
+}
+
+/// The stock nested copy volume operation copies the volume from the same
+/// admitted seed as the container. Require the exact persisted clone names.
+pub(crate) fn nested_volume_order(input: &Value) -> laravel::Result<Option<Value>> {
+    let c = container(input);
+    let Some(inner) = c.get("inner_volume").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let id = input["instance_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(invalid)?;
+    let clone = &c["clone"];
+    let source = text(clone, "source")?;
+    let source_volume = text(clone, "inner_volume")?;
+    let expected = if let Some(id) = source.strip_prefix("instance-") {
+        if id.starts_with('0') || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        format!("inner-{id}")
+    } else if source == "proof-seed" {
+        "proof-seed-inner".into()
+    } else {
+        return Err(invalid());
+    };
+    let snapshot = text(clone, "snapshot")?;
+    let valid_seed = snapshot.strip_prefix("seed-").is_some_and(|seed| {
+        matches!(seed.len(), 40 | 64)
+            && seed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    if c["project"] != "orbit-instances-nested"
+        || c["name"] != format!("instance-{id}")
+        || inner["name"] != format!("inner-{id}")
+        || inner["pool"] != "orbit-instances"
+        || inner["device"] != "inner-pool"
+        || inner["path"] != "/srv/inner-pool"
+        || inner["size"] != "30GiB"
+        || c["name"] == source
+        || !valid_seed
+        || source_volume != expected
+    {
+        return Err(invalid());
+    }
+    Ok(Some(json!({
+        "project": c["project"], "name": c["name"], "source": source, "snapshot": snapshot,
+        "device": inner["device"], "volume_source": source_volume, "volume": inner["name"],
+        "pool": inner["pool"], "size": inner["size"],
+    })))
+}
+
+/// Compare the two exact-seed receipts before a nested clone can boot.
+pub(crate) fn check_nested_seed_pair(
+    input: &Value,
+    cloned: &Value,
+    volume: &Value,
+) -> laravel::Result<()> {
+    let Some(_) = nested_volume_order(input)? else {
+        return Ok(());
+    };
+    let expected = &container(input)["clone"]["snapshot"];
+    let take = text(cloned, "seed_taken_at")?;
+    if take.is_empty()
+        || volume["seed_taken_at"] != take
+        || [&cloned["snapshot"], &volume["snapshot"]]
+            .into_iter()
+            .any(|snapshot| !snapshot.is_null() && snapshot != expected)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+
+    #[test]
+    fn nested_volume_order_uses_the_same_seed_and_rejects_mismatched_receipts() {
+        let snapshot = format!("seed-{}", "a".repeat(40));
+        let input = json!({
+            "instance_id":41,
+            "direct_provisioning":{"container":{
+                "project":"orbit-instances-nested","name":"instance-41",
+                "clone":{"source":"proof-seed","snapshot":snapshot,"inner_volume":"proof-seed-inner"},
+                "inner_volume":{"name":"inner-41","pool":"orbit-instances","device":"inner-pool",
+                    "path":"/srv/inner-pool","size":"30GiB"}
+            }}
+        });
+        let order = nested_volume_order(&input).unwrap().unwrap();
+        assert_eq!(
+            order,
+            json!({
+                "project":"orbit-instances-nested","name":"instance-41","source":"proof-seed",
+                "snapshot":snapshot,"device":"inner-pool","volume_source":"proof-seed-inner",
+                "volume":"inner-41","pool":"orbit-instances","size":"30GiB"
+            })
+        );
+        let clone = json!({"snapshot":snapshot,"seed_taken_at":"take-a"});
+        let mut volume = json!({"snapshot":snapshot,"seed_taken_at":"take-a"});
+        assert!(check_nested_seed_pair(&input, &clone, &volume).is_ok());
+        volume["seed_taken_at"] = json!("take-b");
+        assert!(check_nested_seed_pair(&input, &clone, &volume).is_err());
+        let mut wrong = input;
+        wrong["direct_provisioning"]["container"]["inner_volume"]["name"] = json!("inner-42");
+        assert!(nested_volume_order(&wrong).is_err());
+    }
+
+    #[test]
+    fn ordinary_create_needs_no_inner_volume_evidence() {
+        let input = json!({"instance_id":41,"direct_provisioning":{"container":{
+            "project":"orbit-instances", "name":"instance-41", "clone":{"source":"instance-9"}
+        }}});
+        assert!(nested_volume_order(&input).unwrap().is_none());
+        assert!(check_nested_seed_pair(&input, &Value::Null, &Value::Null).is_ok());
+    }
+    #[test]
+    fn only_a_nested_create_with_a_hold_changes_the_existing_graph() {
+        let condition = "/etc/orbit/instance";
+        let snapshot = format!("seed-{}", "a".repeat(40));
+        let ordinary = json!({
+            "instance_id":41,
+            "rust_create":{"node_id":3,"prepare":[{"type":"file","path":condition}]},
+            "direct_provisioning":{"container":{
+                "project":"orbit-instances","name":"instance-41","firewall":[],
+                "clone":{"source":"instance-40","snapshot":snapshot,"t3":{"condition":condition}}
+            }}
+        });
+        let regular = build(&ordinary).unwrap();
+        assert_eq!(
+            regular
+                .iter()
+                .find(|step| step.name == COPY)
+                .unwrap()
+                .action,
+            Action::IncusInstanceEnsure.name()
+        );
+        assert_eq!(
+            regular.iter().find(|step| step.name == BOOT).unwrap().after,
+            [PREPARED]
+        );
+        assert!(
+            !regular
+                .iter()
+                .any(|step| step.name.contains("ci-hold") || step.name.contains("inner"))
+        );
+
+        let mut nested = ordinary;
+        let c = &mut nested["direct_provisioning"]["container"];
+        c["project"] = json!("orbit-instances-nested");
+        c["allowed_devices"] = json!({});
+        c["clone"]["ci_hold"] = json!({"places":3});
+        c["clone"]["inner_volume"] = json!("inner-40");
+        c["inner_volume"] = json!({"name":"inner-41","pool":"orbit-instances","device":"inner-pool",
+            "path":"/srv/inner-pool","size":"30GiB"});
+        let graph = build(&nested).unwrap();
+        let copy = graph.iter().find(|step| step.name == COPY).unwrap();
+        assert_eq!(copy.action, Action::InstanceClone.name());
+        assert_eq!(copy.after, ["create-ci-hold"]);
+        let boot = graph.iter().find(|step| step.name == BOOT).unwrap();
+        assert_eq!(boot.action, Action::InstanceStart.name());
+        assert_eq!(boot.after, [PREPARED, "create-check-inner-seed"]);
+        assert_eq!(boot.target, "41");
+        assert!(!validates_nested_steps(&nested, &[]).unwrap());
+    }
 }

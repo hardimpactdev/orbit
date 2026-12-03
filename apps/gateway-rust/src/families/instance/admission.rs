@@ -253,7 +253,9 @@ pub(crate) async fn bind_prepared(
                 .as_array()
                 .filter(|rows| !rows.is_empty())
                 .ok_or_else(invalid)?;
-            if !input["rust_create"].is_object() {
+            if !input["rust_create"].is_object()
+                || !super::create::validates_nested_steps(&input, rows)?
+            {
                 return Err(invalid());
             }
             let mut graph = Vec::with_capacity(rows.len());
@@ -301,7 +303,12 @@ pub(crate) async fn bind_prepared(
             {
                 return Err(invalid());
             }
-            route_engine::bind_steps(tx, operation, steps).await?;
+            let steps = instance_fleet::instance_destroy::prepare_nested_cleanup(
+                &input,
+                row.node_id,
+                steps,
+            )?;
+            route_engine::bind_steps(tx, operation, &steps).await?;
             worker["plan"] = json!(token);
         }
         PreparedPlan::Complete => {
