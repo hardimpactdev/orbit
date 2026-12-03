@@ -42,9 +42,14 @@ struct BindGuard {
 }
 
 /// Attach or release a temporary bind in the named incarnation under the
-/// same ETag used to compare its identity and current device.
+/// same `ETag` used to compare its identity and current device.
+///
+/// # Errors
+///
+/// Refuses invalid device or bind inputs, a missing instance, a changed incarnation or device,
+/// or a failed Incus request or read-back.
 pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
-    ensure(input(raw)?, Some(input(guard)?))
+    ensure(&input(raw)?, Some(&input(guard)?))
 }
 
 /// Ensures one device of one instance.
@@ -57,10 +62,11 @@ pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
 /// `incus.input_invalid`, `incus.instance_missing`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
 pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
-    ensure(input(raw)?, None)
+    ensure(&input(raw)?, None)
 }
 
-fn ensure(input: Input, guard: Option<BindGuard>) -> Result<u32, Failure> {
+#[expect(clippy::too_many_lines, reason = "The device checks and conditional write share one Incus revision")]
+fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
     let desired = match (input.state, &input.config) {
         (State::Present, Some(config))
             if config.get("type").is_some_and(|kind| !kind.is_empty()) =>
@@ -92,7 +98,7 @@ fn ensure(input: Input, guard: Option<BindGuard>) -> Result<u32, Failure> {
             ));
         }
     }
-    if let Some(guard) = &guard {
+    if let Some(guard) = guard {
         let config = &guard.config;
         if guard.uuid.is_empty()
             || config.len() != 4
@@ -141,7 +147,7 @@ fn ensure(input: Input, guard: Option<BindGuard>) -> Result<u32, Failure> {
         })
     };
     let verify = |instance: &Value| -> Result<(), Failure> {
-        let Some(guard) = &guard else { return Ok(()) };
+        let Some(guard) = guard else { return Ok(()) };
         let invalid = || {
             Failure::new(
                 "incus.device_guard_changed",
@@ -246,6 +252,14 @@ fn truthy(value: &str) -> bool {
     ["true", "1", "yes", "on"].contains(&value.to_ascii_lowercase().as_str())
 }
 
+fn size(device: &Value) -> Option<u64> {
+    let digits = device["size"].as_str()?.strip_suffix("GiB")?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -295,12 +309,4 @@ mod tests {
             Some("\"t1\"")
         );
     }
-}
-
-fn size(device: &Value) -> Option<u64> {
-    let digits = device["size"].as_str()?.strip_suffix("GiB")?;
-    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
 }

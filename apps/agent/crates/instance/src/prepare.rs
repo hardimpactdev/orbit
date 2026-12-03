@@ -123,6 +123,7 @@ struct Owner {
 /// `instance.prepare_input_invalid`, `instance.clone_trust_unavailable`, `instance.clone_trust_bundle_refused`,
 /// `instance.clone_browser_trust_refused`, `instance.clone_browser_trust_mismatch`, `instance.clone_files_refused`,
 /// `schedule.container_clone_cleanup_failed` or `instance.prepare_failed`.
+#[expect(clippy::too_many_lines, reason = "Preparation applies and verifies the admitted clone inputs in order")]
 pub fn prepare(system: &impl System, input: &Value) -> Result<String, Failure> {
     let mut input: PrepareInput = serde_json::from_value(input.clone())
         .map_err(|error| Failure::new("instance.prepare_input_invalid", error.to_string()))?;

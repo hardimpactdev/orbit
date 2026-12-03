@@ -2913,7 +2913,7 @@ fn promtool_runs_only_the_fixed_check_and_cleans_up_on_success_and_failure() {
 fn promtool_mounts_pool_rules_at_the_fixed_read_only_path() {
     let fake = Fake::new();
     let mut order = validator_order(&fake);
-    let rules = fake._dir.path().join("pool-rules.yml");
+    let rules = fake.directory.path().join("pool-rules.yml");
     std::fs::write(&rules, "groups: []\n").expect("stage rules");
     order["rules_path"] = json!(rules);
 

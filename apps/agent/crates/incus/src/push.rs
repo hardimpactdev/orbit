@@ -270,46 +270,6 @@ pub fn volume_push(raw: &Value) -> Result<u32, Failure> {
     Err(failed("Incus could not refresh the remote volume"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-
-    #[test]
-    fn exactly_one_public_certificate_is_admitted() {
-        assert!(exact_pem(CERT));
-        assert!(!exact_pem(&format!("{CERT}{CERT}")));
-        assert!(!exact_pem(&CERT.replace("CERTIFICATE", "PRIVATE KEY")));
-    }
-
-    #[test]
-    fn positional_resource_names_cannot_be_options_or_other_remotes() {
-        let order = |target| {
-            json!({
-                "destination": {
-                    "remote": "test-remote",
-                    "address": "192.0.2.1:8444",
-                    "certificate": CERT,
-                    "client_config": "/unused",
-                    "project": "test"
-                },
-                "source_project": "test",
-                "source_pool": "test",
-                "source_name": "source",
-                "target_pool": "test",
-                "target_name": target
-            })
-        };
-        for target in ["--mode=pull", "other:volume", "pool/volume"] {
-            assert_eq!(
-                volume_push(&order(target)).unwrap_err().code,
-                "incus.input_invalid"
-            );
-        }
-    }
-}
-
 /// Push and refresh one instance on the pinned remote with the supplied NIC and disk remap.
 ///
 /// # Errors
@@ -379,4 +339,44 @@ pub fn instance_push(raw: &Value) -> Result<u32, Failure> {
         return Ok(1);
     }
     Err(failed("Incus could not refresh the remote instance"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn exactly_one_public_certificate_is_admitted() {
+        assert!(exact_pem(CERT));
+        assert!(!exact_pem(&format!("{CERT}{CERT}")));
+        assert!(!exact_pem(&CERT.replace("CERTIFICATE", "PRIVATE KEY")));
+    }
+
+    #[test]
+    fn positional_resource_names_cannot_be_options_or_other_remotes() {
+        let order = |target| {
+            json!({
+                "destination": {
+                    "remote": "test-remote",
+                    "address": "192.0.2.1:8444",
+                    "certificate": CERT,
+                    "client_config": "/unused",
+                    "project": "test"
+                },
+                "source_project": "test",
+                "source_pool": "test",
+                "source_name": "source",
+                "target_pool": "test",
+                "target_name": target
+            })
+        };
+        for target in ["--mode=pull", "other:volume", "pool/volume"] {
+            assert_eq!(
+                volume_push(&order(target)).unwrap_err().code,
+                "incus.input_invalid"
+            );
+        }
+    }
 }
