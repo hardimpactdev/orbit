@@ -2,6 +2,7 @@
 pub mod caddy;
 pub mod certificates;
 pub mod checkout;
+pub mod contributions;
 pub mod topology;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};

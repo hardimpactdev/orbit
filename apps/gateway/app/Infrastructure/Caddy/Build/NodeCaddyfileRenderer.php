@@ -65,7 +65,7 @@ final readonly class NodeCaddyfileRenderer
             }
         }
 
-        foreach ($this->orderedSources($this->contributions) as $source) {
+        foreach ((new CaddyContributions($this->contributions))->sources() as $source) {
             try {
                 foreach ($source->sites($node) as $site) {
                     $sites[] = $site;
