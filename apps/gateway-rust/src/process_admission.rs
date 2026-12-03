@@ -5,6 +5,7 @@ pub mod node;
 pub mod owner;
 pub mod removal_guard;
 pub mod request;
+pub mod stop;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
