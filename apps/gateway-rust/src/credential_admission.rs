@@ -11,7 +11,10 @@ use serde_json::json;
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{public_sql, user_create};
-use crate::route_publication::contributions::{Contributions, MAX_BYTES};
+use crate::route_publication::{
+    contributions::{Contributions, MAX_BYTES},
+    dns,
+};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -41,6 +44,7 @@ pub(crate) enum Operation {
     CaddyContributions {
         node: i64,
     },
+    DnsContributions {},
     WebsocketAppCreate {
         name: String,
     },
@@ -91,22 +95,44 @@ pub(crate) async fn caddy_contributions(
         replay: None,
         operation: Operation::CaddyContributions { node },
     };
-    let mut response = request_worker(&request)
+    let bytes = contribution_bytes(&request, contributions_unavailable).await?;
+    Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
+}
+
+#[allow(dead_code, reason = "Shared worker client for DNS admission families")]
+pub(crate) async fn dns_contributions(
+    request_id: &str,
+    caller: i64,
+) -> laravel::Result<Vec<dns::Hostname>> {
+    let request = Request {
+        request_id: request_id.to_owned(),
+        caller,
+        replay: None,
+        operation: Operation::DnsContributions {},
+    };
+    let bytes = contribution_bytes(&request, || {
+        laravel::abort_with(503, "private_dns.contributions_unavailable")
+    })
+    .await?;
+    dns::decode_contributions(&bytes)
+}
+
+async fn contribution_bytes(
+    request: &Request,
+    unavailable: impl Fn() -> laravel::Error + Copy,
+) -> laravel::Result<Vec<u8>> {
+    let mut response = request_worker(request)
         .await
         .filter(|reply| reply.status() == StatusCode::OK)
-        .ok_or_else(contributions_unavailable)?;
+        .ok_or_else(unavailable)?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| contributions_unavailable())?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
         if chunk.len() > MAX_BYTES - bytes.len() {
-            return Err(contributions_unavailable());
+            return Err(unavailable());
         }
         bytes.extend_from_slice(&chunk);
     }
-    Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
+    Ok(bytes)
 }
 
 fn contributions_unavailable() -> laravel::Error {
@@ -164,6 +190,11 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
+            Operation::DnsContributions {} if request.replay.is_none() => dns::read_contributions()
+                .await
+                .and_then(|records| serde_json::to_value(records).map_err(Into::into))
+                .map(|body| (StatusCode::OK, body, None)),
+            Operation::DnsContributions {} => Ok(invalid()),
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
