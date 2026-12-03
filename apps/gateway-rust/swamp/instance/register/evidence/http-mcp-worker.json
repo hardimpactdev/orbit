@@ -1,9 +1,9 @@
 {
   "case_id": "instance-register-rust",
-  "source_commit": "d88724d9cd30f95de1fecce41794b39365de4ab7",
-  "run_id": "96545d4a-d096-46ed-8135-95d607fef089",
+  "source_commit": "b0b12a7e09a054f8468257089f5d9f7827bcba2c",
+  "run_id": "6534b322-b48c-464f-aae3-222c34a7c203",
   "status": "succeeded",
-  "duration_ms": 15991,
+  "duration_ms": 15128,
   "jobs": [
     {
       "name": "rust",
@@ -12,12 +12,12 @@
         {
           "name": "observe",
           "status": "succeeded",
-          "duration": 12197
+          "duration": 12868
         },
         {
           "name": "check",
           "status": "succeeded",
-          "duration": 18
+          "duration": 6
         }
       ]
     },
@@ -28,12 +28,12 @@
         {
           "name": "remove-fixture",
           "status": "succeeded",
-          "duration": 3696
+          "duration": 2143
         },
         {
           "name": "check-cleanup",
           "status": "succeeded",
-          "duration": 7
+          "duration": 4
         }
       ]
     }
@@ -46,7 +46,7 @@
     "rust_worker": true,
     "protect_step_applied": true,
     "protect_step_sends": 1,
-    "worker_elapsed_ms": 4122,
+    "worker_elapsed_ms": 3748,
     "mcp_replayed_http_operation": true,
     "one_activity_per_request": true,
     "same_reserved_instance": true,
