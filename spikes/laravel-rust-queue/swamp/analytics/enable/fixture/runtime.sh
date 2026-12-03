@@ -14,7 +14,8 @@ as_orbit() {
 }
 export -f as_orbit
 ip address add "$GATEWAY_ADDRESS/32" dev lo
-/usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log"
+install -o orbit -g orbit -m 0600 /dev/null "$base/sshd.log"
+(umask 022; /usr/sbin/sshd -f "$base/sshd.conf" -E "$base/sshd.log")
 chmod 0711 "$outer" "$outer/legs" "$base" "$outer/$owner" "$outer/$owner/apps" "$source" "$source/public"
 chmod 0711 "$bundle"
 cd "$base"

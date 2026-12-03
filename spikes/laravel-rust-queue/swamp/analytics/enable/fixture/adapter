@@ -108,6 +108,26 @@ for path in workflow_outputs:
         seen_errors.update(re.findall(ansible_errors, contents, re.IGNORECASE))
 if seen_tasks or seen_errors:
     diagnostics["route_site_output"] = {"tasks": sorted(seen_tasks), "allowed_errors": sorted(seen_errors)}
+
+certificates = base / "overlay/etc/upper/caddy/orbit-certificates"
+for scope in certificates.glob("route-*"):
+    if not re.fullmatch(r"route-[0-9]+(?:-router)?", scope.name):
+        continue
+    try:
+        versions = scope / "versions"
+        leaves = [{
+            "mode": oct(leaf.stat().st_mode & 0o777),
+            "key_present": (leaf / "key.pem").is_file(),
+            "certificate_present": (leaf / "cert.pem").is_file(),
+        } for leaf in versions.iterdir() if leaf.is_dir()]
+        diagnostics.setdefault("tracking_certificate_metadata", {})[scope.name] = {
+            "scope_mode": oct(scope.stat().st_mode & 0o777),
+            "versions_mode": oct(versions.stat().st_mode & 0o777),
+            "current_link_present": (scope / "current").is_symlink(),
+            "leaves": leaves,
+        }
+    except OSError:
+        continue
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
