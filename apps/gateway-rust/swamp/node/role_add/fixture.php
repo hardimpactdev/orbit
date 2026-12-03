@@ -3,23 +3,25 @@
 declare(strict_types=1);
 
 use App\Actions\Nodes\RecordAgentClientsAction;
+use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Domain\WebSocket\WebSocketAppIssuer;
+use App\Domain\WebSocket\WebSocketRegistry;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\WebSocketApp;
 use App\Models\WebSocketRuntime;
-use App\Domain\WebSocket\WebSocketAppIssuer;
-use App\Domain\WebSocket\WebSocketRegistry;
-use App\Infrastructure\WebSocket\WebSocketDnsTarget;
-use Illuminate\Support\Str;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -36,8 +38,8 @@ if ($action === 'worker-seed') {
 }
 if ($action === 'executor-ready') {
     try {
-        app(App\Domain\Broadcasting\RealtimeConnection::class)->configureBroadcasting();
-        $connection = Illuminate\Support\Facades\Broadcast::connection('reverb');
+        app(RealtimeConnection::class)->configureBroadcasting();
+        $connection = Broadcast::connection('reverb');
         $users = $connection->getPusher()->getPresenceUsers('presence-node.2')->users;
         $ids = array_map(static fn (object $user): string => $user->id, $users);
         exit(in_array('agent.2', $ids, true) && array_any($ids, static fn (string $id): bool => str_starts_with($id, 'gateway.')) ? 0 : 1);

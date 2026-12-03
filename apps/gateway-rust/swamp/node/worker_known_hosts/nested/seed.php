@@ -1,6 +1,9 @@
 <?php
+
 declare(strict_types=1);
 
+use App\Domain\WireGuard\VpnSettings;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use Illuminate\Contracts\Console\Kernel;
 
@@ -8,7 +11,7 @@ require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 if ($argv[1] === 'reconcile') {
-    $app->call([new App\Jobs\Operations\ReconcileSwampOperations(), 'handle']);
+    $app->call([new ReconcileSwampOperations, 'handle']);
     exit;
 }
 if ($argv[1] === 'compare-agent-verifier') {
@@ -47,7 +50,7 @@ if ($proof === 'remove') {
 
 if ($proof === 'add') {
     $target->deleteQuietly();
-    app(App\Domain\WireGuard\VpnSettings::class)->configure('127.0.0.0/24');
+    app(VpnSettings::class)->configure('127.0.0.0/24');
 }
 
 if ($proof === 'base_inventory') {
