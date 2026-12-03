@@ -33,7 +33,21 @@ terminal)
     stock=${2:?Stock Gateway URL required}
     bind_ip=${3:?Candidate Gateway WireGuard address required}
     export DB_CONNECTION=sqlite DB_DATABASE="$HOME/.orbit/gateway.sqlite"
-    export ORBIT_RUST_FAMILIES=database_user
+    scenario=${4:-user-pass-through}
+    case "$scenario" in
+        user-pass-through)
+            workflow=database-user-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database_user
+            ;;
+        close-pass-through|destroy-pass-through)
+            workflow=database-server-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database_server
+            ;;
+        *)
+            echo "Unexpected terminal proof scenario" >&2
+            exit 2
+            ;;
+    esac
     (cd "$gateway" && php "$proof/encryption.php") >"$dir/keys"
     source "$dir/keys"
     rm "$dir/keys"
@@ -76,6 +90,7 @@ for _ in range(50):
 else:
     raise SystemExit("Disposable bus did not start")
 PY
+cd "$gateway"
 "$proof/orbit-gateway" engine:worker >"$dir/worker.log" 2>&1 &
 pids+=("$!")
 env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
@@ -103,8 +118,8 @@ wait_http() {
 wait_http "$candidate"
 if [[ $mode == terminal ]]; then
     cd "$proof"
-    swamp workflow run database-user-terminal-pass-through --input stage="$proof" --input stock="$stock" \
-        --input candidate="$candidate" --input scenario=user-pass-through --json
+    swamp workflow run "$workflow" --input stage="$proof" --input stock="$stock" \
+        --input candidate="$candidate" --input scenario="$scenario" --json
     exit
 fi
 ORBIT_RUST_FAMILIES='' php -S "127.0.0.1:$stock_port" -t public "$dir/router.php" >"$dir/stock.log" 2>&1 &

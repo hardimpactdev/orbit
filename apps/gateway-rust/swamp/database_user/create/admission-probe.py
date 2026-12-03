@@ -84,12 +84,21 @@ assert len(rows) == 1 and rows[0][0] == "succeeded" and json.loads(rows[0][1])["
 
 code, response, request_id = request("/api/v1/database-servers/proof-pgsql", {}, method="DELETE")
 assert code == 409 and response["error"]["code"] == "database.server_in_use", "server in use"
-code, response, request_id = request("/api/v1/database-servers/proof-unused", {}, method="DELETE")
+code, response, request_id = request("/api/v1/database-servers/proof-unused", {}, "proof-destroy", method="DELETE")
 assert code == 202, f"server destroy admission returned {code} {response.get('error', {}).get('code')}"
 row = db.execute("select status,result from operations where id=? and kind='database_server.destroy'",
                  (response["data"]["id"],)).fetchone()
 assert row and row[0] == "succeeded" and json.loads(row[1])["backend"] == "absent", "record-only destroy"
 assert not db.execute("select id from database_servers where slug='proof-unused'").fetchone()
+destroy_id = response["data"]["id"]
+for endpoint in (base, stock):
+    code, replay, _ = request("/api/v1/database-servers/proof-unused", {}, "proof-destroy",
+                              endpoint=endpoint, method="DELETE")
+    assert code == 202 and replay["data"]["id"] == destroy_id, "removed server replay"
+    code, conflict, _ = request("/api/v1/database-servers/proof-pgsql", {}, "proof-destroy",
+                                endpoint=endpoint, method="DELETE")
+    assert code == 409 and conflict["error"]["code"] == "operation.idempotency_conflict", "removed server key conflict"
+
 assert db.execute("select status from activity_log where request_id=? and command='database:server:destroy'",
                   (request_id,)).fetchall() == [("succeeded",)], "server destroy Activity"
 

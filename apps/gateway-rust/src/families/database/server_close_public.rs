@@ -135,14 +135,6 @@ async fn prepare(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
-    let target = gateway_db()?
-        .query("select id from database_servers where slug=?")
-        .bind(&slug)
-        .scalar::<i64>()
-        .await?;
-    let Some(target) = target else {
-        return Ok(missing());
-    };
     if let Some(answer) = activity_http::gateway_access(&caller).await? {
         return Ok(answer);
     }
@@ -167,7 +159,7 @@ async fn prepare(
         };
         let replay = Replay {
             key: key.to_owned(),
-            fingerprint: fingerprint_for("database_server", target, body, None),
+            fingerprint: fingerprint_for("database_server", slug.as_str(), body, None),
         };
         let mut tx = gateway_db()?.begin().await?;
         if let Some(answer) = replay_kind(command.kind(), &mut tx, &replay, id).await? {
@@ -176,6 +168,14 @@ async fn prepare(
         Some(replay)
     } else {
         None
+    };
+    let target = gateway_db()?
+        .query("select id from database_servers where slug=?")
+        .bind(&slug)
+        .scalar::<i64>()
+        .await?;
+    let Some(target) = target else {
+        return Ok(missing());
     };
     let operation = match command {
         ServerCommand::Destroy => Operation::ServerDestroy {
@@ -386,12 +386,6 @@ pub(crate) async fn destroy(
             "Active WireGuard peer identity required.",
         ));
     };
-    let Some(server) = server(&mut tx, &slug)
-        .await?
-        .filter(|server| server.id == target)
-    else {
-        return Ok(missing());
-    };
     if let Some(answer) = activity_http::gateway_access(&actor).await? {
         return Ok(answer);
     }
@@ -400,6 +394,12 @@ pub(crate) async fn destroy(
     {
         return Ok(answer);
     }
+    let Some(server) = server(&mut tx, &slug)
+        .await?
+        .filter(|server| server.id == target)
+    else {
+        return Ok(missing());
+    };
     if tx
         .query("select id from database_connections where database_server_id=? limit 1")
         .bind(server.id)

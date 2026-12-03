@@ -15,6 +15,7 @@ stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 assert scenario in ("user", "user-pass-through")
+assert stock != candidate, "the two legs must use different listeners"
 pass_through = scenario == "user-pass-through"
 
 node = (stage / "node").read_text().strip()

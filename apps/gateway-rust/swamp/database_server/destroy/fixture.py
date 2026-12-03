@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
+pass_through = scenario.endswith("-pass-through")
+scenario = {"close-pass-through": "close", "destroy-pass-through": "container"}.get(scenario, scenario)
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 opener = build_opener(ProxyHandler({}))
@@ -32,6 +34,26 @@ def api(base, method, route, payload=None, key=None):
     except HTTPError as error:
         with error:
             return error.code, json.load(error).get("error", {}).get("code")
+
+
+def mcp_start(base, tool, slug, key, **fields):
+    req = Request(f"{base}/mcp", method="POST",
+                  headers={"Accept": "application/json", "Content-Type": "application/json"},
+                  data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": tool, "arguments": {
+                                       "database_server": slug, "Idempotency-Key": key, **fields}}}).encode())
+    with opener.open(req, timeout=15) as result:
+        response = json.load(result)["result"]
+    assert not response.get("isError"), "MCP server admission failed"
+    payload = json.loads(response["content"][0]["text"])
+    assert payload["poll"]["tool"] == "operation-show"
+    return 202, payload["operation"]
+
+
+def dispatch_fixture(base, admitted, key):
+    if pass_through and base == candidate:
+        subprocess.run(["php", str(stage / "dispatch-native.php"), str(admitted["id"]), key],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
 
 
 def operation(identifier):
@@ -96,12 +118,16 @@ def server(base, slug):
     assert db.execute("select id from database_servers where id=?", (identifier,)).fetchone() is not None
     with db:
         db.execute("delete from database_connections where slug=?", (f"{slug}-dependent",))
-    status, admitted = api(base, "DELETE", route, key=slug)
+    if pass_through:
+        status, admitted = mcp_start(base, "database-server-destroy", slug, slug)
+    else:
+        status, admitted = api(base, "DELETE", route, key=slug)
     assert status == 202, ("destroy admission", status, admitted if isinstance(admitted, str) else None)
     if scenario == "record":
         assert admitted["status"] == "succeeded" and admitted["sequence"] == 2
         assert admitted["input"] == {"server_id": identifier, "process_id": None, "container": None}
         assert admitted["attempts"] == 0 and admitted["poll_after_seconds"] is None
+    dispatch_fixture(base, admitted, slug)
     receipt = operation(admitted["id"])
     assert receipt["kind"] == "database_server.destroy" and receipt["target_id"] == identifier
     assert receipt["status"] == "succeeded", ("destroy terminal", receipt["status"], receipt["error_code"])
@@ -176,6 +202,7 @@ def close(base, slug):
         db.execute("delete from database_connections where slug=?", (dependent,))
     status, admitted = api(base, "PATCH", route, {"require_password": True}, key=slug)
     assert status == 202, ("close admission", status, admitted if isinstance(admitted, str) else None)
+    dispatch_fixture(base, admitted, slug)
     receipt = operation(admitted["id"])
     assert receipt["status"] == "succeeded", ("close receipt", receipt["status"], receipt["error_code"], receipt.get("failed_step"))
     assert receipt["kind"] == "database_server.close" and receipt["target_id"] == identifier
@@ -191,7 +218,7 @@ def close(base, slug):
               "result": receipt["result"], "published_noauth": True, "authenticated_ping": True,
               "keyed_replay": True, "blank_password_refused": True}
     evidence = {"server": result, "operation_id": admitted["id"], "owner": owner or "php"}
-    if base == candidate:
+    if base == candidate and not pass_through:
         assert owner == "rust"
         rows = db.execute(
             "select action,status,first_order_expires_ms,output from operation_engine_steps where operation_id=? order by id",
@@ -204,9 +231,14 @@ def close(base, slug):
         evidence["receipted_actions"] = [action for action, _, _, _ in rows]
     else:
         assert owner is None
-    ready_http, ready = api(base, "PATCH", route, {"require_password": True}, key=f"{slug}-ready")
+    ready_key = f"{slug}-ready"
+    if pass_through:
+        ready_http, ready = mcp_start(base, "database-server-update", slug, ready_key, require_password=True)
+    else:
+        ready_http, ready = api(base, "PATCH", route, {"require_password": True}, key=ready_key)
     assert ready_http == 202, ("closed server admission", ready_http)
     assert ready["id"] != admitted["id"]
+    dispatch_fixture(base, ready, ready_key)
     readiness = operation(ready["id"])
     assert readiness["kind"] == "database_server.close"
     assert readiness["status"] == "succeeded", ("closed server receipt", readiness["error_code"])
@@ -313,7 +345,7 @@ def exercise(runtime, listener):
         return
     snapshot, expected_id = server(listener, f"{stage.name}-{runtime}")
     evidence = {"server": snapshot}
-    if scenario == "container" and runtime == "rust":
+    if scenario == "container" and runtime == "rust" and not pass_through:
         rows = db.execute(
             "select s.action,s.status,s.output,o.state from operation_engine_steps s "
             "join operations o on o.id=s.operation_id where o.idempotency_key=? order by s.id",
@@ -325,6 +357,8 @@ def exercise(runtime, listener):
         assert json.loads(rows[1][2]) == {"backend": "absent"}
         assert json.loads(rows[1][3])["engine"]["owner"] == "rust"
         evidence["receipted_actions"] = [action for action, _, _, _ in rows]
+    if pass_through:
+        evidence["native_pass_through"] = True
     if scenario == "record":
         evidence["connection"] = connection(listener, f"{stage.name}-conn-{runtime}")
     emit(evidence, f"{runtime}.json")
@@ -337,11 +371,13 @@ def compare():
     if scenario in ("close", "create"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
         data["owners"] = {"stock": php["owner"], "candidate": rust["owner"]}
-        data["receipted_actions"] = rust["receipted_actions"]
+        if not pass_through:
+            data["receipted_actions"] = rust["receipted_actions"]
         if scenario == "create":
             data["elapsed_ms"] = {"stock": php["elapsed_ms"], "candidate": rust["elapsed_ms"]}
     elif scenario == "container":
-        data["receipted_actions"] = rust["receipted_actions"]
+        if not pass_through:
+            data["receipted_actions"] = rust["receipted_actions"]
     else:
         stock_connection, rust_connection = php["connection"], rust["connection"]
         assert stock_connection == {"http": 200, "record_absent": True, "error_family": None, "reason": None}

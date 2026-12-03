@@ -18,7 +18,7 @@ jobs:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
       behaviorName: database-user-terminal-stock
       inputs:
-        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.stock }}', SCENARIO: '${{ inputs.scenario }}'}
+        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.candidate }}', SCENARIO: '${{ inputs.scenario }}'}
         run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" stock'
 - name: candidate
   dependsOn: [{job: stock, condition: {type: succeeded}}]
