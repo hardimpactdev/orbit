@@ -66,15 +66,12 @@ pub(super) async fn destroy(
         let (Some(node), Some(owner)) = (target.node_id, target.username.filter(|name| valid_identifier(name) && !reserved_role(name))) else {
             return Ok(ownership_unproven());
         };
+        if create_name_conflict(&mut tx, server, target.id).await? {
+            return Ok(ownership_unproven());
+        }
         let exclusively_recorded = tx.query("select c.id from database_connections c where c.id=?
             and exists (select 1 from database_users u where u.database_connection_id=c.id and u.username=?)
             and not exists (select 1 from database_users u where u.database_connection_id=c.id and u.username<>?)
-            and not exists (select 1 from operations create_op
-                where create_op.kind='database.create' and create_op.target_type='database_server'
-                  and create_op.target_id=c.database_server_id and create_op.status='failed'
-                  and create_op.error_code='database.name_conflict'
-                  and json_extract(create_op.state,'$.engine.owner')='rust'
-                  and json_extract(create_op.input,'$.connection_id')=c.id)
             and not exists (select 1 from database_connections other where other.id<>c.id and other.database_server_id=c.database_server_id
                 and (other.database=c.database or other.username=? or exists
                     (select 1 from database_users u where u.database_connection_id=other.id and u.username=?)))")
@@ -268,12 +265,32 @@ pub(super) fn connection_missing() -> Answer {
     )
 }
 
-fn ownership_unproven() -> Answer {
+pub(super) fn ownership_unproven() -> Answer {
     problem(
         StatusCode::CONFLICT,
         "database.ownership_unproven",
         "The Database connection has no exclusive recorded owner.",
     )
+}
+
+pub(super) async fn create_name_conflict(
+    tx: &mut AnyTransaction<'_>,
+    server: i64,
+    connection: i64,
+) -> laravel::Result<bool> {
+    // Only a later successful create can resolve a recorded name conflict.
+    let status = tx
+        .query(
+            "select status from operations where kind='database.create' and target_type='database_server'
+            and target_id=? and json_extract(input,'$.connection_id')=?
+            and (status='succeeded' or (status='failed' and error_code='database.name_conflict'))
+            order by id desc limit 1",
+        )
+        .bind(server)
+        .bind(connection)
+        .scalar::<String>()
+        .await?;
+    Ok(status.as_deref() == Some("failed"))
 }
 
 pub(super) fn valid_identifier(name: &str) -> bool {
@@ -334,6 +351,57 @@ pub(super) async fn connection(
 )]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn create_conflict_disproves_only_the_matching_reservation() -> laravel::Result<()> {
+        use laravel::{
+            config::database::{ConnectionConfig, Database},
+            db::DatabaseManager,
+        };
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        tx.query(
+            "create table operations (id integer primary key, kind text, target_type text,
+             target_id integer, status text, error_code text, input text, state text)",
+        )
+        .statement()
+        .await?;
+        for (connection, state) in [
+            (10, json!({"engine":{"owner":"rust"}})),
+            (11, json!({"engine":{"owner":"swamp"}})),
+            (12, json!([])),
+        ] {
+            tx.query(
+                "insert into operations (kind,target_type,target_id,status,error_code,input,state)
+                values ('database.create','database_server',1,'failed','database.name_conflict',?,?)",
+            )
+            .bind(json!({"connection_id":connection}).to_string())
+            .bind(state.to_string())
+            .statement()
+            .await?;
+            assert!(create_name_conflict(&mut tx, 1, connection).await?);
+            assert!(!create_name_conflict(&mut tx, 2, connection).await?);
+        }
+        assert!(!create_name_conflict(&mut tx, 1, 13).await?);
+        tx.query(
+            r#"insert into operations values
+            (4,'database.create','database_server',1,'failed','database.owner_login_failed','{"connection_id":10}','[]'),
+            (5,'database.create','database_server',2,'succeeded',null,'{"connection_id":10}','[]')"#,
+        )
+        .statement()
+        .await?;
+        assert!(create_name_conflict(&mut tx, 1, 10).await?);
+
+        tx.query(
+            r#"insert into operations values
+            (6,'database.create','database_server',1,'succeeded',null,'{"connection_id":10}','[]')"#,
+        )
+        .statement()
+        .await?;
+        assert!(!create_name_conflict(&mut tx, 1, 10).await?);
+        Ok(())
+    }
 
     #[test]
     fn rejects_names_outside_catalog_identifier_scope() {

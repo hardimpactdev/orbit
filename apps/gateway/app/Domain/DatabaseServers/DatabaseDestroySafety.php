@@ -75,10 +75,14 @@ final readonly class DatabaseDestroySafety
 
     public function assertOwnsConnection(DatabaseConnection $connection): void
     {
-        if (Operation::query()->where('kind', 'database.create')->where('status', OperationStatus::Failed->value)
+        $lastOwnershipResult = Operation::query()->where('kind', 'database.create')
             ->where('target_type', 'database_server')->where('target_id', $connection->database_server_id)
-            ->where('error_code', 'database.name_conflict')->where('state->engine->owner', 'rust')
-            ->where('input->connection_id', $connection->id)->exists()) {
+            ->where('input->connection_id', $connection->id)
+            ->where(static fn ($query) => $query->where('status', OperationStatus::Succeeded->value)
+                ->orWhere(static fn ($failed) => $failed->where('status', OperationStatus::Failed->value)
+                    ->where('error_code', 'database.name_conflict')))
+            ->latest('id')->first(['status']);
+        if ($lastOwnershipResult?->status === OperationStatus::Failed) {
             throw new ResourceOperationException('database.ownership_unproven', 'The Database connection has no exclusive recorded owner.', 409);
         }
     }

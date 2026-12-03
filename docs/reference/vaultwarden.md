@@ -108,7 +108,9 @@ If a sync fails, the publishing ledger stays unchanged and the next run reconcil
 
 Before deleting anything, teardown refuses with `vault.item_shared` if any selected item also belongs to another visible collection (Vaultwarden deletes the whole item across collections). Sync uses the same guard. Note that Vaultwarden's `collectionIds` lists only collections visible to the Gateway account.
 
-Pass `--keep-items` (API body `{"keep_items": true}`) to clear Orbit's configuration and ledger immediately without contacting Vaultwarden. The API returns HTTP 202 with a succeeded Operation and `backend` set to `absent`. Repeating the same request with the same idempotency key returns the original Operation even after the configuration is cleared. A later setup on the same collection adopts wanted items during sync. If Vaultwarden fails to delete some items, teardown keeps the configuration and removes only the ledger entries that succeeded so you can retry.
+Pass `--keep-items` (API body `{"keep_items": true}`) to clear Orbit's configuration and ledger immediately without contacting Vaultwarden. Orbit also clears credential snapshots from succeeded, failed and cancelled Operations, along with orphaned snapshots. Active and recoverable interrupted Operations keep their snapshots.
+
+The API returns HTTP 202 with a succeeded Operation and `backend` set to `absent`. Repeating the same request with the same idempotency key returns the original Operation even after the configuration is cleared. A later setup on the same collection adopts wanted items during sync. If Vaultwarden fails to delete some items, teardown keeps the configuration and removes only the ledger entries that succeeded so you can retry.
 
 ## API
 
@@ -131,7 +133,7 @@ The API returns these errors synchronously before admitting an Operation:
 | `vault.not_configured` | 409 | Sync or teardown called before setup. |
 | `vault.sync_busy` | 409 | Another setup, sync, or teardown Operation is running. |
 | `vault.gateway_missing` | 409 | The Gateway Node record is missing. |
-| `validation.failed` | 422 | Invalid field length, or `url` is not an HTTPS origin on a `.orbit` host. |
+| `validation.failed` | 422 | Invalid request body, invalid field length, or `url` is not an HTTPS origin on a `.orbit` host. Vault teardown requires a UTF-8 request body when one is sent. |
 
 ### Operation errors
 

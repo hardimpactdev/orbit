@@ -222,6 +222,8 @@ The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It 
 
 `database:destroy` drops the primary database, test database, recorded test pool, and any user created for the connection that no other connection on the server shares. Unrecorded names, admin logins, and system roles are never dropped. Orbit deletes the Gateway record only after every planned object is gone; if a failure interrupts removal, repeat the command to finish.
 
+If the create Operation failed with `database.name_conflict` for this connection, removal returns `database.ownership_unproven` (409) before planning any drops. A later successful create for the same connection resolves the refusal.
+
 Before dropping anything, Orbit checks the complete removal set:
 
 - **PostgreSQL:** fences new connections, then checks active sessions, replication slots (including inactive logical slots), prepared transactions, subscriptions, and external role dependencies.

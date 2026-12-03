@@ -86,6 +86,7 @@ A managed connection's driver, Node, host, port, database name, username, and pa
 | `database.server_inactive` | 409 | The server is not active yet. |
 | `database.slug_conflict` | 409 | Another connection has the slug. |
 | `database.name_conflict` | 409 | The server already has a database or user with the derived name. |
+| `database.ownership_unproven` | 409 | Removing a reservation from a create that failed with `database.name_conflict` would risk dropping a database or user that Orbit did not create. |
 | `database.user_reserved` | 422 | The derived user name is the server's admin login or a system role, such as `root` or `postgres`. |
 | `database.driver_unsupported` | 422 | `instance_id` names an Instance, but the server is a `redis` server. |
 | `database.acl_rules_invalid` | 422 | Valkey refused a key pattern or rule. |

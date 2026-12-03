@@ -216,12 +216,8 @@ async fn managed_plan(
     {
         return Ok(Err(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.")));
     }
-    if tx.query("select id from operations where kind='database.create' and target_type='database_server' and target_id=?
-        and status='failed' and error_code='database.name_conflict' and json_extract(state,'$.engine.owner')='rust'
-        and json_extract(input,'$.connection_id')=?")
-        .bind(server).bind(target.id).scalar::<i64>().await?.is_some()
-    {
-        return Ok(Err(reject(StatusCode::CONFLICT, "database.ownership_unproven", "The Database connection has no exclusive recorded owner.")));
+    if destroy::create_name_conflict(tx, server, target.id).await? {
+        return Ok(Err(destroy::ownership_unproven()));
     }
     let host = tx
         .query(

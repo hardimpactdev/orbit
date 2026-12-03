@@ -22,7 +22,7 @@ use crate::{
     public_http::{CommandAudit, PublicInput},
 };
 
-use super::vault_catalog;
+use super::{vault_catalog, vault_retention};
 
 const VAULT: &str = "orbit-control-inputs";
 // The queued admission budget in OperationRunBudgets::AdmissionSeconds.
@@ -147,6 +147,11 @@ async fn prepare(
         Method::DELETE => "vault.teardown",
         _ => "vault.sync",
     };
+    // Validate teardown before replay so a malformed body cannot be accepted.
+    let parsed = match parse(&method, body) {
+        Err(answer) if method == Method::DELETE => return Ok(answer),
+        parsed => parsed,
+    };
     let replay = match credential_admission::untargeted_replay(
         headers,
         body,
@@ -165,7 +170,7 @@ async fn prepare(
             return Ok(answer);
         }
     }
-    let input = match parse(method, body) {
+    let input = match parsed {
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
@@ -179,15 +184,14 @@ async fn prepare(
     .unwrap_or_else(unavailable))
 }
 
-fn parse(method: Method, body: &[u8]) -> Result<Admission, Answer> {
-    if method == Method::POST {
+fn parse(method: &Method, body: &[u8]) -> Result<Admission, Answer> {
+    if *method == Method::POST {
         return Ok(Admission::Sync);
     }
-    if method == Method::DELETE {
-        if matches!(
-            std::str::from_utf8(body).unwrap_or_default().trim(),
-            "" | "[]" | "{}"
-        ) {
+    if *method == Method::DELETE {
+        let text = std::str::from_utf8(body)
+            .map_err(|_| validation("body", "The request body must be valid UTF-8."))?;
+        if matches!(text.trim(), "" | "[]" | "{}") {
             return Ok(Admission::Teardown { keep_items: false });
         }
         let fields = object(body, &["keep_items"])?;
@@ -568,10 +572,7 @@ pub(crate) async fn commit(
         .statement()
         .await?;
     } else {
-        tx.query("delete from vault_items").statement().await?;
-        tx.query("delete from settings where scope_type='gateway' and scope_id=0 and
-            key in ('vault.configuration','vault.last_synced_at','vault.last_verified_at','vault.last_error')")
-            .statement().await?;
+        vault_retention::clear_local_custody(&mut tx, operation).await?;
         tx.query("update operations set status='succeeded', sequence=2, lock_key=null,
             result='{\"outcome\":\"succeeded\",\"data\":{\"backend\":\"absent\"}}',started_at=?,finished_at=?,updated_at=? where id=?")
             .bind(&now).bind(&now).bind(&now).bind(operation).statement().await?;
@@ -655,6 +656,36 @@ async fn drain_one(transport: &VaultTransport) -> laravel::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_rejects_non_utf8_body() {
+        let Err((status, body, _)) = parse(&Method::DELETE, &[0xff]) else {
+            panic!("expected invalid UTF-8 to fail validation");
+        };
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "validation.failed");
+        assert!(body["error"]["details"]["body"].is_array());
+    }
+
+    #[test]
+    fn teardown_preserves_supported_empty_and_explicit_inputs() {
+        for body in [
+            b"".as_slice(),
+            b" \t\n",
+            b"[]",
+            b"{}",
+            br#"{"keep_items":false}"#,
+        ] {
+            assert!(matches!(
+                parse(&Method::DELETE, body),
+                Ok(Admission::Teardown { keep_items: false })
+            ));
+        }
+        assert!(matches!(
+            parse(&Method::DELETE, br#"{"keep_items":true}"#),
+            Ok(Admission::Teardown { keep_items: true })
+        ));
+    }
 
     #[test]
     fn only_a_bare_https_orbit_origin_is_valid() {

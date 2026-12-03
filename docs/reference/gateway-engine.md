@@ -73,7 +73,7 @@ A temporary namespace attached to the admitted bridge observes the relayed HTTP 
 
 The local `metrics.credentials_reset` plan uses the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
 
-With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit setup, sync and teardown through the private worker. An accepted Operation records an encrypted execution snapshot and remains queued until the worker confirms its copy in Swamp. The existing native workflow then performs the remote changes. Keep-items teardown clears the local Vault configuration and ledger without contacting Vaultwarden.
+With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit setup, sync and teardown through the private worker. The listener rejects malformed teardown bodies before forwarding them. Operations that need remote changes remain queued until the worker confirms the encrypted execution snapshot was copied to Swamp. Keep-items teardown clears the local Vault configuration, ledger and unused credential snapshots in the same transaction that settles the Operation.
 
 
 | Step code | Meaning |
