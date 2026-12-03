@@ -3034,6 +3034,11 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             responses['201'] = envelope(ref('DocumentEntryData'), 'Created.')
     if route['name'] in ('agent:realtime', 'agent:realtime:auth', 'agent:workspaces', 'agent:watch', 'agent:facts', 'agent:log-streams'):
         responses['401'] = error_response('The request carries no agent secret (`agent.secret_required`).')
+    if route['name'] in ('operation:show', 'operation:cancel'):
+        detail = 'Requester access requires Conn to be enabled (`extension.disabled`).'
+        if '409' in responses:
+            detail += ' ' + responses['409']['description']
+        responses['409'] = error_response(detail)
     if route['name'] in ('copy:whoami', 'copy:pull-request'):
         responses['401'] = error_response('The bearer is no task copy key (`copy.key_invalid`).')
     if route['name'] == 'github:token':

@@ -107,7 +107,7 @@ final readonly class RequireNodeAccess
 
         if ($this->requestsOperation($request, $scope, $consumer) && $this->authorizer->hasAnyAccess($consumer)) {
             if (! $this->extensions->enabled('conn')) {
-                $request->attributes->set('orbit.error_code', 'extension.disabled');
+                $request->attributes->set('orbit.error_code', RequireEnabledExtension::ErrorCode);
 
                 return RequireEnabledExtension::disabled('conn');
             }

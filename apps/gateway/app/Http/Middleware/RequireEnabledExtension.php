@@ -15,6 +15,8 @@ use Symfony\Component\HttpFoundation\Response;
  */
 final readonly class RequireEnabledExtension
 {
+    public const string ErrorCode = 'extension.disabled';
+
     public function __construct(private ExtensionStore $extensions) {}
 
     public function handle(Request $request, Closure $next, string $extension): Response
@@ -31,7 +33,7 @@ final readonly class RequireEnabledExtension
         return response()->json([
             'status' => 409,
             'error' => [
-                'code' => 'extension.disabled',
+                'code' => self::ErrorCode,
                 'message' => "The {$extension} extension is disabled.",
                 'details' => [],
             ],

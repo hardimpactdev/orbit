@@ -11,7 +11,6 @@ use App\Models\Operation;
 use App\Models\Task;
 use App\Support\StrictJson;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use InvalidArgumentException;
 use JsonException;
@@ -56,13 +55,8 @@ final readonly class OperationRequestFingerprint
     }
 
     /** Core bound an Instance model but omitted the caller. Conn bound the caller and hashed the raw URL selector. */
-    public function matchesLegacyCompletion(Request $request, Route $route, StartsOperation $start, Operation $operation, string $stored): bool
+    public function matchesLegacyCompletion(Node $caller, Route $route, #[\SensitiveParameter] string $content, StartsOperation $start, Operation $operation, string $stored): bool
     {
-        $caller = $request->user();
-        if (! $caller instanceof Node) {
-            return false;
-        }
-        $content = $request->getContent();
         if ($operation->triggered_by === 'node:'.$caller->id
             && $stored === $this->make($caller, null, $route->parameters(), $content, new StartsOperation('instance.complete'))) {
             return true;

@@ -50,8 +50,9 @@ final readonly class HandleOperationIdempotency
         }
 
         return $this->idempotency->under($kind, $identity['key'], $identity['fingerprint'], function () use ($kind, $next, $request, $route, $start): Response {
-            $legacy = $route->getName() === 'instance:complete'
-                ? fn (Operation $operation, string $stored): bool => app(OperationRequestFingerprint::class)->matchesLegacyCompletion($request, $route, $start, $operation, $stored)
+            $caller = $request->user();
+            $legacy = $route->getName() === 'instance:complete' && $caller instanceof Node
+                ? fn (Operation $operation, string $stored): bool => app(OperationRequestFingerprint::class)->matchesLegacyCompletion($caller, $route, $request->getContent(), $start, $operation, $stored)
                 : null;
             $operation = $this->idempotency->replay($kind, matchesLegacy: $legacy);
 
