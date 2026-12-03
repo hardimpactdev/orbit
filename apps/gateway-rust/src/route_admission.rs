@@ -1,5 +1,6 @@
 //! Admission of a qualified Route publication plan.
 pub mod access;
+pub mod publication;
 pub mod request;
 pub(crate) use crate::families::core_ops::route_target_set::admit_target_set;
 

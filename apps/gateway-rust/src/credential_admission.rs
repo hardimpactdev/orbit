@@ -76,10 +76,6 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .ok()
 }
 
-#[allow(
-    dead_code,
-    reason = "Shared worker client for Caddy admission families"
-)]
 pub(crate) async fn caddy_contributions(
     request_id: &str,
     caller: i64,
