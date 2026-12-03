@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:05:32Z",
+  "updated_at": "2026-12-03T03:06:51Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,11 +8,11 @@
     "implemented_operations": 121,
     "proven_operations": 119,
     "passed_swamp_baselines": 122,
-    "active_instances": 6,
+    "active_instances": 5,
     "running_subagents": 2,
-    "in_progress_families_count": 4,
+    "in_progress_families_count": 3,
     "in_progress_operations_count": 5,
-    "reviewed_families_approved": 17
+    "reviewed_families_approved": 18
   },
   "instances": [
     {
@@ -26,7 +26,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "19%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "64%",
       "owned_families": [
         "firewall",
         "route",
@@ -52,7 +52,7 @@
         }
       ],
       "completed_subagents_count": 3,
-      "summary": "h candidate Operation. I committed a rate-budget change scoped to the disposable Vaultwarden fixture. The fresh worker build will let the next pair use the exact current source. Route\u2019s Claude approval and the tested AI Router TCP primitive are also committed."
+      "summary": "Vault\u2019s expanded pair passed on both owners. It covered trash replacement, marker adoption, and delete. The Rust failure cases also settled as not applied and released their fences. The same-build keep-items teardown is the final check before Vault re-review."
     },
     {
       "name": "mig-tasks-sabre",
@@ -62,10 +62,10 @@
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "27%",
-      "inner_pool_pct": "58%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "tasks",
         "project",
@@ -76,38 +76,36 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 16,
-      "summary": "`. Claude reviewed `fa5bdc371d` and found zero remaining blockers. The waiver proof matched stock behavior and verified zero leftovers.  Tasks is **10/10 proven**, all five family review records are **approved**, and `migration/tasks` has a clean working tree."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-process-schedule",
       "instance_id": 4264,
       "branch": "migration/process-schedule",
-      "head_sha": "23dc7d0036",
+      "head_sha": "36bd945b75",
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "24%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "process",
         "schedule"
       ],
-      "active_families": [
-        "schedule"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 11,
-      "summary": ". The approval record awaits its verdict. [Final read-only Container Schedules review](conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/thread:delegated-task:command:mcp:0df22cf9-23b3-4208-8e87-cf6d9489d2b2:delegate-task:50b7a58d-8d07-4c36-85ce-ebc4df6fd66f)"
+      "summary": " recorded zero catch-up invocations. [Live proof evidence](/srv/workspace/spikes/laravel-rust-queue/swamp/schedule/container-schedule/evidence/nested-gateway-native-continuations.json)  The working tree is clean. Process and host Schedule approvals are intact."
     },
     {
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "bc30e213ad",
+      "head_sha": "b3f692dd68",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -260,7 +258,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/analytics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T03:05:32Z"
+      "updated_at": "2026-12-03T03:06:51Z"
     },
     "instance": {
       "instance": "mig-instance-shark",
@@ -268,15 +266,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:05:32Z"
-    },
-    "schedule": {
-      "instance": "mig-process-schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "Coordinator active on migration/process-schedule",
-      "status": "running",
-      "updated_at": "2026-12-03T03:05:32Z"
+      "updated_at": "2026-12-03T03:06:51Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -284,7 +274,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:05:32Z"
+      "updated_at": "2026-12-03T03:06:51Z"
     }
   },
   "in_progress_operations": {
@@ -635,6 +625,20 @@
       "commit": "0b4e9d6a95160034c4c791695ce1ddddb4bf523c",
       "blocking_findings": [],
       "notes": "Host Schedule scope. Nick approved the narrow Node-sealed stdin exception. Paired trigger and Run evidence and due-slot lease-loss coverage cleared the remaining blockers.",
+      "branch": "migration/process-schedule"
+    },
+    "schedule-container": {
+      "schema_version": 1,
+      "family": "schedule-container",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T03:05:21Z",
+      "commit": "23dc7d00366f713e4cd05eb362d4221e486cc068",
+      "blocking_findings": [],
+      "notes": [
+        "Verified native cold wake and development deploy re-arm through real Swamp workflows, with ordered receipts, released Instance fences and zero leftovers.",
+        "Reviewed activation failure, run identity, deploy-to-wake deduplication and documentation. Process and host Schedule approvals remain intact."
+      ],
       "branch": "migration/process-schedule"
     },
     "tasks": {
