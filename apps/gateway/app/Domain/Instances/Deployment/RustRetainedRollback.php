@@ -13,6 +13,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Rechecks the frozen retained release and binds private materials by Node-scoped content reference. */
@@ -43,29 +44,31 @@ final readonly class RustRetainedRollback
     /** @param array<string,mixed> $input */
     public function eligible(Instance $instance, array $input): bool
     {
-        $environment = $input['direct_environment'] ?? [];
-        if (($input['production_release']['retained'] ?? null) !== true
+        $environment = ValidatedData::object($input['direct_environment'] ?? []);
+        $release = ValidatedData::object($input['production_release'] ?? []);
+        if (($release['retained'] ?? null) !== true
             || ($environment['sql_sha256'] ?? null) !== ProductionDatabaseEndpoints::routeDigest([])
             || ($environment['testing'] ?? null) !== null) {
             return false;
         }
         $units = app(ProductionContainerUnits::class)->forInstance($instance)['units'];
 
-        return array_all($units, static fn (array $unit): bool => str_starts_with($unit['name'], 'orbit-process-'));
+        return array_all($units, static fn (array $unit): bool => str_starts_with(ValidatedData::string($unit['name']), 'orbit-process-'));
     }
 
     public function prepare(Operation $operation): void
     {
         DB::transaction(function () use ($operation): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            $state = $current->state ?? [];
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $plan = ValidatedData::object($engine['receipt_plan'] ?? []);
             if ($current->status !== OperationStatus::Queued || $current->cancel_requested_at !== null
-                || ! RustReceiptPlan::owns($current)
-                || isset($current->state['engine']['receipt_plan']['intent'])
-                || now()->getTimestampMs() >= $current->state['engine']['deadline_ms']) {
+                || ! RustReceiptPlan::owns($current) || isset($plan['intent'])
+                || now()->getTimestampMs() >= ValidatedData::integer($engine['deadline_ms'])) {
                 return;
             }
 
-            $state = $current->state ?? [];
             try {
                 [$instance, $release, $material] = $this->production->admittedMaterial($current);
                 $files = $this->environment->admittedFiles($current);
@@ -75,31 +78,38 @@ final readonly class RustRetainedRollback
                     || $files['sql'] !== [] || $files['testing'] !== null) {
                     throw new ResourceOperationException('operation.execution_forbidden', 'The retained release no longer matches the admitted Rust plan.', 409);
                 }
-                $node = (int) $current->node_id;
+                $node = ValidatedData::integer($current->node_id);
+                $definitions = $material['units'];
+                if (! is_array($definitions) || ! array_is_list($definitions)) {
+                    throw new ResourceOperationException('operation.execution_forbidden', 'The retained release unit definitions are invalid.', 409);
+                }
                 $units = [];
-                foreach ($material['units'] as $unit) {
-                    $units[] = ['name' => $unit['name'], 'desired' => $unit['desired'],
-                        'content' => $this->bus->putContent($node, $unit['content']),
-                        ...isset($unit['environment_file']) ? ['environment_file' => [
-                            'path' => $unit['environment_file']['path'],
-                            'content' => $this->bus->putContent($node, $unit['environment_file']['content']),
-                        ]] : [],
+                foreach ($definitions as $definition) {
+                    $unit = ValidatedData::object($definition);
+                    $environmentFile = ValidatedData::object($unit['environment_file'] ?? []);
+                    $units[] = ['name' => ValidatedData::string($unit['name']), 'desired' => ValidatedData::string($unit['desired']),
+                        'content' => $this->bus->putContent($node, ValidatedData::string($unit['content'])),
+                        ...$environmentFile === [] ? [] : ['environment_file' => [
+                            'path' => ValidatedData::string($environmentFile['path']),
+                            'content' => $this->bus->putContent($node, ValidatedData::string($environmentFile['content'])),
+                        ]],
                     ];
                 }
-                $state['engine']['receipt_plan']['intent'] = ['rollback' => [
+                $plan['intent'] = ['rollback' => [
                     'live_artifact' => $live['artifact'], 'application_suffix' => $material['application_suffix'],
                     'routes' => $material['routes'], 'health_path' => $material['health_path'],
                     'environment' => $this->bus->putContent($node, $files['content']),
                     'units' => $units,
                 ]];
+                $engine['receipt_plan'] = $plan;
             } catch (ResourceOperationException $exception) {
                 $now = now()->getTimestampMs();
-                $state['engine']['started_ms'] = $now;
-                $state['engine']['finished_ms'] = $now;
-                $state['engine']['start_pending'] = false;
-                $state['engine']['receipt_outcome'] = ['status' => 'failed', 'error_code' => $exception->errorCode];
+                $engine['started_ms'] = $now;
+                $engine['finished_ms'] = $now;
+                $engine['start_pending'] = false;
+                $engine['receipt_outcome'] = ['status' => 'failed', 'error_code' => $exception->errorCode];
             }
-            $current->forceFill(['state' => $state])->save();
+            $current->forceFill(['state' => [...$state, 'engine' => $engine]])->save();
         });
     }
 }

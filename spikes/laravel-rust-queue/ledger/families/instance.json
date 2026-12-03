@@ -692,7 +692,7 @@
           "The bounded former-live TCP Send-Q read passed focused tests for closing sockets, skipped states and refusal of unreadable rows.",
           "Focused tests passed for guarded upstream and link publication, rollback after failed reload, replay, the pinned interface and bridge address, guest unit enumeration and conditional Laravel cache refresh.",
           "20 serial Gateway production release tests passed with 298 assertions.",
-          "Both public Swamp runs independently verified selected release, HTTPS, environment and worker handover, former-live retirement, history, fence release and zero leftovers."
+          "Both public Swamp runs independently verified selected release, HTTPS, worker handover, former-live retirement, history, fence release and zero leftovers."
         ]
       },
       "kind": "instance.rollback",
