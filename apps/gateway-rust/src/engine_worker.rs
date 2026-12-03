@@ -81,7 +81,7 @@ pub(crate) async fn supports_local_plan(plan: &str) -> bool {
         return false;
     };
     let Ok(reply) = client
-        .get("http://localhost/engine/local-plans")
+        .get("http://127.0.0.1/engine/local-plans")
         .send()
         .await
     else {
