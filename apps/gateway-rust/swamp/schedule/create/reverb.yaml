@@ -29,8 +29,8 @@ jobs:
           set -euo pipefail
           umask 077
           name="$FIXTURE-$BACKEND"
-          "$BUNDLE/fixture" "$name" "$BACKEND" up schedule
-          "$BUNDLE/fixture" "$name" "$BACKEND" observe schedule_record | tee "$FX_ROOT/$name/observation.json"
+          "$BUNDLE/fixture" "$name" "$BACKEND" up schedule-swamp
+          "$BUNDLE/fixture" "$name" "$BACKEND" observe schedule_create_record | tee "$FX_ROOT/$name/observation.json"
   - name: live result
     dependsOn: [{step: observe, condition: {type: succeeded}}]
     task:

@@ -35,9 +35,11 @@ put "$bundle/subscriber.php" "$swamp/broadcast-parity/subscriber.php"
 put "$bundle/projector.php" "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
 for helper in fixture services probe.php; do put "$bundle/$helper" "$swamp/websocket/$helper"; done
 put "$bundle/schedule-record.php" "$swamp/schedule/disable/reverb.php"
+put "$bundle/schedule-create-record.php" "$swamp/schedule/create/reverb.php"
 run chmod 700 "$bundle"/{fixture,services,rust-gateway}
 run bash -ec 'cd "$1"; swamp repo init "$1/repo" --no-vault --tool none --json' _ "$bundle"
 for operation in sync app_create app_destroy app_rotate; do
     put "$bundle/repo/workflows/workflow-core-websocket-${operation//_/-}-paired.yaml" "$swamp/websocket/$operation/proof.yaml"
 done
 put "$bundle/repo/workflows/workflow-schedule-disable-record-paired.yaml" "$swamp/schedule/disable/reverb.yaml"
+put "$bundle/repo/workflows/workflow-schedule-create-record-paired.yaml" "$swamp/schedule/create/reverb.yaml"

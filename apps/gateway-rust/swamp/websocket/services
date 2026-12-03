@@ -29,9 +29,48 @@ case $action in
         timeout 12 bash -c 'until curl -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
         launch consumer php artisan orbit:engine-consume
         timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
+        if [[ ${4:-websocket} == schedule-swamp ]]; then
+            mkdir -p "$dir/swamp-leg"
+            (
+                cd "$dir/swamp-leg"
+                export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+                swamp repo init serve --tool none --no-vault --no-telemetry >init.log 2>&1
+                swamp vault create local_encryption orbit-control-inputs --repo-dir serve --no-telemetry >vault.log 2>&1
+                swamp access token mint fixture --repo-dir serve --principal user:fixture --no-telemetry >mint.log 2>&1
+                swamp access token reveal fixture --repo-dir serve --json --no-telemetry |
+                    python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$dir/swamp.token"
+                openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -keyout ca.key -out ca.pem >/dev/null 2>&1
+                openssl req -new -newkey rsa:2048 -nodes -subj /CN=swamp.orbit -keyout key.pem -out cert.csr >/dev/null 2>&1
+                printf 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' >cert.ext
+                openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem >/dev/null 2>&1
+                ssh-keygen -q -t ed25519 -N '' -f "$dir/swamp-ssh"
+            )
+            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+            export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$dir/swamp-leg/ca.pem"
+            export SWAMP_CA_CERT="$dir/swamp-leg/ca.pem" SWAMP_SERVE_URL=wss://127.0.0.1
+            export SWAMP_SERVER_TOKEN_FILE="$dir/swamp.token" ORBIT_SWAMP_RUN_TOKEN="$(cat "$dir/swamp.token")"
+            export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$dir/swamp-ssh.pub")"
+            launch swamp-serve env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+                /usr/local/lib/orbit-swamp/swamp-env swamp serve --repo-dir "$dir/swamp-leg/serve" \
+                --host 127.0.0.1 --port 14443 --trusted-hosts swamp.orbit --auth-mode token --admins user:fixture --no-telemetry
+            cat >"$dir/Swampfile" <<SWAMP_CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit:443, https://127.0.0.1:443 {
+    bind 127.0.0.1
+    tls $dir/swamp-leg/cert.pem $dir/swamp-leg/key.pem
+    reverse_proxy 127.0.0.1:14443
+}
+SWAMP_CADDY
+            launch swamp-caddy /usr/bin/caddy run --config "$dir/Swampfile" --adapter caddyfile
+            timeout 20 bash -c 'until curl --noproxy "*" -sf --cacert "$1" https://127.0.0.1/ready >/dev/null 2>&1; do sleep .2; done' _ "$SWAMP_CA_CERT"
+        fi
         if [[ $backend == rust ]]; then
             export ORBIT_RUST_FAMILIES=websocket ORBIT_RUST_SOCKET="$dir/ws.sock" ORBIT_RUST_ENGINE_SOCKET="$dir/engine.sock"
-            if [[ ${4:-websocket} == schedule ]]; then
+            if [[ ${4:-websocket} == schedule || ${4:-websocket} == schedule-swamp ]]; then
                 export ORBIT_RUST_FAMILIES=schedule
                 export ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
             fi
@@ -46,9 +85,9 @@ case $action in
             export SPIKE_TRACE_FAMILY_INGRESS=1
             export ORBIT_RUST_BROADCAST_PROJECTOR="$bundle/projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
             php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
-            launch rust-worker env -u ORBIT_RUST_LISTEN_SOCKET "$bundle/rust-gateway" engine:worker
+            launch rust-worker env -u ORBIT_RUST_LISTEN_SOCKET HOME=/home/orbit "$bundle/rust-gateway" engine:worker
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
-            launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
+            launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP -u SWAMP_API_KEY_FILE "$bundle/rust-gateway" serve
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
         else
             php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
@@ -126,6 +165,8 @@ CADDY
         timeout 12 bash -c 'until [[ -f $1/subscribed-private-orbit ]]; do sleep .1; done' _ "$capture"
         if [[ $4 == schedule_record ]]; then
             php "$bundle/schedule-record.php" "$dir" "$backend"
+        elif [[ $4 == schedule_create_record ]]; then
+            php "$bundle/schedule-create-record.php" "$dir" "$backend"
         else
             php "$bundle/probe.php" "$dir" "$backend" "$4"
         fi
