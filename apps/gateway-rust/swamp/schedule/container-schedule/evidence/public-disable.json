@@ -1,0 +1,116 @@
+{
+  "run_id": "50c4f646-c5dc-49b0-add5-ff972e4a3939",
+  "case_id": "schedule-container-controls",
+  "fixture": "ifp-container-disable-6099f0c11c26",
+  "gateway_commit": "0549d7665fb45128a652ebe4cdc22b72192da6a2",
+  "owner": "rust",
+  "executor_sha256": "a4172c24ceeaae695de251943e1444c52b3c391fb90c38ba7c1849e8871a42de",
+  "stock_agent_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "schedule",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "stage-guest",
+          "status": "succeeded",
+          "duration_ms": 27107,
+          "artifacts": [
+            {
+              "id": "1ff965e7-5990-4419-aca5-9472ebc4fdc2",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "8bfe8398-245b-485f-9456-5755a07fc9e4",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "verify-controls",
+          "status": "succeeded",
+          "duration_ms": 8868,
+          "artifacts": [
+            {
+              "id": "4cf5551e-e865-45e8-91ad-dd80c4727611",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "3971f914-2565-4926-99d5-7d993f724966",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "proof-passed",
+          "status": "succeeded",
+          "duration_ms": 5,
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-guest",
+          "status": "succeeded",
+          "duration_ms": 3062,
+          "artifacts": [
+            {
+              "id": "169c6220-21fd-4fed-941a-f57c18cdad69",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "4f696336-da0e-4f49-a11d-30bcce22dae9",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "no-resources",
+          "status": "succeeded",
+          "duration_ms": 6,
+          "artifacts": []
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "signed_controls": {
+      "create": [
+        "incus.instance.read",
+        "file.ensure",
+        "file.ensure",
+        "file.ensure",
+        "file.ensure",
+        "systemd.unit.ensure"
+      ],
+      "enable": [
+        "incus.instance.read",
+        "systemd.unit.ensure"
+      ],
+      "disable": [
+        "incus.instance.read",
+        "systemd.unit.ensure"
+      ]
+    },
+    "disable_listener": "rust",
+    "timer_active_state": "inactive",
+    "desired_timer_state": "disabled"
+  },
+  "cleanup": {
+    "leftovers": 0,
+    "gateway_repo_absent": true,
+    "node_staging_absent": true,
+    "ssh_unit_absent": true
+  }
+}

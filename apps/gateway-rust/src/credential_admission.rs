@@ -358,53 +358,6 @@ fn unavailable() -> Answer {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn caddy_rpc_rejects_bad_nodes_and_operation_replay() {
-        for (node, replay) in [
-            (0, None),
-            (
-                7,
-                Some(Replay {
-                    key: "key".into(),
-                    fingerprint: "a".repeat(64),
-                }),
-            ),
-        ] {
-            let request = Request {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                caller: 1,
-                replay,
-                operation: Operation::CaddyContributions { node },
-            };
-            let encoded = serde_json::to_value(&request).unwrap();
-            assert_eq!(
-                encoded["operation"],
-                json!({"kind":"caddy_contributions","node":node})
-            );
-            assert_eq!(
-                admit(Ok(Json(request))).await.status(),
-                StatusCode::BAD_REQUEST
-            );
-        }
-    }
-
-    #[test]
-    fn caddy_reply_requires_the_requested_node_and_a_complete_typed_envelope() {
-        for reply in [
-            br#"{"node_id":8,"sites":[]}"#.as_slice(),
-            br#"{"node_id":7,"error":"provider failed"}"#,
-            br#"{"node_id":7,"sites":null}"#,
-        ] {
-            assert!(Contributions::from_provider(7, reply).is_err());
-        }
-        assert!(Contributions::from_provider(7, br#"{"node_id":7,"sites":[]}"#).is_ok());
-    }
-}
-
 pub(crate) fn untargeted_replay(
     headers: &HeaderMap,
     body: &[u8],
@@ -463,5 +416,52 @@ fn canonical(value: Value) -> Value {
                 .collect(),
         ),
         value => value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caddy_rpc_rejects_bad_nodes_and_operation_replay() {
+        for (node, replay) in [
+            (0, None),
+            (
+                7,
+                Some(Replay {
+                    key: "key".into(),
+                    fingerprint: "a".repeat(64),
+                }),
+            ),
+        ] {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller: 1,
+                replay,
+                operation: Operation::CaddyContributions { node },
+            };
+            let encoded = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                encoded["operation"],
+                json!({"kind":"caddy_contributions","node":node})
+            );
+            assert_eq!(
+                admit(Ok(Json(request))).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[test]
+    fn caddy_reply_requires_the_requested_node_and_a_complete_typed_envelope() {
+        for reply in [
+            br#"{"node_id":8,"sites":[]}"#.as_slice(),
+            br#"{"node_id":7,"error":"provider failed"}"#,
+            br#"{"node_id":7,"sites":null}"#,
+        ] {
+            assert!(Contributions::from_provider(7, reply).is_err());
+        }
+        assert!(Contributions::from_provider(7, br#"{"node_id":7,"sites":[]}"#).is_ok());
     }
 }

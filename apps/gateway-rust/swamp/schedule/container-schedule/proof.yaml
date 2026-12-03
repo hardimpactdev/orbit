@@ -6,8 +6,8 @@ inputs:
   type: object
   properties:
     owner: {type: string, enum: [rust], default: rust}
-    scenario: {type: string, enum: [container-schedule, container-native], default: container-schedule}
-    fixture: {type: string, pattern: '^ifp-container-(schedule|native)-[a-f0-9]{12}$'}
+    scenario: {type: string, enum: [container-schedule, container-disable, container-native], default: container-schedule}
+    fixture: {type: string, pattern: '^ifp-container-(schedule|disable|native)-[a-f0-9]{12}$'}
   required: [fixture]
 jobs:
 - name: schedule

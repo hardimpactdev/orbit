@@ -133,7 +133,26 @@ def main():
     if handover.returncode:
         raise RuntimeError("release handover did not discover the enabled timer")
     observed["disable"] = apply("POST", path + "/disable", "disable")
-    assert guest("systemctl", "show", prefix + ".timer", "--property=ActiveState", "--value").strip() == "inactive"
+    state = guest("systemctl", "show", prefix + ".timer", "--property=ActiveState", "--value").strip()
+    assert state == "inactive"
+    if sys.argv[3:] == ["container-disable"]:
+        expected = "/api/v1" + path + "/disable"
+        trace = (base / "rust-family.log").read_text().splitlines()
+        assert any(
+            row[0] == "POST" and row[1] == expected and row[3] == 202
+            for line in trace if line.startswith("family-ingress ")
+            for row in [json.loads(line.removeprefix("family-ingress "))]
+        )
+        desired = db.execute("SELECT desired_timer_state FROM schedules WHERE id=?", [schedule]).fetchone()
+        assert desired == ("disabled",)
+        (base / "container-disable-evidence.json").write_text(json.dumps({
+            "signed_controls": observed,
+            "disable_listener": "rust",
+            "timer_active_state": state,
+            "desired_timer_state": desired[0],
+        }))
+        print("container_controls_verified")
+        return
     observed["run"] = apply("POST", path + "/run", "run")
     for _ in range(25):
         if "schedule-proof" in guest("journalctl", "--quiet", "--output=cat", f"SYSLOG_IDENTIFIER={prefix}").splitlines():
