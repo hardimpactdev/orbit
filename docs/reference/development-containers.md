@@ -33,6 +33,10 @@ All development container features are active on `app-dev` and CI proof Nodes. T
 - Installs bridge ACL `orbitinst0-egress`, NIC ACL `orbitinst0-proxy`, Squid egress proxy on `<gateway>:3128`, the bridge refresh timer (every 15 s under `/var/lib/orbit/instance-bridge/writer.lock`, writing `/var/lib/orbit/instance-bridge/health.json`), and shared folders.
 - Installs `/usr/local/libexec/orbit-instance-power` and fast-wake units, and builds the stock (and optional nested-fleet) container images.
 
+### The roles phase bound
+
+A converge bounds its `roles` phase at 900 s. The converge of a Node that runs the container branch above (`InstanceHostIntent::role` names the selected role: `app-dev`, or `ci-runner` on a `ciOnly` Node) sends `intent.roles_seconds: 1800` instead, whether the Node is a nested-fleet Node or any other container host. That phase may rebuild the stock, Instance and nested-fleet images and the runtime folder: a change to the [image packages](#image-packages) makes a new alias, and each build waits about 2 minutes for cloud-init, then about 2 minutes for apt, before it publishes. The workflow takes `roles_seconds` from 900 to 1800 and refuses any other value.
+
 ### Admission
 
 ### Container-only admission

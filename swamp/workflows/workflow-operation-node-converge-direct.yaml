@@ -21,7 +21,7 @@ inputs:
     intent:
       type: object
       properties:
-        # The bound of the roles phase: 1800 on an Instance fleet Node's app-dev converge (NodeDesiredConvergeInput), else absent.
+        # The bound of the roles phase: 1800 when the converge runs the Instance host branch (NodeDesiredConvergeInput), else absent.
         roles_seconds:
           type: integer
           minimum: 900
