@@ -22,6 +22,54 @@ cleanup() {
   rm -rf -- "$base/legs"
   test ! -e "$base/legs"
 }
+# Exercise both PHP request bags through an HTTP SAPI, including an uploaded file.
+prove_forms() (
+  if [[ $owner == php ]]; then unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET; fi
+  php -S 127.0.0.1:0 "$checkout/public/index.php" >http.log 2>&1 &
+  local pid=$! url
+  echo "$pid" >http.pid
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+  for _ in {1..50}; do
+    url=$(sed -nE 's#.*\((http://127[.]0[.]0[.]1:[0-9]+)\) started.*#\1#p' http.log)
+    [[ -n $url ]] && break
+    sleep 0.1
+  done
+  local api="$url/api/v1/processes"
+  local -a http=(curl --noproxy '*' -sS --max-time 15 -H 'Accept: application/json' -w '%{http_code}')
+  local code
+  code=$("${http[@]}" -o form.json --data-urlencode 'target_type=node' --data-urlencode 'target_id=1' \
+    --data-urlencode 'name=proof-form' --data-urlencode 'runtime=systemd' --data-urlencode 'command[]=/bin/true' \
+    --data-urlencode 'working_directory=' "$api")
+  [[ $code == 202 ]]
+  code=$("${http[@]}" -o multipart.json -F target_type=node -F target_id=1 -F name=proof-multipart \
+    -F runtime=systemd -F 'command[]=/bin/true' -F working_directory= -F 'upload=@form.json' "$api")
+  if [[ $owner == rust ]]; then
+    [[ $code == 422 ]]
+  else
+    [[ $code == 202 ]]
+  fi
+  python3 - "$owner" <<'PYTHON'
+import json, os, sqlite3, sys
+
+db = sqlite3.connect(os.environ["DB_DATABASE"])
+for media in ("form", "multipart"):
+    with open(media + ".json") as response:
+        body = json.load(response)
+    name = "proof-" + media
+    row = db.execute("select id, runtime_config from processes where name=?", (name,)).fetchone()
+    if media == "multipart" and sys.argv[1] == "rust":
+        assert body["error"]["code"] == "validation.failed" and body["error"]["details"]["body"]
+        assert row is None
+        continue
+    assert row and json.loads(row[1])["command"] == ["/bin/true"]
+    assert db.execute("select target_id from operations where id=? and kind='process.create'",
+                      (body["data"]["id"],)).fetchone() == (row[0],)
+with open("result.json") as result:
+    before_forms = json.load(result)["operations"]
+expected_new = 1 if sys.argv[1] == "rust" else 2
+assert db.execute("select count(*) from operations").fetchone()[0] == before_forms + expected_new
+PYTHON
+)
 if [[ ${1:-} == cleanup ]]; then
   cleanup
   echo leftovers=0
@@ -94,6 +142,7 @@ for owner in php rust; do
       php "$base/gateway.php" "$checkout" run >result.json
       env -u ORBIT_RUST_FAMILIES -u ORBIT_RUST_SOCKET php "$base/gateway.php" "$checkout" cross-replay | grep -Fx 'cross-replay=passed'
     fi
+    prove_forms
     grep -q '"mcp_replay": true' result.json
 
     if [[ $owner == rust ]]; then

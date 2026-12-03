@@ -185,7 +185,7 @@ if ($replay !== 202 || $again['data']['id'] !== $op['id']) {
 }
 
 // 3. Admit Docker Process update with secret environment -> verify redaction.
-[$dockerStatus, $dockerBody] = callApi($kernel, 'PATCH', "/api/v1/processes/{$dockerProc->id}", 'process-update-docker', $dockerJson);
+[$dockerStatus, $dockerBody] = callApi($kernel, 'PATCH', "/api/v1/processes/{$dockerProc->id}?restart_policy=always", 'process-update-docker', $dockerJson);
 if ($dockerStatus !== 202) {
     throw new RuntimeException('Unexpected docker update '.$dockerStatus.' '.($dockerBody['error']['code'] ?? '').' '.($dockerBody['error']['message'] ?? ''));
 }
@@ -206,6 +206,9 @@ $systemdOp = Operation::query()->findOrFail($op['id']);
 $dockerOp = Operation::query()->findOrFail($dockerBody['data']['id']);
 $systemdProc->refresh();
 $dockerProc->refresh();
+if ($dockerProc->restart_policy !== 'always') {
+    throw new RuntimeException('Process update did not persist the query restart policy.');
+}
 
 $opOut = $op;
 unset($opOut['created_at'], $opOut['started_at'], $opOut['finished_at']);

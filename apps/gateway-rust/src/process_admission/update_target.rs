@@ -17,6 +17,7 @@ pub(crate) struct Query {
     pub(crate) process_id: i64,
     pub(crate) raw_body: String,
     pub(crate) content_type: String,
+    #[serde(default)]
     pub(crate) query_string: String,
     pub(crate) caller_node_id: i64,
 }

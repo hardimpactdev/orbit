@@ -184,7 +184,7 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 ### Process worker-backed endpoints
 
-Phase 1 includes Process create, update, stop, upgrade, and destroy. A public endpoint moves as a whole. Start and restart stay on PHP because non-container Processes on Swamp Services and worker Nodes use synchronous control to let an executor recover without waiting on itself. This path requires a separate proof before either endpoint switches.
+Phase 1 includes Process create, update, stop, upgrade, and destroy. The [phase 1 request body contract](cutover.md#phase-1-request-bodies) covers URL-encoded fields and the multipart refusal at the Rust front door. A public endpoint moves as a whole. Start and restart stay on PHP because non-container Processes on Swamp Services and worker Nodes use synchronous control to let an executor recover without waiting on itself. This path requires a separate proof before either endpoint switches.
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |

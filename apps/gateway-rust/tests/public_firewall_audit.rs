@@ -401,6 +401,64 @@ async fn process_qualifiers_receive_the_query_alongside_the_original_body() {
 }
 
 #[tokio::test]
+async fn process_update_forwards_query_string_to_target_qualifier() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1, 'gateway', 'active');
+         CREATE TABLE instances (id INTEGER PRIMARY KEY, node_id INTEGER);
+         CREATE TABLE processes (id INTEGER PRIMARY KEY, owner_type TEXT, owner_id INTEGER, name TEXT);
+         INSERT INTO processes VALUES (4, 'App\\Models\\Node', 1, 'worker');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+
+    let id = uuid::Uuid::new_v4();
+    let mut client = gateway.connect().await;
+    client.write_all(format!(
+        "PATCH /api/v1/processes/4?keep_alive=0&restart_policy=always HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {id}\r\nConnection: close\r\n\r\n{{}}"
+    ).as_bytes()).await.unwrap();
+
+    let (mut req_stream, _) = tokio::time::timeout(Duration::from_secs(3), worker.accept())
+        .await
+        .expect("update handler contacted target qualifier")
+        .unwrap();
+    let mut worker_req = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), req_stream.read(&mut worker_req))
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&worker_req[..n]);
+    assert!(
+        raw.starts_with("POST /engine/process/update-target HTTP/1.1"),
+        "{raw}"
+    );
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["process_id"], 4);
+    assert_eq!(
+        payload["query_string"],
+        "keep_alive=0&restart_policy=always"
+    );
+
+    let refusal = r#"{"error":{"code":"validation.failed","message":"The request data is invalid.","details":{"keep_alive":["invalid"]}}}"#;
+    let _ = req_stream
+        .write_all(
+            format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{refusal}",
+                refusal.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 422"), "{reply}");
+}
+
+#[tokio::test]
 async fn process_upgrade_refuses_late_qualification_before_admission() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(

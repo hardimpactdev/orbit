@@ -16,6 +16,7 @@ pub(crate) const PATH: &str = "/engine/process/create-target";
 pub(crate) struct Query {
     pub(crate) raw_body: String,
     pub(crate) content_type: String,
+    #[serde(default)]
     pub(crate) query_string: String,
     pub(crate) caller_node_id: i64,
     pub(crate) resolved_target_id: Option<i64>,

@@ -62,6 +62,45 @@ final class EngineProcessCreateTargetCommand extends Command
         if (! is_string($raw) || trim($raw) === '') {
             return self::INVALID;
         }
+
+        $outcome = $this->evaluate(
+            $raw,
+            $specifications,
+            $targets,
+            $runtime,
+            $records,
+            $admission,
+            $lifecycle,
+            $receipts,
+            $systemd,
+            $sshUsers,
+            $containerChange,
+            $direct,
+        );
+        if ($outcome === null) {
+            return self::INVALID;
+        }
+
+        $this->line(json_encode($outcome, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+
+        return self::SUCCESS;
+    }
+
+    /** @return array{status: int, body: mixed}|null */
+    public function evaluate(
+        string $raw,
+        ProcessSpecification $specifications,
+        ProcessTargetResolver $targets,
+        ProcessRuntimeManager $runtime,
+        RecordProcessIntentAction $records,
+        ProcessOperationAdmission $admission,
+        RustProcessLifecycle $lifecycle,
+        RustReceiptPlan $receipts,
+        SystemdProcessRenderer $systemd,
+        SshProcessUserResolver $sshUsers,
+        ContainerProcessChange $containerChange,
+        DirectOperation $direct,
+    ): ?array {
         try {
             $envelope = ValidatedData::object(json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
             $bodyRaw = ValidatedData::string($envelope['raw_body'] ?? '');
@@ -70,7 +109,7 @@ final class EngineProcessCreateTargetCommand extends Command
             $callerId = is_int($envelope['caller_node_id'] ?? null) ? $envelope['caller_node_id'] : null;
             $resolvedTargetId = is_int($envelope['resolved_target_id'] ?? null) ? $envelope['resolved_target_id'] : null;
         } catch (JsonException|\UnexpectedValueException) {
-            return self::INVALID;
+            return null;
         }
 
         $request = StoreProcessRequest::forQualification('/api/v1/processes', 'POST', $queryString, $contentType, $bodyRaw);
@@ -105,9 +144,8 @@ final class EngineProcessCreateTargetCommand extends Command
                 $containerChange,
                 $direct,
             );
-            $this->line(json_encode(['status' => 200, 'body' => $result], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
 
-            return self::SUCCESS;
+            return ['status' => 200, 'body' => $result];
         } catch (ValidationException $exception) {
             $response = ApiErrorResponse::make(
                 $request,
@@ -120,9 +158,7 @@ final class EngineProcessCreateTargetCommand extends Command
             $response = $exception->render($request);
         }
 
-        $this->line(json_encode(['status' => $response->getStatusCode(), 'body' => $response->getData()], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
-
-        return self::SUCCESS;
+        return ['status' => $response->getStatusCode(), 'body' => $response->getData()];
     }
 
     /** @return array<string, mixed> */

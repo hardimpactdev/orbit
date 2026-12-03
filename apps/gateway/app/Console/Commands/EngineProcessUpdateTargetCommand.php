@@ -60,6 +60,43 @@ final class EngineProcessUpdateTargetCommand extends Command
         if (! is_string($raw) || trim($raw) === '') {
             return self::INVALID;
         }
+
+        $outcome = $this->evaluate(
+            $raw,
+            $specifications,
+            $targets,
+            $runtime,
+            $admission,
+            $lifecycle,
+            $sshUsers,
+            $databaseServers,
+            $listeners,
+            $containerChange,
+            $direct,
+        );
+        if ($outcome === null) {
+            return self::INVALID;
+        }
+
+        $this->line(json_encode($outcome, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+
+        return self::SUCCESS;
+    }
+
+    /** @return array{status: int, body: mixed}|null */
+    public function evaluate(
+        string $raw,
+        ProcessSpecification $specifications,
+        ProcessTargetResolver $targets,
+        ProcessRuntimeManager $runtime,
+        ProcessOperationAdmission $admission,
+        RustProcessLifecycle $lifecycle,
+        SshProcessUserResolver $sshUsers,
+        DatabaseServerProcessOwnership $databaseServers,
+        CustomProxyProcessListener $listeners,
+        ContainerProcessChange $containerChange,
+        DirectOperation $direct,
+    ): ?array {
         try {
             $envelope = ValidatedData::object(json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
             $processId = ValidatedData::integer($envelope['process_id'] ?? null);
@@ -68,7 +105,7 @@ final class EngineProcessUpdateTargetCommand extends Command
             $contentType = ValidatedData::nullableString($envelope['content_type'] ?? null) ?? 'application/json';
             $callerId = is_int($envelope['caller_node_id'] ?? null) ? $envelope['caller_node_id'] : null;
         } catch (JsonException|\UnexpectedValueException) {
-            return self::INVALID;
+            return null;
         }
 
         $request = UpdateProcessRequest::forQualification("/api/v1/processes/{$processId}", 'PATCH', $queryString, $contentType, $bodyRaw);
@@ -77,9 +114,8 @@ final class EngineProcessUpdateTargetCommand extends Command
         $process = Process::query()->find($processId);
         if (! $process instanceof Process) {
             $response = ApiErrorResponse::make($request, 'http.404', 'Resource not found.', [], 404);
-            $this->line(json_encode(['status' => 404, 'body' => $response->getData()], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
 
-            return self::SUCCESS;
+            return ['status' => 404, 'body' => $response->getData()];
         }
 
         $route = new Route(['PATCH'], 'api/v1/processes/{process}', static fn (): null => null);
@@ -107,9 +143,8 @@ final class EngineProcessUpdateTargetCommand extends Command
                 $containerChange,
                 $direct,
             );
-            $this->line(json_encode(['status' => 200, 'body' => $result], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
 
-            return self::SUCCESS;
+            return ['status' => 200, 'body' => $result];
         } catch (ValidationException $exception) {
             $response = ApiErrorResponse::make(
                 $request,
@@ -122,9 +157,7 @@ final class EngineProcessUpdateTargetCommand extends Command
             $response = $exception->render($request);
         }
 
-        $this->line(json_encode(['status' => $response->getStatusCode(), 'body' => $response->getData()], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
-
-        return self::SUCCESS;
+        return ['status' => $response->getStatusCode(), 'body' => $response->getData()];
     }
 
     /** @return array<string, mixed> */

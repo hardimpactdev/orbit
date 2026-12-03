@@ -82,6 +82,20 @@ it('forwards public Process create unchanged while keeping Process start and res
     Http::assertSentCount(1);
 });
 
+it('relays the original multipart type after PHP has consumed the Process create body', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'validation.failed']], 422));
+
+    $this->call('POST', '/api/v1/processes', parameters: ['name' => 'worker', 'user' => ''], server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit-fields',
+    ])->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
+
+    Http::assertSent(fn (Request $request): bool => $request->hasHeader('Content-Type', 'multipart/form-data; boundary=orbit-fields')
+        && $request->body() === '');
+});
+
 it('forwards public Process update unchanged while leaving Process start and restart on PHP', function (): void {
     config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 96]], 202)]);
@@ -124,7 +138,12 @@ it('forwards public Process stop unchanged with zero PHP Activities', function (
 
 it('forwards public Process upgrade unchanged with zero PHP Activities', function (): void {
     config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
-    Http::fake(['http://127.0.0.1/api/v1/processes/7/upgrade' => Http::response(['data' => ['id' => 98]], 202)]);
+    $timeouts = [];
+    Http::fake(function (Request $request, array $options) use (&$timeouts): PromiseInterface {
+        $timeouts[] = $options['timeout'] ?? null;
+
+        return Http::response(['data' => ['id' => 98]], 202);
+    });
 
     $started = (int) (microtime(true) * 1000);
     $body = json_encode(['version' => 'v1.2.3'], JSON_THROW_ON_ERROR);
@@ -144,7 +163,8 @@ it('forwards public Process upgrade unchanged with zero PHP Activities', functio
         && $request->hasHeader('Idempotency-Key', 'process-upgrade-1')
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
-    expect(Activity::query()->where('command', 'process:upgrade')->count())->toBe(0);
+    expect($timeouts)->toBe([46.0])
+        ->and(Activity::query()->where('command', 'process:upgrade')->count())->toBe(0);
 });
 
 it('forwards public Process destroy unchanged with zero PHP Activities', function (): void {
