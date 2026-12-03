@@ -165,10 +165,6 @@ The worker checks the exact base commit again before asking GitHub to squash the
 
 The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
 
-## Conn environment restart
-
-The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
-
 ## PostgreSQL reader creation in the development spike
 
 The `database_user` entry in `ORBIT_RUST_FAMILIES` selects the public Database User create route. The Rust listener validates MySQL and PostgreSQL requests and calls the private worker to seal the password and commit the Operation. The existing Swamp workflow applies the user permissions and projects the result. Keep the worker available until its admitted Operations drain when switching the route back to PHP.

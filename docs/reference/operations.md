@@ -6,7 +6,7 @@ covers:
   - apps/gateway/config/operation_versions.php
   - apps/gateway/app/{Domain/Operations/**,Actions/Operations/**,Data/Operations/**,Http/Requests/Operations/**,Console/Commands/CheckOperationCleanupCommand.php,Console/Commands/RepairOperationFenceCommand.php}
   - apps/gateway/app/{Http/Controllers/Api/OperationsController.php,Models/Operation*.php,Jobs/Operations/**}
-  - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_28_000000_add_operation_idempotency_keys,*create_operation_idempotency_aliases_table,*route_publication_holds*,*pin_operation_versions,*fence_conn_launch_retries,*create_operation_cleanup_tasks}.php
+  - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_28_000000_add_operation_idempotency_keys,*create_operation_idempotency_aliases_table,*route_publication_holds*,*pin_operation_versions,*fence_conn_launch_retries,*retire_conn_launches,*create_operation_cleanup_tasks}.php
   - packages/php-sdk/src/{Requests,Responses}/Operations/**
   - apps/cli/app/{Commands/Operations/**,Support/Operations/**,Commands/Concerns/FollowsOperations.php}
   - apps/web/src/{api/operations.ts,realtime/operation.ts,pages/OperationPanel.tsx}
@@ -127,8 +127,6 @@ Every Operation exposes a consistent structure:
 | `poll_after_seconds` | Recommended polling delay (`2`–`15` s while active, `null` when terminal) |
 | `hold_wait_reason`, `ready_at` | Route wait reason (if waiting) and wake readiness timestamp (for `instance.wake`) |
 
-Public list, show, and cancel endpoints apply `Operation::scopePubliclyVisible`, which excludes internal `PrivateConnKinds` Operations from general callers.
-
 ### Operation versions across a Gateway release
 
 Admission pins each Operation's version from `apps/gateway/config/operation_versions.php`, keeping in-flight Operations on their original workflow, inputs, and handlers across releases.
@@ -137,7 +135,7 @@ To phase out an old version, move it to `retained` while open work drains, then 
 
 ### Record coordination and native children
 
-Parent Operations that coordinate multiple children (such as `proof.run` and [Conn launches](/reference/conn#durable-launches-v1)) do not bind a Swamp run of their own. They advance stored state and child admissions under the parent row lock, dispatch native work after commit, and use `ReconcileSwampOperations` to recover missed child settlements.
+Parent Operations that coordinate multiple children (such as `proof.run`) do not bind a Swamp run of their own. They advance stored state and child admissions under the parent row lock, dispatch native work after commit, and use `ReconcileSwampOperations` to recover missed child settlements.
 
 ### Kinds that left the registry
 
@@ -159,7 +157,7 @@ When a development Gateway switches a family between PHP and Rust, Operations ad
 
 Start endpoints accept `Idempotency-Key` (`1`–`128` chars of `A-Za-z0-9._:-`, case-sensitive, scoped per kind; required on automatic deploys and worker starts). Replaying the same key, target, and input returns `202` with the first Operation returned for that key even after it ends; a different target or input returns `409 operation.idempotency_conflict`. For a staged operation such as the Conn Server rollout, a replay still returns the original stage, not the next one. A request whose work runs as another kind, such as the `tool.install` of a `release` Tool that runs as `tool.release`, binds its own kind and key to that Operation, so a replay returns it.
 
-By default, fingerprints are portable across callers with access to the target. Endpoints declared with `bindCaller: true` (such as automatic deploys at `POST /api/v1/instances/{instance}/deploy/automatic`, keyed Conn starts, WebSocket app Operations, task pull-request merges, proof runs, and `node.base_inventory`) also bind `caller_node_id` and `command`, so a different caller Node replaying the same key receives `409 operation.idempotency_conflict`. Durable Conn launches (`POST /api/v1/conn/launches`) are an exception: they scope keys per caller Node (`keyed: false`), so two callers sending the same `Idempotency-Key` for the same target receive `202` with different launch IDs.
+By default, fingerprints are portable across callers with access to the target. Endpoints declared with `bindCaller: true` (such as automatic deploys at `POST /api/v1/instances/{instance}/deploy/automatic`, keyed Conn starts, WebSocket app Operations, task pull-request merges, proof runs, and `node.base_inventory`) also bind `caller_node_id` and `command`, so a different caller Node replaying the same key receives `409 operation.idempotency_conflict`.
 
 Internal callers use `OperationIdempotency::under()` and `OperationIdempotency::suspended()`. Keyed Operations are never pruned. `GET /api/v1/conn/environments/{environment}/session` ignores `Idempotency-Key` and deduplicates via its open `conn.session_hold` Operation instead.
 

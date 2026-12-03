@@ -10,7 +10,7 @@ The Gateway owns launch identity, progress and the cancellation decision. Swamp 
 
 ## Status
 
-In progress.
+Withdrawn on 2026-12-03.
 
 Principle: [One way, one name](/mission#principles). Reuse native admission, reconciliation, teardown and the stock T3 launch command rather than adding a second machine runner or thread store.
 
