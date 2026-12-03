@@ -12,6 +12,11 @@ mod development_unit;
 mod held_session;
 mod pairing;
 mod provider;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The Conn alias admission uses these checks")
+)]
+pub(crate) mod readiness;
 
 use laravel::axum::http::StatusCode;
 use serde_json::json;

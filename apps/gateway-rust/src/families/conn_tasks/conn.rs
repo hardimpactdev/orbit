@@ -16,4 +16,4 @@ use selection::{
 pub(super) use gateway::register;
 pub(super) use gateway::register_worker;
 
-pub(super) mod public;
+pub(crate) mod public;
