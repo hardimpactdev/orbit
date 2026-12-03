@@ -76,11 +76,12 @@ When every required step passes, Orbit updates the default's `seed_commit` (and 
 Additional behavior for container defaults:
 
 - **Sleep and wake:** Deploying a [sleeping default](/reference/development-containers#sleep-and-wake) resumes or boots it and clears the asleep marker. Manual deploys count as activity for idle sleep; automatic deploys do not.
-- **Schedule timers:** When a deployment starts a quiesced container, Orbit verifies the guest is running. It re-arms the timers for enabled Schedules under the deployment fence before reporting success.
 - **Pending Routes and migrations:** A pending default Route projection refuses deploy admission with `deployment.projection_pending` (409). An unfinished [`instance:migrate`](/cli/instance/migrate) refuses deployment with `instance.lifecycle_busy`.
 - **Removed Processes:** Development Processes removed from the Project are cleaned up during deploy and listed in `processes_removed`.
 - **Nested-fleet defaults:** Verify [fleet rules](/reference/development-containers#fleet-rules) before the first seed (`instance.container_fleet_drift`), receive `nested_fleet_club_key`, and refresh the inner fleet.
 - **Proof Project defaults:** A passed deploy starts asynchronous [CI seed copies](/reference/development-containers#the-seed-on-each-ci-node).
+
+When a deployment starts a quiesced container, Orbit verifies the guest is running. It re-arms the timers for enabled Schedules under the deployment fence before reporting success.
 
 ### Container source facts
 
