@@ -139,6 +139,29 @@ it('preserves consumed multipart length for executor proof without applying PHP 
     expect(Activity::query()->where('command', 'node:executor:proof')->count())->toBe(1);
 });
 
+it('forwards Gateway releases without PHP admission', function (string $path, string $command): void {
+    config(['orbit.rust_families' => 'gateway', 'orbit.rust_socket' => '/test/gateway.sock']);
+    $body = '{"unexpected":"Rust validates this"}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call('POST', $path, server: [
+        'REMOTE_ADDR' => '192.0.2.123',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'release proof',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1'.$path
+        && $request->body() === $body
+        && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+        && $request->header('Idempotency-Key') === ['release proof']);
+    expect(Activity::query()->where('command', $command)->count())->toBe(0);
+})->with([
+    ['/api/v1/gateway/releases', 'gateway:release:deploy'],
+    ['/api/v1/gateway/releases/0123456789ab/rollback', 'gateway:release:rollback'],
+]);
+
 it('passes the original APT repository removal to Rust', function (): void {
     config(['orbit.rust_families' => 'tool', 'orbit.rust_socket' => '/test/tool.sock']);
     $url = '/api/v1/apt-repositories/007?fixture=1';
