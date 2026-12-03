@@ -263,6 +263,7 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
 
 it('refuses multipart consumed by PHP before admitting a Task or Proof command', function (string $path): void {
     config(['orbit.rust_families' => 'tasks,proof', 'orbit.rust_socket' => '/test/backend.sock']);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     Http::fake();
     $this->call('POST', '/api/v1/'.$path, parameters: ['discard' => 'true'], server: [
         'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
@@ -272,7 +273,7 @@ it('refuses multipart consumed by PHP before admitting a Task or Proof command',
     ], content: '')->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
     Http::assertNothingSent();
     expect(Operation::query()->count())->toBe(0)
-        ->and(Activity::query()->where('status', 'failed')->where('error_code', 'validation.failed')->count())->toBe(1);
+        ->and(Activity::query()->where('status', 'failed')->where('error_code', 'validation.failed')->where('target_node_id', $this->target->id)->count())->toBe(1);
 })->with([
     'tasks/7/cancel', 'tasks/7/complete', 'tasks/7/sync', 'tasks/7/check', 'tasks/7/turn', 'tasks/7/publish',
     'tasks/7/pr-ready', 'tasks/7/pr-merge', 'tasks/7/dependency-merge', 'proof/pool/drain', 'proof/verify',

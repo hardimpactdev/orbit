@@ -194,11 +194,12 @@ def cancel_call(db, task_id, body, expected_status, code=None, *, mcp=False, pee
     if code:
         assert reply["error"]["code"] == code, (phase, task_id, code, reply)
     if wait_activity and (not mcp or "meta" in reply):
-        expected = [("failed" if code else "succeeded", code)]
+        gateway_id = db.execute("select id from nodes where wireguard_ip=?", (address,)).fetchone()[0]
+        expected = [("failed" if code else "succeeded", code, gateway_id)]
         events = []
         for _ in range(80):
             events = db.execute(
-                "select status, error_code from activity_log where command='task:cancel' and request_id=?",
+                "select status, error_code, target_node_id from activity_log where command='task:cancel' and request_id=?",
                 (request,),
             ).fetchall()
             if events == expected:

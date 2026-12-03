@@ -50,7 +50,7 @@ async fn verify(ConnectInfo(peer): ConnectInfo<SocketAddr>, request: HttpRequest
             Err(error) => {
                 let mut response = error.into_response();
                 if audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .finish_gateway(response.status().as_u16(), &Value::Null)
                     .await
                     .is_err()
                 {
@@ -67,7 +67,7 @@ async fn verify(ConnectInfo(peer): ConnectInfo<SocketAddr>, request: HttpRequest
         let (status, body, _) = prepare(peer, &headers, &input.bytes, &id)
             .await
             .unwrap_or_else(|_| internal());
-        if audit.finish(None, status.as_u16(), &body).await.is_err() {
+        if audit.finish_gateway(status.as_u16(), &body).await.is_err() {
             tracing::error!("Proof verify Activity completion failed");
         }
         activity_http::respond(status, &id, body)

@@ -427,8 +427,8 @@ async fn task_cancel_audits_validation_and_the_unavailable_worker() {
         let (_, payload) = response.split_once("\r\n\r\n").unwrap();
         let json: serde_json::Value = serde_json::from_str(payload).unwrap();
         assert_eq!(json["error"]["code"], code);
-        let audit = sqlx::query_as::<_, (String, String, String, Option<i64>)>(
-            "select command,status,error_code,subject_id from activity_log where request_id=?
+        let audit = sqlx::query_as::<_, (String, String, String, Option<i64>,i64)>(
+            "select command,status,error_code,subject_id,target_node_id from activity_log where request_id=?
              order by id desc limit 1",
         )
         .bind(REQUEST_ID)
@@ -441,7 +441,8 @@ async fn task_cancel_audits_validation_and_the_unavailable_worker() {
                 "task:cancel".to_owned(),
                 "failed".to_owned(),
                 code.to_owned(),
-                None
+                None,
+                1
             )
         );
     }

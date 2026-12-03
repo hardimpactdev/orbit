@@ -285,6 +285,11 @@ def do_leg(proof_dir: Path, address: str, leg: str) -> None:
     # Container must be gone, idle group cancelled, running proof group still running!
     assert not container_exists(leg_data["idle_container"]), f"{leg}: container still exists after destroy"
     with db_connect() as conn:
+        gateway_id = conn.execute("select id from nodes where wireguard_ip=?", (address,)).fetchone()["id"]
+        targets = conn.execute(
+            "select target_node_id from activity_log where command='proof:pool:drain' and request_id=?", (req_id,)
+        ).fetchall()
+        assert [row["target_node_id"] for row in targets] == [gateway_id], f"{leg}: incorrect drain Activity target"
         idle_status = conn.execute("select status from tasks where id=?", (leg_data["idle_group"],)).fetchone()["status"]
         proof_status = conn.execute("select status from tasks where id=?", (leg_data["proof_group"],)).fetchone()["status"]
         assert idle_status == "cancelled", f"{leg}: idle group status={idle_status}"

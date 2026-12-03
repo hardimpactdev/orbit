@@ -71,7 +71,7 @@ async fn publish(
             Err(error) => {
                 let mut response = error.into_response();
                 let _ = audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .finish_gateway(response.status().as_u16(), &Value::Null)
                     .await;
                 if let Ok(value) = HeaderValue::from_str(&id) {
                     response.headers_mut().insert("x-orbit-request-id", value);
@@ -84,7 +84,7 @@ async fn publish(
         let (status, body, _) = prepare_publish(peer, &task, &headers, &input.bytes, &id)
             .await
             .unwrap_or_else(|_| internal());
-        if audit.finish(None, status.as_u16(), &body).await.is_err() {
+        if audit.finish_gateway(status.as_u16(), &body).await.is_err() {
             tracing::error!("Tasks publish Activity completion failed");
         }
         activity_http::respond(status, &id, body)
@@ -116,7 +116,7 @@ async fn check(
             Err(error) => {
                 let mut response = error.into_response();
                 let _ = audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .finish_gateway(response.status().as_u16(), &Value::Null)
                     .await;
                 if let Ok(value) = HeaderValue::from_str(&id) {
                     response.headers_mut().insert("x-orbit-request-id", value);
@@ -129,7 +129,7 @@ async fn check(
         let (status, body, _) = prepare_check(peer, &task, &headers, &input, &id)
             .await
             .unwrap_or_else(|_| internal());
-        if audit.finish(None, status.as_u16(), &body).await.is_err() {
+        if audit.finish_gateway(status.as_u16(), &body).await.is_err() {
             tracing::error!("Tasks check Activity completion failed");
         }
         activity_http::respond(status, &id, body)

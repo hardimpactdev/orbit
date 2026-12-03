@@ -7,6 +7,9 @@ namespace App\Infrastructure\Activity;
 use App\Domain\Processes\ProcessTargetType;
 use App\Domain\Schedules\ScheduleTargetType;
 use App\Domain\Tools\ToolOperationException;
+use App\Http\Authorization\ActiveGatewayMissing;
+use App\Http\Authorization\ServingNode;
+use App\Http\Authorization\ServingNodeResolver;
 use App\Infrastructure\Shared\StoredValue;
 use App\Models\FirewallRule;
 use App\Models\Instance;
@@ -33,6 +36,17 @@ final readonly class CommandActivityTargetResolver
         $subject = $this->subject($request);
 
         if (! $subject instanceof Model) {
+            if ($request->routeIs('task:sync', 'task:cancel', 'task:complete', 'task:dependency-merge',
+                'task:pr-ready', 'task:pr-merge', 'task:publish', 'task:check', 'task:turn', 'proof', 'proof:pool:drain')) {
+                try {
+                    $gateway = app(ServingNodeResolver::class)->resolve($request, ServingNode::Gateway)[0];
+
+                    return ['target_node_id' => $gateway->id];
+                } catch (ActiveGatewayMissing) {
+                    return null;
+                }
+            }
+
             return null;
         }
 

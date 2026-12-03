@@ -226,13 +226,7 @@ pub async fn gateway_access(consumer: &NodeRow) -> laravel::Result<Option<Answer
 /// ServingNodeResolver::gateway() and the RequireNodeAccess loop over it: exactly one active Gateway node, which the
 /// consumer must be allowed to reach; else the 403 answer (serving node null when there is not exactly one).
 pub async fn gateway_nodes_access(consumer: &NodeRow) -> laravel::Result<Option<Answer>> {
-    let gateways = gateway_db()?
-        .query(
-            "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
-               where r.node_id = n.id and r.role = 'gateway' and r.status = 'active') order by n.id limit 2",
-        )
-        .select_as::<NodeRow>()
-        .await?;
+    let gateways = active_gateways().await?;
     let consumer_ref = json!({"id": consumer.id, "name": consumer.name});
     if gateways.len() != 1 {
         return Ok(Some(error(
@@ -252,6 +246,16 @@ pub async fn gateway_nodes_access(consumer: &NodeRow) -> laravel::Result<Option<
         )));
     }
     Ok(None)
+}
+
+pub(crate) async fn active_gateways() -> laravel::Result<Vec<NodeRow>> {
+    gateway_db()?
+        .query(
+            "select n.id, n.name from nodes n where n.status = 'active' and exists (select 1 from node_roles r
+               where r.node_id = n.id and r.role = 'gateway' and r.status = 'active') order by n.id limit 2",
+        )
+        .select_as::<NodeRow>()
+        .await
 }
 
 /// NodeAccessAuthorizer::allows(consumer, serving), for a consumer already found active. Ids come typed (i64) from

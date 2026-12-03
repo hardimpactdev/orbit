@@ -56,7 +56,7 @@ async fn complete(
             Err(error) => (error.into_response(), Value::Null),
         };
         if audit
-            .finish(None, response.status().as_u16(), &body)
+            .finish_gateway(response.status().as_u16(), &body)
             .await
             .is_err()
         {

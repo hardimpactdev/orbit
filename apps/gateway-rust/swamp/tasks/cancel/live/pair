@@ -11,7 +11,7 @@ capture_cancel_leg() {
     local capture="$proof/$leg"
     local subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
     install -d -o orbit -g orbit -m 0700 "$capture"
-    as_gateway "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+    runuser -u orbit -- "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
         >"$capture/subscriber.log" 2>&1 &
     subscriber_pid=$!
     for ((attempt=0; attempt<100; attempt++)); do
