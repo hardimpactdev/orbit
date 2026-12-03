@@ -180,12 +180,17 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $completedAt = $at;
         };
         try {
-            if (! $operation->status->terminal() && ($run = RetiredOperationSettlement::restartRun($operation)) !== null) {
+            if (($run = RetiredOperationSettlement::restartRun($operation)) !== null
+                && (! $operation->status->terminal() || ExpireOperationAction::awaitsSettlement($operation))) {
                 if ($operation->cancel_requested_at !== null || OperationRunBudgets::deadline($operation)?->isPast()) {
                     app(NativeRunCancellation::class)->request($operation, reconcile: false);
                 }
                 $history = $step->boundHistory($operation, $run, 'operation-conn-environment-restart');
                 $status = is_string($history['status'] ?? null) ? OperationStatus::tryFrom($history['status']) : null;
+
+                if ($status?->terminal() && ExpireOperationAction::awaitsSettlement($operation)) {
+                    return $expire->settle($operation, $run, $status->value);
+                }
 
                 return app(RetiredOperationSettlement::class)->settle($operation, $status);
             }

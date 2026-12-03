@@ -201,6 +201,7 @@ Each pass checks every open Operation of a direct kind, held timeouts, unsettled
 
 Operation reads do not request terminal history or expire Operations. The event observer and minute sweep queue the reconciler or the prompt projection, which share one native terminal settlement. A migrate whose hold limit ends without a readable result records its unavailable-result failure and releases the Gateway hold; its runtime reservation stays. Every registered direct kind declares a terminal selector; fleet rollout and CLI converge use native producer captures like other native kinds.
 
+- A bound T3 restart admitted by an earlier release uses the root run ID, workflow name and Operation inputs to verify its terminal status before releasing the Instance lock.
 - A bound run gets an exact root history read and any declared child evidence reads. A terminal history is projected through `SwampCommandStep::projectTerminal`.
 - A nonterminal parent records completed child evidence and stays open. Serve may announce the root’s end before saving history. An unavailable read waits for the next pass.
 - An Operation past its budget is expired. A history that shows the run ended within its budget wins.

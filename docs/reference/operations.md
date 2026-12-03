@@ -95,7 +95,7 @@ The private Rust Metrics exporter preference plan records `operation.timed_out` 
 
 When a bound Operation reaches its deadline, the reconciler marks it `failed` with `operation.timed_out`, sets `overdue_since` (queuing one `operation:overdue-alert` webhook on `tasks`), and forwards `workflow.cancel` to Swamp. Target holds stay locked until Swamp confirms the bound run is terminal or 60 minutes elapse (`native_terminal_status: unproven`). An Operation that timed out before Swamp bound its start to a run stays in every reconciler pass after its hold is released, until Swamp's lookup by its start key finds the run or verifies that none exists. If a bound run actually completed before its deadline and its terminal history arrives later, the reconciler reopens and projects the true outcome.
 
-Peer configuration writers keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
+Peer configuration writers and bound T3 restarts admitted by earlier releases keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
 
 A run that ended after its deadline stays timed out, but a projection that declares `DirectOperationLateResult` receives the run's terminal result and its verified history once, as the reconciler records that end, so its records keep what the run proved. It also learns when an Operation never ran: a cancel before its run, or a lost start Swamp has no run for. Tool Operations and Tool and Node convergence use it ([Ownership](/reference/tools#ownership)).
 
@@ -184,7 +184,7 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 ## Cancel an operation
 
-`POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation. A T3 restart admitted by an earlier release keeps its Instance lock until the bound run ends, including after its budget expires.
+`POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation.
 
 Two special rules protect data integrity:
 

@@ -300,20 +300,26 @@ function reconcile(): void
     app()->call([new ReconcileSwampOperations, 'handle']);
 }
 
-it('holds a retired restart lock until its bound run ends after cancellation', function (): void {
+it('holds a retired restart lock until its bound run ends after cancellation', function (bool $alreadyExpired): void {
     Queue::fake();
     $operation = Operation::query()->create(['kind' => 'conn.environment_restart', 'target_type' => 'instance', 'target_id' => 17,
         'lock_key' => 'instance:17', 'input' => [], 'status' => OperationStatus::Running, 'attempts' => 1,
         'state' => ['swamp_run_id' => RUN], 'started_at' => now()->subHour()]);
+    if ($alreadyExpired) {
+        $operation->update(['status' => OperationStatus::Failed, 'error_code' => 'operation.timed_out', 'finished_at' => now()->subHours(2),
+            'state' => [...$operation->state, 'native_timeout' => ['budget_seconds' => 1800]], 'cancel_requested_at' => now()->subHours(2)]);
+    }
+    $originalStatus = $operation->status;
+    $finishedAt = $operation->finished_at?->toISOString();
     $socket = reconcileSocket($operation, 'running');
     $socket->history['workflowName'] = 'operation-conn-environment-restart';
     $socket->history['inputs']['kind'] = $operation->kind;
 
     $answer = app(CancelOperationAction::class)->execute($operation);
-    expect($answer->status)->toBe(OperationStatus::Running)->and($answer->lock_key)->toBe('instance:17');
+    expect($answer->status)->toBe($originalStatus)->and($answer->lock_key)->toBe('instance:17');
     reconcile();
     expect(array_column($socket->frames, 'type'))->toContain('workflow.cancel')
-        ->and($operation->refresh()->lock_key)->toBe('instance:17')->and($operation->finished_at)->toBeNull();
+        ->and($operation->refresh()->lock_key)->toBe('instance:17')->and($operation->finished_at?->toISOString())->toBe($finishedAt);
 
     $socket->history['status'] = 'cancelled';
     $socket->history['inputs']['operation_id']++;
@@ -321,9 +327,13 @@ it('holds a retired restart lock until its bound run ends after cancellation', f
     expect($operation->refresh()->lock_key)->toBe('instance:17');
     $socket->history['inputs']['operation_id'] = $operation->id;
     reconcile();
-    expect($operation->refresh()->status)->toBe(OperationStatus::Cancelled)
+    expect($operation->refresh()->status)->toBe($alreadyExpired ? OperationStatus::Failed : OperationStatus::Cancelled)
         ->and($operation->lock_key)->toBeNull()->and($operation->finished_at)->not->toBeNull();
-});
+    if ($alreadyExpired) {
+        expect($operation->error_code)->toBe('operation.timed_out')->and($operation->state['native_timeout']['native_terminal_status'])->toBe('cancelled')
+            ->and($operation->finished_at->toISOString())->toBe($finishedAt);
+    }
+})->with(['running' => false, 'timed out before rollout' => true]);
 
 it('projects a run that ended in its history', function (): void {
     $operation = runningScript(minutes: 3);
