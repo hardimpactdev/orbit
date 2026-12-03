@@ -797,6 +797,42 @@ fn php_version_uses_a_fixed_non_root_call_and_returns_only_the_version() {
 }
 
 #[test]
+fn vite_node_select_uses_one_guest_working_directory_and_bounds_the_selection() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "VP_HOME=/private/vite",
+            "TMPDIR=/private/cache", "VP_NO_UPDATE_CHECK=1", "PATH=/usr/bin:/bin", "VP_NODE_VERSION=24",
+            "/runtime/bin/vp", "env", "current", "node", "--json",
+        ])));
+        let bin = if guest.invocation.get() == 1 { "/private/vite-other/js_runtime/bin/node" }
+            else { "/private/vite/js_runtime/node/24.1.0/bin/node" };
+        Ok(Exit {
+            code: Some(0),
+            stdout: json!({"node": {"version":"24.1.0","bin_path":bin,"source":"VP_NODE_VERSION",
+                "source_path":null,"private": "suppressed"}}).to_string().into_bytes(),
+            stderr: if guest.invocation.get() == 2 { b"invalid Node version".to_vec() } else { Vec::new() },
+        })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(0);
+    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
+        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp", "version_hint": "24"});
+    let result = json!(crate::vite_node_select(&guest, &input).unwrap());
+    assert_eq!(result, json!({"version":"24.1.0","bin_path":"/private/vite/js_runtime/node/24.1.0/bin/node",
+        "source":"VP_NODE_VERSION","source_path":null}));
+    for rejected in [1, 2] {
+        guest.invocation.set(rejected);
+        assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "vite.node_unavailable");
+    }
+    input["uid"] = json!(0);
+    assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
 fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
     let guest = Box::new();
     for name in ["a.php", "b.txt", "folder/nested.php"] {

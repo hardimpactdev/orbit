@@ -69,6 +69,8 @@ mod phpactor_index;
 pub use phpactor_index::{phpactor_index_ensure, PhpactorIndex};
 mod php_version;
 pub use php_version::{php_version_read, PhpVersion};
+mod vite_node;
+pub use vite_node::{vite_node_select, ViteNodeSelection};
 mod wireguard;
 mod download;
 mod file;
@@ -331,6 +333,19 @@ pub trait System {
             return Err("stdout limit exceeded".to_owned());
         }
         answer.stderr.clear();
+        Ok(answer)
+    }
+
+    /// Captures a fixed command with an independent byte limit on each output stream.
+    ///
+    /// # Errors
+    ///
+    /// The command could not be captured within either limit.
+    fn exec_bounded_diagnostics(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        let answer = self.exec(seconds, argv, None)?;
+        if answer.stdout.len() > limit || answer.stderr.len() > limit {
+            return Err("command output limit exceeded".to_owned());
+        }
         Ok(answer)
     }
 
@@ -624,6 +639,40 @@ impl System for NodeSystem {
             return Err("stdout limit exceeded".to_owned());
         }
         Ok(Exit { code: status.code(), stdout: bytes, stderr: Vec::new() })
+    }
+
+    fn exec_bounded_diagnostics(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+
+        let mut child = Command::new(TIMEOUT)
+            .args(["--kill-after=1", &seconds.to_string()])
+            .args(argv)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let read = |pipe: &mut dyn std::io::Read| -> Result<Vec<u8>, String> {
+            let mut bytes = Vec::new();
+            pipe.take((limit as u64).saturating_add(1))
+                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            if bytes.len() > limit {
+                return Err("command output limit exceeded".to_owned());
+            }
+            Ok(bytes)
+        };
+        let mut stdout = child.stdout.take().ok_or("stdout unavailable")?;
+        let mut stderr = child.stderr.take().ok_or("stderr unavailable")?;
+        let (stdout, stderr) = std::thread::scope(|scope| {
+            let stderr = scope.spawn(move || read(&mut stderr));
+            let captured = read(&mut stdout);
+            drop(stdout);
+            (captured, stderr.join())
+        });
+        let status = child.wait().map_err(|error| error.to_string())?;
+        Ok(Exit { code: status.code(), stdout: stdout?, stderr: stderr.map_err(|_| "stderr capture failed")?? })
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {

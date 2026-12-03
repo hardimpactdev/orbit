@@ -441,6 +441,8 @@ actions! {
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
+    /// Resolve one Vite+ Node selection as a guest account in one working directory.
+    ViteNodeSelect = "vite.node.select", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Replace the managed split-DNS hook of a local peer under the peer writer lock.
