@@ -71,6 +71,46 @@ function received(TargetSocket $socket, string $nonce): void
         'Reverb did not deliver the signed fixture event.');
 }
 
+function terminalOperation(Client $client, int $id): array
+{
+    $deadline = hrtime(true) + 35_000_000_000;
+    do {
+        $show = $client->get('operations/'.$id);
+        $terminal = json_decode((string) $show->getBody(), true)['data'] ?? [];
+        if (! in_array($terminal['status'] ?? null, ['queued', 'running'], true)) {
+            return $terminal;
+        }
+        usleep(200_000);
+    } while (hrtime(true) < $deadline);
+
+    return $terminal;
+}
+
+function switchBack(Client $client, string $dir): void
+{
+    $config = "$dir/cache/config.php";
+    $values = require $config;
+    $values['orbit']['rust_families'] = '';
+    $new = tempnam(dirname($config), 'stock-');
+    check(is_string($new), 'Could not stage the fixture configuration.');
+    check(file_put_contents($new, '<?php return '.var_export($values, true).';') !== false
+        && rename($new, $config), 'Could not switch the fixture back to PHP.');
+    $pid = (int) file_get_contents("$dir/fpm.pid");
+    check($pid > 1 && posix_kill($pid, SIGUSR2), 'Could not reload the fixture Gateway.');
+    $deadline = hrtime(true) + 8_000_000_000;
+    do {
+        try {
+            if ($client->get('/up')->getStatusCode() === 200) {
+                return;
+            }
+        } catch (Throwable) {
+            // FPM may still be closing its old socket.
+        }
+        usleep(200_000);
+    } while (hrtime(true) < $deadline);
+    throw new RuntimeException('The fixture Gateway did not return after switching back.');
+}
+
 function recordFrames(string $capture, string $command, int $operation): array
 {
     $deadline = hrtime(true) + 10_000_000_000;
@@ -181,15 +221,7 @@ check($mcp->getStatusCode() === 200 && ! ($mcpResult['isError'] ?? false)
     && ($mcpPayload['operation']['id'] ?? null) === $id, 'MCP replay did not return the same Operation.');
 check(Activity::query()->where('command', $command)->count() === $beforeActivity + 3,
     'Expected one command Activity per HTTP and MCP request.');
-$deadline = hrtime(true) + 35_000_000_000;
-do {
-    $show = $client->get('operations/'.$id);
-    $terminal = json_decode((string) $show->getBody(), true)['data'] ?? [];
-    if (! in_array($terminal['status'] ?? null, ['queued', 'running'], true)) {
-        break;
-    }
-    usleep(200_000);
-} while (hrtime(true) < $deadline);
+$terminal = terminalOperation($client, $id);
 check(($terminal['status'] ?? null) === 'succeeded' && $terminal['result']['data']['backend'] === 'applied',
     'Reverb did not confirm the admitted revision.');
 check($runtime->value('boot_id') === $boot && (int) $runtime->value('applied_revision') === $revision + (int) ($operation !== 'sync'),
@@ -227,7 +259,36 @@ check(match ($operation) {
     default => $oldStatus === 200,
 }, 'Previously accepted credential has unexpected behavior.');
 $records = recordFrames("$dir/capture/frames.jsonl", $command, $id);
+$switchback = false;
+if ($operation === 'app_create') {
+    switchBack($client, $dir);
+    $trace = "$dir/rust.log";
+    $rustAdmissions = is_file($trace) ? substr_count(file_get_contents($trace), 'family-ingress ') : 0;
+    $response = $client->post('websocket-sync', ['headers' => ['Idempotency-Key' => $name.'.stock-sync']]);
+    $freshSync = json_decode((string) $response->getBody(), true)['data']['id'] ?? null;
+    check($response->getStatusCode() === 202 && is_int($freshSync), 'PHP did not admit sync after switchback.');
+    check(! is_file($trace) || substr_count(file_get_contents($trace), 'family-ingress ') === $rustAdmissions,
+        'The fresh sync reached Rust after switchback.');
+    check((terminalOperation($client, $freshSync)['status'] ?? null) === 'succeeded',
+        'The switchback sync did not settle.');
+
+    $issued = WebSocketApp::query()->where('name', 'added-'.$name)->firstOrFail();
+    $response = $client->post('websocket-apps/'.$issued->name.'/rotate', ['headers' => ['Idempotency-Key' => $name.'.stock-rotate']]);
+    $rotation = json_decode((string) $response->getBody(), true)['data']['id'] ?? null;
+    check($response->getStatusCode() === 202 && is_int($rotation)
+        && (terminalOperation($client, $rotation)['status'] ?? null) === 'succeeded', 'PHP rotation did not settle after switchback.');
+    $updated = $issued->fresh();
+    check($updated instanceof WebSocketApp && $updated->key === $issued->key
+        && $updated->credential_generation === $issued->credential_generation + 1,
+        'The credential identity or generation changed unexpectedly after switchback.');
+    check(signedEvent($client, $issued, 'stale-after-switchback') === 401, 'Reverb accepted the superseded credential.');
+    $socket = subscribe($updated->key, $ca);
+    check(signedEvent($client, $updated, 'rotated-after-switchback') === 200, 'Reverb refused the credential after switchback.');
+    received($socket, 'rotated-after-switchback');
+    $socket->close();
+    $switchback = true;
+}
 echo json_encode(['kind' => $kind, 'http' => 202, 'replay' => true, 'mcp_replay' => true, 'terminal' => $terminal['status'],
     'backend' => $terminal['result']['data']['backend'], 'same_runtime' => true,
     'socket_close' => $closeCode, 'signed_events_delivered' => true, 'revision_delta' => (int) ($operation !== 'sync'), 'old_event_status' => $oldStatus, 'new_event_status' => $newStatus,
-    'records' => $records], JSON_THROW_ON_ERROR)."\n";
+    'records' => $records, 'switchback' => $switchback], JSON_THROW_ON_ERROR)."\n";

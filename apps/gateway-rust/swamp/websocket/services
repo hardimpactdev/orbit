@@ -45,6 +45,8 @@ case $action in
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
             launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
+        else
+            php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
         fi
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Orbit-proof-CA \
             -addext 'basicConstraints=critical,CA:TRUE' -keyout "$dir/ca/root.key" -out "$dir/ca/root.pem" 2>/dev/null
@@ -71,6 +73,7 @@ CADDY
         cat >"$dir/fpm.conf" <<FPM
 [global]
 error_log=$dir/fpm-error.log
+pid=$dir/fpm.pid
 [fixture]
 listen=$dir/fpm.sock
 pm=static
