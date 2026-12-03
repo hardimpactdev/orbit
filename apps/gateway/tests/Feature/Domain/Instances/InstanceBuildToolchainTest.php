@@ -12,12 +12,13 @@ use Illuminate\Support\Facades\Process;
 /**
  * Run the program that the runtime folder ships, with a `dpkg-query` that answers the given dpkg status of each package and a `sudo`
  * that records its arguments, both first in PATH. `$healed` is the status each package has after `apt-get install` ran, or null
- * when the install changes nothing.
+ * when the install changes nothing. The first `$configureFailures` runs of `dpkg --configure -a` fail, as with an unpacked package
+ * that lacks a dependency.
  *
  * @param  array<string, string>  $statuses
  * @return array{exit: int, sudo: list<string>, queried: list<string>}
  */
-function runBuildToolchain(array $statuses, ?string $healed = 'install ok installed'): array
+function runBuildToolchain(array $statuses, ?string $healed = 'install ok installed', int $configureFailures = 0): array
 {
     $folder = sys_get_temp_dir().'/build-toolchain-'.bin2hex(random_bytes(4));
     File::ensureDirectoryExists("{$folder}/status");
@@ -27,7 +28,9 @@ function runBuildToolchain(array $statuses, ?string $healed = 'install ok instal
     file_put_contents("{$folder}/dpkg-query", "#!/bin/sh\nfor last; do :; done\necho \"\$last\" >> {$folder}/queried\n"
         ."[ -f {$folder}/status/\$last ] && cat {$folder}/status/\$last\n");
     file_put_contents("{$folder}/sudo", "#!/bin/sh\necho \"\$*\" >> {$folder}/sudo-calls\n"
-        .($healed === null ? '' : "case \"\$*\" in *'apt-get install'*) for p in ".implode(' ', InstanceImage::BuildPackages)."; do printf '%s' '{$healed}' > {$folder}/status/\$p; done;; esac\n"));
+        ."case \"\$*\" in *'dpkg --configure'*) n=\$(cat {$folder}/configures 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > {$folder}/configures; [ \$n -le {$configureFailures} ] && exit 1;; esac\n"
+        .($healed === null ? '' : "case \"\$*\" in *'apt-get install'*) for p in ".implode(' ', InstanceImage::BuildPackages)."; do printf '%s' '{$healed}' > {$folder}/status/\$p; done;; esac\n")
+        .'exit 0'."\n");
     file_put_contents("{$folder}/install-build-toolchain", InstanceFolderPlan::buildToolchain());
     foreach (['dpkg-query', 'sudo', 'install-build-toolchain'] as $program) {
         chmod("{$folder}/{$program}", 0755);
@@ -49,9 +52,11 @@ function buildPackagesWith(string $status): array
     return array_fill_keys(InstanceImage::BuildPackages, $status);
 }
 
+const BUILD_TOOLCHAIN_CONFIGURE = '-n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a';
+const BUILD_TOOLCHAIN_REPAIR = '-n env DEBIAN_FRONTEND=noninteractive apt-get -f install -y -qq';
 const BUILD_TOOLCHAIN_INSTALL = [
-    '-n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a',
     '-n apt-get update -qq',
+    BUILD_TOOLCHAIN_CONFIGURE,
     '-n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev binutils',
 ];
 
@@ -106,4 +111,24 @@ it('fails when the packages are still not installed after the install', function
 
     expect($run['exit'])->toBe(1)
         ->and($run['sudo'])->toBe(BUILD_TOOLCHAIN_INSTALL);
+});
+
+it('repairs an unpacked package that lacks a dependency with apt-get -f install, configures again, then installs', function (): void {
+    $run = runBuildToolchain(buildPackagesWith('install ok unpacked'), configureFailures: 1);
+
+    expect($run['exit'])->toBe(0)
+        ->and($run['sudo'])->toBe([
+            '-n apt-get update -qq',
+            BUILD_TOOLCHAIN_CONFIGURE,
+            BUILD_TOOLCHAIN_REPAIR,
+            BUILD_TOOLCHAIN_CONFIGURE,
+            BUILD_TOOLCHAIN_INSTALL[2],
+        ]);
+});
+
+it('stops with the failure when configuring still fails after the repair, and installs nothing', function (): void {
+    $run = runBuildToolchain(buildPackagesWith('install ok unpacked'), configureFailures: 2);
+
+    expect($run['exit'])->toBe(1)
+        ->and($run['sudo'])->toBe(['-n apt-get update -qq', BUILD_TOOLCHAIN_CONFIGURE, BUILD_TOOLCHAIN_REPAIR, BUILD_TOOLCHAIN_CONFIGURE]);
 });

@@ -86,6 +86,10 @@ The toolchain links with the container's `cc`, from the [image packages](#image-
 
 CI builds with the same compiler. The recipe's pin is the one version: a CI step reads it with `bin/rust-pin rust` (the agent's cache action does), or names it exactly. `tools/check_rust_pins.py`, in the CI policy tests (`tools/test_ci_rust_pins.py`), fails when no CI file selects a toolchain, when a selection is a channel such as `stable`, a loose version or a value it cannot trace, and when an exact version differs from the recipe's.
 
+It reads the agent's cache action and the release workflow, which it parses as YAML job by job. A `dtolnay/rust-toolchain` step there with no `toolchain` input, which floats to `stable`, fails it. So does a step output that no earlier step of the same job writes, under exactly that key, from a strict read of `bin/rust-pin rust`.
+
+The release workflow's `ORBIT_RUST_FALLBACK`, for release commits that predate the reader, must be workflow-level `env` and equal the recipe's pin.
+
 CI that runs `cargo nextest` must install it the same way (`bin/rust-pin cargo-nextest`, or an exact `get.nexte.st/<version>/linux`), and the check fails when it does not. While no CI file runs nextest, the check prints that its pin is not tied yet. To move Rust, change the recipe pin: CI follows it, and a CI file that names its own version changes in the same commit.
 
 #### Parts that ship an installer
@@ -98,7 +102,7 @@ The loader cannot confine the installer script itself: that is code from the arc
 
 The host unpacks the archive into a scratch folder under the staging version (`.<version>.stage/.install/<part>`) and runs the vector there. The scratch folder goes before the version is made whole, so what the installer left out, 1.9 GiB for the Rust release, never reaches the shared volume. A part's `bin` paths are relative to the part's folder, so Rust's `rust/bin/cargo` is what `--prefix={part}/rust` wrote. A failing installer fails the run with the staging version unfinished, and `current` stays where it was. The vector and `remove` are part of the folder version's digest.
 
-An installer records where it installed, and the staging path is different in every version. Rust's `install.log` and `manifest-*` files would make each version of the same pin differ byte for byte, and the comparison of the version in use with the new one would restart the Orbit Processes of every running container. So the host deletes each `remove` path (a `*` only in the last segment) and fails when one matches nothing. It then fails the build if any file of the part still holds the staging path. Two builds of one pin therefore give identical trees.
+An installer records where it installed, and the staging path is different in every version. Rust's `install.log` and `manifest-*` files would make each version of the same pin differ byte for byte, and the comparison of the version in use with the new one would restart the Orbit Processes of every running container. So the host deletes each `remove` path (a `*` only in the last segment) and fails when one matches nothing. It then fails the build if any file of the part still holds the staging path, or any link points into it. Two builds of one pin therefore give identical trees.
 
 #### A default that already runs
 
@@ -108,7 +112,7 @@ A Node converge builds the runtime folder, so every container sees the Rust tool
 orbit project:dev-deploy-step:create build-toolchain --project=<project-id> --command="/opt/orbit-runtime/current/bin/install-build-toolchain" --timeout=600
 ```
 
-The program returns at once when every package has the dpkg status `install ok installed`. `dpkg -s` would also pass for a package that a timeout left unpacked or half configured, so the program asks `dpkg-query -W -f='${Status}'`. Otherwise it runs `dpkg --configure -a` to finish any unfinished setup, installs with `sudo apt-get`, and fails unless every package is then installed. A deploy step runs as `agent`, whose passwordless sudo is the one root path.
+The program returns at once when every package has the dpkg status `install ok installed`. `dpkg -s` would also pass for a package that a timeout left unpacked or half configured, so the program asks `dpkg-query -W -f='${Status}'`. Otherwise it runs `dpkg --configure -a` to finish any unfinished setup. When that fails, as for an unpacked package that lacks a dependency, it runs `apt-get -f install` and configures again. It then installs with `sudo apt-get`, and fails unless every package is then installed. A deploy step runs as `agent`, whose passwordless sudo is the one root path.
 
 The step is required, so a Node that has not converged (no program, `command not found`) or an install that fails fails the deployment and does not pass silently. It has no `inputs` because the status check is the guard.
 
