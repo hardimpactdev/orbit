@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:24:45Z",
+  "updated_at": "2026-12-03T07:29:11Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -10,8 +10,8 @@
     "passed_swamp_baselines": 127,
     "active_instances": 1,
     "running_subagents": 0,
-    "in_progress_families_count": 7,
-    "in_progress_operations_count": 0,
+    "in_progress_families_count": 1,
+    "in_progress_operations_count": 1,
     "reviewed_families_approved": 28
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "4ee5c6df94",
+      "head_sha": "512492051e",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "21%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "73%",
       "owned_families": [
         "firewall",
         "route",
@@ -37,18 +37,14 @@
         "ai_router"
       ],
       "active_families": [
-        "firewall",
-        "route",
-        "websocket",
-        "analytics",
-        "metrics",
-        "vault",
-        "ai_router"
+        "metrics"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "metrics.disable"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 13,
-      "summary": "I\u2019ll use the ansible-phase and Swamp workflow skills for the two teardown paths that execute on Nodes. Both will stop the timer before removing its files."
+      "summary": "also checks systemd load state directly, so it can stop timers as well as services. All 28 focused Pest tests and the Swamp control shape gate passed. The paired run now checks that the timer is inactive and disabled and that all four collector paths are gone."
     },
     {
       "name": "mig-tasks-sabre",
@@ -230,64 +226,26 @@
     }
   ],
   "in_progress_families": {
-    "ai_router": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
-    "analytics": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
-    "firewall": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
     "metrics": {
       "instance": "mig-core-ops-sabre",
       "branch": "migration/core-ops",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
-    "route": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
-    "vault": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
-    },
-    "websocket": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:24:45Z"
+      "updated_at": "2026-12-03T07:29:11Z"
     }
   },
-  "in_progress_operations": {},
+  "in_progress_operations": {
+    "metrics.disable": {
+      "instance": "mig-core-ops-sabre",
+      "family": "metrics",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:29:11Z"
+    }
+  },
   "family_reviews": {
     "ai_router": {
       "schema_version": 1,
