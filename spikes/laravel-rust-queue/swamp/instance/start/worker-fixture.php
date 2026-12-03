@@ -21,15 +21,16 @@ use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 
 [, $base, $phase] = $argv;
+chdir($base.'/source/apps/gateway');
+require 'vendor/autoload.php';
+(require 'bootstrap/app.php')->make(Kernel::class)->bootstrap();
 set_exception_handler(static function (Throwable $failure) use ($phase): never {
     $message = $failure->getMessage();
     fwrite(STDERR, sprintf("worker fixture %s line %d %s\n", $phase, $failure->getLine(),
         preg_match('/\A[a-z_.]+\z/', $message) === 1 ? $message : 'fixture_exception'));
     exit(1);
 });
-chdir($base.'/source/apps/gateway');
-require 'vendor/autoload.php';
-(require 'bootstrap/app.php')->make(Kernel::class)->bootstrap();
+
 
 function fact(bool $ok, string $check): void
 {
