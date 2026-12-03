@@ -21,6 +21,7 @@ jobs:
           expr: >-
             steps.capture.outputs.stdout.contains("conn-held-admission-reverb=matched") &&
             steps.capture.outputs.stdout.contains("conn-held-switchback=matched") &&
+            steps.capture.outputs.stdout.contains("conn-cancel-reverb-switchback=matched") &&
             steps.capture.outputs.stdout.contains("conn-held-backend-outage=matched") &&
             steps.capture.outputs.stdout.contains("conn-held-credential-read=rust") &&
             steps.capture.outputs.stdout.contains("conn-held-credential-read=php")

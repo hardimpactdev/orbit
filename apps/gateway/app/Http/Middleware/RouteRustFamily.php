@@ -65,6 +65,8 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
 
+            'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
+
             'project:maintenance:inspect' => ['project', 'project.detect'],
             'project:maintenance:routine' => ['project', 'project.routine'],
         ],

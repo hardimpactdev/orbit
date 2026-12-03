@@ -23,6 +23,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Jobs\Operations\PromoteRouteWrites;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -119,6 +120,11 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($subject === 'orbit.engine.start' && ($event['conn_cancel_promote_routes'] ?? false) === true) {
+                PromoteRouteWrites::dispatch();
+
+                return;
+            }
             if ($subject === 'orbit.engine.start' && ($event['conn_native_cancel'] ?? false) === true) {
                 $current = Operation::query()->find($operation);
                 if ($current !== null && isset($current->state['native_cancel_requested_at'])) {

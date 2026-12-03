@@ -62,12 +62,17 @@ impl InstanceCancellation for SharedInstanceCancellation<'_> {
                 "Instance cancellation disagrees with Conn pre-run classification",
             ));
         }
-        Ok(Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "conn.gateway_unavailable",
-            "The Gateway could not reach the handler for this family.",
-            json!({}),
-        )))
+        let result = super::cancel_create::recover(tx, operation).await?;
+        finish_unstarted(tx, operation, &crate::engine::now(), result.as_ref()).await?;
+        tx.query("delete from route_publication_holds where operation_id = ?")
+            .bind(operation)
+            .statement()
+            .await?;
+        tx.query("delete from route_withdrawal_holds where operation_id = ?")
+            .bind(operation)
+            .statement()
+            .await?;
+        Ok(Ok(()))
     }
 }
 
@@ -94,6 +99,7 @@ struct Operation {
 enum Wake {
     Engine,
     Native,
+    RoutePromotion,
 }
 
 pub(super) async fn cancel(
@@ -310,9 +316,12 @@ async fn transition(
     let now = crate::engine::now();
     if never_ran {
         if row.target_type == "instance" {
-            return Ok(instances.settle_unstarted(tx, id).await?.map(|()| None));
+            return Ok(instances
+                .settle_unstarted(tx, id)
+                .await?
+                .map(|()| Some(Wake::RoutePromotion)));
         }
-        finish_unstarted(tx, id, &now).await?;
+        finish_unstarted(tx, id, &now, None).await?;
         return Ok(Ok(None));
     }
 
@@ -351,14 +360,20 @@ async fn transition(
     Ok(Ok(None))
 }
 
-async fn finish_unstarted(tx: &mut AnyTransaction<'_>, id: i64, now: &str) -> laravel::Result<()> {
+async fn finish_unstarted(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    now: &str,
+    result: Option<&Value>,
+) -> laravel::Result<()> {
     tx.query(
         "update operations set cancel_requested_at = coalesce(cancel_requested_at, ?),
         status = 'cancelled', finished_at = ?, error_code = null, current_step = null,
-        failed_step = null, lock_key = null, sequence = sequence + 1, updated_at = ? where id = ?",
+        failed_step = null, lock_key = null, result = coalesce(?, result), sequence = sequence + 1, updated_at = ? where id = ?",
     )
     .bind(now)
     .bind(now)
+    .bind(result.map(Value::to_string))
     .bind(now)
     .bind(id)
     .statement()
@@ -369,13 +384,16 @@ async fn finish_unstarted(tx: &mut AnyTransaction<'_>, id: i64, now: &str) -> la
 async fn publish_wake(id: i64, kind: Wake) {
     let subject = match kind {
         Wake::Engine => subjects::ENGINE_DEADLINE,
-        Wake::Native => subjects::ENGINE_START,
+        Wake::Native | Wake::RoutePromotion => subjects::ENGINE_START,
     };
     let headers = crate::engine::headers(&[(
         "Nats-Msg-Id",
         format!("conn-cancel-{}-{id}", uuid::Uuid::new_v4()),
     )]);
-    let event = json!({"operation": id, "conn_native_cancel": matches!(kind, Wake::Native)});
+    let event = json!({"operation": id,
+        "conn_native_cancel": matches!(kind, Wake::Native),
+        "conn_cancel_promote_routes": matches!(kind, Wake::RoutePromotion)
+    });
     if crate::engine::publish(subject.into(), headers, event.to_string().into_bytes())
         .await
         .is_err()
@@ -405,7 +423,7 @@ mod tests {
             tx: &mut AnyTransaction<'_>,
             operation: i64,
         ) -> laravel::Result<Result<(), Answer>> {
-            finish_unstarted(tx, operation, &crate::engine::now()).await?;
+            finish_unstarted(tx, operation, &crate::engine::now(), None).await?;
             tx.query("insert into instance_projection (operation_id) values (?)")
                 .bind(operation)
                 .statement()
@@ -432,7 +450,7 @@ mod tests {
             let db = gateway_db()?;
             db.query("create table operations (id integer primary key, status text, cancel_requested_at text,
                 finished_at text, error_code text, current_step text, failed_step text,
-                lock_key text, sequence integer, updated_at text)").statement().await?;
+                lock_key text, result text, sequence integer, updated_at text)").statement().await?;
             db.query("create table instance_projection (operation_id integer)").statement().await?;
             db.query("insert into operations (id, status, sequence) values (7,'queued',1)").statement().await?;
             let row = Operation {
@@ -445,7 +463,7 @@ mod tests {
             let mut tx = db.begin().await?;
             crate::engine::claim(&mut tx, 7).await?;
             assert!(owns(&mut tx, &row, 23).await?);
-            assert!(matches!(transition(&mut tx, 7, &row, &SettleInstance).await?, Ok(None)));
+            assert!(matches!(transition(&mut tx, 7, &row, &SettleInstance).await?, Ok(Some(Wake::RoutePromotion))));
             assert_eq!(tx.query("select status from operations where id = 7").scalar::<String>().await?.as_deref(), Some("cancelled"));
             assert_eq!(tx.query("select operation_id from instance_projection").scalar::<i64>().await?, Some(7));
             tx.rollback().await?;

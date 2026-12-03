@@ -8,6 +8,7 @@ use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
@@ -25,6 +26,9 @@ if ($argv[1] === 'cleanup') {
             ConnPairing::query()->where('conn_environment_id', $leg['environment_id'])->delete();
             ConnEnvironment::query()->whereKey($leg['environment_id'])->delete();
             Instance::query()->whereKey($leg['instance_id'])->delete();
+            DB::table('route_publication_holds')->where('operation_id', $leg['cancel_operation'])->delete();
+            Operation::query()->whereKey($leg['cancel_operation'])->delete();
+            Instance::query()->whereKey($leg['cancel_instance'])->delete();
         }
         Project::query()->whereKey($fixture['project_id'])->delete();
         $switch()->delete();
@@ -87,7 +91,24 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
             'registered_at' => now(),
         ]);
         $environment->forceFill(['instance_id' => $instance->id])->save();
-        $legs[$owner] = ['selector' => $selector, 'environment_id' => $environment->id, 'instance_id' => $instance->id];
+        $create = Instance::withoutEvents(static fn () => Instance::query()->create([
+            'project_id' => $project->id, 'node_id' => $caller->id, 'name' => $selector.'-cancel',
+            'checkout_path' => '/srv/'.$selector.'-cancel', 'status' => 'reserved',
+            'source_prepare_id' => (string) Str::uuid(),
+        ]));
+        $operation = Operation::withoutEvents(static fn () => Operation::query()->create([
+            'kind' => 'instance.create', 'target_type' => 'instance', 'target_id' => $create->id, 'node_id' => $caller->id,
+            'triggered_by' => 'node:'.$caller->id, 'status' => 'queued', 'sequence' => 1,
+            'lock_key' => 'instance:'.$create->id, 'attempts' => 0, 'state' => [],
+            'input' => [
+                'instance_id' => $create->id, 'project_id' => $project->id, 'node_id' => $caller->id,
+                'name' => $create->name, 'prepare_id' => $create->source_prepare_id,
+                'direct_provisioning' => ['container' => ['project' => 'proof']],
+            ],
+        ]));
+        $legs[$owner] = ['selector' => $selector, 'environment_id' => $environment->id, 'instance_id' => $instance->id,
+            'cancel_operation' => $operation->id, 'cancel_instance' => $create->id];
+
     }
 
     return ['project_id' => $project->id, 'caller_id' => $caller->id, 'switch' => $oldSetting, 'legs' => $legs];
