@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:41:10Z",
+  "updated_at": "2026-12-03T04:51:07Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -19,13 +19,13 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "5c278fe98f",
+      "head_sha": "38a817a4f1",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "20%",
+      "root_disk_pct": "23%",
       "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
@@ -48,7 +48,7 @@
         }
       ],
       "completed_subagents_count": 9,
-      "summary": "The first forwarder pairing stopped before either leg created an Operation. Both failed while starting the third isolated systemd Node, and teardown verified zero leftovers. I\u2019ll diagnose that startup path before rerunning parity."
+      "summary": "uard updates, then failed creating the bridge probe. The kernel created both veth endpoints but dropped the requested aliases. Cleanup removed the namespace. The executor fix will give the pair an identity it can verify immediately after creation and on retry."
     },
     {
       "name": "mig-tasks-sabre",
@@ -101,7 +101,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "504f2c9ff1",
+      "head_sha": "2fb9233701",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -118,7 +118,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "rom the Wave 6 checkpoints using the `migrate-gateway-operation` skill. Complete still needs live coverage of the inherited Vite+ store and Node demand paths, and Finalize needs the isolated Conn AI-router guard. I\u2019ll keep live proofs serial and Fleet on hold."
+      "summary": "The Complete runtime changes passed focused tests and are ready for a live fixture with an inherited Vite+ store symlink and a recipe-pinned Node Process. Finalize has the live slot while it validates the disposable AI-router host."
     },
     {
       "name": "mig-instance-deploy",
@@ -238,7 +238,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T04:41:10Z"
+      "updated_at": "2026-12-03T04:51:07Z"
     }
   },
   "in_progress_operations": {
