@@ -401,14 +401,17 @@ impl<S: System> UnitCommands<'_, S> {
 
     fn require_running(&self) -> Result<(), Failure> {
         let Some(at) = self.at else { return Ok(()); };
-        let code = "unit.apply_failed";
         let limit = Duration::from_millis(self.input.budget_ms);
-        let exit = self.system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
-        if exit.code != Some(0) {
-            return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
-        }
-        at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
+        require_running(self.system, at, limit, "unit.apply_failed")
     }
+}
+
+fn require_running(system: &impl System, at: &At, limit: Duration, code: &'static str) -> Result<(), Failure> {
+    let exit = system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
+    if exit.code != Some(0) {
+        return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
+    }
+    at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
 }
 
 /// One run as `try_restart` reads it.
@@ -522,7 +525,7 @@ struct Reload {
 /// marker. A repeat with the same nonce answers 0 and does not reload. A different nonce is a new change. Without `files`,
 /// an all-`no` show does not reload. With `force: true`, the action instead runs an explicit reload and requires its
 /// successful exit, without checking `NeedDaemonReload`. The two options are mutually exclusive. Neither starts or
-/// restarts a service.
+/// restarts a service. `at` is supported with `force: true` and runs the fixed reload in the running guest.
 ///
 /// # Errors
 ///
@@ -544,7 +547,8 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
     if input.get("reloaded").is_some_and(serde_json::Value::is_null) || input.get("budget_ms").is_some_and(serde_json::Value::is_null) {
         return Err(invalid("reloaded"));
     }
-    let input: ManagerInput = parse(input)?;
+    let (input, at) = crate::at::take(input)?;
+    let input: ManagerInput = parse(&input)?;
     if !input.reloaded || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("reloaded"));
     }
@@ -552,8 +556,19 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
         return Err(invalid("files"));
     }
     let limit = Duration::from_millis(input.budget_ms);
+    if let Some(at) = &at {
+        if !input.force {
+            return Err(invalid("at takes force: true"));
+        }
+        require_running(system, at, limit, "manager.ensure_failed")?;
+    }
     let run = |argv: &[&str]| {
-        let exit = system.run_for(limit, &strings(argv)).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+        let command = strings(argv);
+        let command = match &at {
+            Some(at) => at.exec(limit, &command),
+            None => command,
+        };
+        let exit = system.run_for(limit, &command).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
             Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("systemctl {} outlasted {} ms", argv.get(1).copied().unwrap_or("show"), input.budget_ms))),

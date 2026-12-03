@@ -764,6 +764,7 @@ mod tests {
             "systemd.unit.read_replay",
             "systemd.unit.read_runtime",
             "systemd.unit.read_guest_processes",
+            "systemd.unit.read_guest_diagnostics",
             "file.read_content",
             "file.read_root",
             "http.probe.at",
@@ -803,6 +804,7 @@ mod tests {
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
             "systemd.manager.ensure_force",
+            "systemd.manager.ensure_force_at",
         ]),
         ("git", &[
             "git.worktree.renames",
