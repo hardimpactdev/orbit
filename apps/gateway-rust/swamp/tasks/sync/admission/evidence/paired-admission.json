@@ -1,11 +1,11 @@
 {
   "workflow": "gateway-task-sync-admission",
-  "run_id": "f58bdf45-add2-43e0-ac29-ec45258a9f5c",
+  "run_id": "5355bb86-2d9b-49cb-8e58-3af875c2470d",
   "status": "succeeded",
   "proofs": [
-    "Each runtime admits one queued sync over HTTP and MCP replays that Operation.",
-    "Exactly one Activity per exercised request, including validation, unknown peer, and no workspace.",
-    "Reverb admission frame order and normalized payloads match, with Rust sender evidence.",
+    "PHP and Rust each admit one queued sync over HTTP. MCP and replays across the runtime switch return the original Operation.",
+    "Exactly one Activity per exercised request, including validation, unknown peer, inactive peer, missing node access, and no workspace.",
+    "Reverb admission frame order and normalized payloads match. Rust journal evidence attributes publication to the worker, and the subscriber sees Rust frames after the HTTP response.",
     "A stopped Rust listener answers 503 and disabling the family restores PHP admission."
   ],
   "execution": "Start queue paused. Fixture covers admission and committed broadcasts."

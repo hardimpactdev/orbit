@@ -29,7 +29,8 @@ def post(path, body, request_id, key=None, peer=None):
     try:
         connection.request("POST", path, body, headers)
         reply = connection.getresponse()
-        return reply.status, json.loads(reply.read())
+        raw = reply.read()
+        return reply.status, json.loads(raw), time.time_ns() // 1000
     finally:
         connection.close()
 
@@ -39,13 +40,13 @@ def sync(group, body, status, code=None, *, mcp=False, peer=None, key=None):
     if mcp:
         payload = {"jsonrpc": "2.0", "id": 13, "method": "tools/call",
                    "params": {"name": "task-sync", "arguments": {"task": group, "Idempotency-Key": key}}}
-        transport, reply = post("/mcp", json.dumps(payload), request)
+        transport, reply, _ = post("/mcp", json.dumps(payload), request)
         assert transport == 200 and "result" in reply, reply.get("error", {}).get("code")
         assert bool(reply["result"].get("isError")) == (code is not None)
         reply = json.loads(reply["result"]["content"][0]["text"])
         request = reply.get("meta", {}).get("request_id", request)
     else:
-        response, reply = post(f"/api/v1/tasks/{group}/sync", body, request, key, peer)
+        response, reply, completed = post(f"/api/v1/tasks/{group}/sync", body, request, key, peer)
         assert response == status, (leg, group, response, status, reply.get("error", {}).get("code"))
     if code:
         assert reply["error"]["code"] == code, (leg, code, reply.get("error", {}).get("code"))
@@ -59,7 +60,7 @@ def sync(group, body, status, code=None, *, mcp=False, peer=None, key=None):
             break
         time.sleep(0.05)
     assert events == expected, (leg, expected, events)
-    return request, reply
+    return (None if mcp else completed), reply
 
 
 
@@ -85,6 +86,7 @@ def frames(directory):
             continue
         assert frame["channel"] == "private-orbit"
         if directory.name == "rust":
+            assert frame["received_us"] >= identity["response_complete_us"], event
             assert publishers[publisher_key] > 0, publisher_key
             publishers[publisher_key] -= 1
         payload.update(id=0, at="timestamp")
@@ -101,9 +103,18 @@ if leg == "outage":
     sync(groups["empty"], "{}", 503, "tasks.gateway_unavailable", key="sync-outage")
 elif leg == "switchback":
     sync(groups["empty"], "{}", 409, "tasks.no_workspace", key="sync-switchback")
+    group = groups["rust"]
+    original = json.loads((capture / "rust" / "identity.json").read_text())["operation"]
+    _, replay = sync(group, "{}", 202, key=f"sync-{group}")
+    assert replay["data"]["id"] == original
 elif leg in {"php", "rust"}:
+    if leg == "rust":
+        group = groups["php"]
+        original = json.loads((capture / "php" / "identity.json").read_text())["operation"]
+        _, replay = sync(group, "{}", 202, key=f"sync-{group}")
+        assert replay["data"]["id"] == original
     group = groups[leg]
-    _, first = sync(group, "{}", 202, key=f"sync-{group}")
+    completed, first = sync(group, "{}", 202, key=f"sync-{group}")
     request = first["meta"]["request_id"]
     _, replay = sync(group, "{}", 202, mcp=True, key=f"sync-{group}")
     operation = first["data"]["id"]
@@ -114,8 +125,11 @@ elif leg in {"php", "rust"}:
     assert db.execute("select count(*) from operations where kind='tasks.sync' and target_id=?", (group,)).fetchone() == (1,)
     sync(group, '{"unsupported":true}', 422, "validation.failed", key="sync-invalid")
     sync(group, "{}", 403, "peer.identity_unknown", peer="127.0.0.1", key="sync-denied")
+    sync(group, "{}", 403, "peer.identity_unknown", peer="127.0.0.2", key="sync-inactive")
+    sync(group, "{}", 403, "node_access.required", peer="127.0.0.3", key="sync-no-access")
     sync(groups["empty"], "[]", 409, "tasks.no_workspace", key="sync-empty")
-    (capture / leg / "identity.json").write_text(json.dumps({"request": request, "operation": operation}))
+    (capture / leg / "identity.json").write_text(json.dumps({"request": request, "operation": operation,
+                "response_complete_us": completed}))
     print(f"sync-{leg}=accepted http=202 mcp=replayed activity=one")
 
 

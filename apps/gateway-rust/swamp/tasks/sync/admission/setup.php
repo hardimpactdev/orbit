@@ -29,6 +29,7 @@ if ($argv[1] === 'cleanup') {
         DB::table('instances')->whereIn('id', $copies)->delete();
         DB::table('tasks')->where('project_id', $fixture['project'])->delete();
         DB::table('projects')->where('id', $fixture['project'])->delete();
+        DB::table('nodes')->whereIn('id', $fixture['peers'])->delete();
     });
     if (! $fixture['extension']) {
         app(TaskExtensionState::class)->disable();
@@ -68,6 +69,15 @@ $fixture = DB::transaction(static function () use ($argv): array {
         ]));
         $group->updateQuietly(['taskable_type' => $copy->getMorphClass(), 'taskable_id' => $copy->id]);
     }
-    return ['groups' => $groups, 'project' => $project->id, 'extension' => $previous];
+    $peers = [];
+    foreach (['127.0.0.2' => 'failed', '127.0.0.3' => 'active'] as $address => $status) {
+        $peer = Node::withoutEvents(fn () => Node::query()->create([
+            'name' => $argv[1].'-'.$status, 'status' => $status, 'platform' => 'linux',
+            'wireguard_ip' => $address, 'public_ssh_host' => $address, 'user' => 'orbit',
+        ]));
+        $peers[] = $peer->id;
+    }
+
+    return ['groups' => $groups, 'project' => $project->id, 'extension' => $previous, 'peers' => $peers];
 });
 echo json_encode($fixture, JSON_THROW_ON_ERROR);
