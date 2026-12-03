@@ -46,6 +46,19 @@ for path in sorted([*base.glob("*.log"), *(base / "source/apps/gateway/storage/l
     )
     if statuses:
         diagnostics[path.name] = sorted(set(statuses))
+    if path.name in {"forwarder-systemd.log", "forwarder-runtime.log"}:
+        startup_errors = {
+            "cgroup_busy": r"Device or resource busy",
+            "filesystem_invalid": r"wrong fs type|bad superblock|fsconfig\(\) failed",
+            "invalid_argument": r"Invalid argument",
+            "mount_depth": r"Too many levels of symbolic links",
+            "namespace_failed": r"unshare:|Failed to allocate manager object",
+            "permission_denied": r"Permission denied|Operation not permitted",
+            "systemd_not_pid_one": r"not been booted with systemd|not running as PID 1",
+        }
+        found = [code for code, pattern in startup_errors.items() if re.search(pattern, log, re.IGNORECASE)]
+        if found:
+            diagnostics.setdefault("forwarder_startup_errors", {})[path.name] = found
 workflow_id = "6e1f4b0a-3c7d-4a52-9b8e-2f5d7c1a9e43"
 for path in (base / "repo/.swamp/workflow-runs" / workflow_id).glob("workflow-run-*.yaml"):
     content = path.read_text(errors="replace")

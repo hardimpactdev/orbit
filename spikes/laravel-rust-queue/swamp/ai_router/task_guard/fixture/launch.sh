@@ -43,6 +43,9 @@ if [[ $owner == stock-php || -f $bundle/forwarder-agent-node.sh ]]; then
 fi
 
 touch "$base/"{systemd,runtime,ssh-ready,swamp-ready,swamp-websocket,nats,rust,executor,executor-ready,router-executor,witness-executor,consumer}.log
+if [[ -f $bundle/forwarder-agent-node.sh ]]; then
+    touch "$base/"{forwarder-systemd,forwarder-runtime,forwarder-executor}.log
+fi
 sudo -n timeout --kill-after=5 "$budget" bash -s "$base" "$owner" "$bundle" <<'OUTER'
 set -eu
 base=$1 owner=$2 bundle=$3
