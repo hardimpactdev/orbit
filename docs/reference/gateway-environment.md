@@ -32,6 +32,8 @@ Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the R
 
 Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.
 
+Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and its local writer to enable [record-only Router removal](/reference/gateway-engine#record-only-router-removal). The setting defaults to empty.
+
 For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `ORBIT_NODE_AGENT_REKEY_RECIPIENTS` to a JSON object mapping Node IDs to base64 X25519 public keys. Set `ORBIT_NODE_CONVERGE_BUNDLE` to the absolute path of the deployed Swamp bundle. The Gateway runs the stock materializer with cached Deno dependencies. Include `node.agent_rekey` or `node.converge` in `ORBIT_RUST_RECEIPT_PLANS` to select its plan.
 
 ### Project worker
@@ -57,6 +59,8 @@ Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGI
 Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE` and `ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE` to the target and caller Node IDs in the disposable first-pin fixture. Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE` to the absolute path of the fixture's qualification file. The PHP Gateway account must own the file and set its mode to `0600`. The selected request requires a qualified active worker, its matching signer and the private `ORBIT_RUST_ENGINE_SOCKET` on the same Gateway SQLite store. A failed qualification rolls back the pin with `node.worker_known_hosts_unqualified`. Keep the subscriber, worker and exclusive file access available until the admitted publication settles.
 
 Set `ORBIT_RUST_NODE_SSH_CONTROL_NODE` on PHP and the Rust engine worker to the Node ID of the Swamp role identity holder. Run the worker on that holder with access to `/etc/orbit/swamp-role-worker/ssh-identity` and the same Gateway SQLite store and application key. This qualifies services inventory on Node 17. To qualify SSH access convergence, also set `ORBIT_RUST_NODE_SSH_ACCESS_NODE` on PHP to the pinned Linux Node with the `orbit` account, its standard home directory, and the authorized-key executor action. Both settings default to empty. Keep the identity holder and worker available until admitted work settles.
+
+Set `ORBIT_RUST_NODE_ADD_NAME` on PHP to select one Node name for queued, roleless macOS enrollment with the same identity holder. [Read-only macOS enrollment candidate](/reference/gateway-engine#read-only-macos-enrollment-candidate)
 
 
 ### Vault, Analytics, and Metrics

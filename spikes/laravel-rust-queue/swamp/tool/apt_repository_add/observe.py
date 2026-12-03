@@ -131,8 +131,27 @@ def release(root, db, config, operation):
         """SELECT t.status, m.status FROM tools t JOIN tool_managers m ON m.id=t.tool_manager_id
            WHERE t.node_id=? AND t.package=? AND m.name='release'""", (node, package),
     ).fetchone()
+    interruption = {}
+    if operation and config.get("release_scenario"):
+        identifier, _ = operation
+        status, held = db.execute("SELECT status, lock_key IS NOT NULL FROM operations WHERE id=?",
+                                  (identifier,)).fetchone()
+        interruption = {
+            "held": bool(held), "status": status,
+            "publication_sent": db.execute(
+                "SELECT 1 FROM operation_engine_steps WHERE operation_id=? AND name='publish-link' "
+                "AND status='sent' AND first_order_expires_ms IS NOT NULL", (identifier,)
+            ).fetchone() is not None,
+            "prepared_trees": sum(path.is_dir() and (path / ".orbit-binary").is_file()
+                                  and (path / ".orbit-version").is_file() for path in release_root.iterdir()),
+            "archives": sum(path.name.startswith((".stage-", ".archive-")) for path in release_root.iterdir()),
+            "tool_failure": db.execute(
+                "SELECT failed_operation, error_code, installed_version FROM tools WHERE node_id=? AND package=?",
+                (node, package),
+            ).fetchone(),
+        }
     return {
-        "link_present": link_present,
+        **interruption, "link_present": link_present,
         "link_matches": matches,
         "markers_match": markers,
         "binary_digest": binary_digest,
@@ -153,9 +172,11 @@ def router(root, db, config):
     ).fetchall()
     floors = config["package_floors"]
     installed = True
+    versions = {}
     for package in ("caddy", "openssl"):
         query = command(root, "dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", package)
         status, _, version = query.stdout.decode().partition(" ")
+        versions[package] = version
         installed &= query.returncode == 0 and status == "installed" and (
             command(root, "dpkg", "--compare-versions", version, "ge", floors[package]).returncode == 0
         )
@@ -166,6 +187,9 @@ def router(root, db, config):
     return {
         "router_ids": [row[0] for row in routers],
         "packages_at_floor": installed,
+        "package_versions": versions,
+        "apt_indexes": sorted(path.name.split("_")[1] for path in (root / "var/lib/apt/lists").iterdir()
+                              if path.name.startswith("fixture.test_") and "_Packages" in path.name),
         "artifact_digest": digest(artifact.read_bytes()) if artifact.is_file() else None,
     }, neighbors
 
@@ -226,7 +250,7 @@ def observe(config, root, database):
             if state.get("engine", {}).get("owner") == "rust":
                 owner = "rust"
             elif state.get("swamp_run_id") and (status == "succeeded" or
-                                                 (config.get("oversized_plan") and status == "failed")):
+                                                 ((config.get("oversized_plan") or config.get("release_scenario")) and status == "failed")):
                 owner = "php"
         if case == "cluster.router_set":
             facts, neighbors = router(root, db, config)

@@ -6,6 +6,7 @@ namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
@@ -20,14 +21,14 @@ use Throwable;
 /** Binds a private, ordered graph under the lock already acquired by normal admission. */
 final readonly class RustReceiptPlan
 {
-    public function __construct(private EngineBus $bus, private RustEngineWorker $worker, private OperationStore $store) {}
+    public function __construct(private EngineBus $bus, private RustEngineWorker $worker, private OperationStore $store, private NodeReadBus $reads) {}
 
     /** @param list<string> $actions
      * @param  list<string>  $features
      */
-    public function available(string $kind, int $node, array $actions, array $features, bool $owned = false): bool
+    public function available(string $kind, int $node, array $actions, array $features, bool $owned = false, int $revision = 1): bool
     {
-        if ((! $owned && ! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)) || ! $this->worker->supportsLocalPlan($kind.'.r1')) {
+        if ((! $owned && ! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)) || ! $this->worker->supportsLocalPlan($kind.'.r'.$revision)) {
             return false;
         }
 
@@ -42,7 +43,7 @@ final readonly class RustReceiptPlan
         try {
             $signer = ExecutorOrderSigner::fromConfig();
             $orders = array_map(static fn (array $r) => $signer->signRead($node, $r[0], (string) $node, $r[1]), array_values($requests));
-            $replies = $this->bus->readAll($node, $orders, hrtime(true) / 1e9 + 4);
+            $replies = $this->reads->readAll($node, $orders, hrtime(true) / 1e9 + 4);
         } catch (RuntimeException) {
             return null;
         }
@@ -103,10 +104,11 @@ final readonly class RustReceiptPlan
         }
         $after = [];
         foreach ($steps as $name => $spec) {
-            $steps[$name]['node'] = $operation->node_id;
+            $node = isset($spec['node']) ? ValidatedData::integer($spec['node']) : $operation->node_id;
+            $steps[$name]['node'] = $node;
             OperationEngineStep::query()->create([
-                'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
-                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $operation->node_id, 'after' => $after,
+                'operation_id' => $operation->id, 'name' => $name, 'node_id' => $node,
+                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $after,
                 'budget_ms' => 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000, 'optional' => $spec['optional'] ?? false,
                 'success' => isset($spec['expect']) || isset($spec['receipt_expect']) ? 'output' : 'applied',
             ]);

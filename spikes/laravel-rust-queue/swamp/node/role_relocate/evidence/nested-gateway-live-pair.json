@@ -1,0 +1,122 @@
+{
+  "case_id": "role-relocate-dedicated-ingress",
+  "base_commit": "f54bb1a5d30937c68a1b13e605ef3f6f60e48d1d",
+  "worker_source_commit": "fbff01d126",
+  "workflow_source_commit": "e060b75963",
+  "verified_at": "2026-12-03T03:42:25Z",
+  "environment": "nested-gateway",
+  "scope": "Dedicated same-Cluster Ingress with no public Routes and an installed Caddy package at the pinned release.",
+  "host_lock": "/srv/workspace/.git/wave12-nested-gateway.lock",
+  "workflow": {
+    "id": "7e3187e1-dffb-4611-b1b1-0e659ac9926e",
+    "workflowName": "node-role-relocate-paired",
+    "status": "succeeded",
+    "jobs": [
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "run-pair",
+            "cleanup_attested": true
+          },
+          {
+            "status": "succeeded",
+            "name": "parity-and-cleanup"
+          }
+        ],
+        "name": "compare"
+      }
+    ]
+  },
+  "expectations": {
+    "terminal_status": "succeeded",
+    "equal_normalized_results": true,
+    "stock_signed_traffic": 0,
+    "rust_signed_orders_equal_terminal_receipts": true,
+    "source_grace_seconds": 31,
+    "held_node_count": 3,
+    "fixture_leftovers": 0
+  },
+  "observations": [
+    {
+      "owner": "stock-php",
+      "status": "succeeded",
+      "normalized_result": {
+        "node_id": 3,
+        "source_node_id": 2,
+        "role": "ingress",
+        "relocated": true
+      },
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "signed_reads": 0,
+      "secret_spill": false,
+      "hold_through_withdrawal": true,
+      "hold_released_after_settlement": true,
+      "target_ready_before_dns": true,
+      "source_served_through_grace": true,
+      "source_cleanup_verified": true,
+      "assignment_matches": true,
+      "neighbors_unchanged": true,
+      "replay_same_operation": true,
+      "terminal_ms": 120849,
+      "source_seen_after_dns_ms": 37208,
+      "held_node_count": 3,
+      "native_run_id": "38469b68-26be-447e-af3f-bd8bee9c95ec",
+      "native_job": "confirm",
+      "native_step": "Confirm the move",
+      "native_step_status": "succeeded"
+    },
+    {
+      "owner": "rust",
+      "status": "succeeded",
+      "normalized_result": {
+        "node_id": 3,
+        "source_node_id": 2,
+        "role": "ingress",
+        "relocated": true
+      },
+      "signed_orders": 19,
+      "signed_receipts": 19,
+      "signed_reads": 25,
+      "secret_spill": false,
+      "hold_through_withdrawal": true,
+      "hold_released_after_settlement": true,
+      "target_ready_before_dns": true,
+      "source_served_through_grace": true,
+      "source_cleanup_verified": true,
+      "assignment_matches": true,
+      "neighbors_unchanged": true,
+      "replay_same_operation": true,
+      "terminal_ms": 41512,
+      "source_seen_after_dns_ms": 32167,
+      "held_node_count": 3,
+      "manifest_verified": true
+    }
+  ],
+  "fixture_leftovers": {
+    "directories": 0,
+    "cgroups": 0,
+    "external_ssh_pins": 0
+  },
+  "sampled_disk_percent": {
+    "root": {
+      "during": 47,
+      "after": 47
+    },
+    "inner_pool": {
+      "during": 60,
+      "after": 57
+    }
+  },
+  "builds_sha256": {
+    "orbit-agent": "7b2209ca771c441038149b8f6591e23956ed7176e4160c4bfc0a283638f32b03",
+    "orbit-gateway-laravel-rust-queue": "8d9679c17bee068e0ac52cbc21d15834d9118d22cfff4d8bb8baefef9a05649e"
+  },
+  "focused_checks": {
+    "rust_passed": 11,
+    "serial_pest_passed": 30,
+    "serial_pest_assertions": 139
+  }
+}

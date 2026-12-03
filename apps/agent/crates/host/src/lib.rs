@@ -167,7 +167,7 @@ pub use download::download_ensure;
 pub use file_version::file_version_check;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
-pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
+pub use apt::{apt_apply, apt_candidates_install, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use directory::publish_directory;
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
@@ -788,7 +788,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_parity", "systemd.unit.restart_guest_guard", "systemd.unit.restart_guest_members"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
-        (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes", "systemd.unit.read_template"]),
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
@@ -804,6 +804,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
         (5, "http.probe", &["http.probe.expect"]),
+        (5, "http.probe", &["http.probe.status_mode"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
         (5, "file.ensure", &["file.ensure_metadata"]),
@@ -843,7 +844,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.executable.version", &["file.executable.version_typed_probe"]),
         (5, "archive.unpack", &["archive.unpack_owner"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
-        (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
+        (5, "apt.index_refresh", &["apt.index_refresh_require_packages", "apt.index_refresh_all_sources"]),
+        (5, "apt.apply", &["apt.apply_local_archive"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.

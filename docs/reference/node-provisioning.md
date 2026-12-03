@@ -3,7 +3,7 @@ title: "Node provisioning"
 description: "How node:add enrolls or converges a Node, how roles share and lock a Node, how the Orbit CLI and footprint reach it, and how node:remove hands it back."
 covers:
   - swamp/{ansible/**,extensions/behaviors/operations/ansible-input/**,manifest.yaml,extensions/behaviors/operations/{fleet/{cli_converge_local,cli_install,release,release_local}.ts,node-enrollment-plan/**,node-removal-command/**},workflows/workflow-{operation-node-add,operation-node-remove,operation-node-role-relocate,node-role-remove,node-caddy-package,node-private-dns,node-cli-install,fleet-release-node}.yaml}
-  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
+  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,RustNodeRoleRelocateAdmission,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
   - apps/gateway/app/Infrastructure/{WireGuard/NativeGatewayPeerProjectionManager.php,Nodes/{Roles/{CiRunnerRoleBaseline,NativeNodeRoleFirewallManager},CiRunnerHostProgram,NativeNodeConverger,MacOsNodeConverger,NodeSshJump,NodeBootstrapCommandFactory,NodeBootstrapPackageCatalog,RemotePhpPackageManager,NodeLocks,NodeLock}.php}
   - apps/gateway/app/{Console/Commands/{ProvisionNodeCommand,BootstrapPlanCommand,BootstrapControlPlanCommand,RoleAddCommand,NodeAddCommand,NodeConvergeCommand},Domain/Gateway/{GatewayBootstrapPlan,GatewayControlPlan}}.php
   - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_08_000000_add_node_untouched_to_node_roles_table,2027_03_01_000000_add_ci_hold_digest_to_nodes,2027_03_01_000001_add_ci_nested_hosting_to_nodes,2027_03_04_000000_add_converge_digests_to_nodes,2027_03_11_000000_add_converge_digests_full_to_nodes}.php,app/{Infrastructure/MachineSoftware/NodeRecipe*.php,Domain/Nodes/RoleRegistry.php,Models/NodeRole.php}}
@@ -141,7 +141,7 @@ Busy runners finish their jobs untouched. If the hold script is missing, copy cr
 
 ## macOS Nodes
 
-macOS Nodes are managed for Homebrew formulae, casks, and Vite+ global packages without service roles. Enroll with `orbit node:add <name> <host> --platform=macos --wireguard-ip=<existing-address> --host-key-fingerprint=<fp> --user=<acct> --orbit-user=<acct>` using an existing account, existing WireGuard IP, and authorized SSH key. Omitting `--wireguard-ip` on a new macOS Node (or sending an address that differs from an existing peer's stored IP) returns HTTP `409` `node.wireguard_required`.
+macOS Nodes are managed for Homebrew formulae, casks, and Vite+ global packages without service roles. Enroll with `orbit node:add <name> <host> --platform=macos --wireguard-ip=<existing-address> --host-key-fingerprint=<fp> --user=<acct> --orbit-user=<acct>` using an existing account, existing WireGuard IP, and authorized SSH key. Omitting `--wireguard-ip` on a new macOS Node (or sending an address that differs from an existing peer's stored IP) returns HTTP `409` `node.wireguard_required`. The Swamp control key must already be authorized for the account. The bootstrap endpoint and SSH on port 22 at the WireGuard address must present the approved host key.
 
 Enrollment pins the host key, verifies platform, `uname -m` architecture (`arm64` stays `arm64`), account, and `ifconfig` WireGuard address, and makes no OS, account, tunnel, DNS, or firewall changes. All Linux-only mutations (roles, Processes, Schedules, Metrics, Node agent, firewall, DNS repair) refuse macOS with HTTP 422 before SSH. Removing a macOS Node revokes managed SSH access, removes the hub peer and Gateway row, and retains user data, Homebrew, Vite+, and host WireGuard config (`retained_on_node`).
 
@@ -364,9 +364,13 @@ Each role assignment tracks `node_roles.node_untouched`: if an initial `node:rol
 Admission enforces destructive-change and Ingress placement guards before mutating state:
 
 - Destructive relocations require `--force` (otherwise refused with `destructive_consent_required`).
-- For `ingress`, admission enforces `source_serves_public_route`, `target_is_router`, and `target_serves_public_route`, and holds every Node in the Cluster against Route writes (`route.publication_held`) for the full run.
+
+For `ingress`, admission enforces `source_serves_public_route`, `target_is_router`, and `target_serves_public_route`. Orbit takes a Route publication hold on Cluster members and private DNS publishers before rendering the publication or moving the assignment and keeps it through the run. A conflicting Route write returns `route.publication_held`.
 
 The workflow prepares the target, probes the Router hop and public HTTPS certificates (for `ingress`), publishes certificates, Caddyfiles, and private DNS, waits the DNS grace period, and runs `node-role-remove` on the source. If an `ingress` move fails before `Publish the role DNS`, the assignment returns to the source (`source_kept: true`). Relocation does not reconcile Metrics; if a `metrics` role exists, run `orbit node:role:add <metrics-node> metrics --converge` afterward.
+
+A qualified dedicated Ingress move can use [the Rust receipt worker](/reference/gateway-engine#dedicated-ingress-relocation) with the same admission and terminal result. The source keeps serving through target verification, private DNS publication and the DNS grace period.
+
 
 ## SSH connections
 
@@ -389,6 +393,12 @@ While a [Gateway engine run](/reference/gateway-engine#processstart-and-processs
 Pass `--force` to shed mutable roles; pass `--offline --force` to remove an unreachable Node's Gateway records and hub peer while leaving the machine untouched (listing retained artifacts in `retained_on_node`). Online removal sheds roles via `node-role-remove`, restores public SSH, removes `orbit-agent` and management SSH keys, withdraws the WireGuard hub peer, and deletes the Gateway record only after native completion confirms `removed: true`.
 
 A network converge holds its peer configuration through settlement. Node removal also holds the peers whose split DNS policy it updates. See [Repair one peer](/reference/private-dns#repair-one-peer).
+
+### Signed offline removal
+
+The original active caller can replay the same keyed offline removal after the Node record is gone.
+
+The signed offline removal plan also holds the Hub peer configuration and private DNS through settlement. The Gateway deletes the departing Node record after the Hub confirms peer file absence, the remaining live peer set, and the expected private DNS answers. [Signed admission](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
 
 ## Why it works this way
 

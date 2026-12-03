@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+NODE_NESTED_PROOF=converge exec "$here/../../worker_known_hosts/nested/stage" "$@"

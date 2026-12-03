@@ -23,14 +23,13 @@ final readonly class RustRouterSetAdmission
         $phases = ValidatedData::object($input['cluster_router_plan']);
         $candidate = ValidatedData::object($router['candidate']);
         $prerequisites = ValidatedData::object($candidate['prerequisites']);
-        $apt = config()->string('orbit.rust_router_apt_source');
-        if ($node->platform !== 'linux' || $node->architecture !== 'x86_64' || $apt === ''
+        if ($node->platform !== 'linux' || $node->architecture !== 'x86_64'
             || $router['noop'] || $input['route_ids'] !== [] || $router['old_nodes'] !== []
             || $phases['lan_present'] !== [] || $phases['dns'] !== []
-            || array_diff(ValidatedData::stringList($prerequisites['packages']), ['caddy', 'openssl']) !== []
+            || ValidatedData::stringList($prerequisites['packages']) !== ['caddy', 'openssl']
             || ! $this->worker->available('cluster.router_set', $node->id, [
-                'account.read', 'file.read', 'apt.index_refresh', 'package.ensure', 'package.read', 'file.download.ensure', 'ufw.rule.list',
-            ], ['file.read_content', 'package.ensure_verify_only'])) {
+                'account.read', 'file.read', 'apt.index_refresh', 'apt.candidates_install', 'package.read', 'file.download.ensure', 'ufw.rule.list',
+            ], ['file.read_content', 'apt.index_refresh_all_sources'], revision: 2)) {
             return null;
         }
         $releasePath = ['path' => '/usr/lib/os-release'];
@@ -49,6 +48,7 @@ final readonly class RustRouterSetAdmission
         if ($os === false || ! preg_match('/^ID=ubuntu$/m', $os)
             || ! preg_match('/^VERSION_CODENAME=([a-z]+)$/m', $os, $release)
             || ! in_array($release[1], ValidatedData::stringList($prerequisites['releases']), true)
+            || ($live['caddy']['present'] ?? null) !== true || ($live['openssl']['present'] ?? null) !== true
             || ! is_string($coordinate) || ! is_string($live['openssl']['coordinate'] ?? null)
             || ! Process::timeout(2)->run(['dpkg', '--compare-versions', $coordinate, 'ge', ValidatedData::string($artifact['minimum_version'])])->successful()) {
             return null;
@@ -56,14 +56,12 @@ final readonly class RustRouterSetAdmission
         $steps = [
             'read-account' => self::read('account.read', $account, ['state' => 'present', 'user' => $node->user]),
             'read-release' => self::read('file.read', $releasePath, ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $os)]),
-            'refresh-apt' => ['action' => 'apt.index_refresh', 'input' => ['source_list' => $apt]],
+            'refresh-apt' => ['action' => 'apt.index_refresh', 'input' => ['source_list' => null]],
+            'install-prerequisites' => ['action' => 'apt.candidates_install', 'input' => ['packages' => [
+                ['name' => 'caddy', 'minimum_version' => $artifact['minimum_version']],
+                ['name' => 'openssl'],
+            ]]],
         ];
-        foreach (['caddy', 'openssl'] as $name) {
-            $steps['ensure-'.$name] = ['action' => 'package.ensure', 'input' => [
-                'package' => $name, 'state' => 'present', 'version' => $live[$name]['coordinate'], 'verify_only' => true,
-            ]];
-            $steps['read-'.$name] = self::read('package.read', ['package' => $name], $live[$name]);
-        }
         // The last candidate is the upstream pinned URL. The executor checks the artifact digest after the redirect.
         $urls = ValidatedData::stringList($artifact['urls']);
         $url = end($urls);

@@ -31,6 +31,8 @@ struct ReadInput {
     budget_ms: u64,
     #[serde(default)]
     processes: bool,
+    #[serde(default)]
+    template: bool,
 }
 
 /// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
@@ -191,6 +193,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
 /// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none. With `at`, the unit
 /// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
+/// With `template: true` on the host, reads one concrete template instance.
 /// With `runtime: true` on the host, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
 /// even for an unloaded unit. Every property must be present.
 /// With `stability: true`, one host service observation returns `active_state` and `n_restarts`.
@@ -216,9 +219,12 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         Some(_) => return Err(invalid("stability: true, on the host without runtime")),
     };
     let input: ReadInput = parse(&input)?;
-    if !crate::unit_once::plain(&input.unit)
-        || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
-    {
+    let valid_name = if input.template {
+        at.is_none() && !runtime && !input.processes && crate::unit_once::template_instance(&input.unit)
+    } else {
+        crate::unit_once::plain(&input.unit)
+    };
+    if !valid_name || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms) {
         return Err(invalid("unit"));
     }
     if runtime && input.processes {

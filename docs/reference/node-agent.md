@@ -14,7 +14,7 @@ covers:
 
 # Node agent
 
-The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [conditional APT changes](/reference/executor#conditional-apt-change), [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks).
+The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [conditional APT changes](/reference/executor#conditional-apt-change), [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks). The WireGuard peer action can guard the live peer revision and reconcile the interface port and firewall mark in the same order.
 
 The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) only for Nodes whose executor reports the actions and optional inputs each plan uses.
 
@@ -98,19 +98,23 @@ Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.
 
+An executor that supports the dedicated Ingress relocation inputs reports `http.probe.status_mode` for HTTP status modes, `ufw.ensure_rule_interface_ipv4_any` for the member trust rule and `apt.apply_local_archive` for a signed local Debian package pin. [Executor action contracts](/reference/executor#primitives)
+
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
 A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
 
-For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. [Host action contracts](/reference/executor#the-host-family)
+For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. [Host action contracts](/reference/executor#the-host-family)
 
 The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard. The `wireguard.link.read` action reports the administrative link state and installed public key. The `machine.kernel.read` action reports the running kernel release. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)
+Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard.
+
+The `wireguard.link.read` action reports the administrative link state, installed public key, listen port and firewall mark. The `dns.private.query` action reports the private resolver’s response code and authoritative flag alongside the exact-address check. The `machine.kernel.read` action reports the running kernel release. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)
 
 The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
 
@@ -261,7 +265,7 @@ The observer connects directly to the Gateway's WireGuard IP (`https://gateway.o
 2. Connects to Reverb on port 443 with `TCP_NODELAY`, authenticates both channels via `POST /api/v1/agent/broadcasting/auth`, and publishes its initial snapshot.
 3. Forwards server `executor-order` events on `presence-node.{id}` verbatim to `/run/orbit-executor.sock` and returns each reply line as `client-executor-result`.
 
-All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`.
+All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`. The executor locks the existing secret file during a guarded rekey, so the observer can keep running until the new credential is ready for its restart.
 
 ## Agent secret
 

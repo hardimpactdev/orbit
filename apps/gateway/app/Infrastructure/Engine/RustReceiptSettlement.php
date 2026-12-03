@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
+use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Tools\AptRepositoryProjection;
@@ -44,7 +45,7 @@ final readonly class RustReceiptSettlement
         try {
             $result = app(ExecutorJournalLookup::class)->find($operation, $step->action,
                 $expiry - ExecutorOrderSigner::ExpiresAfterMs, $step->first_sent_ms,
-                identity: $operation->id.':'.$step->name, target: $step->target);
+                identity: $operation->id.':'.$step->name, target: $step->target, executorNode: $step->node_id);
         } catch (RuntimeException) {
             return;
         }
@@ -132,7 +133,7 @@ final readonly class RustReceiptSettlement
                 'tool.release' => match ($step) {
                     'check-link' => 'tool.release_destination_unmanaged',
                     'check-binary' => 'tool.release_layout_mismatch',
-                    'publish-link', 'verify-link' => 'tool.release_link_failed',
+                    'verify-link' => 'tool.release_link_failed',
                     default => 'tool.release_failed',
                 },
                 'fleet.peer_dns' => 'operation.native_failed',

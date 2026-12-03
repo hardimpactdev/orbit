@@ -121,7 +121,7 @@ pub(super) async fn scan(
         "-p",
         &endpoint.port.to_string(),
         "-t",
-        "ed25519,ecdsa,rsa",
+        "ed25519",
         "--",
         endpoint.host,
     ]);

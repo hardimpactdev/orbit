@@ -51,7 +51,7 @@ pub(crate) async fn publish_step_before(
             Ok(())
         })
     } else {
-        sign(id, step, input)
+        sign(id, step, input).await
     };
     let (wire, nonce, expiry) = match signed {
         Ok(signed) => signed,

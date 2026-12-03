@@ -60,20 +60,8 @@ owner=php
 if [[ -x "$base/writer" ]]; then
     stage=writer
     owner=rust
-    python3 "$base/stage-candidate.py" "$UNSET_GATEWAY"
     mkdir -m 700 "$ORBIT_HOME/writer"
     export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$ORBIT_HOME/writer/owner.sock"
-    python3 - "$DB_DATABASE" <<'PYSQL'
-import sqlite3
-import sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("""CREATE TABLE rust_cluster_router_unset_notices (
-        operation_id INTEGER PRIMARY KEY REFERENCES operations(id),
-        cluster_id INTEGER NOT NULL REFERENCES clusters(id),
-        created_notice_id INTEGER NOT NULL,
-        updated_notice_id INTEGER NOT NULL
-    )""")
-PYSQL
     "$base/writer" &
     writer_pid=$!
     for attempt in {1..30}; do
@@ -166,6 +154,29 @@ for request in clear replay; do
         -H 'Idempotency-Key: router-unset-stock' --data '{"force":true}' \
         "$APP_URL/api/v1/clusters/1/router" >"$UNSET_EVIDENCE/$request.status"
 done
+if [[ $owner == rust ]]; then
+    stage=idle-relay
+    kill "$writer_pid"
+    wait "$writer_pid" || true
+    unset ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET
+    test ! -e "$UNSET_EVIDENCE/notices.jsonl"
+    python3 - "$DB_DATABASE" <<'PYSQL'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT COUNT(*) FROM rust_cluster_router_unset_notices").fetchone() == (1,)
+    assert db.execute("SELECT COUNT(*) FROM rust_firewall_notices").fetchone() == (2,)
+PYSQL
+    php "$base/observe.php" bus
+    export ORBIT_NATS_SEED="$(cat "$base/nats.seed")"
+    "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+    export UNSET_NATS_LOG="$base/nats.log"
+    timeout 10 bash -c 'until grep -q "Server is ready" "$UNSET_NATS_LOG"; do sleep .1; done'
+    php -d "auto_prepend_file=$base/observe.php" artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    export UNSET_NOTICE_LOG="$UNSET_EVIDENCE/notices.jsonl"
+    timeout 12 bash -c 'until [[ -f $UNSET_NOTICE_LOG && $(wc -l < "$UNSET_NOTICE_LOG") -ge 3 ]]; do sleep .1; done'
+    printf '1\n' >"$UNSET_EVIDENCE/idle-relay-checked"
+fi
 capture >"$UNSET_EVIDENCE/network-after"
 python3 "$base/snapshot.py" "$DB_DATABASE" >"$UNSET_EVIDENCE/after.json"
 stage=assertions

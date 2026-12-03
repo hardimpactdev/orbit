@@ -1,0 +1,30 @@
+{
+  "base_commit": "2a899bd7e975e3ecf170e80572795392172ac4b3",
+  "case_id": "role-relocate-dedicated-ingress",
+  "live_run_id": null,
+  "php_vs_rust_parity": false,
+  "checks": {
+    "frozen_caddy_manifest": {
+      "verdict": "passed",
+      "test_count": 2,
+      "unit_fixture_publications": 4,
+      "expected_read_steps": 12,
+      "expected_mutation_steps": 4,
+      "observed_read_steps": 12,
+      "observed_mutation_steps": 4,
+      "transport": "unit graph only"
+    },
+    "stock_php_ingress_relocation": {
+      "verdict": "passed",
+      "test_count": 29,
+      "assertions": 127
+    },
+    "paired_workflow_validation": {
+      "environment": "nested-gateway",
+      "verdict": "passed",
+      "host_lock": "wave12-nested-gateway.lock",
+      "validation_directories_left": 0
+    }
+  },
+  "live_pair_blocker": "The full resource manifests, signed worker binding, direct PHP integration and real fixture adapter are still pending."
+}

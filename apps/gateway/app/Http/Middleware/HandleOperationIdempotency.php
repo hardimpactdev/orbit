@@ -8,10 +8,13 @@ use App\Data\Operations\OperationData;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationRequestFingerprint;
+use App\Domain\Operations\OperationStatus;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Task;
 use Closure;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Validation\ValidationException;
@@ -49,13 +52,50 @@ final readonly class HandleOperationIdempotency
         return $this->idempotency->under($kind, $identity['key'], $identity['fingerprint'], function () use ($kind, $next, $request): Response {
             $operation = $this->idempotency->replay($kind);
 
-            return $operation === null ? $next($request) : response()->json([
-                'data' => (in_array($operation->kind, ['tasks.cancel', 'node.add'], true)
-                    ? OperationData::summary($operation, $operation->callerNodeId() === null ? null : Node::query()->find($operation->callerNodeId())?->name)
-                    : OperationData::fromModel($operation, $operation->callerNodeId() === null ? null : Node::query()->find($operation->callerNodeId())?->name))->toArray(),
-                'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
-            ], 202);
+            return $operation === null ? $next($request) : $this->response($operation, $request);
         });
+    }
+
+    /** The deleted Node's access edge is gone. Only its original offline removal caller can replay the saved receipt. */
+    public function replayRemovedNode(Request $request): Response
+    {
+        $route = $request->route();
+        $caller = RequireActiveWireGuardPeer::activePeer($request);
+        $selector = $request->route('node');
+        $node = is_string($selector) && ctype_digit($selector)
+            ? filter_var(ltrim($selector, '0'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
+            : false;
+        if (! $route instanceof Route || ! $caller instanceof Node || ! is_int($node)) {
+            abort(404);
+        }
+        $start = StartsOperation::forRoute($route);
+        abort_unless($start !== null && $start->kind === 'node.remove', 404);
+        // The live model contributed its integer key to this fingerprint before deletion.
+        $identity = self::identify($request, $route, $start, ['node' => $node]);
+        abort_if($identity === null, 404);
+        $owned = Operation::query()->where('kind', 'node.remove')->where('target_type', 'node')->where('target_id', $node)
+            ->where('status', OperationStatus::Succeeded)->where('idempotency_key', $identity['key'])
+            ->where('input->caller_node_id', $caller->id)->where('input->offline', true)->exists();
+        abort_unless($owned, 404);
+
+        return $this->idempotency->under($start->kind, $identity['key'], $identity['fingerprint'], function () use ($start, $request): Response {
+            $operation = $this->idempotency->replay($start->kind);
+            abort_if($operation === null, 404);
+
+            return $this->response($operation, $request);
+        });
+    }
+
+    private function response(Operation $operation, Request $request): JsonResponse
+    {
+        $callerName = $operation->callerNodeId() === null ? null : Node::query()->find($operation->callerNodeId())?->name;
+
+        return response()->json([
+            'data' => (in_array($operation->kind, ['tasks.cancel', 'node.add'], true)
+                ? OperationData::summary($operation, $callerName)
+                : OperationData::fromModel($operation, $callerName))->toArray(),
+            'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
+        ], 202);
     }
 
     /**
@@ -64,6 +104,15 @@ final readonly class HandleOperationIdempotency
      * @return array{key: string, fingerprint: string}|null
      */
     public static function identity(Request $request, Route $route, StartsOperation $start): ?array
+    {
+        return self::identify($request, $route, $start, $route->parameters());
+    }
+
+    /**
+     * @param  array<string, mixed>  $parameters
+     * @return array{key: string, fingerprint: string}|null
+     */
+    private static function identify(Request $request, Route $route, StartsOperation $start, array $parameters): ?array
     {
         if (! $request->headers->has('Idempotency-Key')) {
             if ($start->requiresKey) {
@@ -84,7 +133,7 @@ final readonly class HandleOperationIdempotency
         return [
             'key' => $key,
             'fingerprint' => app(OperationRequestFingerprint::class)->make(
-                $caller instanceof Node ? $caller : null, $route->getName(), $route->parameters(), $request->getContent(), $start,
+                $caller instanceof Node ? $caller : null, $route->getName(), $parameters, $request->getContent(), $start,
             ),
         ];
     }

@@ -16,4 +16,11 @@ mkdir -p "$root/dev"
 touch "$root/dev/null"
 mount --bind /dev/null "$root/dev/null"
 chroot "$root" /usr/bin/timeout 5 /usr/bin/getent passwd root >/dev/null
-exec chroot "$root" "$base/agent" execute serve
+executor=("$base/agent" execute serve)
+if [[ -f $base/release-scenario ]]; then
+    mount --bind "$base/publication" "$root$base/publication"
+    executor=(/usr/bin/env "LD_PRELOAD=$base/publication-gate.so"
+        "RELEASE_PROOF_BASE=$base/publication" "RELEASE_PROOF_SCENARIO=$(cat "$base/release-scenario")"
+        "${executor[@]}")
+fi
+exec chroot "$root" "${executor[@]}"

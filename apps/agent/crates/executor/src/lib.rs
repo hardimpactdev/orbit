@@ -80,6 +80,7 @@ impl Run for Families {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
             Action::AptApply => host(order, orbit_executor_host::apt_apply, applied),
+            Action::AptCandidatesInstall => host(order, orbit_executor_host::apt_candidates_install, applied),
             Action::AptIndexRefresh => host(order, orbit_executor_host::apt_index_refresh, applied),
             Action::AptManagerVersion => host(order, orbit_executor_host::apt_manager_version, json),
             Action::AptPlan => host(order, orbit_executor_host::apt_plan, apt_plan_output),

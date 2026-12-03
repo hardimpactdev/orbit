@@ -1,0 +1,31 @@
+{
+  "base_commit": "2e411d3b60fe26645c056d97708021737d9dbad6",
+  "case_id": "role-relocate-dedicated-ingress",
+  "live_run_id": null,
+  "php_vs_rust_parity": false,
+  "live_fixtures_created": 0,
+  "checks": {
+    "frozen_manifest_and_grace": {
+      "verdict": "passed",
+      "test_count": 5,
+      "transport": "unit graph only",
+      "target_runtime": {
+        "expected_reads": 2,
+        "expected_receipt_steps": 4
+      },
+      "source_firewall": {
+        "reads_per_rule": 1,
+        "receipt_steps_per_rule": 1
+      },
+      "dns_grace": {
+        "expected_ms": 31000,
+        "signed_steps": 0
+      }
+    },
+    "stock_php_ingress_relocation": {
+      "verdict": "passed",
+      "test_count": 29,
+      "assertions": 127
+    }
+  }
+}

@@ -6,8 +6,8 @@ use super::core_ops::schedule_run;
 
 use crate::{
     activity_http::gateway_db,
-    families::node_tool::agent_rekey,
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
+    families::node_tool::{agent_rekey, remove},
 };
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
@@ -126,6 +126,10 @@ fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result
     Ok(Some(done.saturating_add(delay)))
 }
 
+fn cleanup_only(spec: &Value) -> bool {
+    spec["cleanup_only"] == true || spec["only_before"].is_string()
+}
+
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     loop {
         let work = {
@@ -211,7 +215,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null() && spec(step)["rollback_from"].is_null() && spec(step)["cleanup_only"] != true
+                            !cleanup_only(spec(step)) && spec(step)["rollback_from"].is_null()
                         }
                 }),
             };
@@ -269,6 +273,20 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         engine::step_update(&mut tx, abandoned.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
                     }
                 }
+                if row.kind == "node.remove" {
+                    let Some(input) = remove::guard_input(id, step, &spec, &plan, &steps) else {
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='failed', done_ms=?, error_code='engine.evidence_mismatch'",
+                            vec![json!(now)],
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        continue;
+                    };
+                    spec["input"] = input;
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -314,8 +332,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             } else {
                 let completed = steps.iter().all(|step| {
                     matches!(step.status.as_str(), "done" | "failed" | "skipped")
-                        || spec(step)["only_before"].is_string()
-                        || spec(step)["cleanup_only"] == true
+                        || cleanup_only(spec(step))
                         || spec(step)["rollback_from"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {

@@ -630,10 +630,13 @@ mod tests {
         fields["operation"] = format!("42:{step}").into();
         fields["nonce"] = nonce.into();
         fields["expires_ms"] = expiry.into();
-        fields["input"] = if matches!(action, "conn.guest_thread.send" | "conn.guest_thread.read") {
-            serde_json::json!({"sealed": "ciphertext-fixture", "incarnation": "witness.fixture"})
-        } else {
-            serde_json::json!({})
+        fields["input"] = match action {
+            "ufw.ensure_rule" => serde_json::json!({
+                "action":"allow", "interface_in":"wg0", "source":"any", "destination":"192.0.2.1",
+                "port":"any", "protocol":"any", "comment":"acme:members", "ensure":"absent"
+            }),
+            "conn.guest_thread.send" | "conn.guest_thread.read" => serde_json::json!({"sealed": "ciphertext-fixture", "incarnation": "witness.fixture"}),
+            _ => serde_json::json!({}),
         };
         let keys = pinned(1);
         let enabled = Enabled::parse("instance\nroute\ndns\nhost\nfirewall\n").expect("valid");

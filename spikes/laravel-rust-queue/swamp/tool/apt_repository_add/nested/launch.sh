@@ -68,6 +68,11 @@ for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt /var/log /etc/ssl
     chmod --reference="$path" "$upper"
     mount -t overlay router-tool-overlay -o "lowerdir=$path,upperdir=$upper,workdir=$work" "$path"
 done
+if [[ $(cat "$base/case") == cluster.router_set ]]; then
+    mount -t tmpfs -o mode=0755 router-tool-dpkg /var/lib/dpkg
+    touch /var/lib/dpkg/status
+    dpkg --install "$base/public/router-prior/"*.deb >"$base/dpkg-seed.log" 2>&1
+fi
 mkdir -p /opt/orbit-clients
 mount -t tmpfs -o mode=0755 router-tool-clients /opt/orbit-clients
 install -d -m 0755 /opt/orbit-clients/{bin,proof-client}
@@ -100,6 +105,12 @@ mount -t tmpfs -o mode=0755 router-tool-run /run
 mkdir -p /run/sshd
 install -d -o orbit -g orbit -m 0700 /run/router-tool
 install -d -o orbit -g orbit -m 0755 /run/orbit
+if [[ $owner == php && -f $base/release-scenario ]]; then
+    printf '%s\n' "$base" >/run/router-tool/release-fixture
+    install -m 0755 /usr/bin/mv /run/router-tool/stock-mv
+    install -m 0755 "$base/stock-mv" /run/router-tool/publication-mv
+    mount --bind /run/router-tool/publication-mv /usr/bin/mv
+fi
 mount --bind "$base/ssh" /home/orbit/.ssh
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
 ssh-keygen -q -t ed25519 -N '' -f "$base/host"

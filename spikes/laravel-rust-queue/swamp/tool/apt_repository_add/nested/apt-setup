@@ -24,6 +24,10 @@ Architectures: amd64
 Signed-By: /etc/apt/keyrings/$list.gpg
 SOURCE
 chmod 0644 "/etc/apt/sources.list.d/$list.sources"
+if [[ $list == proof-system ]]; then
+    sed 's@/apt$@/apt-extra@' "/etc/apt/sources.list.d/$list.sources" > /etc/apt/sources.list.d/proof-extra.sources
+    chmod 0644 /etc/apt/sources.list.d/proof-extra.sources
+fi
 if [[ $list == orbit-proof ]]; then
     printf 'Package: *\nPin: origin "fixture.test"\nPin-Priority: 1\n' >/etc/apt/preferences.d/orbit-proof.pref
     chmod 0644 /etc/apt/{sources.list.d/orbit-proof.sources,preferences.d/orbit-proof.pref}

@@ -98,6 +98,8 @@ Orders for the same target execute serially under a per-target lock; different t
 
 `discard` accepts a canonical positive Instance ID even after Incus has removed its container. This lets a new order recover a lost receipt or finish cleanup without weakening the live-target check for sleep, wake, or graceful stop.
 
+The executor journal belongs to the Node that ran the step. An Operation can target a departing Node record while its signed orders target the VPN Hub. To settle a missing receipt, the Gateway looks up the step identity and target in the Hub journal.
+
 ## Primitives
 
 The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
@@ -135,7 +137,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `apt.apply` | Apply an exact conditional Debian package change under the frontend lock. | Built ([contract](#conditional-apt-change)) | |
-| `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.candidates_install` | Install named Debian package candidates in one APT transaction with removals forbidden. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.index_refresh` | Refresh the configured APT sources or one system source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
@@ -272,8 +275,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
-| `wireguard.link.read` | The administrative state and public key of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
-| `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
+| `wireguard.link.read` | The administrative state and public settings of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
+| `wireguard.peers.ensure` | The public settings and peer set of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
 | `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
 Three notes apply to every row.
@@ -439,10 +442,12 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 | `interface_in` | `in on <interface>`, an exact name |
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
 | `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
-| `port`, `protocol` | One port; `tcp` or `udp` |
+| `port`, `protocol` | One port with `tcp` or `udp`. Both can be `any` for the IPv4 interface rule described below. |
 | `position` | The 1-based place in `ufw status numbered`. An expanded application profile is one number. Left out, the rule is appended and not moved |
 
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
+
+The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `protocol: "any"` together on an exact inbound rule with a named interface and a specific IPv4 destination address. The source can be `any`, a canonical IPv4 address or a canonical IPv4 CIDR. The primitive omits the `port` and `proto` clauses and checks ownership against the stored IPv4 record. `ufw.rule.list` returns the record as an exact tuple. Require this capability on the serving Node before signing an order with these values.
 
 #### Placing one rule
 
@@ -511,6 +516,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 | `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
+| `ufw.ensure_rule_interface_ipv4_any` | `ufw.ensure_rule` | A named inbound interface and IPv4 destination with any port and protocol |
 
 ### The host family
 
@@ -631,17 +637,21 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
-| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
+| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Returns `rcode` as `NOERROR` or `NXDOMAIN` and `authoritative` from the DNS AA flag. The `matches` field is true for a single direct A or AAAA answer with the requested name and address. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
 | `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
-| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
-| `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
+| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
+| `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
+
+The WireGuard link read returns zero for a disabled mark and null for `public_key` on a live interface without an installed key. Unavailable or malformed state fails with `wireguard.command_failed`.
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner.
+The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
 
 Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
 
@@ -660,14 +670,15 @@ These actions take object inputs on the Node. Signed reads run outside the journ
 | `package.read` | `package` | `present`, the exact installed `coordinate` (or null), and `held`. Installed architectures must agree on the coordinate. |
 | `apt.manager_version` | Empty object | `version` is the first line of the APT version banner. |
 | `apt.plan` | `package`, `state` (`present` or `absent`), and optional exact `version` for `present` | `candidate` is the exact Debian version or null. `install` lists package names and exact versions. `remove` lists package names. |
-| `apt.index_refresh` | `source_list`, a plain system source file, and optional `require_package_index` | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
+| `apt.candidates_install` | `packages`, 1 to 32 distinct objects with `name` and optional `minimum_version` | Uses APT candidates with no removals or recommended packages. Verifies presence and version floors after APT succeeds. Returns 1 for a successful transaction. |
+| `apt.index_refresh` | `source_list` (a plain system source file or null) and optional `require_package_index` | Returns 1 on success. With a named source, APT retains the cached lists for other sources. With null, APT refreshes all configured sources and fails on any update error. |
 | `file.create_if_absent` | `path`, blob `content`, and `owner` as for `file.ensure` | Publishes the complete file with its owner and mode. An existing regular file with those bytes, owner and mode answers 0. |
 | `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
 | `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |
 
 Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`. The Gateway requires a complete reply to select the Rust worker for an APT Tool mutation. The stock workflow keeps the request on an oversized reply. [Tool plan selection](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
 
-Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
+Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`. The `apt.index_refresh_all_sources` feature supports `source_list: null`. Use a named source with `require_package_index`.
 
 Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
@@ -687,6 +698,8 @@ Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combi
 The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
+
+The `apt.apply_local_archive` capability adds `desired.archive` with an absolute `.deb` path and its SHA-256. The executor checks the digest and uses a private snapshot for simulation, coordinate verification and installation. The same prior-state and single-package guards apply. The snapshot is limited to 64 MiB. The caller downloads the archive separately and requires the capability before signing the install.
 
 A successful change returns one. An unavailable lock returns `apt.lock_unavailable`. The executor journals the receipt and settles an interrupted open order using the at-most-once rule.
 
@@ -1619,7 +1632,7 @@ On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.rea
 
 On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read.
 
-`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
+`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
 `systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature. With `"replay": "first"` (feature `systemd.unit.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
@@ -1717,7 +1730,9 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
-`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With a numeric `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
+The `http.probe.status_mode` capability extends `status` with `"any"` for final codes 100 through 599 and `"non5xx"` for final codes 100 through 499. Both modes omit curl's `--fail` and require curl to complete successfully. A request that only checks the status discards the body. Requests with body checks or `answer: "body"` keep the body limit. Require this capability on the serving Node before signing either mode. A signed HEAD request with an address pin and a CA file also requires `http.probe.expect`.
 
 `ca` is an absolute PEM path, sent as `--cacert`. `ca` with `insecure: true` fails `host.input_invalid` before curl runs, because curl would skip certificate and hostname verification. Neither `ca` nor `resolve` adds `--insecure`, so TLS hostname checking stays on.
 
@@ -1749,6 +1764,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
+| `systemd.unit.read_template` | `systemd.unit.read` | `template: true`: one concrete host template instance |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
 | `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
@@ -1759,6 +1775,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
+| `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |

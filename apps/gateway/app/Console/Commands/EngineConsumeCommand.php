@@ -11,6 +11,7 @@ use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Infrastructure\Engine\RustRouterUnsetNotices;
 use App\Infrastructure\Tasks\RustTaskCancelEffects;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Process;
@@ -70,12 +71,15 @@ final class EngineConsumeCommand extends Command
             },
             static function () use ($maintainClientConsumers, $notices, $starts, $cron, $rustEngine, $relayNotices, $relayTasks, &$nextRustTick): void {
                 $maintainClientConsumers();
-                if (! $relayNotices || hrtime(true) < $nextRustTick) {
+                if (hrtime(true) < $nextRustTick) {
                     return;
                 }
                 $nextRustTick = hrtime(true) + 250_000_000;
                 try {
-                    $notices->relay();
+                    app(RustRouterUnsetNotices::class)->relay();
+                    if ($relayNotices) {
+                        $notices->relay();
+                    }
                     if ($relayTasks) {
                         app(RustTaskCancelEffects::class)->relay();
                     }

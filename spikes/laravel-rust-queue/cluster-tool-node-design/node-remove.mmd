@@ -23,9 +23,12 @@ sequenceDiagram
   Note over GW: Qualify before effects
   %%> Requirements:
   %%> - Compute before membership without claiming roles or changing status. Scope to roleless no-pin offline departure with stable Hub key, one DNS owner, no Metrics/peer-DNS/router delta and no other descendant. Require all Hub/DNS capabilities.
+  GW->>N: Qualify private DNS<br/>three signed reads
+  %%> How:
+  %%> - Match the Hub's catalog digest, an exact authoritative neighbor answer and authoritative NXDOMAIN for the departing name.
   GW->>EN: Bind retirement and holds
   %%> How:
-  %%> - Freeze exact departing Node, Hub peer file, DNS revisions, request identity and target owner. Coordinate shared Hub, Node/name and DNS fences. Stock admission row-locks and marks removing while capturing but passes no explicit lock_key.
+  %%> - Freeze exact departing Node, Hub peer file, DNS revisions, request identity and target owner. Coordinate shared Hub, Node/name and DNS fences. Admission row-locks and marks removing while capturing the intent, then binds the Node operation lock and the Hub peer and DNS holds.
   GW-->>CLI: 202 Accepted<br/>Operation data
   %%> Result:
   %%> - Return the ordinary Operation envelope after bind, including offline intent and request metadata.
@@ -40,15 +43,15 @@ sequenceDiagram
   Note over EN: Check offline consent
   %%> Requirements:
   %%> - For the selected unpinned peer no login is attempted. Stock tries its recorded pinned route where available and requires offline consent for an unreachable target.
-  EN->>N: Withdraw the Hub peer<br/>ORDERS · seven exchanges
+  EN->>N: Withdraw the Hub peer<br/>thirteen signed exchanges
   %%> On the Node:
-  %%> - Read key readiness without exposing key material. Ensure the admitted Hub interface file, safely remove the single peer file, reload admitted peers using the Hub key locally, then independently read service state, live peer state and file absence.
-  EN->>N: Refresh private DNS<br/>ORDERS · eight exchanges
+  %%> - Read the enabled service, key readiness, link settings, complete peer set and both file revisions. Qualify the guarded peer order before writing. Ensure the interface file, remove the single guarded peer file and reconcile the live peer set. Read the enabled service, link settings, remaining peers and file absence again.
+  EN->>N: Refresh private DNS<br/>eleven signed exchanges
   %%> On the Node:
-  %%> - Two parallel before reads, one guarded config apply with backend validation/restart, one listener ensure, two after reads, one listener state read and one independent DNS answer. Verify unrelated names.
+  %%> - Read both files and both DNS answers before the first write. Apply the guarded DNS files with validation and backend restart, then ensure the listener. Independently read both files, the listener and both DNS answers.
   N-->>EN: Deliver terminal evidence
   %%> Result:
-  %%> - The scoped path plans fifteen signed exchanges: ten read replies and five durable mutation receipts. No departing Node host action or signed call is asserted.
+  %%> - The scoped path uses three admission reads and twenty-four worker steps: nineteen read replies and five durable mutation receipts. No departing Node host action or signed call is asserted.
   Note over EN: Settle Node removal
   %%> Result:
   %%> - On verified withdrawal, complete exact record removal, events and retained-on-Node follow-up. A failed, cancelled or interrupted run fails the Node and claimed roles. Expiry records operation.timed_out and invokes the Node removal timeout projection. Hold unresolved resources for the bound worker and resume only from proven effects.

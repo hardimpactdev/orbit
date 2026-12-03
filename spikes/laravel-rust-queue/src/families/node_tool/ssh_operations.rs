@@ -25,7 +25,7 @@ const ACCESS: &str = "node.ssh_access_converge";
 pub(crate) const INVENTORY_PLAN: &str = "node.base_inventory.services.v1";
 pub(crate) const ACCESS_PLAN: &str = "node.ssh_access_converge.linux.v1";
 const APPEND: &str = "append-authorized-key";
-const IDENTITY: &str = "/etc/orbit/swamp-role-worker/ssh-identity";
+pub(super) const IDENTITY: &str = "/etc/orbit/swamp-role-worker/ssh-identity";
 static LOCAL_SSH: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(super) const HANDLER: EngineHandler = EngineHandler {
@@ -35,12 +35,12 @@ pub(super) const HANDLER: EngineHandler = EngineHandler {
 };
 
 pub(crate) fn plans() -> impl Iterator<Item = &'static str> {
-    [INVENTORY_PLAN, ACCESS_PLAN]
+    [INVENTORY_PLAN, ACCESS_PLAN, super::add::PLAN]
         .into_iter()
         .filter(|_| control_node().is_some() && Path::new(IDENTITY).is_file())
 }
 
-fn control_node() -> Option<i64> {
+pub(super) fn control_node() -> Option<i64> {
     std::env::var("ORBIT_RUST_NODE_SSH_CONTROL_NODE")
         .ok()?
         .parse()
@@ -344,7 +344,7 @@ fn failed(code: &str) -> Value {
     json!({"status":"failed","error_code":code})
 }
 
-fn stopped(row: &OpRow, time: i64, deadline: i64) -> Option<Value> {
+pub(super) fn stopped(row: &OpRow, time: i64, deadline: i64) -> Option<Value> {
     if row.cancel_requested_at.is_some() {
         Some(json!({"status":"cancelled","error_code":"operation.cancelled"}))
     } else if time >= deadline {

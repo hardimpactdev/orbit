@@ -3,7 +3,7 @@
 //!
 //! An order in main's shape (a positional array, or an object with only `url`, `budget_ms`, `contains` and `lacks`) runs
 //! main's command line and wait, byte for byte. An object with any other option is a request: curl's final status must be
-//! 2xx, or the status the order names, read with a fixed `--write-out`, and the state reads and curl share one deadline.
+//! 2xx, or match the exact status or status mode named in the order. The state reads and curl share one deadline.
 //!
 //! With `at`, the Node's own `curl` reads the answer inside the network namespace of one Incus instance on it, entered with
 //! `nsenter --net=/proc/<pid>/ns/net`: nothing runs inside the instance. The pid is the instance's init, from the Incus API's
@@ -93,12 +93,26 @@ struct Request {
     /// `body`: the answer that meets the expectation returns `{"body"}`.
     answer: Option<Answer>,
     /// The final status the answer must have. Omitted, curl `--fail` requires a 2xx.
-    status: Option<u16>,
+    status: Option<ExpectedStatus>,
     /// A PEM file of CAs curl trusts for this read. Hostname checking stays on.
     ca: Option<String>,
     /// `host:port:address` for curl `--resolve`. The host and port are the URL's destination.
     /// The TLS host check stays on.
     resolve: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum ExpectedStatus {
+    Exact(u16),
+    Mode(StatusMode),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusMode {
+    Any,
+    Non5xx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -213,7 +227,7 @@ fn shaped(input: &Value) -> bool {
             .all(|key| input.get(*key).is_none_or(Value::is_string))
         && input
             .get("status")
-            .is_none_or(|status| status.as_u64().is_some())
+            .is_none_or(|status| status.is_u64() || status.is_string())
         && input.get("headers").is_none_or(|headers| {
             headers
                 .as_array()
@@ -250,7 +264,10 @@ impl Request {
             && self.headers.iter().all(header)
             && self
                 .status
-                .is_none_or(|status| (100..=599).contains(&status))
+                .is_none_or(|status| match status {
+                    ExpectedStatus::Exact(code) => (100..=599).contains(&code),
+                    ExpectedStatus::Mode(_) => true,
+                })
             && self.ca.as_ref().is_none_or(|path| {
                 // `--cacert` with `--insecure` does not trust that CA: curl skips certificate and hostname checks.
                 !self.insecure && crate::absolute(path) && crate::bounded(path)
@@ -286,14 +303,18 @@ impl Request {
         if self.status.is_none() {
             argv.push("--fail".to_owned());
         }
-        argv.extend(strings(&[
-            "--max-redirs",
-            "0",
-            "--max-filesize",
-            &MAX_FILESIZE.to_string(),
-            "--write-out",
-            STATUS,
-        ]));
+        argv.extend(strings(&["--max-redirs", "0"]));
+        if matches!(self.status, Some(ExpectedStatus::Mode(_)))
+            && self.answer.is_none()
+            && self.prefix.is_none()
+            && self.contains.is_empty()
+            && self.lacks.is_empty()
+        {
+            argv.extend(strings(&["--output", "/dev/null"]));
+        } else {
+            argv.extend(strings(&["--max-filesize", &MAX_FILESIZE.to_string()]));
+        }
+        argv.extend(strings(&["--write-out", STATUS]));
         if pid.is_some() {
             argv.extend(strings(&["--noproxy", "*"]));
         }
@@ -510,11 +531,7 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         out.clear();
     }
     if !final_status(request, &status) {
-        let detail = match request.status {
-            Some(expected) => format!("the final status is not {expected}"),
-            None => "the final status is not 2xx".to_owned(),
-        };
-        return Err(unmet(&detail));
+        return Err(unmet("the final status does not meet the expectation"));
     }
     if !request.met(&out) {
         return Err(unmet("the answer does not meet the expectation"));
@@ -531,13 +548,18 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     Ok(out)
 }
 
-/// The final status is the expected one, or a 2xx when the order names none.
+/// Match the final HTTP status emitted by curl. A transport failure's 000 never matches.
 fn final_status(request: &Request, status: &[u8]) -> bool {
-    let digits = status.len() == STATUS_DIGITS && status.iter().all(u8::is_ascii_digit);
-    match request.status {
-        Some(expected) => digits && status == expected.to_string().as_bytes(),
-        None => digits && status >= b"200".as_slice() && status <= b"299".as_slice(),
+    if status.len() != STATUS_DIGITS || !status.iter().all(u8::is_ascii_digit) {
+        return false;
     }
+    let (low, high): (&[u8], &[u8]) = match request.status {
+        Some(ExpectedStatus::Exact(expected)) => return status == expected.to_string().as_bytes(),
+        Some(ExpectedStatus::Mode(StatusMode::Any)) => (b"100", b"599"),
+        Some(ExpectedStatus::Mode(StatusMode::Non5xx)) => (b"100", b"499"),
+        None => (b"200", b"299"),
+    };
+    (low..=high).contains(&status)
 }
 
 /// Whether `spec` is a `--resolve` pin curl will use for `url`.

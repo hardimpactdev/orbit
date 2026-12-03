@@ -33,6 +33,15 @@ struct Ensure {
     interface: String,
     public_key: String,
     peers: Vec<Peer>,
+    settings: Option<Settings>,
+    from_peers: Option<Peers>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    listen_port: u16,
+    fwmark: u32,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +95,8 @@ pub fn wireguard_key_read(
 pub struct LinkState {
     public_key: Option<String>,
     up: bool,
+    listen_port: u16,
+    fwmark: u32,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +105,7 @@ struct Link {
     flags: Vec<String>,
 }
 
-/// Observes the administrative link state and installed public key of one live interface.
+/// Observes public settings and administrative state of one live interface.
 /// # Errors
 /// Invalid interface, failed read or malformed link state.
 pub fn wireguard_link_read(
@@ -116,9 +127,40 @@ pub fn wireguard_link_read(
     if link.ifname != interface {
         return Err(failure());
     }
+    let Settings {
+        listen_port,
+        fwmark,
+    } = settings(system, &interface)?;
     Ok(LinkState {
         public_key: key(system, &interface)?,
         up: link.flags.iter().any(|flag| flag == "UP"),
+        listen_port,
+        fwmark,
+    })
+}
+
+fn settings(system: &impl System, interface: &str) -> Result<Settings, Failure> {
+    let setting = |field: &str| {
+        command(
+            system,
+            vec!["show".to_owned(), interface.to_owned(), field.to_owned()],
+        )
+    };
+    let listen_port = setting("listen-port")?
+        .trim()
+        .parse()
+        .map_err(|_| failure())?;
+    let mark = setting("fwmark")?;
+    let fwmark = match mark.trim() {
+        "off" => 0,
+        hex => hex
+            .strip_prefix("0x")
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+            .ok_or_else(failure)?,
+    };
+    Ok(Settings {
+        listen_port,
+        fwmark,
     })
 }
 
@@ -138,7 +180,7 @@ pub fn wireguard_peers_read(
     })
 }
 
-/// Converges the exact public allowed-IP peer set while retaining the interface's installed key.
+/// Converges the public peer set and optional settings while retaining the installed key.
 ///
 /// # Errors
 ///
@@ -151,9 +193,16 @@ pub fn wireguard_peers_ensure(
         interface,
         public_key,
         peers: requested,
+        settings: desired_settings,
+        from_peers,
     } = object(input)?;
     validate_interface(&interface)?;
-    if !valid_key(&public_key) || requested.len() > 128 {
+    if !valid_key(&public_key)
+        || requested.len() > 128
+        || desired_settings
+            .as_ref()
+            .is_some_and(|settings| settings.listen_port == 0)
+    {
         return Err(invalid("WireGuard key or peer count"));
     }
     let mut desired = Peers::new();
@@ -181,8 +230,25 @@ pub fn wireguard_peers_ensure(
         return Err(conflict());
     }
     let live = peers(system, &interface)?;
+    if let Some(before) = &from_peers {
+        if before.len() > 128 || (live != *before && live != desired) {
+            return Err(conflict());
+        }
+    }
+
     let mut args = vec!["set".to_owned(), interface.clone()];
     let mut changes = 0;
+    if let Some(wanted) = &desired_settings {
+        let current = settings(system, &interface)?;
+        if current.listen_port != wanted.listen_port {
+            args.extend(["listen-port".to_owned(), wanted.listen_port.to_string()]);
+            changes += 1;
+        }
+        if current.fwmark != wanted.fwmark {
+            args.extend(["fwmark".to_owned(), wanted.fwmark.to_string()]);
+            changes += 1;
+        }
+    }
     for removed in live.keys().filter(|peer| !desired.contains_key(*peer)) {
         args.extend(["peer".to_owned(), removed.clone(), "remove".to_owned()]);
         changes += 1;
@@ -200,7 +266,9 @@ pub fn wireguard_peers_ensure(
         changes += 1;
     }
     if changes != 0 {
-        if key(system, &interface)?.as_ref() != Some(&public_key) {
+        if key(system, &interface)?.as_ref() != Some(&public_key)
+            || (from_peers.is_some() && peers(system, &interface)? != live)
+        {
             return Err(conflict());
         }
         command(system, args)?;
@@ -208,6 +276,11 @@ pub fn wireguard_peers_ensure(
             || peers(system, &interface)? != desired
         {
             return Err(conflict());
+        }
+        if let Some(wanted) = &desired_settings {
+            if settings(system, &interface)? != *wanted {
+                return Err(conflict());
+            }
         }
     }
     Ok(changes)

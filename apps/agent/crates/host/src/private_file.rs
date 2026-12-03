@@ -255,7 +255,17 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
         }
         SealedOwner::Numeric(owner) => owner.ids()?,
     };
-    let entry = locked(system, &path, failed)?;
+    let entry = Entry::open(system, &path).map_err(|_| failed())?;
+    // A guarded replacement can lock the expected inode even when a service
+    // uses the parent directory for its own singleton lock.
+    let locked_file = if from_sha256.is_some() {
+        let (file, meta) = regular(&entry.path).map_err(|_| failed())?.ok_or_else(conflict)?;
+        file.try_lock().map_err(|_| failed())?;
+        Some((file, meta))
+    } else {
+        entry.folder.try_lock().map_err(|_| failed())?;
+        None
+    };
     let recipient = Entry::open(system, &recipient_path).map_err(|_| failed())?;
     for parent in [&entry.folder, &recipient.folder] {
         let metadata = parent.metadata().map_err(|_| failed())?;
@@ -278,7 +288,9 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
     }
     let live = snapshot(system, &entry, MAX_PRIVATE).map_err(|_| failed())?;
     if let Some(current) = &live {
-        if attributes(&current.meta) != ids {
+        if locked_file.as_ref().is_some_and(|(_, meta)| !same_revision(meta, &current.meta))
+            || attributes(&current.meta) != ids
+        {
             return Err(conflict());
         }
         let current = sha256(&current.bytes);

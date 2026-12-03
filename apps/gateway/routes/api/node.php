@@ -10,9 +10,11 @@ use App\Http\Controllers\Api\NodeMetricsController;
 use App\Http\Controllers\Api\NodeRolesController;
 use App\Http\Controllers\Api\NodesController;
 use App\Http\Controllers\Api\NodeSshHostKeysController;
+use App\Http\Middleware\HandleOperationIdempotency;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
 use App\Http\Middleware\RouteRustFamily;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
@@ -64,7 +66,8 @@ Route::middleware([
         ->whereNumber('node')
         ->name('node:wireguard-key');
     Route::delete('nodes/{node}', [NodesController::class, 'destroy'])
-        ->name('node:remove');
+        ->name('node:remove')
+        ->missing(static fn (Request $request) => app(HandleOperationIdempotency::class)->replayRemovedNode($request));
     Route::put(
         'nodes/{servingNode}/access/{consumerNode}',
         [NodeAccessController::class, 'store'],

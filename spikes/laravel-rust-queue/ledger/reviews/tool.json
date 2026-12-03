@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "tool",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:13:27Z",
+  "commit": "9cff8b51d7583b1ca871a5f0d9f7f8f1f90a4fce",
+  "blocking_findings": [],
+  "notes": "Paired live I/O faults verified settled publication, lock retention and cleanup on both sides of link publication. Live cancellation, timeout and lost-receipt recovery remain unverified."
+}

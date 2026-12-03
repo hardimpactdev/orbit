@@ -561,6 +561,7 @@ fn main() -> ExitCode {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
+                    route.post("/engine/role-relocate/manifest", families::node_tool::role_relocate::worker::describe);
                 });
                 families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);

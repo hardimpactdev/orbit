@@ -397,7 +397,7 @@ struct Dispatch {
     route_input: Option<laravel::Result<Value>>,
 }
 
-fn completed_outputs(steps: &[StepRow]) -> Outputs {
+pub(crate) fn completed_outputs(steps: &[StepRow]) -> Outputs {
     steps.iter().filter(|step| step.status == "done")
         .map(|step| (step.name.clone(), StepOutput { output: step.output.clone(), done_ms: step.done_ms }))
         .collect()
@@ -657,12 +657,15 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
             match route_input {
                 Ok(mut input) => {
                     put_content(step.node_id, &mut input).await?;
-                    sign(id, step, input)
+                    sign(id, step, input).await
                 }
                 Err(error) => Err(error),
             }
         } else {
-            rule_input(&input).and_then(|rule| sign(id, step, rule))
+            match rule_input(&input) {
+                Ok(rule) => sign(id, step, rule).await,
+                Err(error) => Err(error),
+            }
         };
         let (wire, nonce, expires) = match order {
             Ok(order) => order,
@@ -768,9 +771,30 @@ fn rule_input(input: &Value) -> laravel::Result<Value> {
     Ok(Value::Object(fields))
 }
 
+fn required_input_feature(action: &str, input: &Value) -> Option<&'static str> {
+    match action {
+        "http.probe" if input["status"].is_string() => Some("http.probe.status_mode"),
+        "apt.apply" if input["desired"]["archive"].is_object() => Some("apt.apply_local_archive"),
+        "ufw.ensure_rule" if input["port"] == "any" && input["protocol"] == "any" =>
+            Some("ufw.ensure_rule_interface_ipv4_any"),
+        _ => None,
+    }
+}
+
+fn reports_input_feature(report: &Value, action: &str, feature: &str) -> bool {
+    [("actions", action), ("features", feature)].into_iter().all(|(key, name)| {
+        report[key].as_array().is_some_and(|items| items.iter().any(|entry| entry == name))
+    })
+}
+
 /// ExecutorOrderSigner::signStep with the executor's own payload type: `<id>:<step>`, a fresh nonce, an 8 s expiry.
-fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Result<(String, String, u64)> {
-    sign_order(id, &step.name, step.node_id, &step.action, &step.target, serde_json::to_value(input).map_err(fail)?)
+async fn sign(id: i64, step: &StepRow, input: Value) -> laravel::Result<(String, String, u64)> {
+    if let Some(feature) = required_input_feature(&step.action, &input)
+        && !reports_input_feature(&node_report(step.node_id).await?, &step.action, feature)
+    {
+        return Err(fail("engine.capability_missing"));
+    }
+    sign_order(id, &step.name, step.node_id, &step.action, &step.target, input)
 }
 
 pub(crate) fn sign_order(id: i64, step: &str, node: i64, action: &str, target: &str, input: Value)
@@ -814,7 +838,7 @@ pub(crate) async fn request_read(operation: i64, node: i64, name: &str, action: 
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
         first_order_expires_ms: None, optional: 0, on_failure: 0, success: None,
     };
-    let (wire, _, _) = sign(operation, &step, input)?;
+    let (wire, _, _) = sign(operation, &step, input).await?;
     let (client, _) = bus().await?;
     let reply = client.request(subjects::node_reads(&node_id(node)?), wire.into()).await.map_err(fail)?;
     let line: Value = serde_json::from_slice(&reply.payload).map_err(fail)?;
@@ -1412,5 +1436,28 @@ mod tests {
         assert_eq!(run("running", "done", 1, Some(11_000), false).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-ended-1".into())));
         assert_eq!(run("running", "done", 1, Some(11_000), true).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-end".into())));
         assert_eq!(run("running", "pending", 2, None, false).event(5_000, 3_000), Some((subjects::ENGINE_DEADLINE, "nudge-9-pending-2".into())));
+    }
+}
+
+
+#[cfg(test)]
+mod input_capability_tests {
+    use super::*;
+
+    #[test]
+    fn signs_extended_inputs_only_for_reports_with_the_action_and_feature() {
+        for (action, input, feature) in [
+            ("http.probe", json!({"status":"any"}), "http.probe.status_mode"),
+            ("http.probe", json!({"status":"non5xx"}), "http.probe.status_mode"),
+            ("ufw.ensure_rule", json!({"port":"any","protocol":"any"}), "ufw.ensure_rule_interface_ipv4_any"),
+        ] {
+            assert_eq!(required_input_feature(action, &input), Some(feature));
+            assert!(!reports_input_feature(&Value::Null, action, feature));
+            assert!(!reports_input_feature(&json!({"actions":[action]}), action, feature));
+            assert!(!reports_input_feature(&json!({"features":[feature]}), action, feature));
+            assert!(reports_input_feature(&json!({"actions":[action],"features":[feature]}), action, feature));
+        }
+        assert_eq!(required_input_feature("http.probe", &json!({"status":403})), None);
+        assert_eq!(required_input_feature("ufw.ensure_rule", &json!({"port":"443","protocol":"any"})), None);
     }
 }

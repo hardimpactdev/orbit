@@ -67,7 +67,7 @@ return [
     'schedule_material_key_file' => env('ORBIT_SCHEDULE_MATERIAL_KEY_FILE', ''),
     'schedule_transient_recipients' => env('ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS', '{}'),
     'rust_tool_key_hosts' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_TOOL_KEY_HOSTS', '')))),
-    'rust_router_apt_source' => env('ORBIT_RUST_ROUTER_APT_SOURCE', ''),
+    'rust_cluster_router_unset_socket' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET', ''),
     'rust_tasks_sync' => (bool) env('ORBIT_RUST_TASKS_SYNC', false),
     'rust_conn_operations_socket' => env('ORBIT_RUST_CONN_OPERATIONS_SOCKET'),
     'rust_analytics_disable_socket' => env('ORBIT_RUST_ANALYTICS_DISABLE_SOCKET', ''),
