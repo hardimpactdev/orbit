@@ -1,0 +1,60 @@
+{
+  "case_id": "instance-complete-prepared-services",
+  "revision": "1d89e0af98f5857fdd7bd04761cd7d4780499df7",
+  "proof": "proof-composed-paired.yaml",
+  "fixture": {
+    "admission": "ordinary signed Create handover on a non-default non-web app-dev clone",
+    "store_before": "inherited js_runtime symlink put in the default before Deploy and carried into the clone",
+    "process": "one new direct Node Process with a single .node-version pin",
+    "selected_version": "24.22.1",
+    "version_source": "copied shared recipe binary"
+  },
+  "parity": {
+    "ready": true,
+    "instance_active": true,
+    "captured_process_active": true,
+    "unit_enabled_and_running": true,
+    "unit_sha256": "706f4980a933ff086518875adc8e5d57b64d8054487caaff7e25367b00d665c7",
+    "converted_private_store": true,
+    "selected_binary_verified": true,
+    "workspace_rights": true,
+    "checkout_and_t3_retained": true
+  },
+  "php": {
+    "default_create_run_id": "1c9e4c78-bcbd-4301-abba-b6151ad250a1",
+    "default_deploy_run_id": "5352a797-eb9f-4c34-8004-2278c11fbcb7",
+    "product_run_id": "646c248d-48e7-498d-8cb8-c6d934a6104d",
+    "proof_run_id": "a668554f-0ae9-4609-a73a-33931817213f",
+    "default_id": 1454902616,
+    "clone_id": 1454902617,
+    "completion_id": 4,
+    "engine_steps": 0,
+    "signed_steps": 0,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "rust": {
+    "default_create_run_id": "eb0393a2-8123-44a3-8826-cdabdf506360",
+    "default_deploy_run_id": "7870d3ac-8c6d-4227-ac06-cf9c371916b5",
+    "engine_run_id": "engine-4",
+    "proof_run_id": "3c637264-0e70-4675-96ba-0b4cbda03ae1",
+    "default_id": 1381410986,
+    "clone_id": 1381410987,
+    "completion_id": 4,
+    "engine_steps": 17,
+    "signed_steps": 12,
+    "node_install_changes": 0,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "post_run_cleanup": {
+    "shared_instance_state": "RUNNING",
+    "disposable_guests": 0,
+    "disposable_guest_volumes": 0,
+    "disposable_guest_acls": 0,
+    "disposable_t3_firewall_rules": 0,
+    "disposable_egress_devices": 0,
+    "transient_workers": 0,
+    "fixture_directories": 0
+  }
+}
