@@ -37,16 +37,19 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
     if input.ingress.is_some() {
         return Err(unavailable());
     }
+    let instance = input
+        .instance
+        .filter(|&instance| instance > 0)
+        .ok_or_else(invalid)?;
     let serving = BTreeSet::from([workload_id, router_id]);
     let root_hash = hex::encode(Sha256::digest(input.root_certificate.as_bytes()));
     if input.route < 1
-        || input.instance < 1
         || workload_id < 1
         || router_id < 1
         || control < 1
         || serving.len() != 2
         || input.serving_nodes.iter().copied().collect::<BTreeSet<_>>() != serving
-        || !input.container
+        || !input.valid_sources()
         || input.wake
         || input.previous_leaf.is_some()
         || !crate::route_engine::valid_domain(&input.domain)
@@ -74,7 +77,7 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
         .find(|node| node.ssh.target.node_id == router_id)
         .ok_or_else(invalid)?;
     let expected_scopes = [
-        (workload, format!("app-instance-{}", input.instance)),
+        (workload, input.workload_scope()),
         (router, format!("route-{}-router", input.route)),
     ];
     if cluster.leaves.len() != expected_scopes.len()
@@ -266,16 +269,8 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
         "connection": connection(&router.ssh)?,
         "probe": object! { "address": workload.ssh.target.host, "port": 443, "domain": input.domain }
     };
-    let access = object! { "user": workload.ssh.target.user, "sites": EMPTY };
-    let phase = object! {
-        "source_access": access, "served_roots": None::<()>, "runtime": None::<()>,
-        "acl": EMPTY, "links": EMPTY
-    };
-    let workload = object! {
-        "node_id": workload_id, "instance_id": input.instance, "control_node_id": control,
-        "host_keys": workload.ssh.target.host_keys, "connection": connection(&workload.ssh)?,
-        "prepare": phase, "selected": phase, "restore": phase
-    };
+    let (workload, acl) =
+        input.workload_plan(instance, &workload.ssh, &connection(&workload.ssh)?)?;
     let ordered_owned = |entries: &[(String, Raw)]| {
         ordered(
             entries
@@ -300,7 +295,7 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
         .collect();
     let create = object! {
         "route_id": input.route, "domain": input.domain, "lan": create_lan, "ingress_ports": EMPTY,
-        "acl": EMPTY, "links": EMPTY, "php_files": EMPTY, "php_tests": EMPTY, "php_reloads": EMPTY,
+        "acl": acl, "links": EMPTY, "php_files": EMPTY, "php_tests": EMPTY, "php_reloads": EMPTY,
         "leaves": leaf_work, "caddy": caddy, "url_lines": EMPTY, "env_files": EMPTY,
         "probes": probes, "ingress": EMPTY, "dns": dns, "awake": EMPTY, "leaf_indexes": [0,1],
         "trust": trust, "root_certificate": input.root_certificate, "site_nodes": serving,

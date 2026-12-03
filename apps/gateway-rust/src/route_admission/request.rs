@@ -428,7 +428,7 @@ pub fn offline(bytes: &[u8]) -> Result<bool, Answer> {
     }
 }
 
-fn valid_root(root: &str) -> bool {
+pub(crate) fn valid_root(root: &str) -> bool {
     root.len() <= 255
         && root.split('/').all(|segment| {
             !matches!(segment, "" | "." | "..")

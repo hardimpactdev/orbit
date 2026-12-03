@@ -21,7 +21,7 @@ macro_rules! object {
 }
 
 mod clustered;
-pub(crate) use clustered::{Clustered, Lan as ClusterLan, Node as ClusterNode};
+pub(crate) use clustered::Clustered;
 
 fn ordered<'a>(fields: impl IntoIterator<Item = (&'a str, Raw)>) -> serde_json::Result<Raw> {
     use serde::ser::{SerializeMap, Serializer};
@@ -41,11 +41,11 @@ fn ordered<'a>(fields: impl IntoIterator<Item = (&'a str, Raw)>) -> serde_json::
 #[derive(Deserialize)]
 pub(crate) struct Input {
     pub(crate) route: i64,
-    pub(crate) instance: i64,
+    pub(crate) instance: Option<i64>,
     pub(crate) domain: String,
-    pub(crate) checkout: String,
-    pub(crate) relative_root: String,
-    pub(crate) application: String,
+    pub(crate) web_root: Option<String>,
+    pub(crate) before_sites: Vec<SourceSite>,
+    pub(crate) after_sites: Vec<SourceSite>,
     pub(crate) laravel: bool,
     #[serde(default)]
     pub(crate) container: bool,
@@ -61,6 +61,64 @@ pub(crate) struct Input {
     pub(crate) root_certificate: String,
     pub(crate) ssh: Ssh,
     pub(crate) probe_ssh: Ssh,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct SourceSite {
+    pub(crate) checkout: String,
+    pub(crate) relative_root: String,
+    pub(crate) application: String,
+}
+
+impl Input {
+    fn workload_scope(&self) -> String {
+        match self.instance {
+            Some(instance) if self.web_root.is_none() => format!("app-instance-{instance}"),
+            _ => format!("route-{}", self.route),
+        }
+    }
+
+    fn valid_sources(&self) -> bool {
+        let sources = self.before_sites.iter().chain(&self.after_sites);
+        if self.container || self.instance.is_none() {
+            sources.count() == 0
+        } else {
+            !self.after_sites.is_empty() && sources.into_iter().all(SourceSite::valid)
+        }
+    }
+
+    fn workload_plan(
+        &self,
+        instance: i64,
+        ssh: &Ssh,
+        connection: &Raw,
+    ) -> laravel::Result<(Raw, Vec<Raw>)> {
+        let node = ssh.target.node_id;
+        let user = &ssh.target.user;
+        let before_sites: Vec<_> = self.before_sites.iter().collect();
+        let after_sites: Vec<_> = self.after_sites.iter().collect();
+        let mut prepare_sites = before_sites.clone();
+        for site in &after_sites {
+            if !prepare_sites.contains(site) {
+                prepare_sites.push(site);
+            }
+        }
+        let acl = acl_commands(node, user, self.laravel, &after_sites)?;
+        let phase = |sites: &[&SourceSite], acl: &[Raw]| -> laravel::Result<Raw> {
+            let access = object! { "user": user, "sites": sites };
+            Ok(object! {
+                "source_access": access, "served_roots": None::<()>, "runtime": None::<()>, "acl": acl, "links": EMPTY
+            })
+        };
+        let workload = object! {
+            "node_id": node, "instance_id": instance, "control_node_id": ssh.control_node_id,
+            "host_keys": ssh.target.host_keys, "connection": connection,
+            "prepare": phase(&prepare_sites, &acl_commands(node, user, self.laravel, &prepare_sites)?)?,
+            "selected": phase(&after_sites, &acl)?,
+            "restore": phase(&before_sites, &acl_commands(node, user, self.laravel, &before_sites)?)?
+        };
+        Ok((workload, acl))
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,7 +200,7 @@ pub(crate) fn unavailable() -> laravel::Error {
     laravel::abort_with(503, "operation.kind_unavailable")
 }
 
-/// Private app Route on one standalone development Node, with optional private DNS publication.
+/// Private app or custom proxy Route on one serving Node.
 #[allow(
     dead_code,
     reason = "The public registration and standalone Route handlers compose this plan"
@@ -155,17 +213,22 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     }
     let leaf = &input.leaf;
     if input.route < 1
-        || input.instance < 1
+        || input.instance.is_some_and(|instance| instance < 1)
+        || input.instance.is_none() && (input.web_root.is_some() || input.container || input.wake)
         || node < 1
         || leaf.placement.node_id != node
         || leaf.placement.user != *user
         || leaf.domain != input.domain
-        || leaf.placement.scope != format!("app-instance-{}", input.instance)
+        || leaf.placement.scope != input.workload_scope()
         || leaf.root_hash != hex::encode(Sha256::digest(input.root_certificate.as_bytes()))
         || input.ssh.target.host_keys.is_empty()
         || input.probe_ssh.control_node_id != input.ssh.control_node_id
         || input.probe_ssh.target.node_id != input.ssh.control_node_id
-        || (!input.container && !valid_checkout(input))
+        || input
+            .web_root
+            .as_deref()
+            .is_some_and(|root| !crate::route_admission::request::valid_root(root))
+        || !input.valid_sources()
         || !crate::route_engine::valid_domain(&input.domain)
         || input.previous_leaf.as_ref().is_some_and(|prior| {
             prior.placement.node_id != node
@@ -287,27 +350,12 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     };
     let mutations = object! { "schema_version": 2, "artifacts": artifacts, "forward": forward, "restore": restore };
 
-    let sites = if input.container {
-        Vec::new()
-    } else {
-        vec![object! {
-            "checkout": input.checkout, "relative_root": input.relative_root,
-            "application": input.application
-        }]
-    };
-    let acl = if input.container {
-        Vec::new()
-    } else {
-        acl_commands(input)?
-    };
-    let access = object! { "user": user, "sites": sites };
-    let phase = object! {
-        "source_access": access, "served_roots": None::<()>, "runtime": None::<()>, "acl": acl, "links": EMPTY
-    };
-    let workload = object! {
-        "node_id": node, "instance_id": input.instance, "control_node_id": input.ssh.control_node_id,
-        "host_keys": input.ssh.target.host_keys, "connection": connection,
-        "prepare": phase, "selected": phase, "restore": phase
+    let (workloads, acl) = match input.instance {
+        Some(instance) => {
+            let (workload, acl) = input.workload_plan(instance, &input.ssh, &connection)?;
+            (vec![workload], acl)
+        }
+        None => (Vec::new(), Vec::new()),
     };
     let awake = if input.wake {
         vec![object! {
@@ -317,16 +365,23 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     } else {
         Vec::new()
     };
-    let prepare_publication = object! {
-        "node_id": node, "user": user, "control_node_id": input.ssh.control_node_id,
-        "host_keys": input.ssh.target.host_keys, "connection": connection,
-        "before": before.caddy, "after": after.caddy, "direction": "forward",
-        "alternatives": [before.caddy, after.caddy, after.caddy, after.caddy]
+    let mut prepare_publications = Vec::new();
+    let prepare_render = if input.instance.is_some() {
+        prepare_publications.push(object! {
+            "node_id": node, "user": user, "control_node_id": input.ssh.control_node_id,
+            "host_keys": input.ssh.target.host_keys, "connection": connection,
+            "before": before.caddy, "after": after.caddy, "direction": "forward",
+            "alternatives": [before.caddy, after.caddy, after.caddy, after.caddy]
+        });
+        ordered([(
+            node.to_string().as_str(),
+            to_raw_value(&input.after.caddy.content)?,
+        )])?
+    } else {
+        to_raw_value(&EMPTY)?
     };
-    let key = node.to_string();
-    let prepare_render = ordered([(key.as_str(), to_raw_value(&input.after.caddy.content)?)])?;
     let preparation = object! {
-        "certificates": [&leaf_data], "lan": EMPTY, "publications": [prepare_publication],
+        "certificates": [&leaf_data], "lan": EMPTY, "publications": prepare_publications,
         "probes": EMPTY, "renders": prepare_render, "upstream_firewalls": EMPTY
     };
     let renders = ordered(
@@ -336,7 +391,7 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     )?;
     let lifecycle = object! {
         "route_id": input.route, "result_route_id": input.route, "effectful": true,
-        "workloads": [workload], "awake": awake, "offline": false, "removal": false,
+        "workloads": workloads, "awake": awake, "offline": false, "removal": false,
         "public_activated": false, "preparation": preparation, "verifications": EMPTY,
         "route_mutations": mutations, "renders": renders
     };
@@ -559,19 +614,17 @@ fn php_snapshot(pools: &[(String, String)], user: &str) -> laravel::Result<Raw> 
     Ok(object! { "configurations": ordered(configurations)?, "account_user": user })
 }
 
-fn valid_checkout(input: &Input) -> bool {
-    valid_directory(&input.checkout)
-        && valid_directory(&input.application)
-        && (input.application == input.checkout
-            || input
-                .application
-                .strip_prefix(&input.checkout)
-                .is_some_and(|suffix| suffix.starts_with('/')))
-        && !input.relative_root.starts_with('/')
-        && !input
-            .relative_root
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
+impl SourceSite {
+    fn valid(&self) -> bool {
+        valid_directory(&self.checkout)
+            && valid_directory(&self.application)
+            && (self.application == self.checkout
+                || self
+                    .application
+                    .strip_prefix(&self.checkout)
+                    .is_some_and(|suffix| suffix.starts_with('/')))
+            && crate::route_admission::request::valid_root(&self.relative_root)
+    }
 }
 
 fn valid_directory(path: &str) -> bool {
@@ -583,57 +636,55 @@ fn valid_directory(path: &str) -> bool {
     })
 }
 
-fn acl_commands(input: &Input) -> laravel::Result<Vec<Raw>> {
-    let node = input.ssh.target.node_id;
-    let checkout = input.checkout.as_str();
-    let root = format!("{checkout}/{}", input.relative_root);
-    let optional_storage = format!("{}/storage/app/public", input.application);
-    let mut paths = vec![root.as_str()];
-    if input.laravel && root.ends_with("/public") {
-        paths.push(&optional_storage);
-    }
+fn acl_commands(
+    node: i64,
+    user: &str,
+    laravel: bool,
+    sites: &[&SourceSite],
+) -> laravel::Result<Vec<Raw>> {
+    let mut checkouts = Vec::new();
+    let mut paths = Vec::new();
     let mut passage = Vec::new();
-    for path in &paths {
-        for parent in Path::new(path)
-            .ancestors()
-            .skip(1)
-            .filter_map(Path::to_str)
-            .filter(|path| *path != "/")
-        {
-            if !passage.contains(&parent) {
-                passage.push(parent);
+    let mut required = BTreeSet::new();
+    for site in sites {
+        if !checkouts.contains(&site.checkout.as_str()) {
+            checkouts.push(site.checkout.as_str());
+        }
+        let root = format!("{}/{}", site.checkout, site.relative_root);
+        required.extend(Path::new(&root).ancestors().map(Path::to_path_buf));
+        let storage = (laravel && root.ends_with("/public"))
+            .then(|| format!("{}/storage/app/public", site.application));
+        for path in std::iter::once(root).chain(storage) {
+            for parent in Path::new(&path)
+                .ancestors()
+                .skip(1)
+                .filter_map(Path::to_str)
+                .filter(|&parent| parent != "/")
+            {
+                if !passage.iter().any(|entry| entry == parent) {
+                    passage.push(parent.to_owned());
+                }
+            }
+            if !paths.contains(&path) {
+                paths.push(path);
             }
         }
     }
-    let required: BTreeSet<_> = Path::new(&root)
-        .ancestors()
-        .filter_map(Path::to_str)
-        .collect();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let as_user = [
         "/usr/sbin/runuser",
         "-u",
-        &input.ssh.target.user,
+        user,
         "--",
         "/usr/bin/env",
         "-C",
         "/",
     ];
-    let command = |argv: Vec<&str>| -> laravel::Result<Raw> {
-        let optional: Vec<_> = argv
-            .iter()
-            .copied()
-            .filter(|path| {
-                (paths.contains(path) || passage.contains(path)) && !required.contains(path)
-            })
-            .collect();
-        if optional.is_empty() {
-            Ok(object! { "node_id": node, "argv": argv })
-        } else {
-            Ok(object! { "node_id": node, "argv": argv, "optional_paths": optional })
-        }
-    };
-    Ok(vec![
-        command(
+    let mut arguments = Vec::new();
+    for checkout in checkouts {
+        arguments.push(
             [
                 as_user.as_slice(),
                 &[
@@ -652,8 +703,8 @@ fn acl_commands(input: &Input) -> laravel::Result<Vec<Raw>> {
                 ],
             ]
             .concat(),
-        )?,
-        command(
+        );
+        arguments.push(
             [
                 as_user.as_slice(),
                 &[
@@ -668,50 +719,70 @@ fn acl_commands(input: &Input) -> laravel::Result<Vec<Raw>> {
                 ],
             ]
             .concat(),
-        )?,
-        command(
-            [
-                &["/usr/bin/setfacl", "-m", "u:caddy:--x", "--"][..],
-                &passage,
-            ]
-            .concat(),
-        )?,
-        command(
-            [
-                as_user.as_slice(),
-                &["/usr/bin/find", "-P"],
-                &paths,
-                &[
-                    "-type",
-                    "d",
-                    "-exec",
-                    "/usr/bin/setfacl",
-                    "-m",
-                    "d:u:caddy:r-x",
-                    "--",
-                    "{}",
-                    "+",
-                ],
-            ]
-            .concat(),
-        )?,
-        command(
-            [
-                as_user.as_slice(),
-                &[
-                    "/usr/bin/setfacl",
-                    "-P",
-                    "-R",
-                    "-n",
-                    "-m",
-                    "u:caddy:r-X",
-                    "--",
-                ],
-                &paths,
-            ]
-            .concat(),
-        )?,
-    ])
+        );
+    }
+    let path_args: Vec<_> = paths.iter().map(String::as_str).collect();
+    let passage_args: Vec<_> = passage.iter().map(String::as_str).collect();
+    arguments.push(
+        [
+            &["/usr/bin/setfacl", "-m", "u:caddy:--x", "--"][..],
+            &passage_args,
+        ]
+        .concat(),
+    );
+    arguments.push(
+        [
+            as_user.as_slice(),
+            &["/usr/bin/find", "-P"],
+            &path_args,
+            &[
+                "-type",
+                "d",
+                "-exec",
+                "/usr/bin/setfacl",
+                "-m",
+                "d:u:caddy:r-x",
+                "--",
+                "{}",
+                "+",
+            ],
+        ]
+        .concat(),
+    );
+    arguments.push(
+        [
+            as_user.as_slice(),
+            &[
+                "/usr/bin/setfacl",
+                "-P",
+                "-R",
+                "-n",
+                "-m",
+                "u:caddy:r-X",
+                "--",
+            ],
+            &path_args,
+        ]
+        .concat(),
+    );
+    arguments
+        .into_iter()
+        .map(|argv| {
+            let optional: Vec<_> = argv
+                .iter()
+                .copied()
+                .filter(|path| {
+                    (path_args.contains(path) || passage_args.contains(path))
+                        && !required.contains(Path::new(path))
+                })
+                .collect();
+            Ok(if optional.is_empty() {
+                object! { "node_id": node, "argv": argv }
+            } else {
+                object! { "node_id": node, "argv": argv, "optional_paths": optional }
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -755,6 +826,7 @@ mod tests {
                 for fixture in [
                     include_str!("../tests/fixtures/native-route-clustered.json"),
                     include_str!("../tests/fixtures/native-route-clustered-dns.json"),
+                    include_str!("../tests/fixtures/native-route-clustered-checkout.json"),
                 ] {
                     #[derive(Deserialize)]
                     struct Fixture {
@@ -853,12 +925,15 @@ mod tests {
     }
 
     #[test]
-    fn private_checkout_plans_match_php_byte_for_byte() {
+    fn private_route_plans_match_php_byte_for_byte() {
         for fixture in [
             STATIC,
             LARAVEL,
             include_str!("../tests/fixtures/native-route-colocated-vpn.json"),
             include_str!("../tests/fixtures/native-route-nested-tld-vpn.json"),
+            include_str!("../tests/fixtures/native-route-web-root.json"),
+            include_str!("../tests/fixtures/native-route-private-proxy.json"),
+            include_str!("../tests/fixtures/native-route-public-without-ingress.json"),
         ] {
             let case: Case = serde_json::from_str(fixture).unwrap();
             let actual = crate::php_json::encode_ordered(&build(&case.input).unwrap()).unwrap();
@@ -869,7 +944,11 @@ mod tests {
                 .position(|(a, b)| a != b);
             assert!(
                 actual == expected,
-                "PHP byte difference at {first_difference:?}"
+                "{}: PHP byte difference at {first_difference:?}: actual {:?}, expected {:?}",
+                case.input.domain,
+                first_difference.map(|i| &actual[i.saturating_sub(30)..actual.len().min(i + 80)]),
+                first_difference
+                    .map(|i| &expected[i.saturating_sub(30)..expected.len().min(i + 80)]),
             );
         }
     }
@@ -878,9 +957,8 @@ mod tests {
     fn container_publication_leaves_checkout_access_and_acl_empty() {
         let mut input = serde_json::from_str::<Case>(STATIC).unwrap().input;
         input.container = true;
-        input.checkout.clear();
-        input.application.clear();
-        input.relative_root.clear();
+        input.before_sites.clear();
+        input.after_sites.clear();
         let value = serde_json::to_value(build(&input).unwrap()).unwrap();
         for phase in ["prepare", "selected", "restore"] {
             let workload = &value["route_lifecycle"]["workloads"][0][phase];
@@ -892,6 +970,14 @@ mod tests {
             value["route_create"]["caddy"][0]["content"],
             input.after.caddy.content
         );
+    }
+
+    #[test]
+    fn refuses_source_access_outside_the_checkout() {
+        let fixture = include_str!("../tests/fixtures/native-route-web-root.json");
+        let mut input = serde_json::from_str::<Case>(fixture).unwrap().input;
+        input.after_sites[1].relative_root = "../private".into();
+        assert!(build(&input).is_err());
     }
 
     #[test]
