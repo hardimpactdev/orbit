@@ -49,14 +49,17 @@ final readonly class SwampCommandStep
     {
         $reply = $this->read('workflow.run.search', ['workflow' => $workflow, 'inputs' => $identity,
             'tags' => ['orbit_start_key' => $key], 'limit' => 2]);
-        $rows = $reply['data']['results'] ?? null;
+        $data = $reply['data'] ?? null;
+        $rows = is_array($data) ? ($data['results'] ?? null) : null;
         if (($reply['total'] ?? null) === 0 && $rows === []) {
             return null;
         }
-        $row = $rows[0] ?? null;
+        $row = is_array($rows) ? ($rows[0] ?? null) : null;
+        $tags = is_array($row) ? ($row['tags'] ?? null) : null;
         if (($reply['total'] ?? null) !== 1 || ! is_array($rows) || ! array_is_list($rows) || count($rows) !== 1
             || ! is_array($row) || ($row['workflowName'] ?? null) !== $workflow || isset($row['parentRun'])
-            || ($row['tags']['orbit_start_key'] ?? null) !== $key || ! is_string($id = $row['runId'] ?? null) || ! Str::isUuid($id)
+            || ! is_array($tags) || ($tags['orbit_start_key'] ?? null) !== $key
+            || ! is_string($id = $row['runId'] ?? null) || ! Str::isUuid($id)
             || ! $this->stepIdentity($row, $identity)) {
             throw $this->unavailable();
         }
