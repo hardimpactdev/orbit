@@ -189,6 +189,48 @@ pub(crate) enum PreparedPlan<'a> {
     Wake,
 }
 
+/// Record the destroy child with the stock Instance fence and no request
+/// idempotency key. The enclosing Task Operation owns replay for the pair.
+#[allow(
+    dead_code,
+    reason = "The Task lifecycle admission calls this with its prepared intent"
+)]
+pub(crate) async fn record_native_destroy(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller: &str,
+    request_id: Option<&str>,
+    reserve: impl AsyncFnOnce(&mut AnyTransaction<'_>, i64) -> laravel::Result<()>,
+) -> laravel::Result<i64> {
+    let invalid = || crate::engine::fail("engine.instance_plan_mismatch");
+    let instance = input["instance_id"].as_i64().ok_or_else(invalid)?;
+    let node = input["node_id"].as_i64().ok_or_else(invalid)?;
+    let budget = input["run_budget_seconds"].as_i64().ok_or_else(invalid)?;
+    let now = crate::engine::now();
+    let mut child = tx.begin().await?;
+    let operation = child
+        .query("insert into operations
+            (kind,operation_version,child_versions,target_type,target_id,node_id,lock_key,input,state,
+             status,sequence,attempts,triggered_by,request_id,created_at,updated_at)
+            values ('instance.destroy',1,'[]','instance',?,?,?,?,'[]','queued',1,0,?,?,?,?) returning id")
+        .bind(instance)
+        .bind(node)
+        .bind(format!("instance:{instance}"))
+        .bind(input.to_string())
+        .bind(caller)
+        .bind(request_id)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(invalid)?;
+    reserve(&mut child, operation).await?;
+    bind_prepared(&mut child, operation, PreparedPlan::NativeDestroy, budget).await?;
+    crate::firewall_notices::operation(&mut child, operation, true, true).await?;
+    child.commit().await?;
+    Ok(operation)
+}
+
 /// Bind a prepared plan to an existing queued, fenced Instance Operation in the writer
 /// transaction. The caller owns request validation, placement, idempotency and publication holds.
 /// Publish the engine start after commit when the Operation has an engine owner. A completion
