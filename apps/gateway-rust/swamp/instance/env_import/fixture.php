@@ -70,6 +70,12 @@ if ($phase === 'seed') {
     if ($owner === 'rust') {
         DB::table('nodes')->where('id', 2)->update(['user' => 'orbit']);
     }
+    if ($owner === 'rust') {
+        DB::table('nodes')->insert([
+            ['id' => 3, 'name' => 'proof-inactive', 'status' => 'failed', 'wireguard_ip' => '127.0.0.3'],
+            ['id' => 4, 'name' => 'proof-no-access', 'status' => 'active', 'wireguard_ip' => '127.0.0.4'],
+        ]);
+    }
     DB::table('node_roles')->insert([
         ['node_id' => 1, 'role' => 'gateway', 'status' => 'active'],
         ['node_id' => 1, 'role' => 'swamp', 'status' => 'active'],
@@ -114,6 +120,30 @@ $checks = [
 ];
 if ($owner === 'rust') {
     $replay = json_decode(file_get_contents($base.'/replay.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
+    $accepted = json_decode(file_get_contents($base.'/accepted.json'), true, flags: JSON_THROW_ON_ERROR);
+    $rpc = json_decode(file_get_contents($base.'/mcp-replay.json'), true, flags: JSON_THROW_ON_ERROR);
+    $mcp = json_decode($rpc['result']['content'][0]['text'], true, flags: JSON_THROW_ON_ERROR);
+    $checks['mcp_replays_same_operation'] = ($mcp['poll']['tool'] ?? null) === 'operation-show'
+        && ($mcp['operation']['id'] ?? null) === $operation->id
+        && ($mcp['operation']['kind'] ?? null) === 'instance.env_import';
+    $requests = [$accepted['meta']['request_id'], $mcp['meta']['request_id']];
+    foreach (['unknown', 'inactive', 'no-access', 'invalid', 'outage', 'rollback'] as $name) {
+        $response = json_decode(file_get_contents($base.'/'.$name.'.json'), true, flags: JSON_THROW_ON_ERROR);
+        $requests[] = $response['meta']['request_id'];
+        if ($name === 'rollback') {
+            $checks['php_switchback_replays_same_operation'] = $response['data']['id'] === $operation->id;
+        } else {
+            $code = match ($name) {
+                'unknown', 'inactive' => 'peer.identity_unknown',
+                'no-access' => 'node_access.required',
+                'invalid' => 'validation.failed',
+                'outage' => 'instance.gateway_unavailable',
+            };
+            $checks[str_replace('-', '_', $name).'_error'] = $response['error']['code'] === $code;
+        }
+    }
+    $checks['one_activity_per_request'] = count(array_unique($requests)) === count($requests)
+        && array_all($requests, static fn (string $id): bool => DB::table('activity_log')->where('request_id', $id)->count() === 1);
     $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['idempotent_replay'] = $replay['id'] === $operation->id;
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'

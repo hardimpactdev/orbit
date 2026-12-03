@@ -300,6 +300,39 @@ act)
             date +%s%3N >terminal.ms
             if [[ $case_name == env_import && $owner == rust ]]; then
                 api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
+                rpc=$(php -r 'echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+                    "params" => ["name" => "env-import", "arguments" => ["instance" => "1", "replace" => false, "Idempotency-Key" => $argv[1]]]],
+                    JSON_THROW_ON_ERROR);' "${base##*/}")
+                api --fail -H 'Content-Type: application/json' --data "$rpc" http://127.0.0.1:18431/mcp >mcp-replay.json
+
+                probe() {
+                    local expected=$1 name=$2
+                    shift 2
+                    local actual
+                    actual=$(api -o "$name.json" -w '%{http_code}' -H 'Content-Type: application/json' "$@")
+                    [[ $actual == "$expected" ]]
+                }
+                url=http://127.0.0.1:18431/api/v1/instances/1/environment/import
+                probe 403 unknown --interface 127.0.0.5 --data "$data" "$url"
+                probe 403 inactive --interface 127.0.0.3 --data "$data" "$url"
+                probe 403 no-access --interface 127.0.0.4 --data "$data" "$url"
+                probe 422 invalid --data '{"replace":"1"}' "$url"
+
+                # Disconnect the public Unix endpoint without interrupting the private receipt worker.
+                mv instance.sock instance.offline
+                trap 'mv -f "$base/instance.offline" "$base/instance.sock"' EXIT
+                probe 503 outage --data "$data" "$url"
+                (
+                    cd "$base/source/apps/gateway"
+                    ORBIT_RUST_FAMILIES= php -S 127.0.0.1:18432 -t public public/index.php
+                ) >"$base/rollback.log" 2>&1 &
+                rollback=$!
+                trap 'kill "$rollback" 2>/dev/null || :; mv -f "$base/instance.offline" "$base/instance.sock"' EXIT
+                for ((i=0;i<50;i++)); do
+                    if api --fail http://127.0.0.1:18432/up >/dev/null 2>&1; then break; fi
+                    sleep .1
+                done
+                probe 202 rollback -H "Idempotency-Key: ${base##*/}" --data "$data"                     http://127.0.0.1:18432/api/v1/instances/1/environment/import
             fi
             exit 0
         fi

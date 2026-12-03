@@ -78,3 +78,15 @@ pub(crate) fn register(routing: &mut laravel::routing::Routing) {
         );
     });
 }
+
+pub(crate) fn public_ingress(
+    method: &laravel::axum::http::Method,
+    uri: &laravel::axum::http::Uri,
+) -> bool {
+    *method == laravel::axum::http::Method::POST
+        && uri
+            .path()
+            .strip_prefix("/api/v1/instances/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(_, action)| action == "environment/import")
+}
