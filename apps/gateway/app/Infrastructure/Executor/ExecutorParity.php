@@ -9,7 +9,7 @@ use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
-use App\Infrastructure\Caddy\Build\CaddySiteRoles;
+use App\Infrastructure\Fleet\Footprint\CaddyFootprintArtifact;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
@@ -126,6 +126,7 @@ final readonly class ExecutorParity
         private SshKeyProvider $keys,
         private KnownHostsStore $knownHosts,
         private DevelopmentCaddyConfigRenderer $routes,
+        private CaddyFootprintArtifact $caddy,
     ) {}
 
     /**
@@ -158,7 +159,7 @@ final readonly class ExecutorParity
                 $state !== 'active' => 'executor.inactive',
                 $running !== $expected => 'executor.running_build_differs',
                 $unrecorded !== [] => 'instance.frozen_unrecorded',
-                $proxies === null && CaddySiteRoles::nodeExpectsCaddy($node->id) => 'caddy.config_unreadable',
+                $proxies === null && $this->caddy->applies($node) => 'caddy.config_unreadable',
                 $wrong !== [] => 'caddy.activation_proxy_wrong',
                 default => null,
             };
