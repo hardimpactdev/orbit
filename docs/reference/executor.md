@@ -1851,7 +1851,7 @@ The last fact is the whole of `refs/heads/`, and no count stands for it: two rea
 
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
-With `git.worktree.index_flags`, send `index_flags: true` alongside `counts_only` to include `hidden_index_flags`. It reports whether any tracked index entry uses skip-worktree or assume-unchanged. The counts include submodule changes even if the repository normally ignores them. The read returns no path names.
+On a Node advertising `git.worktree.index_flags`, send `index_flags: true` alongside `counts_only` to include `hidden_index_flags`. It reports whether any tracked index entry uses skip-worktree or assume-unchanged. The counts include submodule changes even if the repository normally ignores them. The read returns no path names.
 
 `"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref. Git checks the raw ref instead: when `symbolic-ref HEAD` through every level names another ref than `--no-recurse` does, the ref `HEAD` names is symbolic, existing or dangling, and the read refuses `git.ref_symbolic`.
 
