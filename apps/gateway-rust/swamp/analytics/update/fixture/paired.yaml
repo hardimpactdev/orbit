@@ -57,6 +57,9 @@ jobs:
               else:
                   assert observed["run_id"].startswith("engine-")
                   assert observed["engine_steps"] == 2
+          if len(sys.argv[2:]) == 2:
+              stock, rust = [json.loads((base / f"{owner}.json").read_text()) for owner in sys.argv[2:]]
+              assert stock.get("reverb_lifecycle") == rust.get("reverb_lifecycle"), "Analytics Reverb lifecycle differs"
           print("analytics update verified")
           PYTHON
   - name: assert-comparison

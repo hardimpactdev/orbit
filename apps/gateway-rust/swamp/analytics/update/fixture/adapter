@@ -20,6 +20,11 @@ case "$action" in
             done
         fi
         printf 'analytics-update\n' >"$base/proof"
+        if [[ -d $bundle/reverb ]]; then
+            for item in reverb reverb.sh reverb-subscriber.php broadcast-projector.php; do
+                ln -s "$bundle/$item" "$base/$item"
+            done
+        fi
         ln -s "$bundle/$owner" "$base/source"
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;

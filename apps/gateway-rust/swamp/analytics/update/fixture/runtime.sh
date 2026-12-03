@@ -85,6 +85,14 @@ sudo -n "$base/docker/docker" run -d --name "$name" --network host --log-driver 
     --entrypoint /entrypoint.sh ghcr.io/plausible/community-edition:v3.2.1 run >/dev/null
 before=$(sudo -n "$base/docker/docker" inspect --format '{{.Id}} {{.State.StartedAt}}' "$name")
 timeout 36 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8000/api/health; do sleep .3; done'
+if [[ -f $base/reverb.sh ]]; then
+    bash "$base/reverb.sh" "$base"
+    if [[ $owner == rust ]]; then
+        printf 'APP_KEY=%s\n' "$APP_KEY" > .env
+        export ORBIT_RUST_DIRECT_BROADCAST=true
+        export ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+    fi
+fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222
     mkdir "$base/keys"
@@ -106,6 +114,7 @@ if [[ $owner == rust ]]; then
         "$base/worker" serve >"$base/rust-http.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    progress_pid=$!
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .1; done' _ "$base/consumer.log"
     sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1
     sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
@@ -113,7 +122,22 @@ if [[ $owner == rust ]]; then
 fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 -v >"$base/queue.log" 2>&1 &
+if [[ $owner == stock-php ]]; then
+    progress_pid=$!
+fi
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/cert.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"
+if [[ -f $base/reverb-subscriber.php ]]; then
+    php "$base/reverb-subscriber.php" "$base" analytics:update analytics.update >"$base/reverb-subscriber.log" 2>&1 &
+    subscriber=$!
+    for _ in {1..100}; do
+        [[ ! -e $base/subscribed-private-orbit ]] || break
+        kill -0 "$subscriber"
+        sleep .1
+    done
+    test -e "$base/subscribed-private-orbit"
+    kill -STOP "$progress_pid"
+    printf '%s\n' "$progress_pid" >"$base/progress.pid"
+fi
 php "$base/observe.php" "$base" "$owner" >"$base/operation.json"
 after=$(sudo -n "$base/docker/docker" inspect --format '{{.Id}} {{.State.StartedAt}}' "$name")
 [[ "$before" == "$after" ]]

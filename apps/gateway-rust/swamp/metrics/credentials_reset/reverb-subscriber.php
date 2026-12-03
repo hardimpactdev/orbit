@@ -12,6 +12,8 @@ $app = require getcwd().'/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 
 $base = $argv[1];
+$command = $argv[2] ?? 'metrics:credentials:reset';
+$kind = $argv[3] ?? 'metrics.credentials_reset';
 $api = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(5)->withOptions(['proxy' => '']);
 $gateway = 'http://127.0.0.2:18431/api/v1/';
 try {
@@ -34,8 +36,8 @@ try {
             } elseif ($event === 'pusher:error') {
                 throw new RuntimeException('Reverb refused the request');
             } elseif (in_array($event, ['activity.created', 'activity.updated', 'operation.created', 'operation.updated'], true)) {
-                if (($data['data']['command'] ?? null) === 'metrics:credentials:reset'
-                    || ($data['data']['kind'] ?? null) === 'metrics.credentials_reset') {
+                if (($data['data']['command'] ?? null) === $command
+                    || ($data['data']['kind'] ?? null) === $kind) {
                     file_put_contents("$base/reverb-events.jsonl",
                         json_encode(['channel' => $frame['channel'], 'event' => $event, 'payload' => $data], JSON_THROW_ON_ERROR)."\n",
                         FILE_APPEND);
@@ -56,6 +58,6 @@ try {
         }
     }
 } catch (Throwable) {
-    fwrite(STDERR, "Metrics Reverb subscriber failed\n");
+    fwrite(STDERR, "Gateway Reverb subscriber failed\n");
     exit(1);
 }
