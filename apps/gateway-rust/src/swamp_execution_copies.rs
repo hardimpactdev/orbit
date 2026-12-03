@@ -46,6 +46,7 @@ pub(crate) async fn stage(
 #[derive(laravel::db::FromRow)]
 struct Pending {
     id: i64,
+    kind: String,
     node_id: i64,
     state: String,
     failures: i64,
@@ -79,7 +80,7 @@ where
     let db = gateway_db()?;
     let pending = db
         .query(
-            "select id,node_id,state,
+            "select id,kind,node_id,state,
             coalesce(json_extract(state,'$.swamp_execution_copies.failures'),0) as failures
          from operations where status = 'queued'
          and cancel_requested_at is null
@@ -151,6 +152,13 @@ async fn record_failure(tx: &mut AnyTransaction<'_>, row: &Pending) -> laravel::
         return Ok(());
     }
 
+    if row.kind == "analytics.enable" {
+        // The workflow never started, so no remote publisher still owns its holds.
+        tx.query("delete from route_publication_holds where operation_id=?")
+            .bind(row.id)
+            .statement()
+            .await?;
+    }
     engine::change(
         tx,
         row.id,

@@ -13,7 +13,7 @@ struct CheckoutTarget {
 
 /// Qualify every stored Route before a whole-Node publication. A Node with a Route
 /// that the Rust projectors cannot resolve must retain its last published build.
-pub(super) async fn capture(
+pub(crate) async fn capture(
     tx: &mut AnyTransaction<'_>,
     node_id: i64,
 ) -> laravel::Result<Vec<RouteSite>> {

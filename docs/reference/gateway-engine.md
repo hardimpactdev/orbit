@@ -897,6 +897,8 @@ Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted wi
 
 With the `websocket` family enabled, PHP relays app creation, app destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb. A fresh create returns `websocket.gateway_unavailable` if the private worker cannot answer.
 
+With the `analytics` family enabled, the public instance Analytics enable route checks the caller's access to the Instance's owning Node in Rust. The private worker admits the tracking Routes and captures their Caddy and private DNS publication. It seals Plausible management credentials for the native Swamp workflow. A qualified private publication can use the existing signed receipt plan.
+
 The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.

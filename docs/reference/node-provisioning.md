@@ -343,6 +343,8 @@ Converge the swamp role on the Swamp Node before the first Gateway release that 
 
 `orbit-node-*` worker tokens and `orbit-worker-issuer` are out of scope: no placement targets a per-Node worker, and nothing uses the issuer. The Gateway's own tokens renew from the Gateway ([Renew the Swamp read and run tokens](/reference/gateway-environment#renew-the-swamp-read-and-run-tokens)); it starts this service through `/usr/local/lib/orbit-swamp/gateway-token renew-node` over its managed SSH.
 
+The Gateway Rust worker uses the released Gateway checkout, web root, and agent delivery manifest when it prepares Analytics publication. It reads extension private hostnames through the Gateway registry. [Gateway engine](/reference/gateway-engine#rust-development-worker)
+
 ### Caddy reloads
 
 Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `0644`) with `net.ipv4.tcp_migrate_req = 1` so the Linux kernel migrates queued connections across socket reloads instead of resetting them. The PHP SDK also retries `GET` and `HEAD` requests once after 250 ms on empty replies.

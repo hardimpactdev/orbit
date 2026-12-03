@@ -350,6 +350,7 @@ pub struct CommandAudit {
     id: i64,
     started: Instant,
     properties: Value,
+    instance: Option<(i64, i64)>,
 }
 
 fn audit_input(fields: &Value) -> Value {
@@ -403,6 +404,7 @@ impl CommandAudit {
             id,
             started,
             properties,
+            instance: None,
         })
     }
 
@@ -410,7 +412,26 @@ impl CommandAudit {
         self.properties["input"] = audit_input(fields);
     }
 
+    pub fn record_instance(
+        &mut self,
+        id: i64,
+        node: i64,
+        source_layout: &str,
+        branch_override: Option<&str>,
+    ) {
+        self.instance = Some((id, node));
+        self.properties["source_layout"] = json!(source_layout);
+        self.properties["branch_override"] = json!(branch_override);
+    }
+
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
+        let target = self.instance.map(|(_, node)| node).or(node);
+        let subject = self.instance.map(|(instance, _)| instance).or(node);
+        let subject_type = if self.instance.is_some() {
+            Some("instance")
+        } else {
+            node.map(|_| "App\\Models\\Node")
+        };
         let code = if status >= 400 {
             Some(
                 body["error"]["code"]
@@ -423,16 +444,16 @@ impl CommandAudit {
         gateway_db()?
             .query(
                 "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
-                subject_type = case when ? is null then null else 'App\\Models\\Node' end,
+                subject_type = ?,
                 subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
             )
             .bind(if status >= 400 { "failed" } else { "succeeded" })
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(node)
-            .bind(node)
-            .bind(node)
+            .bind(subject_type)
+            .bind(subject)
+            .bind(target)
             .bind(self.id)
             .statement()
             .await?;

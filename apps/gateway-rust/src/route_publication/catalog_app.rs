@@ -169,7 +169,8 @@ async fn project(
                 {
                     continue;
                 }
-                if let Some(site) = materialize(tx, &route, &targets, None, node, site).await? {
+                if let Some(mut site) = materialize(tx, &route, &targets, None, node, site).await? {
+                    site.secondary = true;
                     sites.push(site);
                 }
             }

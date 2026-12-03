@@ -5,7 +5,7 @@ mod catalog_app;
 mod catalog_container;
 mod catalog_proxy;
 mod catalog_router;
-mod catalog_routes;
+pub(crate) mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;

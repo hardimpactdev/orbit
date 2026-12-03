@@ -65,3 +65,17 @@ it('forwards Analytics update only when its operation is enabled', function (): 
     config(['orbit.rust_excluded_operations' => 'analytics.update']);
     expect(RouteRustFamily::publicBackend($request))->toBeNull();
 });
+
+it('forwards Analytics enable only for the selected operation', function (): void {
+    config([
+        'orbit.rust_families' => 'analytics',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $route = Route::getRoutes()->getByName('instance:analytics:enable');
+    $request = Request::create('/api/v1/instances/42/analytics', 'POST');
+    $request->setRouteResolver(static fn () => $route);
+
+    expect(RouteRustFamily::publicBackend($request))->toBe(['family' => 'analytics', 'socket' => '/test/backend.sock']);
+    config(['orbit.rust_excluded_operations' => 'analytics.enable']);
+    expect(RouteRustFamily::publicBackend($request))->toBeNull();
+});

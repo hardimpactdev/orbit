@@ -140,6 +140,10 @@ try {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
+        $environment['ORBIT_HOME'] = config()->string('orbit.home');
+        $environment['ORBIT_AGENT_DELIVERY'] = config()->string('orbit.agent.delivery');
+        $environment['ORBIT_GATEWAY_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+        $environment['ORBIT_GATEWAY_WEB'] = config()->string('orbit.gateway_web');
         $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
         $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'] = $layout->isPlainCheckout()

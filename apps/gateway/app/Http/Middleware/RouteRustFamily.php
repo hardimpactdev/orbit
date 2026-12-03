@@ -67,6 +67,7 @@ final readonly class RouteRustFamily
     private const array ANALYTICS_OPERATIONS = [
         'POST' => [
             'analytics:update' => ['analytics', 'analytics.update'],
+            'instance:analytics:enable' => ['analytics', 'analytics.enable'],
         ],
     ];
 

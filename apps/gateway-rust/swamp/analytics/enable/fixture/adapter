@@ -34,6 +34,8 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     safe = re.findall(
         r"analytics (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+|stack: [a-z0-9-]+)|"
         r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
+        r"Gateway Reverb subscriber failed \([A-Za-z\\]+, status [0-9]+, line [0-9]+\)|"
+        r'family-ingress \["POST","/api/v1/instances/[0-9]+/analytics","[0-9.]+",[0-9]{3}\]|'
         r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
         r"SSL certificate problem|SSL_ERROR_SYSCALL|TLS connect error|tls: internal error|"
         r"subject name does not match|could not resolve host|connection reset by peer|"
@@ -50,6 +52,21 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     )
     if safe:
         diagnostics[path.name] = sorted(set(safe))
+    if path.name in ("rust.log", "rust-listener.log"):
+        typed = []
+        for line in log.splitlines():
+            if not line.startswith("<3>{"):
+                continue
+            try:
+                entry = json.loads(line[3:])
+            except ValueError:
+                continue
+            if entry.get("route") != "instance:analytics:enable":
+                continue
+            typed.append({key: entry[key] for key in ("status", "code", "error_type", "origin", "error_chain")})
+        if typed:
+            diagnostics[path.name + "-typed"] = typed
+
 
 workflows = {
     "38e1a160-f17b-4d31-b77c-36dfd78ed570": "analytics.enable",

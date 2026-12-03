@@ -29,6 +29,7 @@ pub struct RouteSite {
     pub undeployed: bool,
     pub certificate_scope: Option<String>,
     pub public_listener: bool,
+    pub secondary: bool,
     pub unavailable: bool,
     pub upstreams: Vec<String>,
     pub local_unix_upstream: Option<String>,

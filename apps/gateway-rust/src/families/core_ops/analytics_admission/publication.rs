@@ -32,12 +32,13 @@ pub async fn contributions_from_worker(
 pub async fn capture(
     tx: &mut AnyTransaction<'_>,
     config: Config<'_>,
-    contributions: BTreeMap<i64, Contributions>,
+    contributions: &BTreeMap<i64, Contributions>,
 ) -> laravel::Result<BTreeMap<i64, Value>> {
     let mut files = BTreeMap::new();
-    for (node, descriptors) in contributions {
+    for (&node, descriptors) in contributions {
         let catalog =
-            StoredCatalog::capture_with_contributions(tx, node, config, descriptors).await?;
+            StoredCatalog::capture_with_contributions(tx, node, config, descriptors.clone())
+                .await?;
         files.insert(node, catalog.render_stored()?);
     }
     Ok(files)
@@ -45,12 +46,11 @@ pub async fn capture(
 
 /// Capture the final publication using transient Route rows. Roll the projection
 /// back before admission commits so the workflow keeps owning its checkpoints.
-pub async fn prospective(
+pub async fn prospective<T>(
     tx: &mut AnyTransaction<'_>,
-    config: Config<'_>,
-    contributions: BTreeMap<i64, Contributions>,
     publish: &[i64],
-) -> laravel::Result<BTreeMap<i64, Value>> {
+    capture: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T>,
+) -> laravel::Result<T> {
     tx.query("savepoint orbit_analytics_caddy")
         .statement()
         .await?;
@@ -66,7 +66,7 @@ pub async fn prospective(
             .statement()
             .await?;
         }
-        capture(tx, config, contributions).await
+        capture(tx).await
     }.await;
     tx.query("rollback to orbit_analytics_caddy")
         .statement()
@@ -128,7 +128,7 @@ mod tests {
                 gateway_checkout: "/srv/gateway", gateway_web: "/srv/web", gateway_home: file.path(),
                 gateway_release_node: None, websocket_port: 8790, activation: None,
             };
-            assert!(prospective(&mut tx, config, contributions_from_worker("test", 7, []).await?, &[1]).await?.is_empty());
+            assert!(prospective(&mut tx, &[1], async |tx| capture(tx, config, &contributions_from_worker("test", 7, []).await?).await).await?.is_empty());
             let state = tx.query("select json_array(status,sites_published,transition_node_id,transition_cluster_id,replacement_step)
                 from routes where id=1").scalar::<String>().await?.unwrap();
             assert_eq!(serde_json::from_str::<Value>(&state)?, json!(["pending",0,10,20,null]));

@@ -22,6 +22,7 @@ pub enum Action {
         base_url: String,
         probes: Vec<Value>,
     },
+    #[cfg(test)]
     Disable,
 }
 
@@ -98,6 +99,7 @@ impl Publication {
                 result["base_url"] = json!(base_url);
                 result["probes"] = json!(probes);
             }
+            #[cfg(test)]
             Action::Disable => {
                 result["check_nodes"] = json!(retire_nodes);
                 result["lan_remove"] = json!([]);

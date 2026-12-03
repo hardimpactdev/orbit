@@ -40,6 +40,9 @@ pub(crate) enum Operation {
     AnalyticsUpdate {
         version: String,
     },
+    AnalyticsEnable {
+        payload: crate::families::core_ops::analytics_admission::admit_enable::Request,
+    },
     MetricsCredentialReset {},
     CaddyContributions {
         node: i64,
@@ -99,7 +102,6 @@ pub(crate) async fn caddy_contributions(
     Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
 }
 
-#[allow(dead_code, reason = "Shared worker client for DNS admission families")]
 pub(crate) async fn dns_contributions(
     request_id: &str,
     caller: i64,
@@ -177,6 +179,30 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 analytics_update::admit(&version, &request.request_id, request.replay).await
             }
             Operation::AnalyticsUpdate { .. } => Ok(invalid()),
+            Operation::AnalyticsEnable { payload } => {
+                crate::families::core_ops::analytics_admission::admit_enable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                )
+                .await
+                .or_else(|cause| {
+                    crate::public_http::report_failure(
+                        &request.request_id,
+                        "instance:analytics:enable",
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("analytics.gateway_unavailable"),
+                        Some(&cause),
+                    );
+                    Ok(activity_http::error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "analytics.gateway_unavailable",
+                        "The Gateway could not reach the handler for this family.",
+                        json!({}),
+                    ))
+                })
+            }
             Operation::MetricsCredentialReset {} => {
                 metrics_credential_admission::commit(&request.request_id, request.replay).await
             }
@@ -299,6 +325,40 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+
+    #[test]
+    fn analytics_enable_round_trips_publication_descriptors() {
+        let caddy = Contributions::from_provider(1, br#"{"node_id":1,"sites":[]}"#).unwrap();
+        let request = Request {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            caller: 1,
+            replay: Some(Replay {
+                key: "key".into(),
+                fingerprint: "a".repeat(64),
+            }),
+            operation: Operation::AnalyticsEnable {
+                payload: crate::families::core_ops::analytics_admission::admit_enable::Request {
+                    instance: 1,
+                    instance_node: 1,
+                    input: crate::families::core_ops::analytics_admission::input::EnableInput {
+                        hosts: vec![],
+                        timezone: "UTC".into(),
+                        goals: vec![],
+                    },
+                    caddy: vec![(1, caddy)],
+                    dns: Some(
+                        dns::decode_contributions(
+                            br#"[{"name":"collector.example","address":"10.44.0.1"}]"#,
+                        )
+                        .unwrap(),
+                    ),
+                },
+            },
+        };
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(encoded, serde_json::to_vec(&decoded).unwrap());
     }
 
     #[test]

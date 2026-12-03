@@ -71,7 +71,9 @@ impl TrackingRoute<'_> {
         if sites.iter().all(|site| site.public_listener)
             && let Some(router) = self.secondary.iter().find(|router| router.node == node)
         {
-            sites.push(self.proxy(router, upstream));
+            let mut site = self.proxy(router, upstream);
+            site.secondary = true;
+            sites.push(site);
         }
         sites
     }
