@@ -27,6 +27,11 @@ $require = static function (bool $condition, string $check): void {
     }
 };
 
+set_exception_handler(static function (Throwable $failure): never {
+    fwrite(STDERR, sprintf("Release audit exception %s at line %d\n", $failure::class, $failure->getLine()));
+    exit(1);
+});
+
 switch ($action) {
     case 'seed':
         [$type, $key] = explode(' ', $read('host.pub'));
@@ -48,7 +53,7 @@ switch ($action) {
         }
         foreach (['inactive' => ['127.0.0.2', 'failed'], 'no-access' => ['127.0.0.3', 'active']] as $name => [$address, $status]) {
             Node::withoutEvents(static fn () => Node::query()->create([
-                'name' => $name, 'wireguard_ip' => $address, 'status' => $status,
+                'name' => $name, 'wireguard_ip' => $address, 'public_ssh_host' => $address, 'status' => $status,
                 'platform' => 'linux', 'architecture' => 'x86_64', 'user' => 'orbit',
             ]));
         }
@@ -88,10 +93,6 @@ switch ($action) {
         Operation::query()->sole();
         break;
     case 'inspect':
-        set_exception_handler(static function (Throwable $failure): never {
-            fwrite(STDERR, sprintf("Release audit exception %s at line %d\n", $failure::class, $failure->getLine()));
-            exit(1);
-        });
         $operation = Operation::query()->sole();
         $id = (int) $read('operation');
         $record = (int) $read('record');
