@@ -910,6 +910,8 @@ With the `websocket` family enabled, PHP relays app creation, rotation, destruct
 
 An authorized keyed create or rotate retry returns HTTP 202 with the original Operation when the caller, target, and input match, even if the private worker is unavailable. A fresh create or rotate returns HTTP 503 `websocket.gateway_unavailable` if the worker cannot answer.
 
+The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
+
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.

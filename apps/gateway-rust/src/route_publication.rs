@@ -11,6 +11,7 @@ pub mod change;
 pub mod checkout;
 mod container_site;
 pub mod contributions;
+pub mod dns;
 pub mod topology;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
