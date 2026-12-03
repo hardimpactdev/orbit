@@ -187,15 +187,28 @@ impl Observer<'_> {
                 .all(|key| held[*key] == expected[*key]))
     }
 
-    /// No final symlink is followed by the Node. The Gateway checks the actual named target.
-    pub(super) async fn held_link(&self, path: &str, want: &str) -> Result<bool> {
+    /// Stock records the canonical parent and the immediate target leaf, even when
+    /// that leaf is itself a symlink. Resolve it separately when checking the final file.
+    async fn recorded_link_matches(&self, path: &str, recorded: &Value) -> Result<bool> {
         let held = self
             .read("file.read", path, json!({"entries":{"limit":1}}))
             .await?;
-        Ok(held["state"] == "present"
-            && held["type"] == "symlink"
-            && held["listing"]["state"] == "target"
-            && held["listing"]["target"] == want)
+        if held["state"] != "present"
+            || held["type"] != "symlink"
+            || held["listing"]["state"] != "target"
+        {
+            return Ok(false);
+        }
+        let target = held["listing"]["target"]
+            .as_str()
+            .ok_or_else(observation_failed)?;
+        let Some((parent, leaf)) = link_parent(path, target) else {
+            return Ok(false);
+        };
+        let Some(parent) = self.resolve(&parent).await? else {
+            return Ok(false);
+        };
+        Ok(recorded == &json!(format!("{}/{leaf}", parent.trim_end_matches('/'))))
     }
 
     /// Verify the instruction folder's held bytes and Unix readability exactly as the stock seed writer does.
@@ -623,10 +636,11 @@ pub(super) async fn qualified_seed(
                 let path = item["path"].as_str().ok_or_else(observation_failed)?;
                 let target = item["target"].as_str().ok_or_else(observation_failed)?;
                 let resolved = observer.resolve(target).await?;
-                observer.held_link(path, target).await?
+                observer
+                    .recorded_link_matches(path, &manifest["links"][path])
+                    .await?
                     && resolved.is_some()
-                    && (manifest["links"][path] == target
-                        || manifest["links"][path] == json!(resolved))
+                    && observer.resolve(path).await? == resolved
             }
             "trust" => {
                 *phase = "guest_trust";
@@ -650,8 +664,12 @@ pub(super) async fn qualified_seed(
                 observer.managed_file(item, manifest, &ca_digest).await?
                     && observer.resolve(&named).await?.as_deref() == Some(path)
                     && observer.resolve(&hash_link).await?.as_deref() == Some(path)
-                    && manifest["links"][&named] == path
-                    && manifest["links"][&hash_link] == path
+                    && observer
+                        .recorded_link_matches(&named, &manifest["links"][&named])
+                        .await?
+                    && observer
+                        .recorded_link_matches(&hash_link, &manifest["links"][&hash_link])
+                        .await?
                     && bundles.is_some_and(|bundles| {
                         !bundles.is_empty()
                             && cert_hashes(ca).is_subset(&bundles)
@@ -772,6 +790,25 @@ async fn purge_units(observer: &Observer<'_>) -> Result<Vec<String>> {
         }
     }
     Ok(units)
+}
+
+fn link_parent(path: &str, target: &str) -> Option<(String, String)> {
+    let destination = if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        format!("{}/{target}", path.rsplit_once('/')?.0)
+    };
+    let (parent, leaf) = destination.rsplit_once('/')?;
+    one_component(leaf).then(|| {
+        (
+            if parent.is_empty() {
+                "/".to_owned()
+            } else {
+                parent.to_owned()
+            },
+            leaf.to_owned(),
+        )
+    })
 }
 
 fn one_component(name: &str) -> bool {
@@ -1059,5 +1096,20 @@ mod tests {
         stock.update(b"d . 100\nf a.php 101 12\nd child 102\ni app/timestamp.1 103\n");
         assert_eq!(resumed.finalize(), stock.finalize());
         assert_eq!(cursor.work.len(), 2);
+    }
+
+    #[test]
+    fn retained_certificate_alias_records_its_immediate_target_leaf() {
+        let hash_link = "/etc/ssl/certs/12345678.0";
+        let named = "orbit-managed-root-ca.pem";
+        assert_eq!(
+            link_parent(hash_link, named),
+            Some(("/etc/ssl/certs".into(), named.into()))
+        );
+        assert_eq!(
+            link_parent(hash_link, "/usr/local/share/orbit-root.crt"),
+            Some(("/usr/local/share".into(), "orbit-root.crt".into()))
+        );
+        assert_eq!(link_parent(hash_link, "/"), None);
     }
 }
