@@ -538,9 +538,7 @@
       ]
     },
     "instance.php_index": {
-      "blockers": [
-        "Verify the ordinary Rust-owned refresh against the retained stock seed through a passing live paired proof, including manifest, snapshot recovery, and unit resumption."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -553,20 +551,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "742c3e449b",
-        "missing_primitives": [
-          "Verify the remaining stock seed preparation and manifest requirements against the executor catalogue."
-        ],
+        "commit": "9594274e27",
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_php_index.rs",
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_php_index_policy.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.php_index",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "php-index-retakes-same-commit-seed",
@@ -576,6 +572,16 @@
           "run_id": "a7acc893-e23d-4a18-a119-5b5ab090d9b2",
           "verdict": "passed",
           "verified_at": "2026-12-02T23:02:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/php_index/proof.yaml"
+        },
+        {
+          "case_id": "php-index-retakes-same-commit-seed-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/php_index/evidence/paired.json",
+          "notes": "Both native proofs passed the same-commit retake and booted-seed symbol lookup. PHP run 30902457-1640-4b2c-8de7-c2e8ec20fc36. Rust executed 13 successful signed steps. Both legs left zero fixtures.",
+          "php_vs_rust_parity": true,
+          "run_id": "2c16fdf3-7414-4e0b-a88e-ba09f7786039",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:31:47Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/php_index/proof.yaml"
         }
       ]
