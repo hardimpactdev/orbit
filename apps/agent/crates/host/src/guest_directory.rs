@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rustix::fs::{FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
+use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 use serde::Deserialize;
 
 use crate::{Failure, GuestRevision, System, at::At, bounded, guest::split, invalid, strings};
@@ -13,6 +13,7 @@ pub(crate) struct Publish {
     pub(crate) from_revision: GuestRevision,
     pub(crate) replacing: Option<GuestRevision>,
     pub(crate) uid: u32,
+    pub(crate) gid: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +122,7 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
         from_revision,
         replacing,
         uid,
+        gid,
     } = input;
     let (Some((parent, live_name)), Some((stage_parent, staged_name))) =
         (split(&path), split(&staged))
@@ -131,6 +133,7 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
         || !bounded(&staged)
         || !at.valid()
         || [0, u32::MAX].contains(&uid)
+        || [0, u32::MAX].contains(&gid)
         || parent != stage_parent
         || live_name == staged_name
     {
@@ -160,9 +163,6 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
             .guest_ids(stat.st_uid, stat.st_gid)
             .is_ok_and(|(owner, _)| owner == uid)
     };
-    if !owned(&fstat(&folder).map_err(|_| failed())?) {
-        return Err(conflict());
-    }
     let observe = |name| match openat(
         &folder,
         name,
@@ -198,17 +198,41 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
     }) {
         return Err(conflict());
     }
-    let flags = match (&replacing, live) {
-        (None, None) => RenameFlags::NOREPLACE,
+    let behavior = match (&replacing, live) {
+        (None, None) => "--update=none-fail",
         (Some(expected), Some(stat))
             if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
                 && GuestRevision::from_stat(&stat).as_ref() == Some(expected) =>
         {
-            RenameFlags::EXCHANGE
+            "--exchange"
         }
         _ => return Err(conflict()),
     };
-    renameat_with(&folder, staged_name, &folder, live_name, flags).map_err(|_| failed())?;
+    let args = strings(&[
+        "/usr/bin/setpriv",
+        "--reuid",
+        &uid.to_string(),
+        "--regid",
+        &gid.to_string(),
+        "--init-groups",
+        "--",
+        "/usr/bin/mv",
+        behavior,
+        "--no-copy",
+        "--no-target-directory",
+        "--",
+        &staged,
+        &path,
+    ]);
+    let argv = at.exec_local(Duration::from_secs(5), &args);
+    if system
+        .exec_bounded(7, &argv, 4 * 1024)
+        .map_err(|_| failed())?
+        .code
+        != Some(0)
+    {
+        return Err(failed());
+    }
     still()?;
     if !observe(live_name)?.as_ref().is_some_and(same_inode) || !displaced(observe(staged_name)?) {
         return Err(conflict());

@@ -234,7 +234,7 @@ it('stages an inherited store with an exact exchange guard and cleanup after sta
         foreach ($requests as $key => [$action, $input]) {
             $answers[$key] = match ($input['path']) {
                 $store.'.complete-12' => ['state' => 'absent'],
-                dirname($store) => ['kind' => 'directory', 'metadata' => ['uid' => 33]],
+                dirname($store) => ['kind' => 'directory', 'metadata' => ['uid' => 2750, 'gid' => 33, 'mode' => '2770']],
                 $store => ['kind' => 'symlink', 'metadata' => ['revision' => $revision]],
                 '/opt/orbit-runtime/current/vite-plus-home' => $directory(),
                 '/opt/orbit-runtime/current/vite-plus-home/js_runtime/node' => $directory(['24.22.1']),
@@ -252,6 +252,7 @@ it('stages an inherited store with an exact exchange guard and cleanup after sta
     expect(array_keys($graph))->toBe(['store-stage', 'store-node', 'store-copy-24-22-1', 'store-stage-revision', 'store-publish', 'store-retire-stage'])
         ->and($graph['store-publish']['from_step'])->toBe('store-stage-revision')
         ->and($graph['store-publish']['input']['publication']['replacing'])->toBe($revision)
+        ->and($graph['store-publish']['input']['publication']['gid'])->toBe(33)
         ->and($graph['store-publish']['input']['publication']['staged'])->toBe($store.'.complete-12')
         ->and($graph['store-retire-stage']['cleanup_after'])->toBe('store-stage');
 });

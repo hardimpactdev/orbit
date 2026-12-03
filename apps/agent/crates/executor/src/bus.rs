@@ -777,7 +777,7 @@ mod tests {
             "file.ensure.path_guard",
             "file.ensure.guest_move",
             "file.ensure.guest_metadata",
-            "file.ensure.guest_directory_publish",
+            "file.ensure.guest_directory_publish_account",
             "file.ensure.guest_directory_copy",
             "file.ensure.account",
             "systemd.unit.read_at",

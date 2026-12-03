@@ -628,7 +628,22 @@ fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
 
 #[test]
 fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
-    let guest = Box::new();
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert!(argv.windows(8).any(|fields| fields == strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--", "/usr/bin/mv",
+        ])));
+        let move_at = argv.iter().position(|part| part == "/usr/bin/mv").unwrap();
+        let arguments = &argv[move_at + 1..];
+        assert_eq!(&arguments[1..4], strings(&["--no-copy", "--no-target-directory", "--"]));
+        let output = std::process::Command::new("/usr/bin/mv")
+            .args(&arguments[..4])
+            .args(arguments[4..].iter().map(|path| guest.guest(path)))
+            .output().unwrap();
+        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
     guest.write("/proc/4242/root/srv/source/marker", b"private");
     guest.write("/proc/4242/root/shared/marker", b"shared");
     let folder = guest.guest("/srv").metadata().unwrap();
@@ -643,7 +658,7 @@ fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
     let source = revision("/srv/source");
     let old = revision("/srv/live");
     let mut order = json!({"at": at(), "state":"publish_directory", "publication":{
-        "path":"/srv/live","staged":"/srv/source","from_revision":source,"replacing":source,"uid":1000
+        "path":"/srv/live","staged":"/srv/source","from_revision":source,"replacing":source,"uid":1000,"gid":1001
     }});
     assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
     assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"shared");
@@ -654,7 +669,7 @@ fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
     assert_eq!(std::fs::read_link(guest.guest("/srv/source")).unwrap(), Path::new("../shared"));
     assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
 
-    order["publication"] = json!({"path":"/srv/new","staged":"/srv/live","from_revision":revision("/srv/live"),"uid":1000});
+    order["publication"] = json!({"path":"/srv/new","staged":"/srv/live","from_revision":revision("/srv/live"),"uid":1000,"gid":1001});
     assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
     assert!(!live.exists());
     assert_eq!(std::fs::read(guest.guest("/srv/new/marker")).unwrap(), b"private");

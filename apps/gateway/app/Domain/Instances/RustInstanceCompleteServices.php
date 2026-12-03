@@ -201,7 +201,7 @@ final readonly class RustInstanceCompleteServices
         }
         if (($storeChanges !== [] || $demand !== []) && ! $this->receipts->available('instance.complete', $node,
             $demand === [] ? [] : ['vite.node.select', 'vite.node.install'],
-            $storeChanges === [] ? [] : ['file.ensure.guest_directory_publish', 'file.ensure.guest_directory_copy'])) {
+            $storeChanges === [] ? [] : ['file.ensure.guest_directory_publish_account', 'file.ensure.guest_directory_copy'])) {
             return $this->refused('node-capabilities');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
@@ -464,9 +464,12 @@ final readonly class RustInstanceCompleteServices
             'home' => $this->stat($at, dirname(self::PrivateStore)),
             ...($inherited ? ['inherited' => $this->stat($at, self::PrivateStore)] : []),
         ]);
+        $homeMode = data_get($checks, 'home.metadata.mode');
         if ($checks === null || ($checks['staged']['state'] ?? null) !== 'absent'
             || ($checks['home']['kind'] ?? null) !== 'directory'
-            || data_get($checks, 'home.metadata.uid') !== InstanceHostIntent::AppUid) {
+            || ! is_string($homeMode)
+            || ! ((data_get($checks, 'home.metadata.uid') === InstanceHostIntent::AppUid && (octdec($homeMode) & 0300) === 0300)
+                || (data_get($checks, 'home.metadata.gid') === InstanceHostIntent::AppGid && (octdec($homeMode) & 0030) === 0030))) {
             return null;
         }
         $previous = data_get($checks, 'inherited.metadata.revision');
@@ -494,7 +497,7 @@ final readonly class RustInstanceCompleteServices
             'store-stage-revision' => ['action' => $action, 'input' => $stat, 'expect' => ['kind' => 'directory'], 'capture' => 'directory_revision'],
             'store-publish' => ['action' => 'file.ensure', 'from_step' => 'store-stage-revision', 'input' => [
                 'at' => $at, 'state' => 'publish_directory', 'publication' => [
-                    'path' => self::PrivateStore, 'staged' => $staged, 'uid' => InstanceHostIntent::AppUid,
+                    'path' => self::PrivateStore, 'staged' => $staged, ...$owner,
                     ...($inherited ? ['replacing' => $previous] : []),
                 ],
             ]],
