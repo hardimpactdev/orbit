@@ -1,4 +1,6 @@
 //! Shared Route publication checks for Gateway admissions.
+pub mod topology;
+
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use laravel::db::AnyTransaction;
