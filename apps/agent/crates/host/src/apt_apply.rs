@@ -168,8 +168,8 @@ fn lock(system: &impl System, path: &str, deadline: Instant) -> Result<File, Fai
         return Err(busy());
     }
     let request = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
+        l_type: libc::c_short::try_from(libc::F_WRLCK).map_err(|_| busy())?,
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).map_err(|_| busy())?,
         l_start: 0,
         l_len: 0,
         l_pid: 0,

@@ -1,4 +1,4 @@
-//! Loads a bounded plain pg_dump into one empty, OID-bound PostgreSQL database.
+//! Loads a bounded plain `pg_dump` into one empty, OID-bound PostgreSQL database.
 
 use std::{fs::File, io::Read as _, os::unix::fs::MetadataExt as _, path::Path};
 
@@ -73,7 +73,7 @@ fn unknown() -> Failure {
 fn read_file(input: &Input) -> Result<String, Failure> {
     let path = &input.path;
     if path.len() > 1024
-        || !path.ends_with(".sql")
+        || !path.as_bytes().ends_with(b".sql")
         || !path.strip_prefix('/').is_some_and(|relative| {
             relative.split('/').all(|segment| {
                 !matches!(segment, "" | "." | "..")
@@ -127,7 +127,7 @@ fn read_file(input: &Input) -> Result<String, Failure> {
                 file.take(MAX_BYTES + 1)
                     .read_to_string(&mut dump)
                     .map_err(|_| file_refused())?;
-                if dump.len() as u64 != meta.len() {
+                if usize::try_from(meta.len()).ok() != Some(dump.len()) {
                     return Err(file_refused());
                 }
                 Ok(dump)
@@ -187,7 +187,7 @@ async fn table(client: &Client, name: &str, table: Table<'_>) -> Result<(), Fail
     let args = table
         .values
         .iter()
-        .map(|column| column as &(dyn ToSql + Sync))
+        .map(|column| -> &(dyn ToSql + Sync) { column })
         .collect::<Vec<_>>();
     client.execute(
         &format!("INSERT INTO {relation} SELECT {values} FROM UNNEST({placeholders}) AS input({aliases})"),
@@ -237,6 +237,7 @@ async fn recover(
 /// # Errors
 ///
 /// The dump, ownership, empty target, or commit could not be established.
+#[expect(clippy::too_many_lines, reason = "Keep the transaction, replay marker, and commit evidence in one sequence")]
 pub fn postgres_plain_load(
     order: &VerifiedOrder,
     key: &Path,
@@ -342,7 +343,7 @@ pub fn postgres_plain_load(
             let commit = Commit {
                 xid,
                 tables: expected,
-                bytes_read: dump.len() as u64,
+                bytes_read: u64::try_from(dump.len()).map_err(|_| file_refused())?,
             };
             let evidence = json!(commit);
             run.check()?;

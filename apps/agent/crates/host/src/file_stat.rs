@@ -53,6 +53,7 @@ impl GuestRevision {
 /// The modification time of one regular file, in UTC Unix seconds.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FileStat {
     /// The opened parent has no entry at this name.
     Absent,

@@ -48,7 +48,9 @@ Address every blocking finding and repeat affected checks before merging.
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
 | `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
 
-Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
+Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The agent cache action pins the Rust compiler for both checks and cache warming.
+
+The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
 
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 

@@ -295,7 +295,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     }
     if let Some(revision) = input.get("link_revision") {
         let path = input.get("path").and_then(serde_json::Value::as_str);
-        if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+        if revision != true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
             return Err(invalid("link_revision: true needs a Node path alone"));
         }
         let path = path.filter(|path| absolute(path)).ok_or_else(|| invalid("path"))?;
@@ -317,7 +317,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         None => None,
         Some(value @ serde_json::Value::Object(_)) if at.is_none() && seal_to.is_some() && filesystem.is_none() && entries.is_none() => {
             let guard: Guard = parse(&value)?;
-            if !(1..=SEALED_BOUND as u64).contains(&guard.max_size) {
+            if !usize::try_from(guard.max_size).is_ok_and(|bytes| (1..=SEALED_BOUND).contains(&bytes)) {
                 return Err(invalid("guard max_size: 1 to 1048576"));
             }
             Some(guard)
@@ -485,6 +485,7 @@ fn seal(mut read: Read, key: &str) -> Result<Read, Failure> {
 }
 
 /// The Node's own path, read without following a final link.
+#[expect(clippy::fn_params_excessive_bools, reason = "The flag requests a link revision in the same no-follow read")]
 fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Option<&Guard>, link_revision: bool) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let guard_unmet = || Failure::new("file.read_guard_unmet", "the file did not meet the read guard");
@@ -538,7 +539,7 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
                 let mut bytes = Vec::new();
                 (&mut stream).take(guard.max_size + 1).read_to_end(&mut bytes).map_err(failed)?;
                 let after = stream.metadata().map_err(failed)?;
-                if bytes.len() as u64 != again.len()
+                if usize::try_from(again.len()).ok() != Some(bytes.len())
                     || after.len() != again.len()
                     || after.uid() != again.uid()
                     || (after.ctime(), after.ctime_nsec()) != (again.ctime(), again.ctime_nsec())

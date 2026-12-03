@@ -29,6 +29,7 @@ struct Invocation {
     pid: u32,
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "Used directly as the adapter passed to Result::map_err")]
 fn failed(detail: impl ToString) -> Failure {
     Failure::new("unit.executable_unreadable", detail.to_string())
 }
@@ -56,7 +57,7 @@ impl Invocation {
     }
 }
 
-/// Read the SHA-256 of the current executable of one active service's MainPID.
+/// Read the SHA-256 of the current executable of one active service's `MainPID`.
 ///
 /// # Errors
 ///
@@ -149,7 +150,7 @@ fn fingerprint(metadata: &Metadata) -> (u64, u64, u64, i64, i64) {
 
 fn hash(reader: impl Read, max_bytes: u64, deadline: Instant) -> Result<String, Failure> {
     let mut reader = reader.take(max_bytes + 1);
-    let mut buffer = [0; 32 * 1024];
+    let mut buffer = vec![0; 32 * 1024];
     let mut digest = Sha256::new();
     loop {
         remaining(deadline)?;

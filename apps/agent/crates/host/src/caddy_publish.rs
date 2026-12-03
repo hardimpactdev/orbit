@@ -143,7 +143,7 @@ impl Candidate {
                     && meta.nlink() == 1
                     && meta.mode() & 0o022 == 0 =>
             {
-                fs::remove_file(&path)?
+                fs::remove_file(&path)?;
             }
             Ok(_) => {
                 return Err(io::Error::other(
@@ -184,6 +184,7 @@ impl Drop for Candidate {
     }
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "Used directly as the adapter passed to Result::map_err")]
 fn write_failure(error: io::Error) -> Failure {
     Failure::new("config.write_failed", error.to_string())
 }
@@ -195,6 +196,7 @@ fn conflict() -> Failure {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "Keep validation, guarded publication, reload, and recovery in order")]
 pub(crate) fn apply(system: &impl System, input: &Value) -> Result<u32, Failure> {
     let input: Input = parse(input)?;
     let relative = Path::new(&input.path);

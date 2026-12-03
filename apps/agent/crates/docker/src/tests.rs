@@ -108,7 +108,7 @@ struct State {
 }
 
 struct Fake {
-    _dir: tempfile::TempDir,
+    directory: tempfile::TempDir,
     socket: String,
     state: Arc<Mutex<State>>,
 }
@@ -127,7 +127,7 @@ impl Fake {
             }
         });
         Self {
-            _dir: dir,
+            directory: dir,
             socket: socket.display().to_string(),
             state,
         }
@@ -1044,7 +1044,7 @@ fn presence_read_distinguishes_a_missing_container_from_an_inspect_failure() {
         .overrides
         .insert("json", (500, None, None));
     assert_eq!(read(), Err("docker.api_failed"));
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -1085,7 +1085,7 @@ fn fenced_absence_refuses_a_replacement_a_rename_and_an_ambiguous_inspect() {
         code(&fake.order(&json!({"state": "absent", "expected_id": "abc"}))),
         Err("docker.input_invalid")
     );
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -2668,7 +2668,7 @@ fn volume_read_confirms_retention_and_returns_only_requested_labels() {
         json!({"name": "data", "labels": {"managed": "yes"}})
     );
     assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -2692,7 +2692,7 @@ fn volume_read_refuses_unrelated_or_unowned_volumes_without_writes() {
         "docker.volume_unrelated"
     );
     assert_eq!(fake.volume_data("data").as_deref(), Some("foreign"));
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -2709,7 +2709,7 @@ fn volume_read_rejects_mutation_and_invalid_ownership_inputs() {
         volume_read(&order).expect_err("empty ownership labels").code,
         "docker.input_invalid"
     );
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -2863,7 +2863,7 @@ fn volume_create_rejects_missing_json_content_type_and_client_sends_it() {
 }
 
 fn validator_order(fake: &Fake) -> Value {
-    let path = fake._dir.path().join("candidate.yml");
+    let path = fake.directory.path().join("candidate.yml");
     std::fs::write(&path, "scrape_configs: []\n").expect("stage the candidate");
     let digest = format!("sha256:{}", "a".repeat(64));
     hold_image(fake, "prom/prometheus", &digest, "local-image", &[]);
@@ -2936,7 +2936,7 @@ fn promtool_reclaims_its_own_stale_container_and_preserves_a_foreign_one() {
         promtool_validate(&order, "42:validate").expect_err("foreign container").code,
         "docker.promtool_name_in_use"
     );
-    assert!(fake.changing().is_empty());
+    assert_eq!(fake.changing().len(), 0);
     fake.change("candidate-validator", |found| {
         found.labels.insert("com.prometheus.validation.order".to_owned(), "42:validate".to_owned());
     });
@@ -2949,12 +2949,12 @@ fn promtool_reclaims_its_own_stale_container_and_preserves_a_foreign_one() {
 fn promtool_rejects_unpinned_images_unsafe_paths_and_custom_commands() {
     let fake = Fake::new();
     let order = validator_order(&fake);
-    let link = fake._dir.path().join("linked.yml");
+    let link = fake.directory.path().join("linked.yml");
     std::os::unix::fs::symlink(order["path"].as_str().expect("path"), &link).expect("symlink");
     for (key, value) in [
         ("image", json!("prom/prometheus:latest")),
         ("path", json!(link)),
-        ("path", json!(fake._dir.path())),
+        ("path", json!(fake.directory.path())),
         ("argv", json!(["/bin/sh"])),
         ("timeout_seconds", json!(5)),
     ] {
@@ -2965,7 +2965,7 @@ fn promtool_rejects_unpinned_images_unsafe_paths_and_custom_commands() {
             "docker.input_invalid"
         );
     }
-    assert!(fake.requests().is_empty());
+    assert_eq!(fake.requests().len(), 0);
 }
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

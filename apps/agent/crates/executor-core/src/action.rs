@@ -532,7 +532,7 @@ actions! {
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.
     SystemdUnitExecStartRead = "systemd.unit.exec_start.read", Host, Node, read_only;
-    /// Read the digest of one active service's MainPID executable, bound to its invocation.
+    /// Read the digest of one active service's `MainPID` executable, bound to its invocation.
     SystemdUnitExecutableRead = "systemd.unit.executable.read", Host, Node, read_only;
     /// List failed units from the local system manager within a time and size budget.
     SystemdUnitFailedList = "systemd.unit.failed_list", Host, Node, read_only;

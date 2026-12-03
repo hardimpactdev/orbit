@@ -44,6 +44,7 @@ struct Acl {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_field_names, reason = "Match the signed Postgres identity fields")]
 struct Identity {
     database_oid: u32,
     owner_oid: u32,
@@ -213,8 +214,8 @@ async fn identity(
         &[&schema, &owner_oid, &database_oid],
     ).await.map_err(|_| stale())?.try_get(0).map_err(|_| query_failed())?;
     Ok(Identity {
-        owner_oid,
         database_oid,
+        owner_oid,
         schema_oid,
     })
 }
@@ -245,7 +246,7 @@ pub fn postgres_schema_acl_read(order: &VerifiedOrder, key: &Path) -> Result<Val
              ORDER BY c.oid LIMIT $3",
             &[&identity.schema_oid, &identity.owner_oid, &LIMIT],
         ).await.map_err(|_| query_failed())?;
-        if rows.len() >= LIMIT as usize {
+        if rows.len() >= usize::try_from(LIMIT).map_err(|_| query_failed())? {
             return Err(stale());
         }
         let mut relations = Vec::with_capacity(rows.len());
@@ -346,6 +347,7 @@ impl Acl {
     }
 }
 
+#[expect(clippy::fn_params_excessive_bools, reason = "Read and write use the same validated database transaction")]
 fn acl(order: &VerifiedOrder, key: &Path, write: bool) -> Result<Value, Failure> {
     let input: Acl = database_run::input(order)?;
     input.validate()?;

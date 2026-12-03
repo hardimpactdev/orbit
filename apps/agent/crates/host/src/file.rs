@@ -150,6 +150,7 @@ struct NodeFile {
 /// read, `file.source_missing`, `file.source_link`, `file.source_not_file`, `file.source_alias` or `file.source_mismatch`
 /// for a source path that is not a plain file of its own with the named digest, `owned_revision_conflict` when a guarded
 /// file changed outside the render, and `file.ensure_failed` for any failed change, read or read-back.
+#[expect(clippy::too_many_lines, reason = "Keep the inode checks, revision fence, and publication sequence together")]
 pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     if input.get("at").is_some() {
         return file_in(system, input);

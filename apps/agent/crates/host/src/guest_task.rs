@@ -174,13 +174,13 @@ fn process_rows(output: &str, members: &[u32]) -> Option<Vec<Value>> {
         let line = line.trim();
         let (pid, rest) = line.split_once(char::is_whitespace)?;
         let pid = pid.parse::<u32>().ok()?;
-        let mut tokens = rest.trim_start().split_whitespace();
-        let ppid = tokens.next()?;
-        let sid = tokens.next()?;
-        let tty = tokens.next()?;
+        let mut fields = rest.split_whitespace();
+        let parent = fields.next()?;
+        let sid = fields.next()?;
+        let tty = fields.next()?;
         let comm = rest
             .trim_start()
-            .strip_prefix(ppid)?
+            .strip_prefix(parent)?
             .trim_start()
             .strip_prefix(sid)?
             .trim_start()
@@ -190,7 +190,7 @@ fn process_rows(output: &str, members: &[u32]) -> Option<Vec<Value>> {
             || rows
                 .insert(
                     pid,
-                    json!({"pid": pid, "ppid": ppid.parse::<u32>().ok()?,
+                    json!({"pid": pid, "ppid": parent.parse::<u32>().ok()?,
             "sid": sid.parse::<u32>().ok()?, "tty": tty, "comm": comm}),
                 )
                 .is_some()
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(cgroup_members_match(cgroup, &[4, 5]), Some(true));
         assert_eq!(cgroup_members_match(cgroup, &[4]), Some(false));
         assert_eq!(
-            cgroup_members_match(&cgroup.replacen("0", "1", 1), &[4, 5]),
+            cgroup_members_match(&cgroup.replacen('0', "1", 1), &[4, 5]),
             Some(false)
         );
         assert_eq!(

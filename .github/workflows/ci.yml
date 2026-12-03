@@ -597,6 +597,9 @@ jobs:
       - uses: ./.github/actions/agent-cargo-cache
       - run: cargo check --locked --all-targets
         if: matrix.duty == 'check and lint'
+      - name: Prepare the APT fixture tooling
+        if: matrix.duty == 'test'
+        run: ../../bin/ci-runner-prerequisites dpkg-dev
       - name: Test the agent and composed extension crates
         if: matrix.duty == 'test'
         run: scripts/check-crates test --locked

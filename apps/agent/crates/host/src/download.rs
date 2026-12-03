@@ -84,6 +84,7 @@ pub fn download_ensure(
     ensure(system, value, fetch)
 }
 
+#[expect(clippy::too_many_lines, reason = "Keep the digest guard and publication sequence in one place")]
 fn ensure(
     system: &impl System,
     value: &serde_json::Value,
@@ -337,7 +338,7 @@ fn fetch(url: &str, left: Duration, max: u64, dest: &mut File) -> Result<Option<
     let stderr = child.stderr.take().expect("piped curl stderr");
     let report = std::thread::spawn(move || {
         let mut report = Vec::new();
-        stderr.take(MAX_URL as u64 + 5).read_to_end(&mut report)?;
+        stderr.take(u64::try_from(MAX_URL).map_err(io::Error::other)? + 5).read_to_end(&mut report)?;
         Ok::<_, io::Error>(report)
     });
     let transferred = (|| {

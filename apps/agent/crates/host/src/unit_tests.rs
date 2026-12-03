@@ -130,6 +130,7 @@ impl Units {
         }
     }
 
+#[expect(clippy::too_many_lines, reason = "The fake covers each systemctl verb used by the tests")]
     fn answer(&self, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         if argv[0] != "/usr/bin/systemctl" {

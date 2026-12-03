@@ -438,14 +438,19 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("orbit-fsize-{:016x}", rand::random::<u64>()));
             std::fs::create_dir(&dir).unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "service::tests::an_alias_write_over_the_file_size_limit_fails_and_collection_still_runs", "--nocapture"])
                 .env(CHILD, &dir)
-                .status()
+                .output()
                 .unwrap();
             let config = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
-            assert!(status.success(), "{status}");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             assert_eq!(config, "port: 8317\n");
             return;
         };

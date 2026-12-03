@@ -51,6 +51,7 @@ struct Rotation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_field_names, reason = "Match the signed endpoint input fields")]
 struct Endpoint {
     id: String,
     started_at: String,

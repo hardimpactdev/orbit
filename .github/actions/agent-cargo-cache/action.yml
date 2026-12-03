@@ -1,5 +1,5 @@
 name: Restore the Rust agent Cargo cache
-description: Select stable Rust, then restore the Cargo registry, Git dependencies and apps/agent/target.
+description: Select the pinned Rust compiler, then restore the Cargo registry, Git dependencies and apps/agent/target.
 # A pull request and a merge queue run read the caches of main, and no other run reads what they save. Main runs no
 # tests, so its own job saves this cache and every other job only restores it. A job that restores has no save to wait
 # for: a save after a cold build ran past the time limit and cancelled a job whose checks had all passed.
@@ -14,12 +14,13 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Prepare stable Rust
+    - name: Prepare the Rust agent toolchain
       id: rust
       shell: bash
       run: |
-        rustup toolchain install stable --profile minimal --component clippy
-        rustup default stable
+        toolchain=1.100.1
+        rustup toolchain install "$toolchain" --profile minimal --component clippy
+        rustup default "$toolchain"
         echo "version=$(rustc --version | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
     # The exact key names the manifests, lockfile and dependency-only archive. After inputs change, the newest entry
     # of the same operating system, architecture and compiler restores, and Cargo rebuilds changed dependencies.
