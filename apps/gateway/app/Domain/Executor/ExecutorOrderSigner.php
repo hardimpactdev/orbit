@@ -106,6 +106,7 @@ final readonly class ExecutorOrderSigner
         'nft.table.ensure',
         'package.ensure',
         'package.read',
+        'php.version.read',
         'phpactor.index.ensure',
         'platform.read',
         'posix.acl.ensure',

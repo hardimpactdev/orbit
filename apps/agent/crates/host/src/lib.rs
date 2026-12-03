@@ -67,6 +67,8 @@ mod observe;
 mod private_file;
 mod phpactor_index;
 pub use phpactor_index::{phpactor_index_ensure, PhpactorIndex};
+mod php_version;
+pub use php_version::{php_version_read, PhpVersion};
 mod wireguard;
 mod download;
 mod file;

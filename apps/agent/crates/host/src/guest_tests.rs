@@ -722,6 +722,30 @@ fn phpactor_index_runs_a_fixed_index_build_for_the_admitted_guest_account() {
 }
 
 #[test]
+fn php_version_uses_a_fixed_non_root_call_and_returns_only_the_version() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/env", "-i", "HOME=/home/user", "LC_ALL=C", "/runtime/bin/php", "-v",
+        ])));
+        let banner = if guest.invocation.get() == 1 { "PHP 8.5.2 (cli) (built)\nprivate later line" } else { "other output" };
+        Ok(Exit { code: Some(0), stdout: banner.as_bytes().to_vec(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(1);
+    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "php": "/runtime/bin/php"});
+    let answer = crate::php_version_read(&guest, &input).unwrap();
+    assert_eq!(serde_json::to_value(answer).unwrap(), json!({"version":"8.5.2"}));
+    guest.invocation.set(2);
+    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "php.version_unavailable");
+    input["uid"] = json!(0);
+    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "host.input_invalid");
+}
+
+#[test]
 fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
     let guest = Box::new();
     for name in ["a.php", "b.txt", "folder/nested.php"] {

@@ -165,6 +165,7 @@ impl Run for Families {
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PackageRead => host(order, orbit_executor_host::package_read, json),
+            Action::PhpVersionRead => host(order, orbit_executor_host::php_version_read, json),
             Action::PhpactorIndexEnsure => host(order, orbit_executor_host::phpactor_index_ensure, json),
             Action::PlatformRead => host(order, orbit_executor_host::platform_read, json),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
