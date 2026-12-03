@@ -226,7 +226,10 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         });
 
     let public_websocket = match *request.method() {
-        laravel::axum::http::Method::POST => request.uri().path() == "/api/v1/websocket-sync",
+        laravel::axum::http::Method::POST => matches!(
+            request.uri().path(),
+            "/api/v1/websocket-sync" | "/api/v1/websocket-apps"
+        ),
         laravel::axum::http::Method::DELETE => request
             .uri()
             .path()

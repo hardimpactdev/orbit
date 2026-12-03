@@ -13,7 +13,7 @@ pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
 mod vault_retention;
-mod websocket_admission;
+pub(crate) mod websocket_admission;
 
 #[cfg(test)]
 mod ai_router_result;
@@ -35,6 +35,7 @@ pub(crate) fn register(routing: &mut Routing) {
             firewall_remove::remove,
         );
         route.get("/v1/firewall-rules", firewall_list::list);
+        route.post("/v1/websocket-apps", websocket_admission::public_create);
         route.delete(
             "/v1/websocket-apps/{app}",
             websocket_admission::public_destroy,
@@ -55,16 +56,6 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
         route.post(
             "/v1/schedules/{schedule}/disable",
             schedule_disable::disable,
-        );
-    });
-}
-
-pub(crate) fn register_websocket_credential_routes(routing: &mut Routing) {
-    routing.api(|route| {
-        route.post("/v1/websocket-apps", websocket_admission::create);
-        route.post(
-            "/v1/websocket-apps/{app}/rotate",
-            websocket_admission::rotate,
         );
     });
 }

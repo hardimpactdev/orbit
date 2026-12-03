@@ -6,7 +6,6 @@ namespace App\Http\Controllers\Api;
 
 use App\Actions\WebSocket\ChangeWebSocketRegistryAction;
 use App\Actions\WebSocket\ReadWebSocketApplyStatusAction;
-use App\Actions\WebSocket\StartRustWebSocketOperationAction;
 use App\Actions\WebSocket\StartWebSocketOperationAction;
 use App\Data\Operations\OperationData;
 use App\Data\WebSocket\WebSocketAppData;
@@ -40,13 +39,8 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.app_create', bindCaller: true)]
-    public function store(StoreWebSocketAppRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
+    public function store(StoreWebSocketAppRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
     {
-        $data = $rust->create($request, $this->actor($request)->id);
-        if ($data !== null) {
-            return $this->accepted($request, $data);
-        }
-
         return $this->change($request, $action, $operations, 'create', $request->name());
     }
 
@@ -65,13 +59,8 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.app_rotate', bindCaller: true)]
-    public function rotate(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
+    public function rotate(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
     {
-        $data = $rust->rotate($request, $this->actor($request)->id, $websocketApp);
-        if ($data !== null) {
-            return $this->accepted($request, $data);
-        }
-
         return $this->change($request, $action, $operations, 'rotate', $websocketApp);
     }
 

@@ -721,6 +721,10 @@ fn main() -> ExitCode {
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
+                    route.post(
+                        "/engine/credential-admission/websocket",
+                        families::core_ops::websocket_admission::credential_worker,
+                    );
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
                     route.post("/engine/receipt", engine_worker::receipt);
@@ -763,7 +767,6 @@ fn main() -> ExitCode {
                 families::core_ops::register_private_routes(routing);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
-                families::core_ops::register_websocket_credential_routes(routing);
                 families::node_tool::register(routing);
                 return;
             }
@@ -820,7 +823,6 @@ fn main() -> ExitCode {
             }
             if private_websocket {
                 families::core_ops::register(routing);
-                families::core_ops::register_websocket_credential_routes(routing);
                 return;
             }
             if private_conn {

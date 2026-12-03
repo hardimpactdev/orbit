@@ -1,30 +1,27 @@
-//! Registry admission from the ordinary authenticated PHP Gateway over its private socket.
-use laravel::axum::extract::rejection::JsonRejection;
+//! WebSocket registry admission through public HTTP and the credential worker.
 use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::extract::{ConnectInfo, Extension, Path};
+use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
 use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{
     Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
 };
-use crate::firewall_ingress::PhpIngress;
+use crate::credential_admission::{self, Authorized};
 use crate::public_http::{CommandAudit, PublicInput};
 use crate::{firewall, firewall_notices};
-
-const VERSION_DEPRECATED: &str = "operation.version_deprecated";
 
 #[derive(Clone, Copy)]
 enum Change<'a> {
     Sync,
     Destroy(&'a str),
-    Create(&'a str, Option<&'a PreparedApp>),
-    Rotate(&'a str, Option<&'a str>),
+    Create(&'a str),
+    Rotate(&'a str),
 }
 
 impl<'a> Change<'a> {
@@ -49,7 +46,7 @@ impl<'a> Change<'a> {
     fn name(self) -> Option<&'a str> {
         match self {
             Self::Sync => None,
-            Self::Destroy(name) | Self::Create(name, _) | Self::Rotate(name, _) => Some(name),
+            Self::Destroy(name) | Self::Create(name) | Self::Rotate(name) => Some(name),
         }
     }
 
@@ -63,41 +60,36 @@ impl<'a> Change<'a> {
     fn matches(self, receipt: &RegistryReceipt) -> bool {
         receipt.kind == self.registry_kind() && receipt.app_name.as_deref() == self.name()
     }
-
-    fn carries_ciphertext(self) -> bool {
-        matches!(self, Self::Create(..) | Self::Rotate(..))
-    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct Request {
+struct Request {
     actor_node_id: i64,
     registry_key: String,
-    operation_version: i64,
-    version_deprecated: bool,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct CreateRequest {
-    #[serde(flatten)]
-    admission: Request,
-    name: String,
-    prepared_app: Option<PreparedApp>,
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum CredentialChange {
+    Create { name: String },
+    Rotate { name: String },
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RotateRequest {
-    #[serde(flatten)]
-    admission: Request,
-    secret_ciphertext: Option<String>,
-}
+const CREDENTIAL_ADMISSION: &str = "/engine/credential-admission/websocket";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedApp {
-    app_id: String,
-    key: String,
-    secret_ciphertext: String,
+pub(crate) async fn credential_worker(
+    laravel::axum::Json(authorized): laravel::axum::Json<Authorized<CredentialChange>>,
+) -> (StatusCode, laravel::axum::Json<Value>) {
+    let change = match &authorized.command {
+        CredentialChange::Create { name } => Change::Create(name),
+        CredentialChange::Rotate { name } => Change::Rotate(name),
+    };
+    let request = Request {
+        actor_node_id: authorized.actor_node_id,
+        registry_key: authorized.key,
+    };
+    let (status, body, _) =
+        admission_answer(admit(change, &request, authorized.fingerprint.as_deref()).await);
+    (status, laravel::axum::Json(body))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -212,48 +204,38 @@ const REGISTRY_KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "websocket.idempot
 const NAME_INVALID: Refusal = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
 const APP_LIMIT: Refusal = (StatusCode::CONFLICT, "websocket.app_limit");
 
-pub(crate) async fn create(
-    Extension(ingress): Extension<PhpIngress>,
-    headers: HeaderMap,
-    body: Result<laravel::axum::Json<CreateRequest>, JsonRejection>,
-) -> Response {
-    // Axum's rejection can describe values in the private body. Return a fixed error.
-    let Ok(laravel::axum::Json(request)) = body else {
-        return respond(
-            StatusCode::BAD_REQUEST,
-            &request_id(&headers),
-            json!({"error": {"code": "gateway.unhandled"}}),
-        );
-    };
-    respond_to_admission(
-        Change::Create(&request.name, request.prepared_app.as_ref()),
-        &request.admission,
-        &headers,
-        ingress.fingerprint.as_deref(),
-    )
-    .await
+#[derive(Clone, Copy)]
+enum PublicChange {
+    Sync,
+    Destroy,
+    Create,
 }
 
-pub(crate) async fn rotate(
-    Extension(ingress): Extension<PhpIngress>,
-    Path(name): Path<String>,
+impl PublicChange {
+    fn command(self) -> (&'static str, Method) {
+        match self {
+            Self::Sync => ("websocket:sync", Method::POST),
+            Self::Destroy => ("websocket:app:destroy", Method::DELETE),
+            Self::Create => ("websocket:app:create", Method::POST),
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Sync => Change::Sync.kind(),
+            Self::Destroy => Change::Destroy("").kind(),
+            Self::Create => Change::Create("").kind(),
+        }
+    }
+}
+
+pub(crate) async fn public_create(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
     headers: HeaderMap,
-    body: Result<laravel::axum::Json<RotateRequest>, JsonRejection>,
+    body: Bytes,
 ) -> Response {
-    let Ok(laravel::axum::Json(request)) = body else {
-        return respond(
-            StatusCode::BAD_REQUEST,
-            &request_id(&headers),
-            json!({"error": {"code": "gateway.unhandled"}}),
-        );
-    };
-    respond_to_admission(
-        Change::Rotate(&name, request.secret_ciphertext.as_deref()),
-        &request.admission,
-        &headers,
-        ingress.fingerprint.as_deref(),
-    )
-    .await
+    public_http(PublicChange::Create, None, peer, uri, headers, body).await
 }
 
 pub(crate) async fn public_sync(
@@ -262,7 +244,7 @@ pub(crate) async fn public_sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    public_http(None, peer, uri, headers, body).await
+    public_http(PublicChange::Sync, None, peer, uri, headers, body).await
 }
 
 pub(crate) async fn public_destroy(
@@ -272,10 +254,11 @@ pub(crate) async fn public_destroy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    public_http(Some(name), peer, uri, headers, body).await
+    public_http(PublicChange::Destroy, Some(name), peer, uri, headers, body).await
 }
 
 async fn public_http(
+    action: PublicChange,
     name: Option<String>,
     peer: SocketAddr,
     uri: Uri,
@@ -285,18 +268,11 @@ async fn public_http(
     laravel::task::spawn(async move {
         let request_id = request_id(&headers);
         let input = PublicInput::from_http(&headers, &uri, body);
-        let (change, command, method) = match &name {
-            Some(name) => (
-                Change::Destroy(name),
-                "websocket:app:destroy",
-                Method::DELETE,
-            ),
-            None => (Change::Sync, "websocket:sync", Method::POST),
-        };
+        let (command, method) = action.command();
         let audit =
             CommandAudit::start(command, &request_id, peer, &method, &uri, &input.fields).await;
         let (status, body, _) = match audit.as_ref() {
-            Ok(_) => public_admit(change, command, peer, &headers, &input.bytes)
+            Ok(_) => public_admit(action, name.as_deref(), peer, &headers, &input.bytes)
                 .await
                 .unwrap_or_else(|_| {
                     public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
@@ -319,8 +295,8 @@ async fn public_http(
 }
 
 async fn public_admit(
-    change: Change<'_>,
-    command: &str,
+    action: PublicChange,
+    name: Option<&str>,
     peer: SocketAddr,
     headers: &HeaderMap,
     content: &[u8],
@@ -349,13 +325,11 @@ async fn public_admit(
             ));
         }
         use sha2::Digest as _;
-        let target = change
-            .name()
-            .map_or_else(|| json!([]), |name| json!({"websocket_app": name}));
+        let target = name.map_or_else(|| json!([]), |name| json!({"websocket_app": name}));
         let identity = format!(
             r#"{{"caller_node_id":{},"command":{},"target":{},"input":{}}}"#,
             actor.id,
-            crate::php_json::encode(&json!(command)),
+            crate::php_json::encode(&json!(action.command().0)),
             crate::php_json::encode(&target),
             crate::php_json::encode(&json!(crate::public_http::fingerprint_input(content))),
         );
@@ -366,27 +340,160 @@ async fn public_admit(
     } else {
         (uuid::Uuid::new_v4().to_string(), None)
     };
+    if matches!(action, PublicChange::Create)
+        && let Some(fingerprint) = fingerprint.as_deref()
+    {
+        let mut tx = gateway_db()?.begin().await?;
+        if let Some(previous) =
+            replay(&mut tx, action.kind(), &registry_key, Some(fingerprint)).await?
+        {
+            return Ok(match previous {
+                Ok(id) => (
+                    StatusCode::ACCEPTED,
+                    json!({"data": firewall::operation_data(&mut tx, id, true).await?}),
+                    None,
+                ),
+                Err((status, code)) => public_error(status, code),
+            });
+        }
+    }
+    if matches!(action, PublicChange::Create) {
+        let name = match validated_create(content) {
+            Ok(name) => name,
+            Err(answer) => return Ok(answer),
+        };
+        let request = Authorized {
+            actor_node_id: actor.id,
+            key: registry_key,
+            fingerprint,
+            command: CredentialChange::Create { name },
+        };
+        return Ok(
+            match credential_admission::send(CREDENTIAL_ADMISSION, &request).await {
+                Some((status, body)) => (status, body, None),
+                None => public_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "websocket.gateway_unavailable",
+                ),
+            },
+        );
+    }
+    let change = name.map_or(Change::Sync, Change::Destroy);
     let request = Request {
         actor_node_id: actor.id,
         registry_key,
-        operation_version: 1,
-        version_deprecated: false,
     };
-    Ok(
-        match admit(change, &request, fingerprint.as_deref()).await? {
-            Ok(data) => (StatusCode::ACCEPTED, json!({"data": data}), None),
-            Err((status, code)) => public_error(status, code),
-        },
-    )
+    Ok(admission_answer(
+        admit(change, &request, fingerprint.as_deref()).await,
+    ))
+}
+
+fn validated_create(content: &[u8]) -> Result<String, Answer> {
+    let validation = |details| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            details,
+        )
+    };
+    let text = std::str::from_utf8(content).unwrap_or_default();
+    let fields = if !content.is_empty() && (text.is_empty() || !text.trim().is_empty()) {
+        let Ok(Value::Object(_)) = serde_json::from_slice::<Value>(content) else {
+            return Err(validation(
+                json!({"body": ["The request body must be a valid JSON object."]}),
+            ));
+        };
+        let Some(Value::Object(fields)) = crate::public_http::unique_json(content) else {
+            return Err(validation(
+                json!({"body": ["The request body contains duplicate top-level keys."]}),
+            ));
+        };
+        if fields.keys().any(|key| key != "name") {
+            return Err(validation(
+                json!({"body": ["The request body contains unsupported top-level keys."]}),
+            ));
+        }
+        fields
+    } else {
+        serde_json::Map::new()
+    };
+    let name = match fields.get("name") {
+        None | Some(Value::Null) => {
+            return Err(validation(json!({"name": ["The name field is required."]})));
+        }
+        Some(Value::String(name)) if name.trim().is_empty() => {
+            return Err(validation(json!({"name": ["The name field is required."]})));
+        }
+        Some(Value::String(name)) => name,
+        Some(_) => {
+            return Err(validation(
+                json!({"name": ["The name field must be a string."]}),
+            ));
+        }
+    };
+    let mut messages = Vec::new();
+    if name.chars().count() > 63 {
+        messages.push("The name field must not be greater than 63 characters.");
+    }
+    if !valid_slug(name) {
+        messages.push("The name field format is invalid.");
+    }
+    if name == "gateway" {
+        messages.push("The selected name is invalid.");
+    }
+    if messages.is_empty() {
+        Ok(name.clone())
+    } else {
+        Err(validation(json!({"name": messages})))
+    }
+}
+
+fn valid_slug(name: &str) -> bool {
+    name.split('-').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    })
+}
+
+fn admission_answer(result: laravel::Result<Result<Value, Refusal>>) -> Answer {
+    match result {
+        Ok(Ok(data)) => (StatusCode::ACCEPTED, json!({"data": data}), None),
+        Ok(Err((status, code))) => public_error(status, code),
+        Err(error) if error.to_string().contains("operation.version_deprecated") => {
+            public_error(StatusCode::CONFLICT, "operation.version_deprecated")
+        }
+        Err(_) => {
+            tracing::error!("WebSocket admission transaction failed");
+            public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
+        }
+    }
 }
 
 fn public_error(status: StatusCode, code: &'static str) -> Answer {
     let message = match code {
+        "validation.failed" => {
+            return error(
+                status,
+                code,
+                "The request data is invalid.",
+                json!({"name": ["The app name is reserved or taken."]}),
+            );
+        }
+        "websocket.gateway_unavailable" => {
+            "The Gateway could not reach the handler for this family."
+        }
+        "websocket.app_limit" => "The registry supports at most 10000 apps.",
         "http.404" => "Resource not found.",
         "websocket.app_reserved" => "The gateway app is reserved.",
         "websocket.app_in_use" => "Remove the app from each Instance first.",
         "websocket.gateway_missing" => "A registry change requires an active Gateway Node.",
         "websocket.idempotency_conflict" => "This operation key belongs to another change.",
+        "operation.version_deprecated" => {
+            "This Gateway cannot admit the selected Operation version."
+        }
         "operation.idempotency_conflict" => {
             "This operation kind already has the Idempotency-Key with another target or input."
         }
@@ -450,49 +557,6 @@ pub(crate) fn trace_rotate_queries() {
     });
 }
 
-async fn respond_to_admission(
-    change: Change<'_>,
-    request: &Request,
-    headers: &HeaderMap,
-    fingerprint: Option<&str>,
-) -> Response {
-    let request_id = request_id(headers);
-    let received_key = headers
-        .get("idempotency-key")
-        .and_then(|key| key.to_str().ok());
-    if (fingerprint.is_some() && received_key != Some(request.registry_key.as_str()))
-        || (!matches!(change, Change::Sync)
-            && (fingerprint.is_none() || request.operation_version != 1))
-    {
-        return respond(
-            StatusCode::BAD_REQUEST,
-            &request_id,
-            json!({"error": {"code": "gateway.unhandled"}}),
-        );
-    }
-
-    let (status, body) = match admit(change, request, fingerprint).await {
-        Ok(Ok(data)) => (StatusCode::ACCEPTED, json!({"data": data})),
-        Ok(Err((status, code))) => (status, json!({"error": {"code": code}})),
-        Err(error) if error.to_string().contains(VERSION_DEPRECATED) => (
-            StatusCode::CONFLICT,
-            json!({"error": {"code": VERSION_DEPRECATED}}),
-        ),
-        Err(error) => {
-            if change.carries_ciphertext() {
-                tracing::error!(%request_id, kind = change.kind(), "WebSocket credential transaction failed");
-            } else {
-                tracing::error!(%error, %request_id, kind = change.kind(), "WebSocket admission failed");
-            }
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": {"code": "gateway.unhandled"}}),
-            )
-        }
-    };
-    respond(status, &request_id, body)
-}
-
 async fn admit(
     change: Change<'_>,
     request: &Request,
@@ -503,7 +567,7 @@ async fn admit(
     tx.query("update websocket_registry set revision = revision where id = 1")
         .statement()
         .await?;
-    if change.carries_ciphertext()
+    if matches!(change, Change::Create(_) | Change::Rotate(_))
         && tx.query("pragma foreign_keys").scalar::<i64>().await? != Some(1)
     {
         tx.rollback().await?;
@@ -584,7 +648,7 @@ async fn intent(
                 .await?;
             Ok(version.map(RegistryIntent::Observe).ok_or(NOT_FOUND))
         }
-        Change::Destroy(name) | Change::Rotate(name, _) => {
+        Change::Destroy(name) | Change::Rotate(name) => {
             let app = tx
                 .query("select id, name, app_id, key from websocket_apps where name = ?")
                 .bind(name)
@@ -609,12 +673,8 @@ async fn intent(
                     ATTACHMENTS_CHANGED
                 }));
             }
-            if let Change::Rotate(_, ciphertext) = change {
-                let ciphertext = ciphertext
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        laravel::abort_with(500, "WebSocket replacement material unavailable")
-                    })?;
+            if matches!(change, Change::Rotate(_)) {
+                let ciphertext = seal_credential()?;
                 let generation = tx.query("update websocket_apps set secret = ?, credential_generation = credential_generation + 1,
                                             updated_at = datetime('now') where id = ? returning credential_generation")
                     .bind(ciphertext).bind(app.id).scalar::<i64>().await?.ok_or_else(inconsistent)?;
@@ -632,7 +692,7 @@ async fn intent(
             }
             Ok(Ok(RegistryIntent::Remove(app)))
         }
-        Change::Create(name, prepared) => {
+        Change::Create(name) => {
             if name == "gateway"
                 || name.len() > 63
                 || !name.split('-').all(|part| {
@@ -661,13 +721,9 @@ async fn intent(
             {
                 return Ok(Err(APP_LIMIT));
             }
-            let prepared = prepared
-                .filter(|app| {
-                    [&app.app_id, &app.key].into_iter().all(|id| {
-                        id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                    }) && !app.secret_ciphertext.is_empty()
-                })
-                .ok_or_else(|| laravel::abort_with(500, "WebSocket app material unavailable"))?;
+            let app_id = random_alphanumeric(20)?;
+            let key = random_alphanumeric(20)?;
+            let ciphertext = seal_credential()?;
             // The default bind is redacted by laravel-rust, including in QueryInfo and errors.
             let id = tx
                 .query(
@@ -675,14 +731,15 @@ async fn intent(
                                values (?, ?, ?, ?, datetime('now'), datetime('now')) returning id",
                 )
                 .bind(name)
-                .bind(prepared.app_id.as_str())
-                .bind(prepared.key.as_str())
-                .bind(prepared.secret_ciphertext.as_str())
+                .bind(app_id.as_str())
+                .bind(key.as_str())
+                .bind(ciphertext.as_str())
                 .insert_returning_id()
                 .await?
                 .ok_or_else(inconsistent)?;
             let version = advance_registry(tx).await?;
-            let result = json!({"id": id, "name": name, "app_id": prepared.app_id, "key": prepared.key, "instance_ids": []});
+            let result =
+                json!({"id": id, "name": name, "app_id": app_id, "key": key, "instance_ids": []});
             let receipt = store_registry(tx, change, request, version, result, None).await?;
             Ok(Ok(RegistryIntent::Issued(receipt)))
         }
@@ -697,9 +754,7 @@ async fn record(
 ) -> laravel::Result<Result<(Value, bool), Refusal>> {
     let kind = change.kind();
     let key = request.registry_key.as_str();
-    if matches!(change, Change::Sync | Change::Destroy(_))
-        && let Some(previous) = replay(tx, kind, key, fingerprint).await?
-    {
+    if let Some(previous) = replay(tx, kind, key, fingerprint).await? {
         return match previous {
             Ok(id) => Ok(Ok((firewall::operation_data(tx, id, true).await?, true))),
             Err(refusal) => Ok(Err(refusal)),
@@ -718,39 +773,10 @@ async fn record(
         return Ok(Err((StatusCode::CONFLICT, "websocket.gateway_missing")));
     };
 
-    if let Some(name) = change.name()
-        && let Some(previous) = replay(tx, kind, key, fingerprint).await?
-    {
-        let id = match previous {
-            Ok(id) => id,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let data = firewall::operation_data(tx, id, true).await?;
-        let receipt = match pending {
-            RegistryIntent::Recorded(receipt) => receipt,
-            // A generic alias can refer to an Operation stored under a different registry key.
-            _ => {
-                let registry_id = data
-                    .pointer("/input/registry_operation_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(inconsistent)?;
-                tx.query("select id, kind, app_name, epoch, revision, credential_generation, result from websocket_registry_operations
-                          where id = ? and actor_node_id = ?")
-                    .bind(registry_id).bind(request.actor_node_id).select_one_as::<RegistryReceipt>().await?
-                    .ok_or_else(inconsistent)?
-            }
-        };
-        validate_app(&data, id, request, change, name, &receipt)?;
-        return Ok(Ok((data, true)));
-    }
-    if request.version_deprecated {
-        return Ok(Err((StatusCode::CONFLICT, VERSION_DEPRECATED)));
-    }
-
     let receipt = write_registry(tx, change, request, pending).await?;
     let app = match change {
         Change::Sync => json!([]),
-        Change::Destroy(name) | Change::Create(name, _) | Change::Rotate(name, _) => {
+        Change::Destroy(name) | Change::Create(name) | Change::Rotate(name) => {
             receipt.app_result(name, change)?
         }
     };
@@ -759,9 +785,9 @@ async fn record(
     let id = tx.query("insert into operations
                        (operation_version, kind, target_type, target_id, node_id, input, state, child_versions,
                         status, sequence, attempts, triggered_by, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-                       values (?, ?, ?, ?, ?, ?, '[]', '[]',
+                       values (1, ?, ?, ?, ?, ?, '[]', '[]',
                                'queued', 1, 0, 'operator', ?, ?, datetime('now'), datetime('now')) returning id")
-        .bind(request.operation_version).bind(kind).bind(change.target_type()).bind(receipt.revision).bind(gateway)
+        .bind(kind).bind(change.target_type()).bind(receipt.revision).bind(gateway)
         .bind(input.to_string()).bind(fingerprint.map(|_| key)).bind(fingerprint).insert_returning_id().await?
         .ok_or_else(inconsistent)?;
     let data = firewall::operation_data(tx, id, false).await?;
@@ -857,33 +883,46 @@ fn validate_app(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn malformed_create_payload_does_not_echo_credential_material() {
-        use laravel::axum::{
-            body::{Body, to_bytes},
-            extract::FromRequest,
-            http::Request,
-        };
-
-        let request = Request::builder()
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"prepared_app":{"secret_ciphertext":"private-material"}}"#,
-            ))
-            .unwrap();
-        let rejection = laravel::axum::Json::<CreateRequest>::from_request(request, &()).await;
-        assert!(rejection.is_err());
-        let reply = create(
-            Extension(PhpIngress { fingerprint: None }),
-            HeaderMap::new(),
-            rejection,
-        )
-        .await;
-        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+    #[test]
+    fn validates_public_create_before_credential_admission() {
         assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"error":{"code":"gateway.unhandled"}})
+            validated_create(br#"{"name":"new-app"}"#).unwrap(),
+            "new-app"
+        );
+        for (body, field) in [
+            (
+                r#"{"prepared_app":{"secret_ciphertext":"private-material"}}"#,
+                "body",
+            ),
+            (r#"{"name":"abc","name":"abc"}"#, "body"),
+            (r#"{"name":"gateway"}"#, "name"),
+            (r#"{"name":" app "}"#, "name"),
+        ] {
+            let (status, error, _) = validated_create(body.as_bytes()).unwrap_err();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(error["error"]["details"][field].is_array());
+            assert!(!error.to_string().contains("private-material"));
+        }
+    }
+}
+
+fn random_alphanumeric(length: usize) -> laravel::Result<String> {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut output = String::with_capacity(length);
+    while output.len() < length {
+        let mut bytes = [0; 40];
+        getrandom::fill(&mut bytes).map_err(|_| inconsistent())?;
+        output.extend(
+            bytes
+                .into_iter()
+                .filter(|byte| *byte < 248)
+                .map(|byte| ALPHABET[usize::from(byte % 62)] as char)
+                .take(length - output.len()),
         );
     }
+    Ok(output)
+}
+
+fn seal_credential() -> laravel::Result<String> {
+    laravel::crypt::encrypt_string(&random_alphanumeric(40)?)
 }
