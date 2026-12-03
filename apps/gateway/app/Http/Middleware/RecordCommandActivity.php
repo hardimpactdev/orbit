@@ -97,7 +97,11 @@ final readonly class RecordCommandActivity
     private function record(Request $request, Closure $next, Closure $endDeadline): Response
     {
         $startedAt = microtime(true);
+        $route = $request->route();
         $backend = RouteRustFamily::publicBackend($request);
+        if ($route instanceof Route) {
+            ActivityBroadcaster::deferRoutedBroadcasts($route->getName() ?? '', $backend !== null);
+        }
         if ($backend !== null) {
             try {
                 $response = app(RouteRustFamily::class)->passThrough($request, $backend['family'], $backend['socket']);
