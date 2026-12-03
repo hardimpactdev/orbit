@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:34:07Z",
+  "updated_at": "2026-12-03T07:38:53Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,23 +8,23 @@
     "implemented_operations": 129,
     "proven_operations": 128,
     "passed_swamp_baselines": 127,
-    "active_instances": 1,
-    "running_subagents": 1,
+    "active_instances": 0,
+    "running_subagents": 0,
     "in_progress_families_count": 0,
     "in_progress_operations_count": 0,
-    "reviewed_families_approved": 28
+    "reviewed_families_approved": 29
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "1200819afe",
+      "head_sha": "52bbb0e113",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "21%",
       "inner_pool_pct": "61%",
       "owned_families": [
@@ -38,17 +38,9 @@
       ],
       "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:30a1c142-73e9-4b48-a1b0-f3479421c94b:delegate-task:d0a38b26-e855-4fff-98ca-fe4825e5da41",
-          "title": "Recall ZFS collector teardown re-review",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 13,
-      "summary": "also checks systemd load state directly, so it can stop timers as well as services. All 28 focused Pest tests and the Swamp control shape gate passed. The paired run now checks that the timer is inactive and disabled and that all four collector paths are gone."
+      "running_subagents": [],
+      "completed_subagents_count": 14,
+      "summary": "e covered by capture tests and workflow checks.  The checkout is clean, fixture leftovers are zero, and disk usage is 21% on `/` and 61% on `/srv/inner-pool`. Production was untouched. Existing Metrics roles pick up the rules and collector on role convergence."
     },
     {
       "name": "mig-tasks-sabre",
@@ -706,6 +698,27 @@
       "evidence_path": "spikes/laravel-rust-queue/swamp/instance/migrate/evidence/wait-online-pair.json",
       "review_markdown": "**Verdict: pass (`VERDICT: APPROVE`).** I found no blocking finding under the reviewer rule at `b73cef3eef` vs `a972a78719`. I only read code and evidence; I didn't build, run tests or run proofs.\n\n## What I checked\n\n- **Mask before boot, in every path:**\n  - **Stock Ansible:** \"Mask the network wait before boot\" sits directly before \"Start the container\" ([instance-container-phase.yml:623-636](/srv/workspace/swamp/ansible/tasks/instance-container-phase.yml:623)). It covers the container, clone and start phases. It runs when the container is new (`rc != 0`) or `Stopped`.\n    - Clone order is: seed snapshot copy, then \"Prepare the copy before its first start\", then the mask, then start.\n    - A `Stopped` start that goes through the power helper still reaches the start step below with `container_read` showing `Stopped`, so the mask runs first.\n  - **Rust Create:** `instance.prepare` runs only on a `Stopped` copy. It masks after removing the seed's units and before the machine-id and blob items ([prepare.rs:184](/srv/workspace/apps/agent/crates/instance/src/prepare.rs:184)). The `start` order comes later.\n  - **Rust Migrate:** `mask-migration-network-wait` is the first entry in `$stopped`, ahead of all the `running` steps ([RustInstanceMigrateRuntime.php:41](/srv/workspace/apps/gateway/app/Domain/InstanceMigration/RustInstanceMigrateRuntime.php:41)). The guest `file.ensure` link accepts `/dev/null` as a target.\n  - **Rust `instance.clone`:** it only handles host checkouts, so it correctly needs no change.\n- **Image digests change:** the mask is added to `finish` ([InstanceImage.php:119](/srv/workspace/apps/gateway/app/Domain/Instances/InstanceImage.php:119)). Both aliases change (`orbit-instance-34a3c96b20c6`, `orbit-instance-nested-1424d197864b`), as do the definition hash, the Swamp build digest and call count (60 \u2192 61), and the host-image fixtures. The Swamp test also checks that the mask comes before `publish`.\n- **Cached seeds:** older seeds and cached images are covered by the preboot link in Ansible, Create and Migrate. The `ensure_link` comparison skips seeds that are already masked. The Rust test covers both the \"missing\" and \"already masked\" cases.\n- **Protected files:** the agent has no protected-path list that would refuse `/etc/systemd/system/...`. The guest link refuses only if that path is a regular file, which is not the case on stock Ubuntu. The removed nested drop-in leaves no references behind.\n- **Paired live proof:** in `wait-online-pair.json`, both legs report `network_wait_masked` and `network_online_within_30s` as true, with zero leftovers. The driver checks `readlink` = `/dev/null`, `LoadState=masked`, `timeout 30 systemctl start network-online.target` and that the target is active.\n\n## Nonblocking caveats (for the PR body or follow-ups)\n\n1. **Create masks twice.** The `link` item at the head of the Create files blob ([InstanceCreateEngineFlow.php:447](/srv/workspace/apps/gateway/app/Domain/Instances/InstanceCreateEngineFlow.php:447)) repeats the hardcoded mask in [prepare.rs:184](/srv/workspace/apps/agent/crates/instance/src/prepare.rs:184). Both run in the same `instance.prepare` order, so the second is a no-op. That is one rule in two places, and the PHP item has no test. Keep one, probably the Rust one, since it also covers old seeds.\n2. **Nested ordering change.** Replacing the nested `eth0:routable --timeout=30` drop-in with a mask removes the one ordering that made the inner Incus start after `eth0` had an address. The removed comment kept that wait on purpose. The material risk is low:\n   - The old wait gave up after 30 s and never failed `network-online.target`.\n   - A nested container's tunnel and Club key only arrive in the start or deployment phase, after boot.\n\n   Still, the doc block at [InstanceImage.php:350](/srv/workspace/apps/gateway/app/Domain/Instances/InstanceImage.php:350) and the network section of `development-containers.md` should say that the inner Incus no longer waits for `eth0`.\n3. **Signed wake can boot without the preboot mask.** With `executor_may_boot: true` ([instance-container-phase.yml:146-178](/srv/workspace/swamp/ansible/tasks/instance-container-phase.yml:146)), the executor can boot a `Stopped` guest itself, and `container_read` then reads `Running`, so the mask step is skipped. This only affects guests from an image or seed older than the fix that have not been through start, clone, Create or Migrate since. The link stays in place once written, so it is a limitation that already existed, not a regression.\n4. **Rust leg provenance.** The Rust leg ran on Gateway base `845c1e18` with a binary overlay (`rust_checkout_overlay: true`). It records the worker and executor SHA-256 but nothing that ties those binaries to `567a86e`. The PHP leg ran on the fix commit itself.\n5. **Test gaps:**\n   - The Swamp test ([ansible_instance_host_image_test.ts:591](/srv/workspace/swamp/tests/ansible_instance_host_image_test.ts:591)) checks only that the mask step is adjacent to the start step and its argv. It doesn't check the `when` condition.\n   - The Rust `Fake` now answers \"already masked\" by default ([tests.rs:55](/srv/workspace/apps/agent/crates/instance/src/tests.rs:55)). Other prepare tests therefore never see the mask write; the dedicated test covers it.\n\n`VERDICT: APPROVE`",
       "branch": "migration/instance-provision"
+    },
+    "recall-outage-zfs-alert": {
+      "schema_version": 1,
+      "family": "metrics",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03",
+      "commit": "1200819afe6fb47f4d4ae87e6193a534b4f1b626",
+      "blocking_findings": [],
+      "notes": [
+        "Prior blocker at 1d60ab0e75 is resolved. MetricsFootprint now defines ZfsTimer, ZfsService, ZfsScript, ZfsSamples, ZfsFiles and ExporterUnits in one place. MetricsFleetCapture, RustMetricsDisableAdmission and NodeRemovalResources all read from it, so the old string matching in the Rust disable plan is gone.",
+        "Ansible deselection path (swamp/ansible/tasks/exporter.yml): service_facts is replaced by `systemctl show --property=LoadState --value` on each disabled unit. A not-found unit is skipped, and any other failure fails the task. Timers are now stopped and disabled. The timer is listed before its service, so it stops first. Retired files are removed, then a daemon-reload runs when anything changed.",
+        "Forced Metrics role removal (NativeNodeRoleRemovalInput): stop_units now comes from NodeRemovalResources::footprints()['units'], which includes orbit-zfs-pools.timer and .service. The files list includes the timer unit, service unit, script and samples file. In workflow-node-role-remove.yaml, units stop in phases 7 and 8, before files are removed in phase 9 and units reload in phase 10.",
+        "Node removal (workflow-operation-node-remove.yaml): phases 7 and 8 now stop the units in inputs.intent.footprints.units. NodeRemovalInput fills that list from footprints(observer: true), which puts orbit-agent.service first. The ZFS paths are added to footprints.files.",
+        "Regression tests: MetricsFleetCaptureTest checks the units and four paths for both the plain and observer footprints, plus the disabled units and absent files on the deselect path. NodeRoleRemoveAdmissionLockTest checks that stop_units and files for a forced Metrics removal contain the ZFS timer, service and four paths. Both would fail on 1d60ab0e75.",
+        "Evidence recall-outage-zfs-teardown-paired.json: run b7f07821 succeeded with php_vs_rust_parity true. The stock and candidate Gateway commits are both 4ee5c6df94, and the later commits change only tests, docs and evidence. Both owners succeeded on enable and disable with same_receipt and fences_released. Engine steps are 0 for stock-php and 64/55 for rust. Both report zfs_pool_alerts and zfs_collector_removed true. Leftovers and remaining outer/product fixtures are both 0. observe.php checks the timer is not enabled and not active, and that all four paths are absent (links included). The marker that turns this check on is set by nested/stage for scenario zfs.",
+        "Non-blocking: the only timing threshold the paired workflow asserts is terminal_ms > 0. No latency bound is checked.",
+        "Non-blocking follow-up: the node-remove forEach falls back to the old hard-coded four-unit list when footprints has no 'units' key. That compatibility branch goes against the quality bar. NodeRemovalInput now always sends 'units', so the fallback can be dropped.",
+        "Non-blocking: the ZFS teardown in the two Node-removal workflows is proven by capture-level Pest tests and the shape gate, not by a live run. The live paired evidence covers Metrics disable only."
+      ],
+      "branch": "migration/core-ops"
     },
     "route": {
       "schema_version": 1,
