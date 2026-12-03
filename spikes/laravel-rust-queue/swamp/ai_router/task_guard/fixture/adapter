@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/task-guard-[A-Za-z0-9]{8}/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 3 && $2 =~ ^guard-[a-z0-9]{8}$ && ($3 == stock-php || $3 == rust) ]]
+fixture=$2 owner=$3 outer=${bundle%/bundle}
+suffix=${outer##*-}
+[[ $fixture == guard-${suffix,,} ]]
+base="$outer/legs/$owner"
+case "$1" in
+    prepare)
+        mkdir -p "$outer/legs"
+        mkdir "$base"
+        ln -s "$outer/$owner" "$base/source"
+        printf 'ready %s %s\n' "$fixture" "$owner"
+        ;;
+    observe)
+        if ! bash "$bundle/launch.sh" "$base" "$owner" "$bundle" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
+            python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+base, output = map(Path, sys.argv[1:])
+diagnostics = {"log_sizes": {path.name: path.stat().st_size for path in base.glob("*.log")}}
+for path in sorted([*base.glob("*.log"), *(base / "source/apps/gateway/storage/logs").glob("laravel*.log")]):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    statuses = re.findall(
+        r"task-guard (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
+        r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_unavailable|vault_sync_unavailable)|"
+        r"Permission denied|Connection refused|no matching worker|no ready worker|"
+        r"Host key verification failed|Connection closed|failed to mount|failed to start|"
+        r"not found|exit code [0-9]+|timed out|address already in use|"
+        r"operation not permitted|no such file or directory|read-only file system|"
+        r"systemd [0-9]+|failed to bind|cannot allocate memory|no space left on device|"
+        r"failed to spawn|service has no ExecStart|error while loading shared libraries|"
+        r"Failed to enable unit|Failed to start|read-back|Failed at step [A-Z]+",
+        log, re.IGNORECASE,
+    )
+    if statuses:
+        diagnostics[path.name] = sorted(set(statuses))
+workflow_id = "6e1f4b0a-3c7d-4a52-9b8e-2f5d7c1a9e43"
+for path in (base / "repo/.swamp/workflow-runs" / workflow_id).glob("workflow-run-*.yaml"):
+    content = path.read_text(errors="replace")
+    statuses = re.findall(r"^\s*status: (pending|running|succeeded|failed|skipped|cancelled|interrupted)$", content, re.MULTILINE)
+    diagnostics.setdefault("stock_workflow_statuses", []).append(statuses)
+task_names = re.compile(
+    r"TASK \[(Address the Node|Check the two keys|Write the two keys|Write the Caddyfile|"
+    r"Run the guard|Wait for the guard|Check that a source outside the range is refused|"
+    r"Remove the two UFW rules|Stop the guard|Remove the unit and the folder of the guard|"
+    r"Reload systemd|Check that the Node answers on SSH|Check that port 8318 does not answer)\]"
+)
+for path in (base / "repo/.swamp/data/command/shell").glob("*/*/*/raw"):
+    if not path.is_file() or path.stat().st_size > 2_000_000:
+        continue
+    content = path.read_text(errors="replace")
+    tasks = task_names.findall(content)
+    errors = re.findall(
+        r"UNREACHABLE!|MODULE FAILURE|Missing sudo password|AnsibleUndefinedVariable|"
+        r"permission denied|no such file or directory|connection refused|timed out|"
+        r"non-zero return code|FAILED!",
+        content, re.IGNORECASE,
+    )
+    if tasks and errors:
+        diagnostics.setdefault("stock_task_failures", []).append({
+            "tasks": sorted(set(tasks)), "errors": sorted(set(errors)),
+        })
+db = base / "gateway.sqlite"
+if db.is_file():
+    with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:
+        for ident, status, error in conn.execute(
+            "select id,status,error_code from operations where kind = 'ai_router.task_guard' order by id"
+        ):
+            steps = conn.execute(
+                "select name,action,status,error_code from operation_engine_steps where operation_id = ? order by id",
+                (ident,),
+            )
+            clean = lambda item: item if item is None or re.fullmatch(r"[a-z0-9._-]{1,120}", item) else None
+            diagnostics.setdefault("operation_steps", []).append({
+                "status": clean(status), "error": clean(error),
+                "steps": [list(map(clean, row)) for row in steps],
+            })
+output.write_text(json.dumps(diagnostics))
+PYTHON
+            exit 1
+        fi
+        cp "$base/verdict.json" "$bundle/$owner.json"
+        cat "$bundle/$owner.json"
+        ;;
+    down)
+        parent=$(sed -n 's/^0:://p' /proc/self/cgroup)
+        group="/sys/fs/cgroup${parent%/}/${outer##*/}-$owner"
+        if [[ -d $group ]]; then
+            sudo -n sh -ec 'printf 1 >"$1/cgroup.kill"' _ "$group"
+            for attempt in {1..20}; do
+                sudo -n find "$group" -depth -type d -exec rmdir {} + 2>/dev/null || true
+                [[ -d $group ]] || break
+                sleep .2
+            done
+            test ! -d "$group"
+        fi
+        if [[ -f $base/namespace ]]; then
+            namespace=$(<"$base/namespace")
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            if sudo -n lsns -t pid -n -o NS | grep -Fxq "${BASH_REMATCH[1]}"; then exit 1; fi
+        fi
+        if [[ -f $base/witness-namespace ]]; then
+            namespace=$(<"$base/witness-namespace")
+            [[ $namespace =~ ^net:\[([0-9]+)\]$ ]]
+            if sudo -n lsns -t net -n -o NS | grep -Fxq "${BASH_REMATCH[1]}"; then exit 1; fi
+        fi
+        for identity in forwarder-network:net forwarder-namespace:pid; do
+            file=${identity%:*} type=${identity#*:}
+            if [[ -f $base/$file ]]; then
+                namespace=$(<"$base/$file")
+                [[ $namespace =~ ^$type:\[([0-9]+)\]$ ]]
+                if sudo -n lsns -t "$type" -n -o NS | grep -Fxq "${BASH_REMATCH[1]}"; then exit 1; fi
+            fi
+        done
+        if [[ -d $base ]]; then sudo -n rm -rf -- "$base"; fi
+        test ! -e "$base"
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac
