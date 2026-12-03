@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Stage pinned artifacts and validate the four workflows in a private Swamp repository.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PATH=/home/agent/.cargo/bin:$PATH
+source_ref=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" diff --quiet "$source_ref" -- apps/agent apps/gateway packages/php-sdk \
+    apps/gateway-rust/src apps/gateway-rust/Cargo.toml apps/gateway-rust/Cargo.lock
+stock_ref=$(git -C "$repo" rev-parse origin/main)
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+private() {
+    remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+for filesystem in / /srv/inner-pool; do
+    test "$(df --output=pcent "$filesystem" | tail -1 | tr -dc 0-9)" -lt 75
+done
+private test -s /home/orbit/.config/swamp/api-key
+nested_app=/home/orbit/orbit/apps/gateway
+for ref in "$stock_ref" "$source_ref"; do
+    git -C "$repo" show "$ref:apps/gateway/composer.lock" | remote cmp -s - "$nested_app/composer.lock"
+done
+local_stage=$(mktemp -d "$CARGO_TARGET_DIR/slice-a-stage.XXXXXXXX")
+base=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    rm -rf -- "$local_stage"
+    if [[ -n $base ]]; then
+        private rm -rf -- "$base" || status=1
+        private test ! -e "$base" || status=1
+    fi
+    test ! -e "$local_stage" || status=1
+    if (( status == 0 )); then printf '%s\n' '{"stage_leftovers":0}'; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+base=$(private mktemp -d /home/orbit/slice-a-stage.XXXXXXXX)
+private install -d -m 700 "$base/bin"
+for file in orbit-agent orbit-gateway; do
+    if [[ $file == orbit-agent ]]; then
+        cargo build --locked --manifest-path "$repo/apps/agent/Cargo.toml" -p orbit-agent >"$local_stage/build.log" 2>&1
+    else
+        cargo build --locked --manifest-path "$repo/apps/gateway-rust/Cargo.toml" >"$local_stage/build.log" 2>&1
+    fi
+    objcopy --strip-debug "$CARGO_TARGET_DIR/debug/$file" "$local_stage/$file"
+    private bash -ec 'cat >"$1"; chmod 500 "$1"' _ "$base/bin/$file" <"$local_stage/$file"
+    digest=$(sha256sum "$local_stage/$file" | cut -d' ' -f1)
+    private bash -ec 'printf "%s  %s\n" "$1" "$2" | sha256sum --check --status' _ "$digest" "$base/bin/$file"
+    printf '%s sha256 %s\n' "$file" "$digest"
+done
+printf 'stock_php %s\ncandidate %s\n' "$stock_ref" "$source_ref"
+bus=apps/gateway/app/Infrastructure/Engine/GatewayBus.php
+nats_version=$(git -C "$repo" show "$source_ref:$bus" | sed -n "s/.*const string Version = '\([^']*\)';/\1/p")
+nats_digest=$(git -C "$repo" show "$source_ref:$bus" | sed -n "s/.*const string Sha256 = '\([^']*\)';/\1/p")
+[[ $nats_version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ && $nats_digest =~ ^[0-9a-f]{64}$ ]]
+nats_asset="nats-server-v$nats_version-linux-amd64"
+curl --fail --silent --show-error --location --max-time 60 \
+    "https://github.com/nats-io/nats-server/releases/download/v$nats_version/$nats_asset.tar.gz" -o "$local_stage/nats.tar.gz"
+printf '%s  %s\n' "$nats_digest" "$local_stage/nats.tar.gz" | sha256sum --check --status
+tar -xOf "$local_stage/nats.tar.gz" "$nats_asset/nats-server" | private bash -ec 'cat >"$1"; chmod 500 "$1"' _ "$base/bin/nats-server"
+private bash -ec 'cat >"$1"; chmod 500 "$1"' _ "$base/validate-runtime" <"$here/validate-runtime"
+for owner in php rust; do
+    revision=$stock_ref
+    [[ $owner != rust ]] || revision=$source_ref
+    release="$base/releases/$owner"
+    private mkdir -p "$release"
+    git -C "$repo" archive "$revision" apps/gateway packages/php-sdk | private tar -xf - -C "$release"
+    private cp -a --reflink=auto "$nested_app/vendor" "$release/apps/gateway/vendor"
+    if ! private bash -ec '
+        base=$1 owner=$2
+        env -i HOME=/home/orbit PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
+            "$base/validate-runtime" "$owner" "$base" >"$base/runtime-$owner.log" 2>&1
+    ' _ "$base" "$owner"; then
+        step=$(private cat "$base/failure-$owner" 2>/dev/null || true)
+        [[ $step =~ ^[a-z-]+$ ]] || step=namespace
+        printf 'Private %s runtime validation failed during %s\n' "$owner" "$step" >&2
+        if [[ $step == nats-start ]]; then
+            private grep -Eio 'parse error|unknown field|permission denied|address already in use|failed to start jetstream|insufficient storage|no such file|failed to open|invalid user public nkey|invalid nkey|fatal error: [a-z ]+' \
+                "$base/state-rust/nats.log" >&2 || true
+        fi
+        exit 1
+    fi
+    printf 'validated %s Gateway runtime\n' "$owner"
+done
+private bash -ec '
+    cd "$1"
+    test -x bin/orbit-agent && test -x bin/orbit-gateway
+    bin/orbit-agent contract >/dev/null
+    swamp repo init repo --tool none --no-vault --json >init.log 2>&1
+' _ "$base"
+swamp="$here/../.."
+for case in cluster/router_set tool/apt_repository_add tool/apt_repository_remove tool/release; do
+    proof="$swamp/$case/proof.yaml"
+    name=$(sed -n 's/^name: //p' "$proof")
+    [[ $name =~ ^[a-z-]+$ ]]
+    private bash -ec '
+        cd "$1"
+        cat >"repo/workflows/workflow-$2.yaml"
+        swamp workflow validate "$2" --repo-dir repo --json >>validate.log 2>&1
+    ' _ "$base" "$name" <"$proof"
+    printf 'validated %s\n' "$name"
+done

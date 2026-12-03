@@ -9,9 +9,9 @@ fi
 version=$1
 output=$2
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-crate="$root/spikes/laravel-rust-queue"
+crate="$root/apps/gateway-rust"
 target=x86_64-unknown-linux-musl
-binary="orbit-gateway-rust-$version-linux-x86_64"
+binary="orbit-gateway-$version-linux-x86_64"
 commit=$(git -C "$root" rev-parse HEAD)
 build_dir=${CARGO_TARGET_DIR:-"$crate/target"}
 build_dir=$(realpath -m -- "$build_dir")
@@ -20,7 +20,7 @@ CARGO_TARGET_DIR="$build_dir" ORBIT_RUST_GATEWAY_VERSION="$version" \
     cargo build --manifest-path "$crate/Cargo.toml" --locked --release --target "$target" \
     --features libsqlite3-sys/bundled
 
-source="$build_dir/$target/release/orbit-gateway-laravel-rust-queue"
+source="$build_dir/$target/release/orbit-gateway"
 headers=$(readelf --program-headers --dynamic "$source")
 if [[ "$headers" == *INTERP* || "$headers" == *NEEDED* ]]; then
     echo "Expected a statically linked Rust Gateway" >&2

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Pin the proof driver and Gateway source while the two disposable runs execute.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+agent=${MIG_FINALIZE_AGENT:?Provide the tracked orbit-agent proof build.}
+worker=${MIG_COMPLETE_RUST:?Provide the tracked Rust Gateway proof build.}
+[[ -x $agent && -x $worker ]]
+scratch=$(mktemp -d)
+retire() {
+    local status=$?
+    trap - EXIT
+    python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$scratch" || status=1
+    exit "$status"
+}
+trap retire EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+prefix=apps/gateway-rust/swamp/instance
+git -C "$repo" archive "$revision" "$prefix" | tar -xf - -C "$scratch"
+export GIT_DIR GIT_WORK_TREE="$repo" MIG_GATEWAY_REVISION="$revision" MIG_FINALIZE_AGENT="$agent" MIG_COMPLETE_RUST="$worker"
+GIT_DIR=$(git -C "$repo" rev-parse --absolute-git-dir)
+for owner in php rust; do
+    "$scratch/$prefix/complete/run-worker-check" "finalize-$owner" >"$scratch/$owner.json"
+    jq -e --arg owner "$owner" '.leftovers == 0 and .node_worker_unloaded and
+        (.finalized | .owner == $owner and .guard_applied and .http_status == 202 and .succeeded and
+         .reservation_links_operation and .same_guest and .same_commit and .final_branch and
+         .guest_name_files_match and .label_live_reloaded and .original_session_live and .completion_ready)'         "$scratch/$owner.json" >/dev/null
+done
+jq -n --slurpfile php "$scratch/php.json" --slurpfile rust "$scratch/rust.json"     '{case_id:"instance-finalize-reservation",verdict:"passed",php_vs_rust_parity:true,leftovers:0,php:$php[0],rust:$rust[0]}'

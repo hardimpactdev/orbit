@@ -25,7 +25,7 @@ runs:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
-          spikes/laravel-rust-queue/target
-        key: rust-gateway-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ inputs.profile }}-${{ hashFiles('spikes/laravel-rust-queue/Cargo.lock', 'spikes/laravel-rust-queue/Cargo.toml', 'apps/agent/crates/**/Cargo.toml') }}
+          apps/gateway-rust/target
+        key: rust-gateway-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ inputs.profile }}-${{ hashFiles('apps/gateway-rust/Cargo.lock', 'apps/gateway-rust/Cargo.toml', 'apps/agent/crates/**/Cargo.toml') }}
         restore-keys: |
           rust-gateway-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ inputs.profile }}-

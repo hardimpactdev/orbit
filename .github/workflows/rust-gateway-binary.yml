@@ -45,7 +45,7 @@ jobs:
         run: |
           docker run --rm --network none \
             --mount "type=bind,src=$RUNNER_TEMP/rust-gateway,dst=/artifact,readonly" \
-            --mount "type=bind,src=$PWD/spikes/laravel-rust-queue/swamp/release/prove.sh,dst=/proof.sh,readonly" \
+            --mount "type=bind,src=$PWD/apps/gateway-rust/swamp/release/prove.sh,dst=/proof.sh,readonly" \
             ubuntu:26.04 bash /proof.sh /artifact
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

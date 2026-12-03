@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stage a release and the unchanged legacy workflow on Beast's disposable fleet.
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+release=${1:?stock or candidate}
+[[ $release == stock || $release == candidate ]]
+source_rev=$(git rev-parse "${2:?source}^{commit}")
+binary=${3:?binary}
+S=apps/gateway-rust/swamp
+B=/home/orbit/legacy-proof/$release
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+test -r "$binary"
+remote mkdir -p "$B"
+remote bash -ec 'test ! -d "$1/runs" || test -z "$(ls -A "$1/runs")"; rm -rf --one-file-system "$1/php"; mkdir "$1/php"' _ "$B"
+git archive "$source_rev" apps/gateway packages/php-sdk swamp/workflows/workflow-operation-firewall-direct.yaml swamp/extensions/behaviors/operations/firewall/plan.ts | remote tar -xf - -C "$B/php"
+remote bash -ec '
+cd "$1/php/apps/gateway"; stock=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+cmp composer.lock "$stock/composer.lock"; cp -a --reflink=auto "$stock/vendor" .
+mkdir -p resources/mcp; cp "$stock/resources/mcp/tools.json" resources/mcp/
+' _ "$B"
+git archive "2498a8f5ad:$S" fixture routing/start | remote tar -C "$B" -xf -
+git archive "2498a8f5ad:$S/worker-routing" manager prepare.py control | remote tar -C "$B" -xf -
+tar -C "$S/legacy-routing" -cf - --exclude=evidence . | remote tar -C "$B" -xf -
+remote bash -ec '
+cd "$1"; cat > rust-gateway; chmod 755 rust-gateway
+python3 prepare.py "$1"; python3 specialize.py "$1" "$2"
+echo "$3" > source
+cd ..; export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+test -d repo/workflows || swamp repo init repo --tool none --no-vault --json
+cp "$1/workflow-legacy-routing.yaml" repo/workflows/
+' _ "$B" "$release" "$source_rev" < "$binary"

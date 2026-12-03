@@ -1,0 +1,719 @@
+{
+  "branch": "migration/node-tool",
+  "family": "node",
+  "operations": {
+    "node.add": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0f640cc767a8f5371c6100bd61e1e54af1215afe",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-add-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-add.mmd",
+        "revision": "R2",
+        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners. [Nick accepted passing synthetic Darwin paired Swamp proof (2ab3483d-5fc5-423f-a770-6f99543a451d) + Claude Opus 5.5 code approval on 2026-12-03 due to physical macOS hardware gating.]",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "d6b074d6dbfdd2aac28c412b798367dc436b770c",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/add.rs",
+          "apps/gateway-rust/src/families/node_tool/control_ssh.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.add",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "apps/gateway-rust/swamp/node/base_inventory/evidence/wave3-paired-ssh.json",
+          "notes": "Private Swamp transport proof exercised the approved SSH read sequence using synthetic Darwin responses on Linux loopback. Native enrollment parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:38:43Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "node-add-synthetic-darwin",
+          "evidence_path": "apps/gateway-rust/swamp/node/add/evidence/nested-gateway-synthetic-pair.json",
+          "notes": "Synthetic Operation parity includes keyed enrollment, wrong pin, architecture mismatch, prior identity preservation, separate known-hosts publication, zero signed orders and receipts, and zero fixture leftovers. The approved hardware case remains open.",
+          "php_vs_rust_parity": false,
+          "run_id": "2ab3483d-5fc5-423f-a770-6f99543a451d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:49:26Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/add/paired.yaml"
+        }
+      ]
+    },
+    "node.agent_rekey": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "013dd35f876c6f3fc16927065ab8112c1421fce0",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-agent-rekey-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-agent-rekey.mmd",
+        "revision": "R1",
+        "scope_notes": "One managed Linux observation-agent rekey attempt with independent executor access. Covers sealed write, restart, independent checks and Gateway verifier promotion.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "cb611d77db95d955d77987b8a05bccfdf621302f",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/agent_rekey.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.agent_rekey",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "agent-rekey-fresh-attempt",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold requires a qualified disposable adapter. No fleet run or Rust parity recorded.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/agent_rekey/proof.yaml"
+        },
+        {
+          "case_id": "agent-rekey-fresh-attempt",
+          "evidence_path": "apps/gateway-rust/swamp/node/agent_rekey/evidence/qualification.json",
+          "notes": "Receipt settlement tests cover promotion, failure, cancellation and handoff retirement. Executor primitive tests and nested Swamp workflow validation passed. The paired workflow still requires a live fixture adapter.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/agent_rekey/paired.yaml"
+        },
+        {
+          "case_id": "agent-rekey-fresh-attempt",
+          "evidence_path": "apps/gateway-rust/swamp/node/agent_rekey/evidence/nested-gateway-live-pair.json",
+          "notes": "Stock Artisan and the Rust receipt plan matched terminal results, new authenticated observations, and private handoff retirement. The fixture qualified the seal recipient and pinned recovery before admission.",
+          "php_vs_rust_parity": true,
+          "run_id": "54d40b88-6cea-4cc4-8b5f-0f99a88ecc80",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:29:55Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/agent_rekey/paired.yaml"
+        }
+      ]
+    },
+    "node.base_inventory": {
+      "blockers": [
+        "Live parity covers services Node 17. Router and Swamp inventory profiles are outside this slice. Cancellation and expiry were not exercised in this pair."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b1521365a416307de047fd33ca14adfd836de9a9",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-base-inventory-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-base-inventory.mmd",
+        "revision": "R1",
+        "scope_notes": "Services profile on stock Node ID 17 only. Preserve fixed collector, bounded results and private verifier handling. Router and Swamp profiles are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "5a27857987b25e26a51fa7d16c6f7a6760e2aa0f",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/base_inventory.rs",
+          "apps/gateway-rust/src/families/node_tool/control_ssh.rs",
+          "apps/gateway-rust/src/families/node_tool/inventory_receipt.rs",
+          "apps/gateway-rust/src/families/node_tool/ssh_operations.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.base_inventory",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "base-inventory-services-bounded-observation",
+          "evidence_path": null,
+          "notes": "Stock collector ran once over pinned OpenSSH in a disposable guest PID, mount and network namespace. See apps/gateway-rust/swamp/node/base_inventory/evidence/ssh-preflight.json. The Gateway Operation and live PHP/Rust pair remain pending.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/base_inventory/proof.yaml"
+        },
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "apps/gateway-rust/swamp/node/base_inventory/evidence/wave3-paired-ssh.json",
+          "notes": "Private Swamp transport proof ran the source-pinned stock collector once per leg and matched the normalized observations. Native Gateway Operation parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:38:43Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "node-wave3-paired-ssh-fixture",
+          "evidence_path": "apps/gateway-rust/swamp/node/base_inventory/evidence/wave3-strict-receipt.json",
+          "notes": "The fixed collector and strict services receipt passed the pinned transport comparison. This transport run does not exercise Gateway admission, the native vault, or Doctor projection.",
+          "php_vs_rust_parity": false,
+          "run_id": "aa50271f-f5cb-4389-9b42-140c26022c52",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:01Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "base-inventory-services-bounded-observation",
+          "evidence_path": "apps/gateway-rust/swamp/node/base_inventory/evidence/nested-gateway-live-pair.json",
+          "notes": "Both Gateways admitted and settled real services inventory Operations. Their normalized reports matched, with one pinned collector login per leg, independent Doctor facts and zero signed executor exchanges. Rust retired the verifier at terminal. The stock vault retained its copy until the fixture teardown, which verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "d36f9027-5b9d-40a1-a5c3-4108b909bc63",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:59:46Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/base_inventory/paired.yaml"
+        }
+      ]
+    },
+    "node.converge": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d92410d42ebc0f9c103d0d5bf4c03bd8a8f80fd7",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-converge-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-converge.mmd",
+        "revision": "R1",
+        "scope_notes": "Already-converged manual Linux base scope with saved mutation digests. Covers platform, agent and CLI checks without writes. Changed phases, automatic, release and full scopes are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "cb611d77db95d955d77987b8a05bccfdf621302f",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/converge.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.converge",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-converge-base-digests-unchanged",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold requires a qualified disposable adapter. No fleet run or Rust parity recorded.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/converge/proof.yaml"
+        },
+        {
+          "case_id": "node-converge-base-digests-unchanged",
+          "evidence_path": "apps/gateway-rust/swamp/node/converge/evidence/phase-digest-qualification.json",
+          "notes": "The stock materializer reproduced all five digests across fresh private run folders. Changing the CLI pin invalidated the agent phase. Nested Swamp workflow validation passed and the qualification staging was removed.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/converge/paired.yaml"
+        },
+        {
+          "case_id": "node-converge-base-digests-unchanged",
+          "evidence_path": "apps/gateway-rust/swamp/node/converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Keyed manual-base HTTP requests matched stock terminal results and preserved all five phase digests. The Rust worker independently checked platform, agent binary, agent service, CLI link and CLI artifact with five signed reads.",
+          "php_vs_rust_parity": true,
+          "run_id": "f8fda764-d0be-48fc-8b0b-6c3870bd2ce0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:46:34Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/converge/paired.yaml"
+        }
+      ]
+    },
+    "node.remove": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "c7f07df748cba03e773771a992cd45345c23975a",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-remove-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-remove.mmd",
+        "revision": "R2",
+        "scope_notes": "Explicit forced offline retirement of a roleless unpinned peer with one active Hub that also owns DNS. Online cleanup, role shedding, external machine deletion and extra publisher participants remain outside this trace.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "440fcef6d2ec0cf8da93cf929b996665baddcbeb",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/mod.rs",
+          "apps/gateway-rust/src/families/node_tool/scope.rs",
+          "apps/gateway-rust/src/families/node_tool/remove.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.remove",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-remove-offline-roleless-peer",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold requires a qualified disposable adapter. No fleet run or Rust parity recorded.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/remove/proof.yaml"
+        },
+        {
+          "case_id": "node-remove-offline-roleless-peer",
+          "evidence_path": "apps/gateway-rust/swamp/node/remove/evidence/wave14-live-pair.json",
+          "notes": "The live stock PHP and Rust pair matched the offline result, replay before and after deletion, independent Hub effects, and retained neighbor state. All fixture roots and cgroups were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "10161400-87eb-4f6e-8169-7c5f198281e2",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:18:18Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/remove/paired.yaml"
+        }
+      ]
+    },
+    "node.role_add": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "4cfdb11cda774b4f4b47bb4d1dda8529e9b9a757",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-role-add-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-role-add.mmd",
+        "revision": "R2",
+        "scope_notes": "First record-only agent assignment on an active Node, with optional explicit clients and immediate keyed 202. Existing Ingress and all host-bearing role branches retain their current worker.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "28674a262f1199c55300ad959471adba4aa3ae2e",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/mod.rs",
+          "apps/gateway-rust/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_add",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-role-add-stock-php",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_add/evidence/stock-php.json",
+          "notes": "Live stock PHP record-only baseline using a private loopback Gateway and SQLite. Swamp verified persisted role effects, keyed replay and fixture cleanup.",
+          "php_vs_rust_parity": false,
+          "run_id": "fd7c5eb2-ad31-4667-8b81-039462c39850",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:46:17.260Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_add/proof.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_add/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "7834061d-f75c-4c26-9389-14f683e8c916",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:42.737Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-node-updated",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_add/evidence/php-vs-rust-node-updated.json",
+          "notes": "Live isolated PHP/Rust pair compared the committed NodeUpdated channel and complete payload through Laravel's log broadcaster, alongside receipt, replay and persisted effects. Live Reverb and JetStream transport remain open.",
+          "php_vs_rust_parity": true,
+          "run_id": "72fa16c8-7aca-4ffb-81d4-d0bae66f6b3b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:49:08.714Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-live-notices",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_add/evidence/php-vs-rust-live-notices.json",
+          "notes": "Both isolated legs delivered the complete NodeUpdated envelope through live JetStream and Reverb. Swamp compared the payload, receipt and persisted effects, checked zero extra notices on keyed replay, and verified cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "47a93889-e167-4e20-99e0-51f307f0f75b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:11:15.146Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_add/pair.yaml"
+        },
+        {
+          "case_id": "node-role-add-pair-live-notices",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_add/evidence/php-gateway-live-pair.json",
+          "notes": "Both legs used ordinary PHP Gateway routes and directed grants. The pair checked the shared Node hold, saved owner, receipt and MCP replay, and compared the NodeUpdated envelope over live JetStream and Reverb. Each leg ran in a disposable loopback network.",
+          "php_vs_rust_parity": true,
+          "run_id": "0fde4a03-9035-4222-841d-0d0757e8e733",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:39:47.065Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_add/pair.yaml"
+        }
+      ]
+    },
+    "node.role_converge": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "33946c91822a54cdd9954bef79b971f3dedbec37",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-role-converge-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-role-converge.mmd",
+        "revision": "R2",
+        "scope_notes": "Record-only convergence of an existing active agent assignment with explicitly supplied clients, including an empty list. Host-bearing roles and the later routed-client pass retain their current owners.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/mod.rs",
+          "apps/gateway-rust/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_converge",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-role-converge-stock-php",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_converge/evidence/stock-php.json",
+          "notes": "Live stock PHP record-only baseline using a private loopback Gateway and SQLite. Swamp verified persisted role effects, keyed replay and fixture cleanup.",
+          "php_vs_rust_parity": false,
+          "run_id": "844743f2-be16-44ce-a2d2-259d51ed31c9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:46:29.744Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_converge/proof.yaml"
+        },
+        {
+          "case_id": "node-role-converge-pair",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_converge/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "ebcc6f56-5cfd-45c8-a737-6772d7f2f63c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:56.400Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_converge/pair.yaml"
+        }
+      ]
+    },
+    "node.role_relocate": {
+      "blockers": [
+        "Live stop and recovery proof remains open for Relocate cancellation, expiry and executor journal loss."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "97c0960c0168722e729361061e685074746196da",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-role-relocate-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-role-relocate.mmd",
+        "revision": "R2",
+        "scope_notes": "Confirmed same-Cluster dedicated Ingress relocation with a bound original source, target readiness, private DNS publication and grace before source cleanup. Other role paths stay stock. Signed host execution remains gated on a complete manifest.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "fbff01d126",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/mod.rs",
+          "apps/gateway-rust/src/families/node_tool/scope.rs",
+          "apps/gateway-rust/src/families/node_tool/role_relocate.rs",
+          "apps/gateway-rust/src/families/node_tool/role_relocate/graph.rs",
+          "apps/gateway-rust/src/families/node_tool/role_relocate/worker.rs",
+          "apps/gateway-rust/src/families/node_tool/role_relocate_dns.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.role_relocate",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "role-relocate-dedicated-ingress",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_relocate/evidence/nested-gateway-live-pair.json",
+          "notes": "The live dedicated Ingress pair passed parity and cleanup under the host lock using isolated Gateway, source, target and private DNS Nodes. Live cancellation, expiry, failure and journal-loss recovery were outside this success pair. Focused Gateway tests cover preparation and withdrawal failures, expiry during preparation, and cancellation before DNS.",
+          "php_vs_rust_parity": true,
+          "run_id": "7e3187e1-dffb-4611-b1b1-0e659ac9926e",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:42:25Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_relocate/paired.yaml"
+        }
+      ]
+    },
+    "node.role_remove": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:22:03Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "fe30604bbfb839e08993646cf8e7f6bc4822d98e",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-role-remove-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-role-remove.mmd",
+        "revision": "R2",
+        "scope_notes": "Forced record-only agent removal from an active Node with offline=false. The alternate never-touched assignment shortcut, stale Router cleanup and host-bearing removal remain outside this trace.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "28674a262f1199c55300ad959471adba4aa3ae2e",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/mod.rs",
+          "apps/gateway-rust/src/families/node_tool/roles.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "node.role_remove",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-role-remove-stock-php",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_remove/evidence/stock-php.json",
+          "notes": "Live stock PHP record-only baseline using a private loopback Gateway and SQLite. Swamp verified persisted role effects, keyed replay and fixture cleanup.",
+          "php_vs_rust_parity": false,
+          "run_id": "8b61aa3c-f5ed-47c1-833e-300abfd113e9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T13:46:43.009Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_remove/proof.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_remove/evidence/php-vs-rust.json",
+          "notes": "Live loopback PHP/Rust pair for the record-only agent role. Swamp compared the HTTP receipts, fingerprints, keyed replay, persisted effects and fixture cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "ae999484-3ecb-4369-931b-1ef4c092b0e2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:14:54.659Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_remove/pair.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair-node-updated",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_remove/evidence/php-vs-rust-node-updated.json",
+          "notes": "Live isolated PHP/Rust pair compared the committed NodeUpdated channel and complete payload through Laravel's log broadcaster, alongside receipt, replay and persisted effects. Live Reverb and JetStream transport remain open.",
+          "php_vs_rust_parity": true,
+          "run_id": "7663b82c-308f-498d-831a-6b3b107b5bed",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:49:09.529Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_remove/pair.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair-live-notices",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_remove/evidence/php-vs-rust-live-notices.json",
+          "notes": "Both isolated legs delivered the complete NodeUpdated envelope through live JetStream and Reverb. Swamp compared the payload, receipt and persisted effects, checked zero extra notices on keyed replay, and verified cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "218558ee-d644-4813-a2fb-6174bc29cd10",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:15:25.338Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_remove/pair.yaml"
+        },
+        {
+          "case_id": "node-role-remove-pair-live-notices",
+          "evidence_path": "apps/gateway-rust/swamp/node/role_remove/evidence/php-gateway-live-pair.json",
+          "notes": "Both legs used ordinary PHP Gateway routes and directed grants. The pair checked the shared Node hold, saved owner, receipt and MCP replay, and compared the NodeUpdated envelope over live JetStream and Reverb. Each leg ran in a disposable loopback network.",
+          "php_vs_rust_parity": true,
+          "run_id": "c4a102cb-decf-414c-84cf-fef042042cc7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T15:40:52.911Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/role_remove/pair.yaml"
+        }
+      ]
+    },
+    "node.ssh_access_converge": {
+      "blockers": [
+        "Live parity covers one pinned Linux orbit account and one recorded Swamp role key. Cancellation, executor journal loss and expiry recovery did not run in this pair. macOS and additional keys are outside the approved slice."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7d7cf12bf2ed9d40ba760b8341b7e618100f55d3",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-ssh-access-converge-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-ssh-access-converge.mmd",
+        "revision": "R1",
+        "scope_notes": "One recorded Swamp role key on a pinned Linux non-root account. Preserve unmanaged entries and stock digest reuse, then prove fresh login. macOS and additional keys are excluded.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "7b979f6499e4867cf11b34177c4d4b2ce800e74b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/control_ssh.rs",
+          "apps/gateway-rust/src/families/node_tool/ssh_operations.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.ssh_access_converge",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "ssh-access-preserves-operator-line",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/ssh_access_converge/proof.yaml"
+        },
+        {
+          "case_id": "ssh-access-preserves-operator-line",
+          "evidence_path": "apps/gateway-rust/swamp/node/ssh_access_converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Both Gateways admitted and settled real Operations. Both preserved the operator key and file metadata, proved fresh pinned login and reused the matching digest. The Rust leg sent one signed append and received its bound receipt. Teardown confirmed zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "e96ba0c7-9e32-4a12-acd0-92657f31e330",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:55:01Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/ssh_access_converge/paired.yaml"
+        }
+      ]
+    },
+    "node.update": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "061e81a135d74f8e95133e586a3612e520cb480f",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-update-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-update.mmd",
+        "revision": "R1",
+        "scope_notes": "Standalone explicit apps-root patch on an active managed Linux app-dev Node, with existing root-owned parents and verified account. The PHP route keeps authorization, keyed replay and terminal settings projection.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "1b2937312d629cbc4f6da8e02562805b12ef3426",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/update.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.update",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "node-update-explicit-apps-root",
+          "evidence_path": "apps/gateway-rust/swamp/node/update/evidence/qualification.json",
+          "notes": "Validated and launched the paired workflow with a fail-closed qualification probe. No product leg ran. Teardown asserted zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "44344c42-0457-4446-8bd7-b68f50293f82",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T14:05:19Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/update/proof.yaml"
+        },
+        {
+          "case_id": "node-update-explicit-apps-root",
+          "evidence_path": "apps/gateway-rust/swamp/node/update/evidence/nested-gateway-live-pair.json",
+          "notes": "Paired ordinary PATCH requests matched the public result, keyed replay, persisted settings and independent directory metadata. One fenced write, one receipt and seven signed reads on Rust. Both fixtures and the outer repo were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "29ad4967-f9b9-42ca-9349-bc94b3dae08d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T19:19:39Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/update/proof.yaml"
+        }
+      ]
+    },
+    "node.worker_known_hosts": {
+      "blockers": [
+        "General mixed-owner admission and an authoritative no-dispatch resolution beyond the executor replay window remain outside the approved first-pin fixture."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:24:24Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6fa18811456c342f7d07ceff096ba2368b89c7f1",
+        "brief_path": "apps/gateway-rust/cluster-tool-node-design/node-worker-known-hosts-r2-review.md",
+        "path": "apps/gateway-rust/cluster-tool-node-design/node-worker-known-hosts-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "First pin on a sole stable Linux Swamp worker. Existing plain file and parent, settled earlier writers, exclusive writer window and same account and namespace across slots. General mixed-owner admission is out of scope.",
+        "status": "approved"
+      },
+      "family": "node",
+      "implementation": {
+        "commit": "b3f7c20d7df1d53ff232e813cf857eadfcb6fa67",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/node_tool/worker_known_hosts.rs",
+          "apps/gateway-rust/src/families/node_tool/worker_known_hosts_runtime.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "node.worker_known_hosts",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": null,
+          "notes": "Stock PHP baseline scaffold. Native execution awaits fixture adapter and disposable Swamp authorization.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/node/worker_known_hosts/proof.yaml"
+        },
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": "apps/gateway-rust/swamp/node/worker_known_hosts/evidence/qualification.json",
+          "notes": "Validated and launched the paired workflow with a fail-closed qualification probe. No product leg ran. Teardown asserted zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "a925966b-a36d-4cb2-bd83-756f1669c98f",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T14:05:19Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/worker_known_hosts/paired.yaml"
+        },
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": "apps/gateway-rust/swamp/node/worker_known_hosts/evidence/merged-base-qualification.json",
+          "notes": "The managed nested runner exercised the qualification and cleanup jobs. No product leg ran.",
+          "php_vs_rust_parity": false,
+          "run_id": "9643395e-a999-4060-ac55-fbd6a8683804",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T17:35:03Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/worker_known_hosts/paired.yaml"
+        },
+        {
+          "case_id": "worker-known-hosts-first-pin-stable-worker",
+          "evidence_path": "apps/gateway-rust/swamp/node/worker_known_hosts/evidence/nested-gateway-live-pair.json",
+          "notes": "Both isolated product legs ran through the ordinary PHP Gateway endpoint as orbit. The stock Swamp publication and the receipt-bound Rust write and read matched the independent file and pinned SSH checks. Cleanup verified zero fixture directories and PID namespaces.",
+          "php_vs_rust_parity": true,
+          "run_id": "63095bb2-5af7-4f75-9497-8dcff4de918f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:34:56Z",
+          "workflow_path": "apps/gateway-rust/swamp/node/worker_known_hosts/paired.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-node-tool",
+  "schema_version": 1,
+  "updated_at": "2026-12-03T07:05:51Z"
+}

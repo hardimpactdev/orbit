@@ -957,6 +957,22 @@ it('docs impact ignores vendored dependencies and binary files removed from the 
         ->and($report['surfaces'])->toBe([]);
 });
 
+it('docs impact reads Rust Gateway error codes from crate source and keeps explicit proof coverage', function (): void {
+    $root = docsImpactFixture();
+    $source = 'apps/gateway-rust/src/main.rs';
+    $proof = 'apps/gateway-rust/swamp/evidence.json';
+    mkdir(dirname($root.'/'.$source), 0777, true);
+    mkdir(dirname($root.'/'.$proof), 0777, true);
+    file_put_contents($root.'/'.$source, 'let code = "example.failure";');
+    file_put_contents($root.'/'.$proof, '{"code": "example.historical_failure"}');
+    file_put_contents($root.'/docs/reference/gateway-engine.md', "---\ncovers:\n  - {$source}\n  - {$proof}\n---\n");
+
+    $report = new DocsImpact($root)->report(null, [$source, $proof]);
+
+    expect($report['errors'])->toBe([])
+        ->and(array_column($report['surfaces'], 'kind'))->toBe(['covered_path', 'error_code', 'covered_path']);
+});
+
 it('docs impact reports unowned error identifiers genuinely added and removed', function (): void {
     $root = docsImpactFixture();
     $path = 'apps/gateway/app/Domain/Unmapped/UnownedIdentifier.php';

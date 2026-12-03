@@ -1,0 +1,259 @@
+{
+  "branch": "migration/process-schedule",
+  "family": "schedule",
+  "operations": {
+    "schedule.create": {
+      "blockers": [],
+      "chart": {
+        "blob_sha": "98002178a6ca4e7584ebcfd50385dcfd42730472",
+        "brief_path": "apps/gateway-rust/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "apps/gateway-rust/schedule-runtime-r2-4225/create.mmd",
+        "scope_notes": "Fresh Node-owned native cron and exact replay only. Candidate admission requires authoritative due ownership, atomic effective trigger publication and protected per-fire custody. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
+      },
+      "family": "schedule",
+      "implementation": {
+        "commit": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_cron.rs",
+          "apps/gateway-rust/src/families/core_ops/schedule_cron_calendar.rs",
+          "apps/gateway-rust/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "schedule.create",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "create-enabled-native-node-schedule",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Fresh enabled and disabled Node-native Schedules matched terminal 202, keyed replay, exact repeat, conflict, private definition and effective trigger. The enabled definition fired once and produced a terminal Operation and attributed journal marker. The expanded pair also verified disable and re-enable with a new epoch, and a distinct successful manual Run.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/native/proof.yaml"
+        }
+      ]
+    },
+    "schedule.destroy": {
+      "blockers": [],
+      "chart": {
+        "blob_sha": "3028c7fac1adf5f3f9aca3274f012bd5c8594a59",
+        "brief_path": "apps/gateway-rust/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "apps/gateway-rust/schedule-runtime-r2-4225/destroy.mmd",
+        "scope_notes": "Candidate-owned Node-native definitions only. Retirement shares the fire-claim fence and preserves already-admitted fire snapshots and history. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
+      },
+      "family": "schedule",
+      "implementation": {
+        "commit": "99ad9c4577d18d425cd036e02b1f83a2e1cc5999",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_cron.rs",
+          "apps/gateway-rust/src/families/core_ops/schedule_cron_calendar.rs",
+          "apps/gateway-rust/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "schedule.destroy",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "destroy-disabled-native-node-schedule",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Destroy of disabled and enabled Node-native Schedules matched terminal 202, keyed replay, exact material and trigger retirement, retained Operation history and zero fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/native/proof.yaml"
+        }
+      ]
+    },
+    "schedule.disable": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T14:37:36.442Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6d1a46c98fbc5aeebd0251faeeba6d2b3000a170",
+        "brief_path": "apps/gateway-rust/swamp/schedule/disable/README.md",
+        "path": "apps/gateway-rust/schedule-disable/disable.mmd",
+        "scope_notes": "Node-owned active native Schedules via the opt-in PHP handoff. Swamp retains trigger, fire and workflow ownership. Instance-owned Schedules use stock PHP.",
+        "status": "approved"
+      },
+      "family": "schedule",
+      "implementation": {
+        "commit": "e3e9752247b453c39cb79a478ced7be0a335e3fa",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_disable.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "schedule.disable",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "schedule-disable-paired",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/disable/evidence/paired.json",
+          "notes": "Both public Gateway legs returned the same terminal Operation and retained Schedule. Swamp confirmed the override was absent in both legs and cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "7b1f1a7e-c2b8-4f55-bf38-29413976c76c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:37:36.442Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/disable/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-disable",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Disabled a Node-native definition and confirmed the effective trigger was absent before re-arming.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/native/proof.yaml"
+        }
+      ]
+    },
+    "schedule.enable": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:51:38Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "a855c9a551e3b7696992067d1e9b8080e658e5cf",
+        "path": "apps/gateway-rust/schedule-enable/enable.mmd",
+        "scope_notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar.",
+        "status": "approved"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_enable.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "schedule.enable",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "wave4-host-control",
+          "evidence_path": "apps/gateway-rust/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "notes": "First enable of an active, disabled Instance-owned retained app-dev systemd timer on its recorded host, with a future one-shot UTC calendar. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
+          "php_vs_rust_parity": true,
+          "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:36:40.047Z",
+          "workflow_path": "apps/gateway-rust/swamp/host-control-wave4/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-enable",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Re-armed an enabled Node-native definition after disable. The Rust effective trigger returned with a new epoch and fired once.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/native/proof.yaml"
+        }
+      ]
+    },
+    "schedule.install_instance_definitions": {
+      "blockers": [],
+      "chart": {
+        "blob_sha": "a344a5cc7eaa0f177ac0d3b4df896384c5e63a30",
+        "brief_path": "apps/gateway-rust/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "apps/gateway-rust/schedule-runtime-r2-4225/install-instance-definitions-r3.mmd",
+        "scope_notes": "Registered internal wrapper on a qualified non-container AppProd plan. Live parity covers first installation of one retained disabled timer with absent obsolete paths. Replacement and obsolete cleanup require a persisted ownership witness. Clone owns its own capture and projection.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_install.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "95768dfb6e17a452c96b6d101b943669d7185793"
+      },
+      "kind": "schedule.install_instance_definitions",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "install-one-retained-instance-definition",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/install_instance_definitions/evidence/nested-gateway-pair.json",
+          "notes": "Both legs invoked the registered wrapper and settled the same public result. Independent reads matched unit bytes and ownership, loaded inactive disabled timer state, missing obsolete paths and no automatic run. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "a466a7ba-70c5-439d-bc3c-25372155f971",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T20:54:31Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/install_instance_definitions/proof.yaml"
+        }
+      ]
+    },
+    "schedule.run": {
+      "blockers": [],
+      "chart": {
+        "blob_sha": "ad182d72ef1b664b8fba7ac3693025a5295bfb80",
+        "brief_path": "apps/gateway-rust/schedule-runtime-r2-4225/phase-1-brief.md",
+        "path": "apps/gateway-rust/schedule-runtime-r2-4225/run.mmd",
+        "scope_notes": "Ordinary authorized Linux Node or retained app-dev host only. Deferred release stays with its current owner. Candidate admission requires Node-bound private input and exact invocation start, observation and stop. Chart approval only, reviewed against origin/main f9f06d2cb1.",
+        "status": "approved",
+        "approved_by": "delegated-parent"
+      },
+      "family": "schedule",
+      "implementation": {
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/core_ops/schedule_run.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "4e216256d25aa31aedbe0f505ffcdf560cd28ef9"
+      },
+      "kind": "schedule.run",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "run-from-retained-host-timer",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/run/evidence/nested-gateway-pair.json",
+          "notes": "Actual Gateway-calling systemd timer on a retained app-dev checkout. Both legs admitted HTTP 202 and replayed the same keyed Operation. One correct-account and working-directory execution produced one attributed journal marker and a matching successful latest-run projection. The Rust worker matched three signed receipt steps. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "c19825d7-88c3-4f70-854e-c925400dc458",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:51:48Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/run/proof.yaml"
+        },
+        {
+          "case_id": "native-node-schedule-run",
+          "evidence_path": "apps/gateway-rust/swamp/schedule/native/evidence/nested-gateway-pair.json",
+          "notes": "Admitted a manual Node-native Run distinct from the automatic fire. Both invocations succeeded and left two attributed journal markers.",
+          "php_vs_rust_parity": true,
+          "run_id": "9e8f03fa-9b8f-49c5-9c39-2a63f02d9f92",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/schedule/native/proof.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-process-schedule",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T20:54:31Z"
+}

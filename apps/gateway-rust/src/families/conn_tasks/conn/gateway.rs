@@ -1,0 +1,455 @@
+//! Private entry points for the PHP Gateway's admitted Conn provider work.
+//! Only the Gateway's Unix listener supplies PhpIngress.
+use crate::firewall_ingress::PhpIngress;
+use laravel::{
+    axum::{Extension, Json, extract::rejection::JsonRejection, http::StatusCode},
+    crypt,
+    routing::Routing,
+    time::Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    Pairing, Receipt, RevocationError,
+    attempt::{self, Effect},
+    http::{Conn, Failure, PairingRequest},
+};
+
+pub(in crate::families::conn_tasks) fn register(routing: &mut Routing) {
+    routing.api(|router| {
+        router.post("/v1/private/conn/pairing-create", pairing_create);
+        router.post("/v1/private/conn/terminal-attempt", terminal_attempt);
+        router.post("/v1/private/conn/retire-attempts", retire_attempts);
+        router.post("/v1/private/conn/session-hold/link", hold_link);
+        router.post("/v1/private/conn/session-hold/redeem", hold_redeem);
+        router.post("/v1/private/conn/pairing-revoke", pairing_revoke);
+        router.post(
+            "/v1/private/conn/launch-settlement",
+            super::launch::settlement,
+        );
+        router.post(
+            "/v1/private/conn/gateway-sessions-revoke",
+            gateway_sessions_revoke,
+        );
+    });
+}
+
+type Body<T> = Result<Json<T>, JsonRejection>;
+type Response = Result<Json<Value>, StatusCode>;
+
+fn body<T>(input: Body<T>) -> Result<T, StatusCode> {
+    input
+        .map(|Json(input)| input)
+        .map_err(|error| error.status())
+}
+
+#[derive(Deserialize)]
+struct AttemptOwner {
+    operation_id: i64,
+    run: String,
+}
+
+async fn terminal_attempt(
+    Extension(_ingress): Extension<PhpIngress>,
+    input: Body<AttemptOwner>,
+) -> Response {
+    let input = body(input)?;
+    attempt::terminal(input.operation_id, &input.run)
+        .await
+        .map(Json)
+}
+
+async fn retire_attempts(
+    Extension(_ingress): Extension<PhpIngress>,
+    input: Body<AttemptOwner>,
+) -> Result<StatusCode, StatusCode> {
+    let input = body(input)?;
+    attempt::retire(input.operation_id, &input.run).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+struct PairingOwner {
+    operation_id: i64,
+    environment_id: i64,
+    pairing_id: i64,
+    caller_node_id: i64,
+}
+
+impl PairingOwner {
+    fn valid(&self) -> bool {
+        [
+            self.operation_id,
+            self.environment_id,
+            self.pairing_id,
+            self.caller_node_id,
+        ]
+        .into_iter()
+        .all(|id| id > 0)
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Registered {
+    url: String,
+    admin_session: String,
+}
+
+impl Registered {
+    fn conn(&self) -> Result<Conn<'_>, StatusCode> {
+        Conn::from_registration(&self.url, &self.admin_session)
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Issue {
+    run: String,
+    owner: PairingOwner,
+    server: Registered,
+    label: String,
+    scopes: Vec<String>,
+    session_ttl: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PrivateCredential {
+    owner: PairingOwner,
+    purpose: Purpose,
+    registered_url: String,
+    link_id: String,
+    link_expires_at: String,
+    credential: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    Pairing,
+    HoldLink,
+    HeldSession,
+}
+
+async fn issue(input: Issue, purpose: Purpose) -> Response {
+    let effect = match purpose {
+        Purpose::Pairing => Effect::Pairing,
+        Purpose::HoldLink => Effect::HoldLink,
+        Purpose::HeldSession => unreachable!(),
+    };
+    if !input.owner.valid() || input.session_ttl != "until-revoked" {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    input.server.conn()?;
+    let request = input.clone();
+    attempt::execute(
+        input.owner.operation_id,
+        &input.run,
+        effect,
+        &input,
+        || async move { issue_link(request, purpose).await },
+    )
+    .await
+    .map(Json)
+}
+
+async fn issue_link(input: Issue, purpose: Purpose) -> Value {
+    let Some(conn) = Conn::from_registration(&input.server.url, &input.server.admin_session) else {
+        return json!({"error_code": Failure::ResponseInvalid.code()});
+    };
+    let scopes: Vec<_> = input.scopes.iter().map(String::as_str).collect();
+    let intent = PairingRequest {
+        label: &input.label,
+        scopes: &scopes,
+        session_ttl: &input.session_ttl,
+    };
+    let link = match conn.pairing_create(&intent).await {
+        Ok(link) => link,
+        Err(failure) => return json!({"error_code": failure.code()}),
+    };
+    let output = PrivateCredential {
+        owner: input.owner,
+        purpose,
+        registered_url: input.server.url,
+        link_id: link.id,
+        link_expires_at: link.expires_at,
+        credential: link.credential,
+    };
+    let ciphertext = match crypt::encrypt(&output) {
+        Ok(ciphertext) => ciphertext,
+        Err(_) => return json!({"error_code": Failure::PairingUnknown.code()}),
+    };
+    json!({
+        "backend": "issued",
+        "pairing_id": output.owner.pairing_id,
+        "pairing_link_id": output.link_id,
+        "expires_at": output.link_expires_at,
+        "private_result": ciphertext,
+    })
+}
+
+async fn pairing_create(
+    Extension(_ingress): Extension<PhpIngress>,
+    input: Body<Issue>,
+) -> Response {
+    issue(body(input)?, Purpose::Pairing).await
+}
+
+async fn hold_link(Extension(_ingress): Extension<PhpIngress>, input: Body<Issue>) -> Response {
+    issue(body(input)?, Purpose::HoldLink).await
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Redeem {
+    run: String,
+    owner: PairingOwner,
+    server: Registered,
+    private_link: String,
+}
+
+async fn hold_redeem(Extension(_ingress): Extension<PhpIngress>, input: Body<Redeem>) -> Response {
+    let input = body(input)?;
+    let link: PrivateCredential =
+        crypt::decrypt(&input.private_link).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !input.owner.valid()
+        || input.owner != link.owner
+        || link.purpose != Purpose::HoldLink
+        || input.server.url != link.registered_url
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    input.server.conn()?;
+    let request = input.clone();
+    attempt::execute(
+        input.owner.operation_id,
+        &input.run,
+        Effect::HoldRedeem,
+        &input,
+        || async move { redeem(request, link).await },
+    )
+    .await
+    .map(Json)
+}
+
+async fn redeem(input: Redeem, mut link: PrivateCredential) -> Value {
+    let Some(conn) = Conn::from_registration(&input.server.url, &input.server.admin_session) else {
+        return json!({"error_code": Failure::ResponseInvalid.code()});
+    };
+    let held = match conn.session_hold(&link.credential).await {
+        Ok(held) => held,
+        Err(failure) => return json!({"error_code": failure.code()}),
+    };
+    let expires_at = held.expires_at(Timestamp::now());
+    link.purpose = Purpose::HeldSession;
+    link.credential = held.access_token;
+    match (expires_at, crypt::encrypt(&link)) {
+        (Some(expires_at), Ok(ciphertext)) => json!({
+            "backend": "held",
+            "pairing_id": link.owner.pairing_id,
+            "pairing_link_id": link.link_id,
+            "link_expires_at": link.link_expires_at,
+            "session_expires_at": expires_at.to_string(),
+            "private_result": ciphertext,
+        }),
+        _ => json!({"error_code": Failure::SessionUnknown.code()}),
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PairingSelector {
+    label: String,
+    ip_address: String,
+    issued_after: String,
+    expires_at: String,
+    delivered: bool,
+    #[serde(default)]
+    held: bool,
+}
+
+impl PairingSelector {
+    fn view(&self) -> Result<Pairing<'_>, StatusCode> {
+        let timestamp = |value: &str| {
+            value
+                .parse::<Timestamp>()
+                .map(|at| at.as_millisecond())
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+        };
+        Ok(Pairing {
+            label: &self.label,
+            ip_address: &self.ip_address,
+            issued_after_ms: timestamp(&self.issued_after)?,
+            expires_at_ms: timestamp(&self.expires_at)?,
+            delivered: self.delivered,
+            held: self.held,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Revoke {
+    run: String,
+    operation_id: i64,
+    server: Registered,
+    pairings: Vec<PairingSelector>,
+    links: Vec<String>,
+}
+
+fn revocation_code(failure: RevocationError) -> &'static str {
+    match failure {
+        RevocationError::Failed => "conn.revocation_failed",
+        RevocationError::Unmatched => "conn.revocation_unmatched",
+    }
+}
+
+fn capture(receipt: Receipt) -> Value {
+    let mut data = json!({
+        "valid": receipt.error.is_none(),
+        "completed": receipt.completed,
+        "revoked": receipt.revoked,
+    });
+    if receipt.error == Some(RevocationError::Unmatched) {
+        data["error_code"] = json!(revocation_code(RevocationError::Unmatched));
+    }
+    data
+}
+
+async fn pairing_revoke(
+    Extension(_ingress): Extension<PhpIngress>,
+    input: Body<Revoke>,
+) -> Response {
+    let input = body(input)?;
+    input.server.conn()?;
+    input
+        .pairings
+        .iter()
+        .try_for_each(|selector| selector.view().map(|_| ()))?;
+    let request = input.clone();
+    attempt::execute(
+        input.operation_id,
+        &input.run,
+        Effect::Revoke,
+        &input,
+        || async move { revoke(request).await },
+    )
+    .await
+    .map(Json)
+}
+
+async fn revoke(input: Revoke) -> Value {
+    let pairings = input
+        .pairings
+        .iter()
+        .map(PairingSelector::view)
+        .collect::<Result<Vec<_>, _>>();
+    let (Ok(pairings), Ok(conn)) = (pairings, input.server.conn()) else {
+        return json!({"error_code": revocation_code(RevocationError::Failed)});
+    };
+    let links: Vec<_> = input.links.iter().map(String::as_str).collect();
+    match conn.pairing_revoke(&pairings, &links).await {
+        Ok((sessions, links)) => {
+            json!({"session_receipt": capture(sessions), "link_receipt": capture(links)})
+        }
+        Err(failure) => json!({"error_code": revocation_code(failure)}),
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Cleanup {
+    run: String,
+    operation_id: i64,
+    server: Registered,
+    revision: i64,
+    labels: Vec<String>,
+}
+
+async fn gateway_sessions_revoke(
+    Extension(_ingress): Extension<PhpIngress>,
+    input: Body<Cleanup>,
+) -> Response {
+    let input = body(input)?;
+    if input.revision <= 0 || input.labels != ["Orbit Gateway"] {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    input.server.conn()?;
+    let request = input.clone();
+    attempt::execute(
+        input.operation_id,
+        &input.run,
+        Effect::Cleanup,
+        &input,
+        || async move { cleanup(request).await },
+    )
+    .await
+    .map(Json)
+}
+
+async fn cleanup(input: Cleanup) -> Value {
+    let Ok(conn) = input.server.conn() else {
+        return json!({"error_code": revocation_code(RevocationError::Failed)});
+    };
+    let labels: Vec<_> = input.labels.iter().map(String::as_str).collect();
+    match conn.gateway_sessions_revoke(&labels).await {
+        Ok(sessions) if sessions.error.is_none() => json!({
+            "revision": input.revision,
+            "backend": "revoked",
+            "revoked_sessions": sessions.revoked,
+        }),
+        _ => json!({"error_code": revocation_code(RevocationError::Failed)}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn private_hold_link_rejects_another_owner_or_origin() {
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(|config, _| {
+                config.app.key = Some(crypt::Encrypter::generate_key(crypt::Cipher::Aes256Cbc));
+            })
+            .create();
+        app.scope(async || {
+            let origin = "http://127.0.0.1:1";
+            let owner = |id| PairingOwner {
+                operation_id: id,
+                environment_id: 17,
+                pairing_id: 18,
+                caller_node_id: 19,
+            };
+            let private_link = crypt::encrypt(&PrivateCredential {
+                owner: owner(16),
+                purpose: Purpose::HoldLink,
+                registered_url: origin.into(),
+                link_id: "fixture-pairing".into(),
+                link_expires_at: "2030-01-01T00:00:00Z".into(),
+                credential: "fixture-secret".into(),
+            })
+            .unwrap();
+            assert!(!private_link.contains("fixture-secret"));
+            for (id, url) in [(20, origin), (16, "http://127.0.0.1:2")] {
+                let input = Redeem {
+                    run: "engine-16".into(),
+                    owner: owner(id),
+                    server: Registered {
+                        url: url.into(),
+                        admin_session: "fixture-admin".into(),
+                    },
+                    private_link: private_link.clone(),
+                };
+                let response = hold_redeem(
+                    Extension(PhpIngress {
+                        fingerprint: None,
+                        swamp: None,
+                    }),
+                    Ok(Json(input)),
+                )
+                .await;
+                assert_eq!(response.err(), Some(StatusCode::UNPROCESSABLE_ENTITY));
+            }
+        })
+        .await;
+    }
+}

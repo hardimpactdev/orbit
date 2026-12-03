@@ -120,7 +120,7 @@ jobs:
             exit 0
           fi
           tagged="$(gh api "repos/${REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha)"
-          names=("orbit-gateway-rust-${VERSION}-linux-x86_64" rust-gateway-version.json SHA256SUMS provenance.sigstore.json "orbit-${VERSION}-linux-x86_64" "orbit-${VERSION}-macos-arm64")
+          names=("orbit-gateway-${VERSION}-linux-x86_64" rust-gateway-version.json SHA256SUMS provenance.sigstore.json "orbit-${VERSION}-linux-x86_64" "orbit-${VERSION}-macos-arm64")
           if [ "$AGENT" = true ]; then
             names+=(manifest.json orbit-executor-linux-x86_64 orbit-agent-linux-x86_64 orbit-agent-macos-aarch64 orbit-agent-macos-x86_64)
           fi

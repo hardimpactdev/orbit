@@ -1,0 +1,79 @@
+//! Committed snapshots for the ordinary PHP Gateway's private dashboard channels.
+//! The stand-alone fixture runs its own engine. Only the shared PHP-consumer topology has a relay.
+use laravel::db::AnyTransaction;
+
+pub(crate) const OPERATION_SNAPSHOT: &str = "insert into rust_firewall_notices (type, fleet, notice)
+        select ?, ?, json_object('id',id,'kind',kind,'target_type',target_type,'target_id',target_id,
+            'status',status,'sequence',sequence,'current_step',current_step) from operations where id = ?";
+
+fn shared_worker() -> bool {
+    std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_some_and(|path| !path.is_empty())
+}
+
+pub async fn operation(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    created: bool,
+    fleet: bool,
+) -> laravel::Result<()> {
+    if shared_worker() {
+        committed_operation(tx, id, created, fleet).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn committed_operation(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    created: bool,
+    fleet: bool,
+) -> laravel::Result<()> {
+    tx.query(OPERATION_SNAPSHOT)
+        .bind(if created {
+            "operation.created"
+        } else {
+            "operation.updated"
+        })
+        .bind(fleet)
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn database_deleted(
+    tx: &mut AnyTransaction<'_>,
+    connection: i64,
+) -> laravel::Result<()> {
+    if shared_worker() {
+        tx.query(
+            "insert into rust_firewall_notices (type, fleet, notice)
+            select 'database.deleted', 1, json_object('id',id,'slug',slug)
+            from database_connections where id = ?",
+        )
+        .bind(connection)
+        .statement()
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn deleted(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<()> {
+    if shared_worker() {
+        tx.query("insert into rust_firewall_notices (type, fleet, notice)
+            select 'firewall.deleted', 1, json_object('id',id,'port',port,'protocol',protocol,'source',source)
+            from firewall_rules where id = ?").bind(rule).statement().await?;
+    }
+    Ok(())
+}
+
+pub async fn created(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<()> {
+    if shared_worker() {
+        tx.query("insert into rust_firewall_notices (type, fleet, notice)
+            select 'firewall.created', 1, json_object('id',r.id,'node_id',r.node_id,'node',n.name,'label',r.label,
+            'action',r.action,'source',r.source,'protocol',r.protocol,'port',r.port,'status',r.status,
+            'backend_status','active','failed_step',r.failed_step,'error_code',r.error_code)
+            from firewall_rules r join nodes n on n.id=r.node_id where r.id=?").bind(rule).statement().await?;
+    }
+    Ok(())
+}

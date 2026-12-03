@@ -1,0 +1,33 @@
+use laravel::routing::Routing;
+mod conn;
+mod conn_launch_receipts;
+mod environment_renew;
+pub(crate) mod environment_restart;
+pub(crate) mod executor;
+pub(crate) mod project;
+pub(crate) mod proof;
+pub(crate) mod tasks_check;
+pub(crate) mod tasks_copy_turn;
+mod tasks_maintenance_finish;
+pub(crate) mod tasks_publish;
+pub(crate) mod tasks_pull_request;
+mod tasks_sync;
+mod tasks_sync_plan;
+
+pub(super) fn register(_routing: &mut Routing) {}
+
+pub(super) fn register_conn_provider(routing: &mut Routing) {
+    conn::register(routing);
+}
+
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    project::ENGINE_HANDLER,
+    tasks_sync::ENGINE_HANDLER,
+    conn_launch_receipts::ENGINE_HANDLER,
+    tasks_pull_request::ENGINE_HANDLER,
+    tasks_check::ENGINE_HANDLER,
+    tasks_copy_turn::ENGINE_HANDLER,
+    tasks_publish::ENGINE_HANDLER,
+    environment_renew::ENGINE_HANDLER,
+    environment_restart::ENGINE_HANDLER,
+];

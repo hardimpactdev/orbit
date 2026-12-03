@@ -68,7 +68,7 @@ final readonly class RustNodeBaseConverge
     private function unchanged(string $bundle, array $intent, #[\SensitiveParameter] string $verifier): bool
     {
         $folder = '/tmp/orbit-ansible-'.Str::uuid();
-        $script = base_path('../../spikes/laravel-rust-queue/swamp/node/converge/phase-digests.ts');
+        $script = base_path('../../apps/gateway-rust/swamp/node/converge/phase-digests.ts');
         if (! is_file($script) || ! mkdir($folder, 0700)) {
             return false;
         }

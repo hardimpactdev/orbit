@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Verify one staged Gateway in a disposable PID and network namespace.
+set -euo pipefail
+umask 077
+owner=$1
+base=$2
+step=network
+trap 'rc=$?; if (( rc )); then printf "%s\n" "$step" >"$base/failure-$owner"; fi' EXIT
+[[ $owner == php || $owner == rust ]]
+cd "$base/releases/$owner/apps/gateway"
+ip link set lo up
+test -z "$(ip route show default)"
+export APP_ENV=testing APP_DEBUG=false APP_URL=http://127.0.0.1:18443
+export ORBIT_HOME="$base/state-$owner" ORBIT_GATEWAY_QUEUE_DRIVER=database
+export DB_CONNECTION=sqlite LOG_CHANNEL=stderr CACHE_STORE=array SESSION_DRIVER=array
+export APP_KEY="base64:$(openssl rand -base64 32)"
+export DB_DATABASE="$ORBIT_HOME/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$ORBIT_HOME/storage"
+export APP_CONFIG_CACHE="$ORBIT_HOME/config.php" APP_PACKAGES_CACHE="$ORBIT_HOME/packages.php" APP_SERVICES_CACHE="$ORBIT_HOME/services.php"
+mkdir -p "$ORBIT_HOME/private" "$LARAVEL_STORAGE_PATH/framework/views"
+touch "$DB_DATABASE"
+step=migrate
+php artisan migrate --force --no-interaction --quiet
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$ORBIT_HOME/private/engine.sock"
+    export SPIKE_NATIVE_DB="$ORBIT_HOME/native.sqlite"
+    export SPIKE_NATS_SEED_FILE="$ORBIT_HOME/private/user.seed"
+    export SPIKE_NATS_URL=nats://127.0.0.1:14222
+    step=nats-config
+    php -r '
+        require "vendor/autoload.php";
+        use App\Infrastructure\Engine\NatsCredentials as N;
+        $seed=N::userSeed(N::newSeed(),"gateway");
+        file_put_contents(getenv("SPIKE_NATS_SEED_FILE"), $seed);
+        printf("listen: 127.0.0.1:14222\njetstream { store_dir: %s }\nauthorization { users: [ { nkey: %s } ] }\n",
+            json_encode(getenv("ORBIT_HOME")."/nats", JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), N::publicKey($seed));
+    ' >"$ORBIT_HOME/nats.conf"
+    step=nats-start
+    "$base/bin/nats-server" -c "$ORBIT_HOME/nats.conf" >"$ORBIT_HOME/nats.log" 2>&1 &
+    nats=$!
+    for attempt in {1..50}; do
+        if (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; then break; fi
+        kill -0 "$nats"
+        sleep .1
+    done
+    step=worker-start
+    "$base/bin/orbit-gateway" engine:worker >"$ORBIT_HOME/rust.log" 2>&1 &
+    worker=$!
+    for attempt in {1..80}; do
+        [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break
+        kill -0 "$worker"
+        sleep .1
+    done
+    step=worker-plans
+    php -r '
+        require "vendor/autoload.php";
+        $app=require "bootstrap/app.php";
+        $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+        $worker=app(App\Infrastructure\Engine\RustEngineWorker::class);
+        foreach (["cluster.router_set", "tool.apt_repository_add", "tool.apt_repository_remove", "tool.release"] as $kind) {
+            if (!$worker->supportsLocalPlan($kind.".r1")) {
+                exit(1);
+            }
+        }
+    '
+fi
+step=http
+php -S 127.0.0.1:18443 -t public public/index.php >"$ORBIT_HOME/http.log" 2>&1 &
+http=$!
+for attempt in {1..50}; do
+    if curl --noproxy '*' -fsS --max-time 1 -o /dev/null "$APP_URL/up" 2>/dev/null; then exit 0; fi
+    kill -0 "$http"
+    sleep .1
+done
+exit 1

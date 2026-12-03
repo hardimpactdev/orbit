@@ -630,8 +630,6 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['rust-gateway']) != 'false' }}
     uses: ./.github/workflows/rust-gateway.yml
-    with:
-      base: ${{ needs.changes.outputs.delivery_base || github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
 
   main-rust-gateway:
     name: Build the Rust Gateway for main delivery
@@ -1112,7 +1110,7 @@ jobs:
           cd "$RUNNER_TEMP/rust-gateway"
           binary=$(jq -er --arg commit "$GITHUB_SHA" '
             select(.commit == $commit and .target == "x86_64-unknown-linux-musl")
-            | .binary | select(test("^orbit-gateway-rust-0\\.[1-9][0-9]*\\.0-linux-x86_64$"))
+            | .binary | select(test("^orbit-gateway-0\\.[1-9][0-9]*\\.0-linux-x86_64$"))
           ' rust-gateway-version.json)
           sha256sum -- "$binary" rust-gateway-version.json | cmp - SHA256SUMS
           install -m 0755 "$binary" "$RUNNER_TEMP/gateway-release/.orbit-gateway-rust"

@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(git rev-parse --show-toplevel)"
+base=/home/orbit/task-cancel-r2-05d1c0
+mode=${1:?source or elf}
+source=${2:?implementation commit for source, pinned btrfs ELF for elf}
+remote() { sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- "$@"; }
+
+if [[ $mode == elf ]]; then
+    binary=$(realpath "$source")
+    [[ -x $binary && $binary == /srv/inner-pool/orbit-4225-complete-build.qkrHKx/task-cancel-*/release/orbit-gateway ]]
+    sha=$(sha256sum "$binary" | cut -d' ' -f1)
+    remote bash -euc '
+        umask 077
+        cd "$1"
+        test ! -e rust-gateway && test ! -e executable.sha256
+        cat > rust-gateway
+        chmod 0500 rust-gateway
+        printf "%s  rust-gateway\n" "$2" > executable.sha256
+        sha256sum --quiet -c executable.sha256
+    ' bash "$base" "$sha" <"$binary"
+    exit 0
+fi
+[[ $mode == source ]]
+stock=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
+approval=12b842c4dd7fb9daea7289267f66c4cd5412b331
+chart=05d1c07ceaf4cb1df303c1cec3ef6a1e8d121ca4
+path=apps/gateway-rust/conn-project-tasks-design/tasks
+implementation=$(git rev-parse "$source^{commit}")
+fixture=$(git rev-parse HEAD)
+[[ $(git rev-parse "$chart:$path/cancel-r2.mmd") == f8af84785fa106b82273d881b551485c1efedcf6 ]]
+[[ $(git rev-parse "$chart:$path/cancel-r2.md") == fbc002f846830d39d55976e19de3e854056a0b01 ]]
+git cat-file -e "$approval^{commit}"
+git merge-base --is-ancestor "$chart" "$implementation"
+git merge-base --is-ancestor "$implementation" "$fixture"
+matched=$(git merge-tree --write-tree "$stock" "$implementation")
+
+remote mkdir -m700 "$base/stock" "$base/rust" "$base/tools"
+git archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock"
+git archive "$matched" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/rust"
+git archive "$fixture:$path/cancel-r2-native" | remote tar -xf - -C "$base/tools"
+remote bash -euc '
+    umask 077
+    base=$1
+    shift
+    cd "$base"
+    dependency=/home/orbit/orbit/apps/gateway
+    for owner in stock rust; do
+        gw=$base/$owner/apps/gateway
+        cmp "$gw/composer.lock" "$dependency/composer.lock"
+        mkdir "$gw/vendor"
+        for entry in "$dependency"/vendor/*; do
+            case "${entry##*/}" in
+                composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+                *) ln -s "$entry" "$gw/vendor/" ;;
+            esac
+        done
+    done
+    python3 - "$@" <<\PY >sources.json
+import json
+import sys
+fields = ("approval", "chart_commit", "stock_php", "implementation", "matched_tree", "fixture_commit")
+print(json.dumps(dict(zip(fields, sys.argv[1:], strict=True)), indent=2))
+PY
+    sha256sum sources.json tools/{pair,observe.php,snapshot.py,compare.py,workflow.yaml} \
+        {stock,rust}/apps/gateway/{public/index.php,bootstrap/app.php,config/orbit.php,routes/api/tasks.php,app/Domain/Tasks/TaskCancelIntent.php} \
+        rust/apps/gateway/{app/Infrastructure/Tasks/RustTaskCancel.php,app/Infrastructure/Processes/PrivateUnixDescriptorExchange.php,resources/tasks/cancel-qualification.sql} > sources.sha256
+    cp tools/workflow.yaml repo/workflows/workflow-task-cancel-r2-pair.yaml
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    cd repo
+    swamp workflow validate task-cancel-r2-pair --json
+' bash "$base" "$approval" "$chart" "$stock" "$implementation" "$matched" "$fixture"

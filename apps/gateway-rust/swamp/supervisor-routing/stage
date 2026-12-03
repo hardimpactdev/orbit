@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+source_sha=$(git rev-parse "${1:?source revision}^{commit}")
+binary=${2:?matching release binary}
+B=/home/orbit/sup-proof
+S=apps/gateway-rust/swamp
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$B"
+remote mkdir "$B/php" "$B/rehearsal"
+git archive "$source_sha" apps/gateway packages/php-sdk | remote tar -xf - -C "$B/php"
+git archive "$source_sha:$S" worker-routing fixture routing/start | remote tar -xf - -C "$B"
+tar -C "$S/supervisor-routing" --exclude=evidence.json -cf - . | remote tar -xf - -C "$B/rehearsal"
+git show "$source_sha:swamp/ansible/files/gateway-web/orbit-gateway-engine.service" | remote sh -c 'cat > "$1/engine-unit"' _ "$B"
+remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' _ "$B" < "$binary"
+remote bash -euo pipefail -c '
+cd "$1"
+archive=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+cmp php/apps/gateway/composer.lock "$archive/composer.lock"
+cp -a --reflink=auto "$archive/vendor" php/apps/gateway/
+mkdir -p php/apps/gateway/resources/mcp
+cp "$archive/resources/mcp/tools.json" php/apps/gateway/resources/mcp/
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+swamp repo init repo --tool none --no-vault --json
+cp worker-routing/{control,manager,prepare.py,fx,probe.py} .
+python3 prepare.py "$1"
+python3 rehearsal/prepare.py "$1"
+cp rehearsal/workflow-supervisor.yaml repo/workflows/
+echo "$2" > source
+' bash "$B" "$source_sha"

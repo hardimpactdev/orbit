@@ -1,0 +1,50 @@
+#!/bin/bash
+# Stage exact sources and a pinned executable into the existing nested Beast Gateway.
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+owner=$1
+case "$owner" in
+    stock) revision=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4 ;;
+    rust) revision=$(git rev-parse "${2:?candidate revision}^{commit}"); binary=${3:?candidate executable} ;;
+    *) exit 2 ;;
+esac
+fixture=apps/gateway-rust/swamp/websocket-sync-r2
+B=/home/orbit/wsr2
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote bash -euc '
+    umask 077
+    cd /home/orbit
+    mkdir -p "$1"/{xdg,xdg-data,xdg-config,tmp}
+    cd "$1"
+    test ! -d runs || test -z "$(ls -A runs)"
+    mkdir -p "$2"
+    mkdir "$2/php"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    export TMPDIR="$1/tmp" XDG_CACHE_HOME="$1/xdg" XDG_DATA_HOME="$1/xdg-data"
+    [[ -d repo/workflows ]] || swamp repo init "$1/repo" --no-vault --tool none --json
+    if [[ ! -d reverb ]]; then
+        p=$(readlink -f /opt/orbit/websocket)
+        expected=713bceace83d314cbafc707c341e4f8d5e19c3aa
+        test "$(git -c safe.directory="$p" -C "$p" rev-parse HEAD)" = "$expected"
+        mkdir reverb
+        git -c safe.directory="$p" -C "$p" archive "$expected" | tar -xf - -C reverb
+        cp -a --reflink=auto "$p/vendor" reverb/
+        printf "%s\n" "$expected" >reverb/source
+        test "$(sha256sum reverb/composer.lock | cut -d" " -f1)" = 66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9
+    fi
+    test "$(sha256sum /usr/local/bin/swamp | cut -d" " -f1)" = 0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3
+    ' _ "$B" "$owner"
+git archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$B/$owner/php"
+tar -C "$fixture" -cf - fx network services seed.php probe.php workflow-sync-confirm-current.yaml | remote tar -xf - -C "$B"
+remote bash -euc '
+    cd "$1"
+    gw=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+    cmp "$2/php/apps/gateway/composer.lock" "$gw/composer.lock"
+    cp -a --reflink=auto "$gw/vendor" "$2/php/apps/gateway/"
+    cp workflow-sync-confirm-current.yaml repo/workflows/
+    printf "%s\n" "$3" >"$2/source"
+    ' _ "$B" "$owner" "$revision"
+if [[ $owner == rust ]]; then
+    remote bash -euc 'umask 077; cat >"$1/rust-gateway"; chmod 700 "$1/rust-gateway"; sha256sum "$1/rust-gateway"' _ "$B/rust" <"$binary"
+fi

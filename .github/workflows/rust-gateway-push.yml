@@ -17,7 +17,6 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 2
     outputs:
-      base: ${{ steps.plan.outputs.base }}
       selected: ${{ fromJSON(steps.plan.outputs.jobs || '{}')['rust-gateway'] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +32,6 @@ jobs:
           if ! git merge-base --is-ancestor "$BASE" "$GITHUB_SHA" 2>/dev/null; then
             BASE="$(git merge-base "origin/$DEFAULT_BRANCH" "$GITHUB_SHA")"
           fi
-          printf 'base=%s\n' "$BASE" >> "$GITHUB_OUTPUT"
           bin/ci-build-plan --base "$BASE" --head "$GITHUB_SHA" --github-output "$GITHUB_OUTPUT"
 
   rust-gateway:
@@ -41,5 +39,3 @@ jobs:
     needs: changes
     if: needs.changes.outputs.selected == 'true'
     uses: ./.github/workflows/rust-gateway.yml
-    with:
-      base: ${{ needs.changes.outputs.base }}

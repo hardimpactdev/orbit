@@ -2,7 +2,7 @@
 title: "Conn layer"
 description: "How the Gateway authenticates Conn devices as Nodes, shares settings through profiles, manages T3 server admin sessions and pairings, creates clones, and tracks durable launches."
 covers:
-  - '{apps/gateway/extensions/conn/**,spikes/laravel-rust-queue/swamp/conn/gateway-parity/evidence/*.json}'
+  - '{apps/gateway/extensions/conn/**,apps/gateway-rust/swamp/conn/gateway-parity/evidence/*.json}'
   - swamp/extensions/behaviors/operations/conn-*/**
   - swamp/workflows/workflow-operation-conn-*.yaml
   - swamp/ansible/conn-*.yml
