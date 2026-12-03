@@ -1,5 +1,12 @@
 {
   "schema_version": 1,
+  "family": "instance-deploy",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T02:18:08.566Z",
+  "commit": "40e91ae841c261e06b8506553705e827a286724e",
+  "blocking_findings": [],
+  "notes": "The original slice review approved the agreed scopes after the recorded Deploy proof refresh, with the Start kept-fleet gate accepted. This verdict covers the pinned review snapshot.",
   "slice": "instance-deploy",
   "provider_instance_id": "claudeAgent",
   "model": "claude-opus-5-5",
