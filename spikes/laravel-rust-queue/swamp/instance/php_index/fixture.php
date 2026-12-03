@@ -76,6 +76,7 @@ $checks = [
     'stock_terminal_status' => $operation->kind === 'instance.php_index' && $operation->target_id === $id && $operation->status->value === 'succeeded',
     'exact_seed_commit' => $operation->input['seed_commit'] === $commit && $runtime->seed_commit === $commit,
     'seed_record_updated' => strtotime($runtime->seed_taken_at) >= $operation->created_at->getTimestamp(),
+    'seed_digest_projected' => ($result['seed_agent_digest'] ?? null) === $runtime->seed_agent_digest,
     'index_seed_promoted' => ($operation->result['seed_promoted'] ?? null) === true && ! isset($operation->result['php_index_skipped']),
     'guest_checks' => getenv('PROOF_INDEX_GUEST_CHECKS') === '1',
 ];
