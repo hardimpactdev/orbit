@@ -266,8 +266,12 @@ inputs = [
   ".github/workflows/docs-site.yml",
   "!bin/docs-openapi",
 ]
-cost = 85 # ESTIMATE: previous 70s plus 15s for the PR impact gate (local max 6.17s × 2.1 + 1).
-ceiling = 120
+# Hosted evidence: 29 completed Docs build jobs on 3 December 2026 (runs 47165661746 to 47182626142, PRs and merge groups) took 80 to 117
+# seconds, median 102 and p95 117, and one cancelled at the former 120-second limit (run 47169683703). The complete Pest suite was the
+# longest step (39 seconds median, 48 at most, on two workers), then checkout 12, PHP setup 10, generated contracts 9 and the index build 9.
+# The ceiling is 1.5 times that p95: the suite runs on every worker the runner has, which the measurements above do not yet include.
+cost = 102
+ceiling = 180
 
 [check.api-reference]
 inputs = [

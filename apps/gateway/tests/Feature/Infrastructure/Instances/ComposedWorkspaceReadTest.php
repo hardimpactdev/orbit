@@ -20,6 +20,7 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Queue;
 use Symfony\Component\Process\Process as LocalProcess;
+use Tests\Support\TimeBudget;
 
 /*
  * The composed workspace read (docs/reference/gateway-engine.md#the-workspace-read) against main's reader on the same real Git
@@ -34,26 +35,11 @@ uses(LazilyRefreshDatabase::class);
 require_once __DIR__.'/../../Domain/Instances/ContainerInstanceHelpers.php';
 
 beforeEach(function (): void {
+    // The fixtures build repositories of up to 5,001 commits and one case sleeps its Node's round-trip latency: 1 to 2 s of processor time and
+    // 2 to 6.5 s of wall clock in a four-worker run, from the Git processes of each test (docs/reference/implementation-loop.md#gateway-test-time-limits).
+    TimeBudget::seconds(20);
     $this->folder = sys_get_temp_dir().'/composed-read-'.bin2hex(random_bytes(6));
-    mkdir($this->folder, 0700);
-    copy(base_path('tests/Fixtures/workspace-git-incus.py'), $this->folder.'/incus');
-    chmod($this->folder.'/incus', 0700);
-    composedGit($this->folder, 'init', '-q', '--bare', '-b', 'main', $this->folder.'/origin.git');
-    composedGit($this->folder, 'clone', '-q', $this->folder.'/origin.git', $this->folder.'/default');
-    $default = $this->folder.'/default';
-    composedCommit($default, 'README.md', "readme\n");
-    composedGit($default, 'push', '-q', 'origin', 'main');
-    // A clone's origin/HEAD is a symbolic ref: --remotes reads through it.
-    composedGit($default, 'remote', 'set-head', 'origin', 'main');
-    composedGit($default, 'checkout', '-q', '-b', 'feature-a');
-    composedCommit($default, 'a.txt', "a1\n");
-    composedCommit($default, 'a.txt', "a2\n");
-    composedGit($default, 'checkout', '-q', 'main');
-    file_put_contents($default.'/README.md', "stashed\n");
-    composedGit($default, 'stash', 'push', '-q', '-m', 'kept');
-    file_put_contents($default.'/notes.txt', "untracked\n");
-    file_put_contents($default.'/.env', "APP_KEY=x\n");
-    new LocalProcess(['cp', '-a', $default, $this->folder.'/clone'])->mustRun();
+    $default = composedRepositories($this->folder);
 
     Queue::fake();
     $control = Node::withoutEvents(fn (): Node => Node::query()->create([
@@ -82,6 +68,50 @@ beforeEach(function (): void {
 afterEach(function (): void {
     new LocalProcess(['rm', '-rf', '--', $this->folder])->run();
 });
+
+/**
+ * The Git fixture of each test in `$folder`: a bare origin, a default with local-only work, and a copy of it as the clone. Built once per
+ * process, with some 20 Git processes, and copied by every test: the copy takes the origin's path anew in both remotes.
+ */
+function composedRepositories(string $folder): string
+{
+    static $template = null;
+    if ($template === null) {
+        $template = sys_get_temp_dir().'/composed-read-template-'.bin2hex(random_bytes(6));
+        // Only the process that built the template removes it: a forked child that exits runs inherited shutdown functions too.
+        $owner = getmypid();
+        register_shutdown_function(static function () use ($template, $owner): void {
+            if (getmypid() === $owner) {
+                new LocalProcess(['rm', '-rf', '--', $template])->run();
+            }
+        });
+        mkdir($template, 0700);
+        copy(base_path('tests/Fixtures/workspace-git-incus.py'), $template.'/incus');
+        chmod($template.'/incus', 0700);
+        composedGit($template, 'init', '-q', '--bare', '-b', 'main', $template.'/origin.git');
+        composedGit($template, 'clone', '-q', $template.'/origin.git', $template.'/default');
+        $default = $template.'/default';
+        composedCommit($default, 'README.md', "readme\n");
+        composedGit($default, 'push', '-q', 'origin', 'main');
+        // A clone's origin/HEAD is a symbolic ref: --remotes reads through it.
+        composedGit($default, 'remote', 'set-head', 'origin', 'main');
+        composedGit($default, 'checkout', '-q', '-b', 'feature-a');
+        composedCommit($default, 'a.txt', "a1\n");
+        composedCommit($default, 'a.txt', "a2\n");
+        composedGit($default, 'checkout', '-q', 'main');
+        file_put_contents($default.'/README.md', "stashed\n");
+        composedGit($default, 'stash', 'push', '-q', '-m', 'kept');
+        file_put_contents($default.'/notes.txt', "untracked\n");
+        file_put_contents($default.'/.env', "APP_KEY=x\n");
+        new LocalProcess(['cp', '-a', $default, $template.'/clone'])->mustRun();
+    }
+    new LocalProcess(['cp', '-a', '--', $template, $folder])->mustRun();
+    foreach (['default', 'clone'] as $repository) {
+        composedGit($folder.'/'.$repository, 'remote', 'set-url', 'origin', $folder.'/origin.git');
+    }
+
+    return $folder.'/default';
+}
 
 function composedGit(string $directory, string ...$arguments): string
 {
