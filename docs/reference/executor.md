@@ -499,7 +499,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
-| `archive.member.read` | `archive`, `sha256`, and exact relative `member` | Returns `{"member", "sha256"}` for one regular gzip tar member. Checks the digest before scanning, with limits of 128 MiB compressed, 256 MiB expanded and 4096 entries. Accepts bounded GNU long names. Refuses duplicate matches and other extended tar metadata. |
+| `archive.member.read` | `archive`, `sha256`, and exact relative `member` | Verifies the pinned gzip tar archive and returns `{"member", "sha256"}` for one regular member. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
@@ -799,6 +799,8 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 #### An archive
+
+`archive.member.read` checks the digest before scanning. It bounds the compressed input to 128 MiB, expanded data to 256 MiB and the scan to 4096 entries. It accepts GNU long names up to 4096 bytes and refuses duplicate matches or other extended tar metadata.
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
