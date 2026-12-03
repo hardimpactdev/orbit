@@ -13,7 +13,7 @@ use tokio::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReadError {
+pub(crate) enum ReadError {
     Invalid,
     PinMismatch,
     Deadline,
@@ -22,14 +22,14 @@ pub(super) enum ReadError {
 }
 
 /// The Gateway resolves and authorizes these endpoints before dispatch.
-pub(super) struct Endpoint<'a> {
+pub(crate) struct Endpoint<'a> {
     host: &'a str,
     port: u16,
     user: &'a str,
 }
 
 impl<'a> Endpoint<'a> {
-    pub(super) fn new(host: &'a str, port: u16, user: &'a str) -> Result<Self, ReadError> {
+    pub(crate) fn new(host: &'a str, port: u16, user: &'a str) -> Result<Self, ReadError> {
         let dns = !host.is_empty()
             && host.len() <= 253
             && host.split('.').all(|label| {
@@ -52,19 +52,19 @@ impl<'a> Endpoint<'a> {
         Ok(Self { host, port, user })
     }
 
-    pub(super) fn is_managed(&self, address: IpAddr, bootstrap: &Self) -> bool {
+    pub(crate) fn is_managed(&self, address: IpAddr, bootstrap: &Self) -> bool {
         self.port == 22 && self.host.parse() == Ok(address) && self.user == bootstrap.user
     }
 }
 
-pub(super) struct HostKey {
+pub(crate) struct HostKey {
     algorithm: &'static str,
     encoded: String,
     fingerprint: String,
 }
 
 impl HostKey {
-    pub(super) fn approved(key: &str, fingerprint: &str) -> Result<Self, ReadError> {
+    pub(crate) fn approved(key: &str, fingerprint: &str) -> Result<Self, ReadError> {
         let mut fields = key.split_ascii_whitespace();
         let algorithm = match fields.next() {
             Some("ssh-ed25519") => "ssh-ed25519",
@@ -100,16 +100,16 @@ impl HostKey {
         })
     }
 
-    pub(super) fn public_key(&self) -> String {
+    pub(crate) fn public_key(&self) -> String {
         format!("{} {}", self.algorithm, self.encoded)
     }
 
-    pub(super) fn fingerprint(&self) -> &str {
+    pub(crate) fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 }
 
-pub(super) async fn scan(
+pub(crate) async fn scan(
     endpoint: &Endpoint<'_>,
     fingerprint: &str,
     deadline: Instant,
@@ -137,20 +137,20 @@ pub(super) async fn scan(
         .ok_or(ReadError::PinMismatch)
 }
 
-pub(super) struct SshIdentity<'a> {
+pub(crate) struct SshIdentity<'a> {
     // Configured by the control service. Never accepted from an Operation request.
     path: &'a Path,
 }
 
 impl<'a> SshIdentity<'a> {
-    pub(super) fn configured(path: &'a Path) -> Result<Self, ReadError> {
+    pub(crate) fn configured(path: &'a Path) -> Result<Self, ReadError> {
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&b'%') {
             return Err(ReadError::Invalid);
         }
         Ok(Self { path })
     }
 
-    pub(super) async fn matches_public_key(&self, expected: &str, deadline: Instant) -> bool {
+    pub(crate) async fn matches_public_key(&self, expected: &str, deadline: Instant) -> bool {
         let mut command = Command::new("/usr/bin/ssh-keygen");
         command.args(["-y", "-P", "", "-f"]).arg(self.path);
         let Ok(bytes) = bounded(command, &[], 2048, deadline, Duration::from_secs(3)).await else {
@@ -167,7 +167,7 @@ impl<'a> SshIdentity<'a> {
         clippy::too_many_arguments,
         reason = "Keep the SSH identity, peer verification, and command bounds explicit at the transport boundary"
     )]
-    pub(super) async fn read(
+    pub(crate) async fn read(
         &self,
         endpoint: &Endpoint<'_>,
         key: &HostKey,

@@ -11,6 +11,7 @@ pub mod proof_warm_pool;
 pub mod task_copy_cancel;
 pub mod task_copy_complete;
 pub mod task_copy_completion;
+pub mod task_copy_host;
 pub mod task_copy_placement;
 pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
