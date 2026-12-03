@@ -11,7 +11,7 @@ use crate::{
 struct Target {
     instance_id: i64,
     status: String,
-    provisioning_step: String,
+    provisioning_step: Option<String>,
     source_is_laravel: Option<bool>,
     checkout_path: String,
     root: Option<String>,
@@ -84,7 +84,7 @@ async fn validate_owner(
         )
     };
     if target.status != "active"
-        || target.provisioning_step != "active"
+        || target.provisioning_step.as_deref() != Some("active")
         || target.placement.is_none()
     {
         return Ok(Err(unavailable()));
