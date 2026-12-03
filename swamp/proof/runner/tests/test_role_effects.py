@@ -1,8 +1,11 @@
 """Role proof must reject a missing effect or incomplete/changed Ansible recap."""
+import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -17,10 +20,12 @@ class RoleEffectsTest(unittest.TestCase):
     def test_role_cases_read_the_named_assignment_and_refuse_missing_or_duplicate_roles(self):
         root = Path(__file__).resolve().parents[4]
         loaded = spec.load(root / 'swamp/proof/node/role-add.cases.yaml', runner.BATCHES)
-        assignments = [{'id': 7, 'role': 'app-dev', 'status': 'active'}, {'id': 9, 'role': 'database', 'status': 'active'}]
+        active = [{'id': 7, 'role': 'app-dev', 'status': 'active'}, {'id': 9, 'role': 'database', 'status': 'active'}]
+        failed = [active[0], {**active[1], 'status': 'failed', 'failed_step': 'converge:Open the firewall'}]
         for case_id in ['required-only', 'application-repeat', 'failure-after-partial-change']:
             # application-repeat waits for the ID map window; it still loads.
-            for stage in (loaded.waiting.get(case_id) or loaded.case(case_id)).stages:
+            for index, stage in enumerate((loaded.waiting.get(case_id) or loaded.case(case_id)).stages):
+                assignments = failed if case_id == 'failure-after-partial-change' and index == 0 else active
                 for step in stage.act:
                     if step.name != 'cli' or step.args['run'][0] != 'node:role:list':
                         continue
@@ -28,6 +33,35 @@ class RoleEffectsTest(unittest.TestCase):
                     self.assertEqual(steps.check_json({'assignments': list(reversed(assignments))}, wanted), [])
                     self.assertTrue(steps.check_json({'assignments': []}, wanted))
                     self.assertTrue(steps.check_json({'assignments': assignments * 2}, wanted))
+
+    def test_role_firewall_fault_only_changes_new_database_add_input_until_cleared(self):
+        with closing(sqlite3.connect(':memory:')) as db, tempfile.TemporaryDirectory() as directory:
+            db.execute('CREATE TABLE operations (id INTEGER PRIMARY KEY, node_id INTEGER, kind TEXT, input TEXT)')
+            run = runner.Run(FakeFleet(), spec.Spec('node:role:add', 'node/role-add', 'app-dev', [], [], []), directory)
+            node = run.fleet.nodes['app-dev']['node_id']
+
+            def on_gateway(guest, argv):
+                self.assertEqual((guest, argv[0]), ('gateway', 'sqlite3'))
+                db.execute(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, '', '')
+
+            def admitted(target, kind, role):
+                row = db.execute("INSERT INTO operations (node_id, kind, input) VALUES (?, ?, '{}')", (target, kind)).lastrowid
+                intent = {'native_role': {'role': role, 'firewall': {'desired': [['ufw', 'status']]}}}
+                db.execute('UPDATE operations SET input = ? WHERE id = ?', (json.dumps(intent), row))
+                stored, = db.execute('SELECT input FROM operations WHERE id = ?', (row,)).fetchone()
+                return json.loads(stored)['native_role']['firewall']['desired']
+
+            run.fleet.incus_exec = on_gateway
+            original = [['ufw', 'status']]
+            for remove in (lambda: steps.fault(run, {'clear': True}), lambda: steps.cleanup(run)):
+                steps.fault(run, {'on': 'app-dev', 'phase': 'role-firewall'})
+                self.assertEqual(admitted(node, 'node.role_add', 'database'), [*original, ['ufw', 'allow', '65536/tcp']])
+                self.assertEqual(admitted(node + 1, 'node.role_add', 'database'), original)
+                self.assertEqual(admitted(node, 'node.role_add', 'app-dev'), original)
+                self.assertEqual(admitted(node, 'node.role_converge', 'database'), original)
+                remove()
+                self.assertEqual(admitted(node, 'node.role_add', 'database'), original)
 
     def test_zero_change_check_rejects_changed_failed_missing_and_empty_phase(self):
         args = {'phases': ['tools'], 'changed': 0}

@@ -30,6 +30,17 @@ uncovered:
   "admission:recorded-only": "Need request-time contact tracing to prove admission uses recorded state and never contacts the Node before starting the Operation, including with missing or stale agent facts. A missing agent report is not an additional eligibility refusal."
 
 cases:
+  - id: concurrent-ufw-routes
+    batch: fresh-fleet
+    covers: [base-scope]
+    summary: A converged Node keeps eight concurrent Instance routes after a sibling deletion and a firewall reload.
+    fails_on_base: true
+    exclusive: true
+    act:
+      - cli: {run: [node:converge, "${app-dev.id}", --base, --full], expect: {exit: 0, status: succeeded}}
+    expect:
+      - ufw_concurrency: {on: app-dev}
+
   - id: default-scope
     batch: fresh-fleet
     covers: [main, admitted, succeeded]
