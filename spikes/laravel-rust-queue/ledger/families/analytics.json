@@ -39,9 +39,7 @@
       ]
     },
     "analytics.enable": {
-      "blockers": [
-        "Stock PHP passed the private tracking proof. Rust accepted the ordinary request with confirmed Rust ownership, then settled route.publish_failed. Diagnose the first failed engine step and rerun both owners."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -63,7 +61,7 @@
         "uses_orbit_nats": true
       },
       "kind": "analytics.enable",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "analytics-enable-paired-preflight",
@@ -103,6 +101,16 @@
           "run_id": "200592d5-20ff-4608-93d1-5a02efe6b52c",
           "verdict": "failed",
           "verified_at": "2026-12-03T00:09:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateways accepted and settled the same private tracking publication. Matching result and TLS tracking script, private dashboard, provider Stats, unchanged original Route, keyed replay, released fences, and redacted public output all passed. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "97514a4f-d6bf-4366-b485-85f09af47bad",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:35:13Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
         }
       ]
@@ -157,5 +165,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T00:09:51Z"
+  "updated_at": "2026-12-03T01:35:13Z"
 }

@@ -1,0 +1,64 @@
+{
+  "workflow": "analytics-enable-gateway-paired",
+  "scenario_id": "analytics-enable-existing-site-private-tracking",
+  "run_id": "97514a4f-d6bf-4366-b485-85f09af47bad",
+  "status": "succeeded",
+  "verified_at": "2026-12-03T01:35:13Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "4dc0d64953e02fd323cd6ef9db476baf42018547",
+  "job": "compare",
+  "step": "verify-comparison",
+  "expected": "Both ordinary Gateways publish the same private tracking host and return matching settled Operations.",
+  "observations": {
+    "stock-php": {
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "ready": true,
+        "enabled": true,
+        "readable": true,
+        "domain": "shop.fixture.test",
+        "timezone": "Europe/Amsterdam"
+      },
+      "run_id": "27480f08-9c1f-4896-9d29-c101bbc8cb1f",
+      "tracking_script_sha256": "a34d5ce3e989b828c42fe4994c8c1e21693c311db3b076fcbf5202cdc505e5ac",
+      "dashboard_private": true,
+      "same_receipt": true,
+      "fences_released": true,
+      "provider_stats_verified": true,
+      "original_route_unchanged": true,
+      "public_outputs_redacted": true,
+      "engine_steps": 0,
+      "terminal_ms": 12002,
+      "owner": "stock-php"
+    },
+    "rust": {
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "ready": true,
+        "enabled": true,
+        "readable": true,
+        "domain": "shop.fixture.test",
+        "timezone": "Europe/Amsterdam"
+      },
+      "run_id": "engine-1",
+      "tracking_script_sha256": "a34d5ce3e989b828c42fe4994c8c1e21693c311db3b076fcbf5202cdc505e5ac",
+      "dashboard_private": true,
+      "same_receipt": true,
+      "fences_released": true,
+      "provider_stats_verified": true,
+      "original_route_unchanged": true,
+      "public_outputs_redacted": true,
+      "engine_steps": 17,
+      "terminal_ms": 2668,
+      "owner": "rust"
+    }
+  },
+  "cleanup": {
+    "status": "verified",
+    "outer_and_product_fixtures_left": 0,
+    "assert_step": "zero-leftovers"
+  },
+  "php_vs_rust_parity": true
+}
