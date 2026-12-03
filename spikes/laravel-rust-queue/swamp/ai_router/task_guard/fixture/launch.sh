@@ -14,9 +14,9 @@ printf '10.44.0.3 %s %s\n' "$type" "$key" >"$base/ssh/known_hosts"
 budget=535
 if [[ -f $bundle/forwarder-agent-node.sh ]]; then
     printf '10.44.0.4 %s %s\n' "$type" "$key" >>"$base/ssh/known_hosts"
-    budget=785
+    budget=1040
 fi
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $bundle/forwarder-agent-node.sh ]]; then
     cd "$base/repo"
     swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
     mkdir -p "$SWAMP_HOME" grants

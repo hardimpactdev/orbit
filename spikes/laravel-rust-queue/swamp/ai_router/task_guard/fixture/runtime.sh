@@ -39,7 +39,7 @@ if [[ -f $forwarder_agent ]]; then
     as_witness php "$bundle/forwarder-observe.php" seed "$base" "$owner" >"$base/forwarder-seed.log" 2>&1
 fi
 
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $forwarder_agent ]]; then
     if ! as_witness ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$base/ssh/known_hosts" \
         -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$ROUTER_ADDRESS" sudo -n true >"$base/ssh-ready.log" 2>&1; then
@@ -92,7 +92,8 @@ CADDY
         until as_witness curl --noproxy "*" --cacert "$ORBIT_SWAMP_CA_PATH" --resolve "swamp.orbit:443:$ORBIT_SWAMP_ADDRESS" -fsS -o /dev/null https://swamp.orbit/ready; do sleep .3; done
     ' >"$base/swamp-ready.log" 2>&1
     as_witness php "$bundle/observe.php" swamp-ready "$base" >"$base/swamp-websocket.log" 2>&1
-else
+fi
+if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222
     as_witness php "$bundle/observe.php" executor-keys "$base" >"$base/executor-keys.log" 2>&1
     export ORBIT_NATS_SEED="$(<"$base/keys/account")" ORBIT_EXECUTOR_SIGNING_KEY="$(<"$base/keys/signing")"

@@ -60,7 +60,7 @@ DefaultDependencies=no
 Wants=task-guard-fixture.service
 TARGET
 budget=515
-if [[ -f $bundle/forwarder-agent-node.sh ]]; then budget=765; fi
+if [[ -f $bundle/forwarder-agent-node.sh ]]; then budget=1020; fi
 cat >/etc/systemd/system/task-guard-fixture.service <<UNIT
 [Unit]
 Description=Disposable AI Router task guard runtime
