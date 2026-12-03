@@ -99,6 +99,10 @@ pub(crate) enum Operation {
     WebsocketAppRotate {
         name: String,
     },
+    TaskSubtaskCancel {
+        group: i64,
+        task: i64,
+    },
     TaskSync {
         group: i64,
     },
@@ -284,6 +288,25 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await,
             ),
+            Operation::TaskSubtaskCancel { group, task }
+                if group > 0 && task > 0 && request.replay.is_none() =>
+            {
+                return match crate::families::conn_tasks::task_subtask_cancel::admit(
+                    request.caller,
+                    group,
+                    task,
+                    &request.request_id,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let (status, body, _) = unavailable();
+                        activity_http::respond(status, &request.request_id, body)
+                    }
+                };
+            }
+            Operation::TaskSubtaskCancel { .. } => Ok(invalid()),
             Operation::TaskSync { group } => {
                 crate::families::conn_tasks::task_sync_admission::commit(
                     &request.request_id,

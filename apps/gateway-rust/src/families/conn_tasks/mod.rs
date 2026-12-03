@@ -24,6 +24,7 @@ pub mod task_copy_schedules;
 pub mod task_copy_seed;
 mod task_execution_lock;
 pub mod task_operation_stop;
+pub(crate) mod task_subtask_cancel;
 pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
