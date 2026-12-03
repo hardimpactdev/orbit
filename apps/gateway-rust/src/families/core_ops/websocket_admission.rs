@@ -407,27 +407,7 @@ fn validated_create(content: &[u8]) -> Result<String, Answer> {
             details,
         )
     };
-    let text = std::str::from_utf8(content).unwrap_or_default();
-    let fields = if !content.is_empty() && (text.is_empty() || !text.trim().is_empty()) {
-        let Ok(Value::Object(_)) = serde_json::from_slice::<Value>(content) else {
-            return Err(validation(
-                json!({"body": ["The request body must be a valid JSON object."]}),
-            ));
-        };
-        let Some(Value::Object(fields)) = crate::public_http::unique_json(content) else {
-            return Err(validation(
-                json!({"body": ["The request body contains duplicate top-level keys."]}),
-            ));
-        };
-        if fields.keys().any(|key| key != "name") {
-            return Err(validation(
-                json!({"body": ["The request body contains unsupported top-level keys."]}),
-            ));
-        }
-        fields
-    } else {
-        serde_json::Map::new()
-    };
+    let fields = crate::public_http::strict_body(content, &["name"], false)?;
     let name = match fields.get("name") {
         None | Some(Value::Null) => {
             return Err(validation(json!({"name": ["The name field is required."]})));
