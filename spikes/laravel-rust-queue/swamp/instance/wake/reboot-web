@@ -6,25 +6,38 @@ case "${1:?install or check}" in
     install)
         install -d -m 755 /var/lib/orbit-wake-proof
         printf '%s\n' 'wake fixture ready' > /var/lib/orbit-wake-proof/index.html
-        cat > /etc/systemd/system/orbit-wake-proof-web.service <<'UNIT'
+        install -d -m 755 /etc/orbit
+        cat > /etc/orbit/frankenphp.Caddyfile <<'CADDY'
+{
+    admin off
+    auto_https off
+}
+:8080 {
+    root * /var/lib/orbit-wake-proof
+    file_server
+}
+CADDY
+        cat > /etc/systemd/system/orbit-frankenphp.service <<'UNIT'
 [Unit]
 Description=Disposable Wake proof web service
 After=network.target
 
 [Service]
-User=nobody
-ExecStart=/usr/bin/python3 -m http.server 8080 --directory /var/lib/orbit-wake-proof
+User=www-data
+Environment=XDG_CONFIG_HOME=/tmp
+Environment=XDG_DATA_HOME=/tmp
+ExecStart=/opt/orbit-runtime/current/php/8.5/bin/frankenphp run --config /etc/orbit/frankenphp.Caddyfile --adapter caddyfile
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 UNIT
         systemctl daemon-reload
-        systemctl enable --now orbit-wake-proof-web.service
+        systemctl enable --now orbit-frankenphp.service
         ;;
     check)
-        systemctl is-enabled --quiet orbit-wake-proof-web.service
-        systemctl is-active --quiet orbit-wake-proof-web.service
+        systemctl is-enabled --quiet orbit-frankenphp.service
+        systemctl is-active --quiet orbit-frankenphp.service
         [[ $(curl -q --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8080/) == 'wake fixture ready' ]]
         ;;
     *) exit 2 ;;

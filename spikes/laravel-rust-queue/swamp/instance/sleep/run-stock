@@ -13,6 +13,7 @@ fi
 case "$case_name" in
     sleep) workflow=instance-sleep-php-signed-routed ;;
     wake) workflow=instance-wake-php-frozen-web ;;
+    wake-stopped) workflow=instance-wake-stopped-web ;;
     *) exit 2 ;;
 esac
 stock=$(git rev-parse "${MIG_POWER_GATEWAY_REVISION:-f9f06d2cb1}^{commit}")
@@ -48,6 +49,9 @@ cleanup() {
         gw rm -rf -- "$gw_base" || failed=1
         gw test ! -e "$gw_base" || failed=1
     fi
+    if [[ -n ${egress:-} ]]; then
+        sudo -n incus config device remove nested-gateway "$egress" >/dev/null || failed=1
+    fi
     if (( failed )); then
         printf 'Teardown verification failed for %s\n' "$fixture" >&2
         status=1
@@ -64,6 +68,7 @@ trap 'exit 143' TERM
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 420 9 || { printf "Could not acquire the power proof lock\n" >&2; exit 1; }
 under_limit() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'; }
+df -P /srv/inner-pool | under_limit || { printf "Inner pool disk limit reached\n" >&2; exit 1; }
 df -P /home/agent | under_limit || { printf "Outer disk limit reached\n" >&2; exit 1; }
 gw df -P /home/orbit | under_limit || { printf "Gateway disk limit reached\n" >&2; exit 1; }
 node df -P /home/orbit | under_limit || { printf "Node disk limit reached\n" >&2; exit 1; }
@@ -72,7 +77,9 @@ gw_owned=yes
 node mkdir -m 700 "$base"
 node_owned=yes
 node sh -ec 'mkdir -p "$1/stock" "$1/reverb/storage/logs" "$1/reverb/bootstrap/cache" "$1/lib"' _ "$base"
-git archive "$stock" apps/gateway packages/php-sdk swamp/ansible/files | node tar -xf - -C "$base/stock"
+paths=(apps/gateway packages/php-sdk swamp/ansible/files)
+if [[ $case_name == wake-stopped ]]; then paths=(apps/gateway packages/php-sdk swamp); fi
+git archive "$stock" "${paths[@]}" | node tar -xf - -C "$base/stock"
 git show "$stock:apps/gateway/composer.lock" | gw cmp - /home/orbit/orbit/apps/gateway/composer.lock
 gw tar -cf - -C /home/orbit/orbit/apps/gateway vendor | node tar -xf - -C "$base/stock/apps/gateway"
 gw tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/providers.php composer.json composer.lock config routes vendor |
@@ -80,6 +87,33 @@ gw tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/pro
 gw cat /usr/bin/valkey-server | node sh -ec 'cat >"$1/valkey-server"; chmod 700 "$1/valkey-server"' _ "$base"
 gw cat /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 | node sh -ec 'cat >"$1/lib/libjemalloc.so.2"' _ "$base"
 tar -cf - -C "$here" driver services observe.py seed.php reverb.php stock-peer.php node-bus.py | node tar -xf - -C "$base"
+if [[ $case_name == wake-stopped ]]; then
+    orbit cat /home/orbit/.config/swamp/api-key | node sh -ec 'umask 077; cat >"$1/swamp-cli-key"' _ "$base"
+    gw cat /usr/local/bin/swamp | node sh -ec 'cat >"$1/swamp"; chmod 700 "$1/swamp"' _ "$base"
+    gw tar -cf - -C /opt/orbit ansible | node tar -xf - -C "$base"
+    node mkdir "$base/deno"
+    gw tar -cf - -C /home/orbit/.swamp/deno-cache npm remote | node tar -xf - -C "$base/deno"
+    for extension in ssh cfgmgmt; do
+        node mkdir -p "$base/stock/swamp/extensions/models/$extension"
+        gw tar -cf - -C "/home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp/$extension/models" . |
+            node tar -xf - -C "$base/stock/swamp/extensions/models/$extension"
+    done
+    node sh -ec 'cat >"$1/stock/apps/gateway/app/Providers/Domains/WakeProofServiceProvider.php"' _ "$base" \
+        <"$here/../wake/WakeProofServiceProvider.php"
+    tar -cf - -C "$here/../wake" product bridge.py reboot-web | node tar -xf - -C "$base"
+    orbit mkdir "$gw_base/stock" "$gw_base/swamp-home" "$gw_base/swamp-config" "$gw_base/deno"
+    node tar -cf - -C "$base/stock" swamp | orbit tar -xf - -C "$gw_base/stock"
+    orbit sh -ec 'umask 077; cat >"$1/product"; chmod 700 "$1/product"' _ "$gw_base" <"$here/../wake/product"
+    [[ ${HTTPS_PROXY:-} =~ ^http://([a-zA-Z0-9.-]+:[0-9]+)/?$ ]]
+    parent_proxy=${BASH_REMATCH[1]}
+    egress="$fixture-egress"
+    sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
+        listen=tcp:127.0.0.1:38081 "connect=tcp:$parent_proxy" >/dev/null
+    orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+        timeout -k 5 90 "$gw_base/product" "$gw_base" provision
+    orbit tar -cf - -C "$gw_base" stock/swamp api-token worker-token swamp-home swamp-config |
+        node tar -xf - --no-same-owner -C "$base"
+fi
 node chmod 700 "$base/driver" "$base/services"
 driver_staged=yes
 printf '%s
@@ -131,7 +165,9 @@ if ! grep -Fxq ready "$tmp/ping"; then
 fi
 orbit /usr/local/bin/swamp repo init "$gw_base/repo" --tool none --no-vault --json >"$tmp/init" 2>&1 ||
     { jq -rc 'select(type=="object") | {code}' "$tmp/init" >&2; exit 1; }
-orbit sh -ec 'cat >"$1/repo/workflows/workflow-stock.yaml"' _ "$gw_base" <"$here/../$case_name/proof.yaml"
+proof="$here/../$case_name/proof.yaml"
+if [[ $case_name == wake-stopped ]]; then proof="$here/../wake/proof-stopped.yaml"; fi
+orbit sh -ec 'cat >"$1/repo/workflows/workflow-stock.yaml"' _ "$gw_base" <"$proof"
 swamp workflow validate "$workflow" --json >"$tmp/validate" 2>&1 ||
     { jq -rc 'select(type=="object") | {code, valid}' "$tmp/validate" >&2; exit 1; }
 status=0
@@ -141,9 +177,9 @@ swamp workflow history get "$run_id" --json >"$tmp/history" 2>"$tmp/stderr"
 jq '{status, jobs: [.jobs[] | {name,status,steps:[.steps[]|{name,status,exit_codes:[.dataArtifacts[]? | .attributes.exitCode | numbers]}]}]}' "$tmp/history" >&2
 if (( status != 0 )) || ! jq -e '.status == "succeeded"' "$tmp/history" >/dev/null; then
     printf 'Failed native run %s, fixture %s\n' "$run_id" "$fixture" >&2
-    node sh -ec 'cd "$1"; for log in services.log observe.log driver.log driver.stderr; do if test -f "$log"; then sed -n -E "/^(Observer |RuntimeError:|Service readiness failed:|Fixture service exited:|Failed at line|Fixture service PID mismatch|nsenter:|RTNETLINK answers:)/p" "$log"; fi; done' _ "$base" >&2
-    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log peer.log; do if test -f "$log"; then
-        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|could not relay the signed order|Permission denied|Connection refused|No such file or directory|Broken pipe|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
+    node sh -ec 'cd "$1"; for log in product.log services.log observe.log driver.log driver.stderr; do if test -f "$log"; then sed -n -E "/^(Product failure [a-z_]+:|Product (phase [a-z]+|vault code [a-zA-Z0-9._-]+)$|Observer |RuntimeError:|Service readiness failed:|Fixture service exited:|Failed at line|Fixture service PID mismatch|nsenter:|RTNETLINK answers:)/p" "$log"; fi; done' _ "$base" >&2
+    node sh -ec 'cd "$1"; for log in product.log product-server.log product-worker.log product-ssh.log http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log peer.log; do if test -f "$log"; then
+        grep -oE "(auth_gate_blocked|unreachable_unverified|PermissionDenied|EACCES|certificate|Certificate|UnknownIssuer|Forbidden|Unauthorized|Connection reset|refused|[Ee]nroll(ed|ment)|Authentication required|Not authenticated|SWAMP_API_KEY_FILE|SWAMP_API_KEY|Invalid API key|API key validation failed|Permission denied|Network is unreachable|LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|could not relay the signed order|Permission denied|Connection refused|No such file or directory|Broken pipe|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
     fi; done' _ "$base" >&2
     exit 1
 fi

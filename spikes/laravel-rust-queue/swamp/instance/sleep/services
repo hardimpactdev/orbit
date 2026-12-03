@@ -18,6 +18,43 @@ mount --bind "$base/orbit-data" /var/lib/orbit
 mount --bind "$base/markers" /data/caddy/orbit/hibernation
 mount --bind "$base/passwd" /etc/passwd
 ip link set lo up
+web_address=10.253.99.2
+https_bind=
+if [[ $case_name == wake-stopped ]]; then
+    read -r web_address <"$base/address"
+    ip addr add "$web_address/32" dev lo
+    mkdir "$base/private-tmp" "$base/ansible-root" /run/sshd
+    chmod 1777 "$base/private-tmp"
+    mount --bind "$base/private-tmp" /tmp
+    mv "$base/ansible" "$base/ansible-root/ansible"
+    mount --bind "$base/ansible-root" /opt/orbit
+    mkdir -p /etc/orbit/swamp-role-worker
+    ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/swamp-role-worker/ssh-identity
+    cat >"$base/product-sshd.conf" <<CONFIG
+Port 22
+ListenAddress 127.0.0.2
+HostKey $base/host
+AuthorizedKeysFile /etc/orbit/swamp-role-worker/ssh-identity.pub
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+DisableForwarding yes
+CONFIG
+    mkdir "$base/libexec"
+    cp -a /usr/local/libexec/. "$base/libexec/"
+    mount --bind "$base/libexec" /usr/local/libexec
+    if [[ -x $base/fixture-executor ]]; then
+        printf '#!/bin/sh\nexec /run/fixture-executor "$@"\n' >"$base/libexec/orbit-executor"
+    else
+        printf '#!/bin/sh\nexec /usr/local/bin/orbit-agent execute "$@"\n' >"$base/libexec/orbit-executor"
+    fi
+    chmod 755 "$base/libexec/orbit-executor"
+    cp /etc/hosts "$base/hosts"
+    printf '127.0.0.3 swamp.orbit\n127.0.0.1 gateway.orbit\n' >>"$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    https_bind='bind 127.0.0.1'
+fi
 printf '%s\n' "$$" >service-pid
 
 cd stock/apps/gateway
@@ -58,7 +95,7 @@ wait_for() {
     return 1
 }
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=power-fixture \
-    -addext 'subjectAltName=DNS:power-gateway.test,DNS:reverb.orbit,DNS:power-fixture.test' \
+    -addext 'subjectAltName=DNS:power-gateway.test,DNS:reverb.orbit,DNS:power-fixture.test,DNS:swamp.orbit,DNS:gateway.orbit' \
     -keyout "$base/site.key" -out "$base/home/ca/root.pem" 2>/dev/null
 mkdir "$base/ca"
 cp "$base/home/ca/root.pem" "$base/ca/root.pem"
@@ -95,6 +132,15 @@ else
 fi
 wait_for test -S /run/orbit-executor.sock
 setpriv --reuid=61890 --regid=61890 --clear-groups test -w /run/orbit-executor.sock
+sign_proxy=
+if [[ $case_name == wake-stopped ]]; then
+    mount --bind "$base/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    sign_proxy="https://gateway.orbit {
+        bind 127.0.0.1
+        tls $base/ca/root.pem $base/site.key
+        reverse_proxy 127.0.0.1:18082
+    }"
+fi
 cat >"$base/Caddyfile" <<CADDY
 {
     admin 127.0.0.1:2019
@@ -106,9 +152,11 @@ https://power-gateway.test:18443 {
     reverse_proxy 127.0.0.1:18082
 }
 https://reverb.orbit {
+    $https_bind
     tls $base/ca/root.pem $base/site.key
     reverse_proxy 127.0.0.1:18080
 }
+$sign_proxy
 https://power-fixture.test:18081 {
     tls $base/ca/root.pem $base/site.key
     log {
@@ -123,17 +171,46 @@ https://power-fixture.test:18081 {
         forward_auth @asleep 127.0.0.1:18082 {
             uri /api/v1/runtime-activations/app-instance/$id
         }
-        reverse_proxy 10.253.99.2:8080
+        reverse_proxy $web_address:8080
     }
 }
 CADDY
+if [[ $case_name == wake-stopped ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj /CN=swamp-proof-ca -keyout "$base/product-ca.key" -out "$base/product-ca.pem" 2>/dev/null
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+        -keyout "$base/product.key" -out "$base/product.csr" 2>/dev/null
+    printf '%s\n' 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.3' 'basicConstraints=critical,CA:FALSE' >"$base/product.ext"
+    openssl x509 -req -in "$base/product.csr" -CA "$base/product-ca.pem" -CAkey "$base/product-ca.key" \
+        -set_serial 1 -days 1 -extfile "$base/product.ext" -out "$base/product.pem" 2>/dev/null
+    launch web-bridge /usr/bin/python3 "$base/bridge.py" private "$base" "$web_address"
+    launch product-ssh /usr/sbin/sshd -D -f "$base/product-sshd.conf"
+    { printf '127.0.0.2 '; cat "$base/host.pub"; } >"$base/product-known-hosts"
+    wait_for ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=yes \
+        -o "UserKnownHostsFile=$base/product-known-hosts" -i /etc/orbit/swamp-role-worker/ssh-identity \
+        root@127.0.0.2 /usr/bin/true
+    launch product "$base/product" "$base" serve
+    for _ in {1..100}; do
+        [[ ! -f $base/product-ready ]] || break
+        kill -0 "$!"
+        sleep .5
+    done
+    [[ -f $base/product-ready ]]
+    export ORBIT_SWAMP_ADDRESS=127.0.0.3 ORBIT_SWAMP_CA_PATH="$base/product-ca.pem"
+    export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN ORBIT_SWAMP_SSH_PUBLIC_KEY
+    ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/api-token")
+    ORBIT_SWAMP_READ_TOKEN=$ORBIT_SWAMP_RUN_TOKEN
+    ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat /etc/orbit/swamp-role-worker/ssh-identity.pub)
+fi
 launch http php -S 127.0.0.1:18082 -t public public/index.php
 launch caddy caddy run --config "$base/Caddyfile" --adapter caddyfile
 wait_for curl --noproxy '*' -fsS --resolve power-gateway.test:18443:127.0.0.1 --cacert "$base/ca/root.pem" "$APP_URL/up"
 launch valkey env LD_LIBRARY_PATH="$base/lib" "$base/valkey-server" --bind 127.0.0.1 --port 16379 --save '' --appendonly no
 wait_for bash -c 'exec 3<>/dev/tcp/127.0.0.1/16379'
-launch queue php artisan queue:work gateway --queue=operations-prompt,operations,default --sleep=1 --tries=1 --timeout=90
-if [[ $case_name == wake ]]; then
+queues=operations-prompt,operations,default
+if [[ $case_name == wake-stopped ]]; then queues=operations-prompt,operation-starts,operations,tasks,default; fi
+launch queue php artisan queue:work gateway --queue="$queues" --sleep=1 --tries=1 --timeout=150
+if [[ $case_name == wake* ]]; then
     # The worker initializes the shared fixture cleanup lock before the scheduler invalidates it.
     wait_for test -f /var/lib/orbit/documents/generation.json
     launch scheduler php artisan schedule:work
