@@ -87,14 +87,16 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
 
     public function applyReceipt(Operation $operation): void
     {
+        $deployment = ValidatedData::object($operation->input['deployment'] ?? []);
         if ($operation->kind !== 'instance.deploy' || ! RustReceiptPlan::owns($operation)
-            || ($operation->input['deployment']['variant'] ?? null) !== 'development') {
+            || ($deployment['variant'] ?? null) !== 'development') {
             throw new \RuntimeException('engine.receipt_outcome_invalid');
         }
         $engine = ValidatedData::object($operation->state['engine'] ?? []);
         $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
         $status = ValidatedData::string($outcome['status'] ?? '');
-        $commit = $engine['receipt_result']['commit'] ?? null;
+        $result = ValidatedData::object($engine['receipt_result'] ?? []);
+        $commit = $result['commit'] ?? null;
         if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
             || ($status === 'succeeded' && (! is_string($commit) || preg_match('/\A[a-f0-9]{40}\z/D', $commit) !== 1))) {
             throw new \RuntimeException('engine.receipt_outcome_invalid');

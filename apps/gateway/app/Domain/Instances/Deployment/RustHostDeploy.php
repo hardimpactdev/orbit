@@ -64,17 +64,19 @@ final readonly class RustHostDeploy
     {
         DB::transaction(function () use ($operation): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            $state = $current->state ?? [];
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $plan = ValidatedData::object($engine['receipt_plan'] ?? []);
             if ($current->status->value !== 'queued' || $current->cancel_requested_at !== null
                 || ! RustReceiptPlan::owns($current)
-                || isset($current->state['engine']['receipt_plan']['intent'])
-                || now()->getTimestampMs() >= $current->state['engine']['deadline_ms']) {
+                || isset($plan['intent'])
+                || now()->getTimestampMs() >= ValidatedData::integer($engine['deadline_ms'])) {
                 return;
             }
-            $state = $current->state ?? [];
             try {
                 $instance = $this->development->owner($current);
                 $origin = $instance->project->repositoryUrl();
-                $admitted = $current->input['deployment'];
+                $admitted = ValidatedData::object($current->input['deployment']);
                 $repository = GitHubRepository::fromOrigin($origin);
                 if (! $this->eligible($current->input) || $repository === null || $admitted['branch'] !== $instance->project->default_branch
                     || $this->steps->capture($instance->project) !== $admitted['steps']) {
@@ -85,15 +87,16 @@ final readonly class RustHostDeploy
                 if ($credential !== '') {
                     $material['credential'] = $this->bus->putContent((int) $current->node_id, $credential);
                 }
-                $state['engine']['receipt_plan']['intent'] = ['host_deploy' => $material];
+                $plan['intent'] = ['host_deploy' => $material];
+                $engine['receipt_plan'] = $plan;
             } catch (ResourceOperationException $exception) {
                 $now = now()->getTimestampMs();
-                $state['engine']['started_ms'] = $now;
-                $state['engine']['finished_ms'] = $now;
-                $state['engine']['start_pending'] = false;
-                $state['engine']['receipt_outcome'] = ['status' => 'failed', 'error_code' => $exception->errorCode];
+                $engine['started_ms'] = $now;
+                $engine['finished_ms'] = $now;
+                $engine['start_pending'] = false;
+                $engine['receipt_outcome'] = ['status' => 'failed', 'error_code' => $exception->errorCode];
             }
-            $current->forceFill(['state' => $state])->save();
+            $current->forceFill(['state' => [...$state, 'engine' => $engine]])->save();
         });
     }
 
@@ -104,7 +107,11 @@ final readonly class RustHostDeploy
             return;
         }
         [$op, $binding, $submit] = $work;
-        $input = ValidatedData::object($op->state['engine']['receipt_plan']['steps'][self::Step]['input']);
+        $engine = ValidatedData::object($op->state['engine'] ?? []);
+        $plan = ValidatedData::object($engine['receipt_plan']);
+        $steps = ValidatedData::object($plan['steps']);
+        $step = ValidatedData::object($steps[self::Step]);
+        $input = ValidatedData::object($step['input']);
         $identity = ['operation_id' => (string) $op->id, 'node_id' => (string) $op->node_id,
             'kind' => $op->kind, 'repository_commit' => ValidatedData::string($input['repository_commit'])];
 
@@ -116,7 +123,7 @@ final readonly class RustHostDeploy
             }
             $id = $binding['run_id'] ?? $this->commands->findClaimedStep(self::Workflow, $binding['key'], $identity);
             if ($id === null) {
-                if (now()->getTimestampMs() >= $op->state['engine']['deadline_ms'] + 120_000) {
+                if (now()->getTimestampMs() >= ValidatedData::integer($engine['deadline_ms']) + 120_000) {
                     $this->save($op, $binding, ['exit_code' => 125]);
                 }
 
@@ -146,19 +153,27 @@ final readonly class RustHostDeploy
                 return null;
             }
             $state = $op->state ?? [];
-            $held = $state['engine']['project_script'] ?? null;
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $held = $engine['project_script'] ?? null;
             if ($held !== null) {
-                return isset($held['exit_code']) || $held['step_id'] !== $step->id ? null : [$op, $held, false];
+                $held = ValidatedData::object($held);
+                if (isset($held['exit_code']) || $held['step_id'] !== $step->id) {
+                    return null;
+                }
+
+                return [$op, ['key' => ValidatedData::string($held['key']), 'step_id' => $step->id,
+                    ...isset($held['run_id']) ? ['run_id' => ValidatedData::string($held['run_id'])] : [],
+                ], false];
             }
             $landing = ['key' => 'operation:'.$op->id.':project-script', 'step_id' => $step->id];
-            if ($op->cancel_requested_at !== null || now()->getTimestampMs() >= $state['engine']['deadline_ms']) {
-                $state['engine']['project_script'] = [...$landing, 'exit_code' => 125];
-                $op->forceFill(['state' => $state])->save();
+            if ($op->cancel_requested_at !== null || now()->getTimestampMs() >= ValidatedData::integer($engine['deadline_ms'])) {
+                $engine['project_script'] = [...$landing, 'exit_code' => 125];
+                $op->forceFill(['state' => [...$state, 'engine' => $engine]])->save();
 
                 return null;
             }
-            $state['engine']['project_script'] = $landing;
-            $op->forceFill(['state' => $state])->save();
+            $engine['project_script'] = $landing;
+            $op->forceFill(['state' => [...$state, 'engine' => $engine]])->save();
 
             return [$op, $landing, true];
         });
@@ -175,9 +190,12 @@ final readonly class RustHostDeploy
             $deploy = ValidatedData::object($op->input['deployment']);
             $account = ValidatedData::object($input['account']);
             $ssh = app(SwampSshExecutionInput::class)->forNode($instance->node);
+            $runtime = ValidatedData::object($op->input['development_runtime'] ?? []);
+            $scripts = $deploy['steps'];
+            $script = ValidatedData::object(is_array($scripts) ? ($scripts[0] ?? null) : null);
             if ($account['name'] !== $deploy['node_user'] || $deploy['home'] !== $input['worktree']
-                || $ssh !== ($op->input['development_runtime']['ssh_execution'] ?? null)
-                || $deploy['steps'][0]['timeout_seconds'] !== $input['timeout_seconds']) {
+                || $ssh !== ($runtime['ssh_execution'] ?? null)
+                || $script['timeout_seconds'] !== $input['timeout_seconds']) {
                 throw $this->changed();
             }
         } catch (ResourceOperationException) {
@@ -189,8 +207,11 @@ final readonly class RustHostDeploy
             $run = app(SwampDispatch::class)->shared(function () use ($op, $binding, $identity, $input, $instance, $deploy, $ssh): ?string {
                 $scripts = $this->steps->copies($op, $instance->project, $deploy['steps']);
                 $latest = $op->fresh();
-                if ($latest === null || $latest->status->terminal() || $latest->cancel_requested_at !== null
-                    || now()->getTimestampMs() >= $latest->state['engine']['deadline_ms']) {
+                if ($latest === null || $latest->status->terminal() || $latest->cancel_requested_at !== null) {
+                    return null;
+                }
+                $engine = ValidatedData::object($latest->state['engine'] ?? []);
+                if (now()->getTimestampMs() >= ValidatedData::integer($engine['deadline_ms'])) {
                     return null;
                 }
 
@@ -217,14 +238,15 @@ final readonly class RustHostDeploy
         DB::transaction(function () use ($operation, $binding, $result): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $state = $current->state ?? [];
-            $held = $state['engine']['project_script'] ?? null;
+            $engine = ValidatedData::object($state['engine'] ?? []);
+            $held = $engine['project_script'] ?? null;
             if ($current->status->terminal() || ! is_array($held) || $held['step_id'] !== $binding['step_id']
                 || $held['key'] !== $binding['key'] || isset($held['exit_code'])
                 || (isset($held['run_id'], $result['run_id']) && $held['run_id'] !== $result['run_id'])) {
                 return;
             }
-            $state['engine']['project_script'] = [...$held, ...$result];
-            $current->forceFill(['state' => $state])->save();
+            $engine['project_script'] = [...$held, ...$result];
+            $current->forceFill(['state' => [...$state, 'engine' => $engine]])->save();
         });
     }
 
