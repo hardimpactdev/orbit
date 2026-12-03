@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub mod analytics_admission;
 pub(crate) mod analytics_http;
 pub(crate) mod analytics_update;
 pub(crate) mod metrics_credential_admission;
