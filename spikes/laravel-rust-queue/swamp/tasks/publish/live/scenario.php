@@ -35,7 +35,7 @@ if ($action === 'bus') {
 }
 if ($action === 'capability') {
     $features = app(MachineBus::class)->nodeFeatures(210);
-    exit(array_diff(['git.bundle.ensure_guest', 'git.ref.push_stable_base'], $features) === [] ? 0 : 1);
+    exit(array_diff(['git.bundle.from_guest', 'git.ref.push_stable_base'], $features) === [] ? 0 : 1);
 }
 $fixture = json_decode(file_get_contents($base.'/fixture.json'), true, flags: JSON_THROW_ON_ERROR);
 foreach ([

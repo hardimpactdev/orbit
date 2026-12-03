@@ -413,6 +413,8 @@ Top-level tasks track `pr_url`, `pr_number`, `published_commit`, and `published_
 
 Publication targets the Project's default branch and verifies the candidate descends from the synced base.
 
+The optional [signed publication path](/reference/gateway-engine#task-publication-receipt-plan) takes a running copy with a passed check, a stable default head and an existing open draft whose title and normalized body already match. It keeps the checked candidate and the published draft bound to the same Operation.
+
 ### Published work of a copy
 
 `task-copy-base` reports whether the copy's commits are already included in the updated default branch.

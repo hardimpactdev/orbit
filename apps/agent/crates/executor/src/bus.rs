@@ -795,8 +795,6 @@ mod tests {
             "git.worktree.heads_bound",
             "git.worktree.stashes_except",
             "git.worktree.head_tree",
-            "git.bundle.ensure_guest",
-            "git.ref.push_stable_base",
         ]),
         ("docker", &[
             "docker.container.parity",
@@ -816,6 +814,8 @@ mod tests {
             "git.history.reachable_skip",
             "git.history.reachable_sets",
             "git.fetch.objects_only",
+            "git.bundle.from_guest",
+            "git.ref.push_stable_base",
             "git.at_safe_directory",
             "git.checkout.recreate",
             "git.checkout.clean_excludes",

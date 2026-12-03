@@ -819,6 +819,10 @@ In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
 
+#### Task publication receipt plan
+
+The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
+
 #### Process lifecycle receipt plans
 
 Select one or more of `process.create`, `process.update` and `process.destroy` through `ORBIT_RUST_RECEIPT_PLANS`. PHP admits eligible Node-owned development systemd Processes under their existing Process lock and records the worker's plan before publishing the start. The worker checks the signed executor receipts and queues the next step from that evidence. PHP applies the existing completion projection once the worker records its outcome.

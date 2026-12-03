@@ -30,6 +30,8 @@ Node-level Process hibernation applies when every condition holds:
 
 Hibernation never touches Node Processes, production Instances, Schedules, PHP-FPM services or pools, or Caddy socket paths.
 
+The signed [task publication receipt plan](/reference/gateway-engine#task-publication-receipt-plan) requires a running copy to export its checked candidate. Its Node scratch and push grant use the Operation's cleanup.
+
 ## Keep a Process running
 
 Set `--keep-alive` on a Process or Process definition to keep it running while the Instance sleeps (for example, a queue worker that must stay online):

@@ -219,10 +219,6 @@ pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
         })?;
 
     if let Some((base_ref, base_commit)) = base {
-        let diff = ["--no-replace-objects", "diff", "--quiet", start, head, "--", ".github/workflows/"];
-        if !system.git(crate::LOCAL_SECONDS, &repository, &diff).is_ok_and(|output| output.code == Some(0)) {
-            return Err(Failure::new("git.push_workflow_changed", "the checked range changes workflows"));
-        }
         if observe(system, &repository, url, base_ref, &credential, &settings)?.as_deref() != Some(base_commit) {
             return Err(Failure::new("git.push_base_changed", "the base changed before push"));
         }

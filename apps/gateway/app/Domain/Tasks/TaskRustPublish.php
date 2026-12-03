@@ -51,7 +51,7 @@ final readonly class TaskRustPublish
         if (! is_int($node) || $input['object_format'] !== 'sha1' || $input['pull_request'] === null
             || $input['base'] === $input['branch'] || self::recipient($node) === null
             || ! $this->plans->available('tasks.publish', $node, ['file.ensure', 'file.sealed.ensure', 'git.bundle.ensure', 'git.fetch', 'git.ref.push'], [
-                'git.bundle.ensure_guest', 'git.ref.push_stable_base',
+                'git.bundle.from_guest', 'git.ref.push_stable_base',
             ]) || ! app(SwampCommandStep::class)->hasWorkflow(self::WorkflowId, self::Workflow)) {
             return null;
         }

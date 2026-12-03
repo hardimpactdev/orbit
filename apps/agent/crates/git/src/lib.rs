@@ -2435,6 +2435,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
         (8, "git.fetch", &["git.fetch.objects_only"]),
         (8, "git.bundle.ensure", &["git.bundle.from_guest"]),
+        (8, "git.ref.push", &["git.ref.push_stable_base"]),
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),

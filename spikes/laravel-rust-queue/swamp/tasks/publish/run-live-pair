@@ -181,7 +181,7 @@ for owner in "${legs[@]}"; do
             umask 077
             mkdir -p "$1"/{config,journal}
             printf "incus\ngit\nhost\n" >"$1/config/enabled"
-            printf "2\n" >"$1/config/restore-threads"
+            printf "16\n" >"$1/config/restore-threads"
             printf "210\n" >"$1/config/node"
             printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$3" >"$1/config/nats.json"
             cp "$2/gateway.pub" "$1/config/"
