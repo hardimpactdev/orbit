@@ -1287,10 +1287,12 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
-| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. With `file.line.ensure_section_insert`, set `existing.insert_if_missing` to insert after the section header when no line matches. | Refused |
+| `line` and `existing` | Uses the guarded section edit described below. | Refused |
 | `line` and `first_key` | Requires `from_sha256` and UTF-8. Replaces the first line whose first whitespace-delimited field is `first_key`, or prepends `line` if there is no match. A changed file uses LF endings and a final newline. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
+
+A guarded section edit matches one literal `existing.prefix` inside the single named `existing.section`. It requires `from_sha256` and a line with the same prefix. A Node reporting `file.line.ensure_section_insert` can accept `existing.insert_if_missing` to insert the line immediately after the section header.
 
 A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
 
@@ -1713,6 +1715,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.line.ensure_first_key` | `file.line.ensure` | `first_key` replaces the first match or prepends a missing line |
 | `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
 | `file.line.ensure_section_insert` | `file.line.ensure` | `existing.insert_if_missing` inserts after the section header |
+| `wireguard.dns_hook.insert` | `wireguard.dns_hook.ensure` | Inserts a missing DNS hook after the Interface header |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
