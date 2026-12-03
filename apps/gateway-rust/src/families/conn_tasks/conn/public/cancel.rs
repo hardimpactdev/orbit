@@ -12,6 +12,10 @@ use orbit_nats::subjects;
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, active_peer, error, gateway_db, request_id, respond};
+use crate::families::instance::admission::{
+    CancellationOutcome, CompleteCancellation, CompletionFailure, CompletionFailureAssistance,
+    cancel_complete,
+};
 use crate::public_http::{CommandAudit, PublicInput, unique_json};
 
 const COMMAND: &str = "conn:operation:cancel";
@@ -25,14 +29,50 @@ trait InstanceCancellation {
     ) -> impl Future<Output = laravel::Result<Result<(), Answer>>> + Send;
 }
 
-struct PendingInstanceCancellation;
+struct SharedInstanceCancellation;
 
-impl InstanceCancellation for PendingInstanceCancellation {
-    async fn settle_unstarted(
+struct PendingTaskAssistance;
+
+impl CompletionFailureAssistance for PendingTaskAssistance {
+    async fn record_completion_failure(
         &self,
         _tx: &mut AnyTransaction<'_>,
-        _operation: i64,
+        _failure: CompletionFailure,
+    ) -> laravel::Result<()> {
+        Err(laravel::abort_with(
+            503,
+            "Conn Task completion assistance is unavailable",
+        ))
+    }
+}
+
+impl InstanceCancellation for SharedInstanceCancellation {
+    async fn settle_unstarted(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        operation: i64,
     ) -> laravel::Result<Result<(), Answer>> {
+        let kind = tx
+            .query("select kind from operations where id = ?")
+            .bind(operation)
+            .scalar::<String>()
+            .await?;
+        if kind.as_deref() == Some("instance.complete") {
+            let outcome = cancel_complete(
+                tx,
+                operation,
+                CompleteCancellation::Request,
+                &PendingTaskAssistance,
+            )
+            .await?;
+            if outcome == CancellationOutcome::Settled {
+                return Ok(Ok(()));
+            }
+            return Err(laravel::abort_with(
+                500,
+                "Instance cancellation disagrees with Conn pre-run classification",
+            ));
+        }
         Ok(Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "conn.gateway_unavailable",
@@ -172,7 +212,7 @@ async fn admit(
     if !owns(&mut tx, &row, caller.id).await? {
         return Ok(super::missing());
     }
-    let pending = match transition(&mut tx, id, &row, &PendingInstanceCancellation).await? {
+    let pending = match transition(&mut tx, id, &row, &SharedInstanceCancellation).await? {
         Ok(pending) => pending,
         Err(answer) => return Ok(answer),
     };
