@@ -27,6 +27,8 @@ if ! timeout 50 bash -c 'until docker exec pg pg_isready -U postgres >/dev/null 
     docker logs pg 2>&1 | grep -ioE 'permission denied|no space left|address already in use|could not create|could not open|no such file|not a directory|invalid permissions|ready to accept connections' | sort -u >&2 || true
     exit 1
 fi
+# The staged tar is extracted under umask 077. These public configs are read after ClickHouse drops root.
+chmod 644 "$base"/analytics-clickhouse/*.xml
 docker run -d --name clickhouse --network host --log-driver local \
     -e CLICKHOUSE_SKIP_USER_SETUP=1 \
     -v "$base/analytics-clickhouse/logs.xml:/etc/clickhouse-server/config.d/logs.xml:ro" \
@@ -37,11 +39,12 @@ docker run -d --name clickhouse --network host --log-driver local \
 if ! timeout 50 bash -c 'until curl --noproxy "*" -fs http://127.0.0.1:8123/ping >/dev/null; do sleep .5; done'; then
     printf 'analytics stack: clickhouse-not-ready\n' >&2
     docker inspect --format 'ClickHouse {{.State.Status}} {{.State.ExitCode}}' clickhouse >&2
-    docker logs clickhouse 2>&1 | grep -ioE 'Permission denied|not enough threads|Cannot allocate memory|CANNOT_OPEN_FILE|Address family not supported|XMLException|DB::Exception' | sort -u >&2 || true
+    docker logs clickhouse 2>&1 | grep -ioE 'Code: [0-9]+|CANNOT_[A-Z_]+|Permission denied|Operation not permitted|not enough threads|Cannot allocate memory|Address family not supported|XMLException|DB::Exception|Too many open files|Poco::Exception|pthread_create|Resource temporarily unavailable|filesystem error|bad allocation' | sort -u >&2 || true
     docker cp clickhouse:/var/log/clickhouse-server/clickhouse-server.err.log - 2>/dev/null \
         | tar -xO 2>/dev/null \
         | grep -ioE 'Code: [0-9]+|CANNOT_[A-Z_]+|permission denied|not enough threads|cannot allocate memory|operation not permitted|address family not supported|no space left|not a directory' \
         | sort -u >&2 || true
+    docker logs clickhouse 2>&1 | sed -nE 's/.*(Code: 1000[^[:cntrl:]]{0,180}).*/\1/p' | tail -3 >&2 || true
     exit 1
 fi
 image=ghcr.io/plausible/community-edition:v3.2.1
