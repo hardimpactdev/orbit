@@ -11,7 +11,7 @@ pub async fn stage_record(
     tx.query(
         "insert into rust_broadcast_outbox(event, channel, snapshot)
          select ?, 'orbit', json_object(
-            'id', s.id, 'target_type', case when s.target_type='instance' then 'instance' else 'node' end, 'target_id', s.target_id, 'name', s.name,
+            'id', s.id, 'target_type', case when s.target_type in ('instance', 'App\\Models\\Instance') then 'instance' else 'node' end, 'target_id', s.target_id, 'name', s.name,
             'calendar', s.calendar, 'command', case when s.runtime_owner='rust_schedule_v1' then json_object(
                 'uuid', s.id, 'node', s.host_node_id, 'owner', s.target_type, 'owner_id', s.target_id,
                 'revision', m.revision, 'wrapped_key', m.wrapped_key, 'content', m.content,

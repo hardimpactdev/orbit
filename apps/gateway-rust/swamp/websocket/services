@@ -167,6 +167,8 @@ CADDY
             php "$bundle/schedule-record.php" "$dir" "$backend"
         elif [[ $4 == schedule_create_record ]]; then
             php "$bundle/schedule-create-record.php" "$dir" "$backend"
+        elif [[ $4 == schedule_enable_record ]]; then
+            php "$bundle/schedule-enable-record.php" "$dir" "$backend"
         else
             php "$bundle/probe.php" "$dir" "$backend" "$4"
         fi

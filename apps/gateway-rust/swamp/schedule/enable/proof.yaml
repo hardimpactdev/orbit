@@ -1,0 +1,54 @@
+id: 6d9b34a8-2191-4d7c-9a04-7f53c9b04a11
+name: schedule-enable-paired
+description: Prove public Rust Schedule activate against PHP with HTTP, MCP, refusals, 503, switchback and Swamp trigger verification.
+version: 1
+tags: {proof: schedule.enable}
+inputs:
+  type: object
+  properties:
+    base: {type: string}
+  required: [base]
+  additionalProperties: false
+jobs:
+- name: pair
+  steps:
+  - name: run
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: schedule-enable-pair
+      methodName: execute
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair"
+  - name: parity
+    dependsOn: [{step: run, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.run.outputs.stdout.trim().contains("parity=ok")'
+      message: Public Schedule activate paired proof did not report parity=ok.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: pair, condition: {type: always}}]
+  steps:
+  - name: check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: schedule-enable-cleanup
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair" cleanup
+  - name: zero leftovers
+    dependsOn: [{step: check, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.check.outputs.stdout.trim() == "leftovers=0"'
+      message: Schedule activate fixture left processes or files behind.
+      severity: high

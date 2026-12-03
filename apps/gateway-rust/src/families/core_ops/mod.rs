@@ -15,6 +15,7 @@ pub(crate) mod route_target_set;
 pub(crate) mod schedule_create;
 pub(crate) mod schedule_cron;
 pub(crate) mod schedule_enable;
+mod schedule_enable_public;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
 mod vault_catalog;
@@ -39,6 +40,12 @@ pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route
             .post("/v1/schedules", schedule_create::public_create)
+            .middleware(Timeout::after(Duration::from_secs(229)));
+        route
+            .post(
+                "/v1/schedules/{schedule}/activate",
+                schedule_enable_public::public_enable,
+            )
             .middleware(Timeout::after(Duration::from_secs(229)));
         route
             .post(

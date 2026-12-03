@@ -299,8 +299,10 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && (path == "/api/v1/schedules"
             || path
                 .strip_prefix("/api/v1/schedules/")
-                .and_then(|path| path.strip_suffix("/disable"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')));
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(id, action)| {
+                    !id.is_empty() && !id.contains('/') && matches!(action, "activate" | "disable")
+                }));
     let public_conn_held_session = matches!(
         *request.method(),
         laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
