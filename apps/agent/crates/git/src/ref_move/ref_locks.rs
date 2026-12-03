@@ -3,11 +3,32 @@
 //! supplies the exact lock paths its publication will need.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 
 use libc::{flock, LOCK_EX, LOCK_NB, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+
+#[derive(Clone, Copy)]
+pub(super) enum PublishMode {
+    Inherit,
+    Preserve(u32),
+    Shared(u32),
+    Explicit(u32),
+}
+
+impl PublishMode {
+    fn apply(self, file: &File) -> io::Result<()> {
+        let mode = file.metadata()?.permissions().mode();
+        let wanted = match self {
+            Self::Inherit => mode,
+            Self::Preserve(wanted) => wanted,
+            Self::Shared(bits) => mode | bits,
+            Self::Explicit(bits) => (mode & !0o777) | bits,
+        };
+        file.set_permissions(fs::Permissions::from_mode(wanted))
+    }
+}
 
 pub(super) struct NativeLocks {
     gitdir: File,
@@ -119,6 +140,7 @@ impl NativeLocks {
         destination: &Path,
         before: Option<&[u8]>,
         desired: Option<&[u8]>,
+        mode: PublishMode,
     ) -> io::Result<bool> {
         let path = destination
             .to_str()
@@ -145,7 +167,8 @@ impl NativeLocks {
         if let Some(desired) = desired {
             let staged = record.with_extension("publish");
             remove_regular(&staged)?;
-            let mut file = new_file(&staged)?;
+            let mut file = open_new(&staged, 0o666)?;
+            mode.apply(&file)?;
             file.write_all(desired)?;
             file.sync_all()?;
             if !same_inode(&record, &lock)? {
@@ -162,6 +185,19 @@ impl NativeLocks {
         }
         parent.sync_all()?;
         Ok(true)
+    }
+
+    pub(super) fn resource_mode(&self, path: &Path) -> io::Result<Option<u32>> {
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| invalid("missing Git file name"))?;
+        let directory = folders(&self.gitdir, parent(path)?, false)?;
+        match fs::symlink_metadata(fd_path(&directory).join(leaf)) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata.mode() & 0o777)),
+            Ok(_) => Err(invalid("expected an ordinary Git file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn ensure_dirs(&self, path: &Path) -> io::Result<()> {
@@ -331,10 +367,14 @@ fn bounded_file(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn new_file(path: &Path) -> io::Result<File> {
+    open_new(path, 0o600)
+}
+
+fn open_new(path: &Path, mode: u32) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .custom_flags(O_NOFOLLOW)
         .open(path)
 }
@@ -478,8 +518,13 @@ mod tests {
         for path in [HEAD, SOURCE, DESTINATION, "packed-refs.lock", "config.lock"] {
             held.claim(Path::new(path)).unwrap();
         }
-        held.publish(Path::new("refs/heads/final"), None, Some(&commit))
-            .unwrap();
+        held.publish(
+            Path::new("refs/heads/final"),
+            None,
+            Some(&commit),
+            PublishMode::Inherit,
+        )
+        .unwrap();
         std::process::exit(0);
     }
 
@@ -523,17 +568,28 @@ mod tests {
 
         let held = NativeLocks::open(&tree.0.join(".git"), "proof", PLAN).unwrap();
         assert!(!held
-            .publish(Path::new("refs/heads/final"), None, Some(&commit))
+            .publish(
+                Path::new("refs/heads/final"),
+                None,
+                Some(&commit),
+                PublishMode::Inherit
+            )
             .unwrap());
         assert!(held
             .publish(
                 Path::new("HEAD"),
                 Some(b"ref: refs/heads/draft\n"),
-                Some(b"ref: refs/heads/final\n")
+                Some(b"ref: refs/heads/final\n"),
+                PublishMode::Inherit,
             )
             .unwrap());
         assert!(held
-            .publish(Path::new("refs/heads/draft"), Some(&commit), None)
+            .publish(
+                Path::new("refs/heads/draft"),
+                Some(&commit),
+                None,
+                PublishMode::Inherit
+            )
             .unwrap());
         assert_eq!(git(&tree.0, &["rev-parse", "HEAD"]).stdout, commit);
         assert_eq!(

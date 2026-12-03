@@ -3,7 +3,7 @@ mod ref_locks;
 
 pub(super) use carrier::{invoke, GuardedRename};
 
-use ref_locks::{fd_path, folders, pin_directory, NativeLocks};
+use ref_locks::{fd_path, folders, pin_directory, NativeLocks, PublishMode};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -233,6 +233,60 @@ fn append_log(
     Ok(result)
 }
 
+fn shared_mode(tree: &Path, home: Option<&Path>) -> io::Result<PublishMode> {
+    let output = git(tree, &["config", "--get", "core.sharedRepository"], home)?;
+    if output.status.code() == Some(1) {
+        return Ok(PublishMode::Inherit);
+    }
+    if !output.status.success() {
+        return Err(invalid("cannot read repository file mode"));
+    }
+    let value =
+        std::str::from_utf8(&output.stdout).map_err(|_| invalid("invalid repository file mode"))?;
+    match value.trim_end().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" | "umask" => Ok(PublishMode::Inherit),
+        "1" | "true" | "on" | "yes" | "group" => Ok(PublishMode::Shared(0o660)),
+        "2" | "all" | "world" | "everybody" => Ok(PublishMode::Shared(0o664)),
+        value => value
+            .strip_prefix('0')
+            .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+            .filter(|mode| *mode <= 0o777 && mode & 0o600 == 0o600)
+            .map(PublishMode::Explicit)
+            .ok_or_else(|| invalid("invalid repository file mode")),
+    }
+}
+
+fn publication_mode(
+    held: &NativeLocks,
+    path: &str,
+    old_ref: &str,
+    new_ref: &str,
+    shared: PublishMode,
+) -> io::Result<PublishMode> {
+    let source = if path == ["logs/", new_ref].concat() {
+        ["logs/", old_ref].concat()
+    } else {
+        path.to_owned()
+    };
+    let mode = |defaults| {
+        held.resource_mode(Path::new(&source))
+            .map(|mode| mode.map_or(defaults, PublishMode::Preserve))
+    };
+    if path == "config" {
+        return mode(PublishMode::Inherit);
+    }
+    if path.starts_with("logs/") {
+        return match (mode(shared)?, shared) {
+            (PublishMode::Preserve(mode), PublishMode::Shared(bits)) => {
+                Ok(PublishMode::Preserve(mode | bits))
+            }
+            (PublishMode::Preserve(_), PublishMode::Explicit(_)) => Ok(shared),
+            (mode, _) => Ok(mode),
+        };
+    }
+    Ok(shared)
+}
+
 fn prepare(
     locks: &NativeLocks,
     source: &str,
@@ -416,16 +470,13 @@ fn rename(
     if !ref_format.status.success() || ref_format.stdout != b"files\n" {
         return Err(invalid("native rename requires the Git files backend"));
     }
+    let home = ident.is_none().then(|| std::env::var_os("HOME")).flatten();
+    let home = home.as_deref().map(Path::new);
     let actual_ident;
     let ident = match ident {
         Some(ident) => ident,
         None => {
-            let home = std::env::var_os("HOME");
-            let output = git(
-                &checkout_path,
-                &["var", "GIT_COMMITTER_IDENT"],
-                home.as_deref().map(Path::new),
-            )?;
+            let output = git(&checkout_path, &["var", "GIT_COMMITTER_IDENT"], home)?;
             if !output.status.success() {
                 return Err(invalid("could not read Git committer identity"));
             }
@@ -490,6 +541,7 @@ fn rename(
             held.claim(&lock)?;
             acquired.push(lock);
         }
+        let shared = shared_mode(&checkout_path, home)?;
         let journal = held.read_record("resources")?;
         let rows = if let Some(journal) = journal {
             decode(&journal, &names)?
@@ -503,6 +555,7 @@ fn rename(
                 Path::new(&row.path),
                 row.before.as_deref(),
                 row.after.as_deref(),
+                publication_mode(&held, &row.path, &old_ref, &new_ref, shared)?,
             )?;
             after_publish(index);
         }
@@ -615,6 +668,12 @@ mod tests {
                 read(&right.join(".git"), resource).unwrap(),
                 "{resource}"
             );
+            let mode = |tree: &Path| {
+                fs::metadata(tree.join(".git").join(resource))
+                    .ok()
+                    .map(|metadata| metadata.mode() & 0o777)
+            };
+            assert_eq!(mode(left), mode(right), "{resource} mode");
         }
         assert_eq!(
             fs::read(left.join("local.txt")).unwrap(),
@@ -634,12 +693,31 @@ mod tests {
 
     #[test]
     fn native_rename_matches_stock_packed_refs_config_and_reflogs() {
-        for packed in [false, true] {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (packed, shared) in [
+            (false, "false"),
+            (true, "false"),
+            (true, "group"),
+            (true, "all"),
+            (true, "0640"),
+        ] {
             let parent = Temp::new();
             let candidate = parent.0.join("candidate");
             let reference = parent.0.join("stock");
             fs::create_dir(&candidate).unwrap();
             let expected = repository(&candidate, packed);
+            assert!(
+                stock(&candidate, &["config", "core.sharedRepository", shared])
+                    .status
+                    .success()
+            );
+            for path in ["config", "logs/HEAD", "logs/refs/heads/draft"] {
+                fs::set_permissions(
+                    candidate.join(".git").join(path),
+                    fs::Permissions::from_mode(0o640),
+                )
+                .unwrap();
+            }
             assert!(Command::new("/bin/cp")
                 .args(["-a"])
                 .arg(&candidate)
@@ -856,7 +934,12 @@ mod tests {
         fs::rename(tree.join("refs/heads"), tree.join("refs/displaced")).unwrap();
         std::os::unix::fs::symlink(&external, tree.join("refs/heads")).unwrap();
         assert!(locks
-            .publish(Path::new("refs/heads/final"), None, Some(b"replacement"))
+            .publish(
+                Path::new("refs/heads/final"),
+                None,
+                Some(b"replacement"),
+                PublishMode::Inherit
+            )
             .is_err());
         assert!(locks.release(Path::new("refs/heads/final.lock")).is_err());
         assert_eq!(fs::read(external.join("final")).unwrap(), b"outside");
