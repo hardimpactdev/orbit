@@ -6,11 +6,12 @@ bundle=$2
 mode=${3:-routine}
 fixture=$(mktemp -d)
 worker=
+listener=
 broker=
 root=
 cleanup() {
   local pid failed=0
-  for pid in "$worker" "$broker"; do
+  for pid in "$listener" "$worker" "$broker"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -88,8 +89,20 @@ for (( attempt=0; attempt<100; attempt++ )); do
   sleep 0.1
 done
 [[ -S "$socket" ]] || { printf 'rust_worker=failed\n'; exit 1; }
+public_socket="$fixture/public.sock"
+env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$public_socket" \
+  ORBIT_RUST_ENGINE_SOCKET="$socket" ORBIT_ENGINE_KINDS=project.detect,project.routine \
+  SPIKE_NATIVE_DB="$fixture/public.sqlite" "$bundle/rust-gateway" serve > "$fixture/listener.log" 2>&1 &
+listener=$!
+for (( attempt=0; attempt<100; attempt++ )); do
+  [[ -S "$public_socket" ]] && break
+  kill -0 "$listener" 2>/dev/null || break
+  sleep 0.1
+done
+[[ -S "$public_socket" ]] || { printf 'rust_listener=failed\n'; exit 1; }
+
 if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp" ORBIT_TEST_TMPDIR="$fixture/tmp" ORBIT_TEST_DATABASE="$db" \
-  PROJECT_PROOF_WORKER_SOCKET="$socket" PROJECT_PROOF_STOCK_CAPTURE="$fixture/routine.json" \
+  PROJECT_PROOF_WORKER_SOCKET="$socket" PROJECT_PROOF_PUBLIC_SOCKET="$public_socket" PROJECT_PROOF_STOCK_CAPTURE="$fixture/routine.json" \
   PROJECT_PROOF_NATS_PORT="${nats_url##*:}" PROJECT_PROOF_NATS_SEED_FILE="$seed" \
   ${PROJECT_PROOF_FORGE:+PROJECT_PROOF_FORGE=$PROJECT_PROOF_FORGE} \
   ${DENO_DIR:+DENO_DIR=$DENO_DIR} \

@@ -142,7 +142,7 @@ it('pins the authenticated native result before waking the Project worker', func
 
     $socket = getenv('PROJECT_PROOF_WORKER_SOCKET');
     config(['orbit.rust_engine_socket' => $socket ?: '/fixture/worker.sock', 'orbit.engine.kinds' => [$kind]]);
-    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => $socket ?: '/fixture/worker.sock']);
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => ProjectWorkerProof::publicSocket()]);
     if ($socket === false) {
         expect(fn () => ProjectRustSettlement::enabled($kind))
             ->toThrow(ResourceOperationException::class, 'The Gateway could not reach the handler for this family.');
