@@ -12,6 +12,7 @@ use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Operations\OperationBroadcaster;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
@@ -21,6 +22,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
@@ -116,6 +118,12 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
+                ->where('kind', OperationKinds::ConnLaunch)->where('status', OperationStatus::Queued)->exists()) {
+                ReconcileSwampOperations::dispatch();
+
+                return;
+            }
             if ($this->finishRustProjection($operation)) {
                 return;
             }

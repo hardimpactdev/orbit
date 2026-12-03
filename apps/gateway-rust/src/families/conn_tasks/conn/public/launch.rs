@@ -1,5 +1,6 @@
 //! Conn launch admission. PHP continues to coordinate the admitted launch and its children.
 mod input;
+mod settlement;
 mod snapshot;
 
 use std::net::SocketAddr;
@@ -132,7 +133,8 @@ async fn prepare(
     else {
         return Ok(unavailable());
     };
-    record(
+    let mut created = None;
+    let answer = record(
         peer,
         &caller,
         input,
@@ -142,8 +144,20 @@ async fn prepare(
         },
         request_id,
         &MissingInstanceAdmission,
+        &mut created,
     )
-    .await
+    .await?;
+    if let Some(id) = created
+        && !tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::engine::publish_start(id),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        tracing::warn!(operation = id, "Conn launch reconciliation wake failed");
+    }
+    Ok(answer)
 }
 
 async fn record(
@@ -153,6 +167,7 @@ async fn record(
     sealed: Sealed,
     request_id: &str,
     readiness: &impl InstanceAdmission,
+    created: &mut Option<i64>,
 ) -> laravel::Result<Answer> {
     let key = format!("node:{}:{}", caller.id, input.launch);
     let mut tx = gateway_db()?.begin().await?;
@@ -250,6 +265,7 @@ async fn record(
         "launch_id": input.launch, "project_id": input.project, "workspace_id": input.workspace,
         "caller_node_id": caller.id, "source": input.source,
     });
+    let mut state = json!({"launch_phase": "preparing"});
     let instance = match input.target {
         Target::Existing(id) => {
             let Some(instance) = tx
@@ -276,6 +292,18 @@ async fn record(
                     "The Instance has no available registered Conn environment.",
                     json!({}),
                 ));
+            }
+            let server = tx
+                .query("select container_server from instance_runtimes where instance_id = ? and node_id = ?")
+                .bind(instance.id)
+                .bind(instance.node_id)
+                .scalar::<String>()
+                .await?;
+            if server.as_deref() == Some("conn")
+                && let Some(socket) =
+                    settlement::socket(instance.node_id, &input.private_request).await
+            {
+                state["launch_settlement_socket"] = json!(socket);
             }
             operation_input["target_kind"] = json!("existing");
             operation_input["instance_id"] = json!(instance.id);
@@ -319,8 +347,8 @@ async fn record(
     let inserted = tx.query("insert into operations (operation_version, child_versions, kind, target_type, target_id, node_id,
         input, state, status, sequence, attempts, triggered_by, request_id, idempotency_key,
         idempotency_fingerprint, created_at, updated_at)
-        values (1, ?, ?, 'conn_profile', ?, ?, ?, '{\"launch_phase\":\"preparing\"}', 'queued', 2, 0, ?, ?, ?, ?, ?, ?) returning id")
-        .bind(CHILDREN).bind(KIND).bind(input.profile).bind(instance.node_id).bind(operation_input.to_string())
+        values (1, ?, ?, 'conn_profile', ?, ?, ?, ?, 'queued', 2, 0, ?, ?, ?, ?, ?, ?) returning id")
+        .bind(CHILDREN).bind(KIND).bind(input.profile).bind(instance.node_id).bind(operation_input.to_string()).bind(state.to_string())
         .bind(format!("node:{}", caller.id)).bind(request_id.to_owned()).bind(key).bind(sealed.fingerprint)
         .bind(&now).bind(&now).insert_returning_id().await;
     let id = match inserted {
@@ -343,6 +371,7 @@ async fn record(
         .await?;
     let answer = snapshot::response(&mut tx, id, request_id).await?;
     tx.commit().await?;
+    *created = Some(id);
     Ok(answer)
 }
 
@@ -443,26 +472,37 @@ mod tests {
             let caller = NodeRow {id: 17, name: "device".into()};
             let peer = "10.44.0.17:0".parse().unwrap();
             let admit = |fingerprint: &str| {
-                record(peer, &caller, input::parse(&headers, bytes).unwrap(),
-                    Sealed {request: "test ciphertext".into(), fingerprint: fingerprint.to_owned()},
-                    "11111111-2222-4333-8444-555555555555", &readiness)
+                let mut created = None;
+                let fingerprint = fingerprint.to_owned();
+                let readiness = &readiness;
+                let caller = &caller;
+                let headers = &headers;
+                async move {
+                let answer = record(peer, caller, input::parse(headers, bytes).unwrap(),
+                    Sealed {request: "test ciphertext".into(), fingerprint},
+                    "11111111-2222-4333-8444-555555555555", readiness, &mut created).await?;
+                    Ok::<_, laravel::Error>((answer, created))
+                }
             };
-            let (status, first, _) = admit("fingerprint").await?;
+            let ((status, first, _), created) = admit("fingerprint").await?;
+            assert_eq!(created, first["data"]["id"].as_i64());
             assert_eq!(status, StatusCode::ACCEPTED);
             assert_eq!(first["data"]["phase"], "preparing");
             assert_eq!(first["data"]["instance_id"], serde_json::Value::Null);
             assert_eq!(first["data"]["profile_id"], 6);
             assert_eq!(first["data"]["stages"]["first_message"]["status"], "pending");
             assert_eq!(first["data"]["actions"]["cancel"]["available"], true);
-            assert_eq!(admit("fingerprint").await?.1, first);
-            assert_eq!(admit("different").await?.0, StatusCode::CONFLICT);
+            let ((_, replay, _), created) = admit("fingerprint").await?;
+            assert_eq!(replay, first);
+            assert_eq!(created, None);
+            assert_eq!(admit("different").await?.0.0, StatusCode::CONFLICT);
             assert_eq!(readiness.calls.load(Ordering::Relaxed), 1);
             let mut default_name = input::parse(&headers, bytes).unwrap();
             default_name.launch = "1afb1368-dd62-4824-9408-c60df1216455".into();
             default_name.target = Target::New("main".into());
             let (status, refusal, _) = record(peer, &caller, default_name,
                 Sealed {request: "test ciphertext".into(), fingerprint: "other".into()},
-                "11111111-2222-4333-8444-555555555555", &readiness).await?;
+                "11111111-2222-4333-8444-555555555555", &readiness, &mut None).await?;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert!(refusal.to_string().contains("A launch needs a clone name"));
             assert_eq!(readiness.calls.load(Ordering::Relaxed), 2);
