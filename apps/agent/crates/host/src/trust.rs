@@ -92,7 +92,15 @@ pub fn trust_ensure(system: &impl System, input: &serde_json::Value) -> Result<u
 }
 
 /// Add one certificate to one existing bundle without booting the guest.
-fn guest_bundle(system: &impl System, at: &crate::at::At, path: &str, certificate: &BlobRef, expected: &str) -> Result<u32, Failure> {
+const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+
+fn guest_bundle(
+    system: &impl System,
+    at: &crate::at::At,
+    path: &str,
+    certificate: &BlobRef,
+    expected: &str,
+) -> Result<u32, Failure> {
     use crate::at::{Held, Kind};
 
     let failed = |detail: String| Failure::new("trust.ensure_failed", detail);
@@ -133,7 +141,7 @@ fn guest_bundle(system: &impl System, at: &crate::at::At, path: &str, certificat
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    if bytes.len() as u64 >= crate::read::STAGED {
+    if u64::try_from(bytes.len()).map_or(true, |length| length >= crate::read::STAGED) {
         return Err(failed("the new guest bundle exceeds the read limit".into()));
     }
     if read()?.1 != held {
@@ -196,13 +204,21 @@ fn guest_nss(
         _ => return Err(failed("the guest home is not a directory".into())),
     }
     // Read the package status in place through Incus, refusing oversized files before dependence on their contents.
-    const STATUS: &str = "/var/lib/dpkg/status";
-    if at.kind_within(system, STATUS, Some(4 * 1024 * 1024 + 1)).map_err(failed)? != Some(Kind::File) {
-        return Err(failed("the guest package status is not a regular file".into()));
+    if at
+        .kind_within(system, DPKG_STATUS, Some(4 * 1024 * 1024 + 1))
+        .map_err(failed)?
+        != Some(Kind::File)
+    {
+        return Err(failed(
+            "the guest package status is not a regular file".into(),
+        ));
     }
-    let status = at.archived(system, STATUS, Some(4 * 1024 * 1024 + 1), |file| {
-        std::fs::read_to_string(file).map_err(|error| error.to_string())
-    }).map_err(failed)?.ok_or_else(|| failed("the package status is absent".into()))?;
+    let status = at
+        .archived(system, DPKG_STATUS, Some(4 * 1024 * 1024 + 1), |file| {
+            std::fs::read_to_string(file).map_err(|error| error.to_string())
+        })
+        .map_err(failed)?
+        .ok_or_else(|| failed("the package status is absent".into()))?;
     if !installed_package(&status, package, version) {
         return Err(Failure::new("trust.package_version_mismatch", "the admitted trust module package is not installed"));
     }
@@ -226,8 +242,13 @@ fn guest_nss(
     let separator = if held.is_empty() || held.ends_with("\n\n") { "" }
         else if held.ends_with('\n') { "\n" } else { "\n\n" };
     let bytes = format!("{held}{separator}{entry}").into_bytes();
-    if bytes.len() as u64 >= crate::read::STAGED || read()? != before {
-        return Err(Failure::new("trust.source_mismatch", "the NSS configuration changed or exceeds its bound"));
+    if u64::try_from(bytes.len()).map_or(true, |length| length >= crate::read::STAGED)
+        || read()? != before
+    {
+        return Err(Failure::new(
+            "trust.source_mismatch",
+            "the NSS configuration changed or exceeds its bound",
+        ));
     }
     check_stopped(system, at)?;
     at.push(system, path, &bytes, owner.uid, owner.gid, mode).map_err(failed)?;

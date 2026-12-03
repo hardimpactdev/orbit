@@ -1507,9 +1507,7 @@ impl NodeSystem {
             unsafe {
                 command.pre_exec(move || {
                     if let Some(fd) = inherited {
-                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
+                        clear_close_on_exec(fd)?;
                     }
                     if let Some((uid, gid)) = identity {
                         drop_to(uid, gid)?;
@@ -1789,6 +1787,14 @@ pub(crate) fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
 }
 
 /// Lets a child inherit `fd`. The caller keeps it open until that child has started.
+fn clear_close_on_exec(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: F_SETFD takes an integer argument and reports invalid descriptors as errors.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn inheritable(fd: &OwnedFd) -> Result<(), Failure> {
     let raw = fd.as_raw_fd();
     // SAFETY: `fcntl` reads the descriptor flags of an open file.
@@ -2444,9 +2450,10 @@ pub(crate) fn head_branch(
 }
 
 /// How a name Git answers as bytes becomes text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Decoding {
     /// Exactly: a name that is not UTF-8 fails.
+    #[default]
     Exact,
     /// As UTF-8 with U+FFFD for each invalid sequence.
     Lossy,

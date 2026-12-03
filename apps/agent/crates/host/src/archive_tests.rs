@@ -1201,7 +1201,10 @@ fn checkout_pack_excludes_the_protected_environment_and_preserves_a_linked_index
     });
     let packed = archive_pack(&root, &input).expect("pack the exact checkout");
     let bytes = fs::read(root.path("/work/out.tar")).expect("archive");
-    assert_eq!(packed.bytes, Some(bytes.len() as u64));
+    assert_eq!(
+        packed.bytes,
+        Some(u64::try_from(bytes.len()).expect("test archive length fits"))
+    );
     assert_eq!(packed.archive.as_deref(), Some("/work/out.tar"));
     assert!(!bytes
         .windows(18)
@@ -1831,8 +1834,9 @@ fn archive_member_read_checks_exact_regular_member_and_pin() {
     let mut tar = tar::Builder::new(gzip);
     let mut header = tar::Header::new_gnu();
     header.set_mode(0o755);
-    header.set_size(data.len() as u64);
-    tar.append_data(&mut header, "release/program", data.as_slice()).unwrap();
+    header.set_size(u64::try_from(data.len()).expect("fixture length fits"));
+    tar.append_data(&mut header, "release/program", data.as_slice())
+        .unwrap();
     let long_member = format!("release/{}/program", "x".repeat(110));
     tar.append_data(&mut header, &long_member, data.as_slice()).unwrap();
     let bytes = tar.into_inner().unwrap().finish().unwrap();

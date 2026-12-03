@@ -36,7 +36,7 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
         return Err(invalid("transient service identity"));
     }
     let budget = Duration::from_millis(input.budget_ms);
-    read(system, input, budget)
+    read(system, &input, budget)
 }
 
 pub(crate) fn transient_exec_read_with_budget(
@@ -44,10 +44,10 @@ pub(crate) fn transient_exec_read_with_budget(
     input: &Value,
     budget: Duration,
 ) -> Result<Value, Failure> {
-    read(system, parse(input)?, budget)
+    read(system, &parse(input)?, budget)
 }
 
-fn read(system: &impl System, input: Read, budget: Duration) -> Result<Value, Failure> {
+fn read(system: &impl System, input: &Read, budget: Duration) -> Result<Value, Failure> {
     if !unit_once::plain(&input.unit)
         || !input.unit.ends_with(".service")
         || !identity(&input.boot_id)

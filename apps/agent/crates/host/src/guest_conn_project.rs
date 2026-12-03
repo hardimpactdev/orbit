@@ -156,6 +156,10 @@ impl<'a, S: System> ProjectServer<'a, S> {
         Ok(format!("{witness}.{digest}"))
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
     fn witness_folder(&self, create: bool) -> Result<OwnedFd, Failure> {
         let name = self.target.witness_folder.as_str();
         let ids = self
@@ -225,6 +229,10 @@ impl<'a, S: System> ProjectServer<'a, S> {
         self.incarnation(witness)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
     pub(crate) fn with_session<T: Send>(
         &self,
         operate: bool,
@@ -287,7 +295,7 @@ impl<'a, S: System> ProjectServer<'a, S> {
             Ok((answer, incarnation))
         })();
         let revoked = self.server.revoke(&witness);
-        result.and_then(|result| revoked.map(|_| result))
+        result.and_then(|result| revoked.map(|()| result))
     }
 }
 
@@ -309,6 +317,10 @@ pub(super) async fn inspect_descriptor(
 }
 
 /// Read the project and seal its provider catalogue for the signed recipient.
+///
+/// # Errors
+/// Returns an error when the request or guest identity is invalid,
+/// the project cannot be read, or its provider catalogue cannot be sealed.
 pub fn guest_project_inspect(system: &impl System, input: &Value) -> Result<Value, Failure> {
     if !at::objects(input, &[&["server"]]) {
         return Err(invalid("server"));

@@ -290,9 +290,14 @@ fn json_stopped(system: &impl System, input: &Input<at::Ids>, ids: Ids, pointers
     {
         return Ok(0);
     }
-    if wanted.len() as u64 >= crate::read::STAGED || input.from_sha256.as_ref().is_some_and(|digest| {
-        before.as_ref().is_none_or(|(_, held)| held.sha256 != *digest)
-    }) || read()? != before {
+    if u64::try_from(wanted.len()).map_or(true, |length| length >= crate::read::STAGED)
+        || input.from_sha256.as_ref().is_some_and(|digest| {
+            before
+                .as_ref()
+                .is_none_or(|(_, held)| held.sha256 != *digest)
+        })
+        || read()? != before
+    {
         return Err(conflict());
     }
     stopped()?;

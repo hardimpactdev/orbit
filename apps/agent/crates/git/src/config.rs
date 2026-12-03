@@ -149,6 +149,10 @@ pub struct Configured {
 /// # Errors
 ///
 /// `git.input_invalid`, `git.config_link`, `git.config_failed`, or the instance failures.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, Failure> {
     let input: ConfigInput = parse(input)?;
     if input.scope == Scope::File && input.state == State::Present {

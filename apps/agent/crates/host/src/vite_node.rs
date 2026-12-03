@@ -26,8 +26,9 @@ fn invalid_diagnostic(output: &Exit) -> bool {
         && (diagnostic.contains("version") || diagnostic.contains("node"))
 }
 
-static VERSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$").unwrap());
+static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$").expect("the version pattern is valid")
+});
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,7 +229,7 @@ impl Context {
         seconds: u32,
         command: &[&str],
     ) -> Result<Exit, Failure> {
-        let query = |argv: &[String]| At::query_local(system, QUERY, argv);
+        let query = |command_args: &[String]| At::query_local(system, QUERY, command_args);
         let mut args = strings(&[
             "/usr/bin/setpriv",
             "--reuid",
@@ -251,14 +252,14 @@ impl Context {
             args.push(format!("VP_NODE_VERSION={hint}"));
         }
         args.extend(strings(command));
-        let argv = self
+        let command_args = self
             .at
             .exec_local(Duration::from_secs(u64::from(seconds)), &args);
         self.at
             .still_with(guest, query)
             .map_err(|_| unavailable())?;
         let output = system
-            .exec_bounded_diagnostics(seconds + 2, &argv, 32 * 1024)
+            .exec_bounded_diagnostics(seconds + 2, &command_args, 32 * 1024)
             .map_err(|_| unavailable())?;
         self.at
             .still_with(guest, query)

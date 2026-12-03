@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Read as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
@@ -64,7 +65,6 @@ impl CredentialFile {
         if parent_metadata.uid() != 0 || parent_metadata.mode() & 0o777 != 0o700 {
             return Err(refused());
         }
-        use std::os::fd::AsRawFd as _;
         let handle = format!("/proc/self/fd/{}", parent.as_raw_fd());
         let file = OpenOptions::new().read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -145,6 +145,10 @@ fn observe(
 ///
 /// The input or credential is invalid, the local update is not a fast-forward from the expected
 /// old head, or the exact remote head cannot be confirmed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn ref_push(system: &NodeSystem, input: &Value) -> Result<Pushed, Failure> {
     let input: Input = parse(input)?;
     let repository = path(&input.repository, "repository")?;

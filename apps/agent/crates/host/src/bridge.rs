@@ -92,10 +92,10 @@ pub fn bridge_link_read(
         return Err(unreadable());
     };
     if link.ifname != interface
-        || !link
+        || link
             .linkinfo
             .as_ref()
-            .is_some_and(|info| info.info_kind == "bridge")
+            .is_none_or(|info| info.info_kind != "bridge")
         || ifindex.is_some_and(|expected| expected != link.ifindex)
         || !link
             .addr_info

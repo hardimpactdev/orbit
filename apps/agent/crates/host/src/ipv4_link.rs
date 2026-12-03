@@ -95,14 +95,14 @@ impl VethTarget {
 
 impl Network<'_> {
     fn command(&self, args: &[&str]) -> Vec<String> {
-        let mut argv = match self {
+        let mut command_args = match self {
             Self::Host => vec![IP.to_owned()],
             Self::Pinned { argument, .. } => {
                 [NSENTER, argument, "--", IP].map(str::to_owned).to_vec()
             }
         };
-        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        argv
+        command_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+        command_args
     }
 
     pub(crate) fn json(&self, system: &impl System, args: &[&str]) -> Result<Vec<Value>, Failure> {
@@ -187,10 +187,9 @@ mod tests {
         }
 
         fn exec_bounded(&self, _: u32, argv: &[String], _: usize) -> Result<crate::Exit, String> {
-            assert_eq!(
-                argv,
-                [IP, "-json", "-details", "address", "show", "dev", "vp0"]
-            );
+            if argv != [IP, "-json", "-details", "address", "show", "dev", "vp0"] {
+                return Err(format!("unexpected ip command: {argv:?}"));
+            }
             Ok(crate::Exit {
                 code: Some(0),
                 stdout: json!([{
@@ -210,9 +209,11 @@ mod tests {
             "interface": "vp0", "ifindex": 11,
             "namespace": {"path": "/run/probes/slot/pin", "owner": "a".repeat(64), "device": 3, "inode": 4},
         })).expect("typed target");
-        assert!(target
-            .addresses(&EmptyVeth, &Network::Host)
-            .expect("owned empty veth")
-            .is_empty());
+        assert_eq!(
+            target
+                .addresses(&EmptyVeth, &Network::Host)
+                .expect("owned empty veth"),
+            Vec::<Value>::new()
+        );
     }
 }

@@ -238,10 +238,17 @@ pub enum Read {
 /// on anything but a plain file: only a path that is not there answers absent. `seal_to` without `content`, or a key that is
 /// not a contributory X25519 key, is `host.input_invalid`; a range that cannot be sealed is `file.read_failed`.
 /// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
     if let Some(resolve) = input.get("resolve") {
-        if resolve != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+        if resolve != true
+            || at.is_some()
+            || input.as_object().is_none_or(|fields| fields.len() != 2)
+        {
             return Err(invalid("resolve: true needs a Node path alone"));
         }
         let path = input.get("path").and_then(serde_json::Value::as_str)
@@ -436,8 +443,10 @@ fn guest_prefix(system: &impl System, at: &At, path: &str, prefix: &[u8]) -> Res
         let file = stdfs::File::options().read(true).custom_flags(NONBLOCK | NOATIME)
             .open(format!("/proc/self/fd/{}", entry.as_raw_fd())).map_err(|_| failed())?;
         let mut bytes = Vec::new();
-        file.take(STAGED).read_to_end(&mut bytes).map_err(|_| failed())?;
-        if bytes.len() as u64 >= STAGED {
+        file.take(STAGED)
+            .read_to_end(&mut bytes)
+            .map_err(|_| failed())?;
+        if u64::try_from(bytes.len()).map_or(true, |length| length >= STAGED) {
             return Err(failed());
         }
         (Some(crate::sha256(&bytes)), bytes.starts_with(prefix))
@@ -765,7 +774,8 @@ fn read_in_listed(system: &impl System, at: &At, path: &str, entries: &Entries) 
             }
             names.sort_unstable();
             names.retain(|name| entries.after.as_ref().is_none_or(|after| name > after));
-            let limit = entries.limit as usize;
+            let limit =
+                usize::try_from(entries.limit).expect("a u32 fits in usize on supported hosts");
             let mut truncated = names.len() > limit;
             names.truncate(limit);
             loop {
