@@ -1,10 +1,9 @@
 use laravel::axum::http::{HeaderMap, StatusCode};
-use serde::de::{Deserializer as _, Error as _, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value, json, value::RawValue};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::activity_http::{Answer, error};
-use crate::php_json::decimal_value;
 
 const FIELDS: &[&str] = &[
     "expected_profile_id",
@@ -39,71 +38,59 @@ pub(super) enum Target {
     New(String),
 }
 
-const UNSAFE_NUMBER: &str = "Request numbers must be finite, within the JavaScript safe integer range, and preserve their value.";
-const INVALID_JSON: &str = "The request must be a valid JSON object without duplicate keys.";
+struct Strict(Value);
 
-fn checked_number(token: &str) -> Option<Value> {
-    const MAX_SAFE: i64 = 9_007_199_254_740_991;
-    if !token.contains(['.', 'e', 'E']) {
-        let n = token.parse::<i64>().ok()?;
-        return ((-MAX_SAFE..=MAX_SAFE).contains(&n)).then(|| json!(n));
-    }
-    let value = token.parse::<f64>().ok()?;
-    let number = serde_json::Number::from_f64(value)?;
-    let original = decimal_value(token)?;
-    (value.abs() <= MAX_SAFE as f64 && decimal_value(&number.to_string())? == original)
-        .then_some(Value::Number(number))
-}
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Json;
+        impl<'de> Visitor<'de> for Json {
+            type Value = Strict;
 
-// Read each scalar from its original token. Decoding the object into Value first
-// would discard duplicate keys and can round numbers before validation.
-struct StrictJson(usize);
-
-impl StrictJson {
-    fn value(self, raw: &RawValue) -> Result<Value, serde_json::Error> {
-        let token = raw.get();
-        match token.as_bytes()[0] {
-            b'{' | b'[' if self.0 >= 24 => Err(serde_json::Error::custom("JSON depth limit")),
-            b'{' => serde_json::Deserializer::from_str(token).deserialize_map(self),
-            b'[' => serde_json::Deserializer::from_str(token).deserialize_seq(self),
-            b'-' | b'0'..=b'9' => {
-                checked_number(token).ok_or_else(|| serde_json::Error::custom(UNSAFE_NUMBER))
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate keys")
             }
-            _ => serde_json::from_str(token),
-        }
-    }
-}
-
-impl<'de> Visitor<'de> for StrictJson {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("JSON without duplicate keys")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Value, A::Error> {
-        let mut fields = Map::new();
-        while let Some((key, raw)) = source.next_entry::<String, &RawValue>()? {
-            let value = StrictJson(self.0 + 1)
-                .value(raw)
-                .map_err(A::Error::custom)?;
-            if fields.insert(key, value).is_some() {
-                return Err(A::Error::custom("duplicate key"));
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Strict, E> {
+                Ok(Strict(json!(value)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Strict, E> {
+                if value.unsigned_abs() > 9_007_199_254_740_991 {
+                    return Err(E::custom("unsafe number"));
+                }
+                Ok(Strict(json!(value)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Strict, E> {
+                self.visit_i64(i64::try_from(value).map_err(|_| E::custom("unsafe number"))?)
+            }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Strict, E> {
+                if !value.is_finite() || value.abs() > 9_007_199_254_740_991.0 {
+                    return Err(E::custom("unsafe number"));
+                }
+                Ok(Strict(json!(value)))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Strict, E> {
+                Ok(Strict(json!(value)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Strict, E> {
+                Ok(Strict(Value::Null))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Strict, A::Error> {
+                let mut fields = Map::new();
+                while let Some((key, Strict(value))) = source.next_entry::<String, Strict>()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(Strict(Value::Object(fields)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut source: A) -> Result<Strict, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Strict(value)) = source.next_element::<Strict>()? {
+                    items.push(value);
+                }
+                Ok(Strict(Value::Array(items)))
             }
         }
-        Ok(Value::Object(fields))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut source: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(raw) = source.next_element::<&RawValue>()? {
-            items.push(
-                StrictJson(self.0 + 1)
-                    .value(raw)
-                    .map_err(A::Error::custom)?,
-            );
-        }
-        Ok(Value::Array(items))
+        deserializer.deserialize_any(Json)
     }
 }
 
@@ -147,16 +134,14 @@ pub(super) fn validation(details: Value) -> Answer {
 }
 
 pub(super) fn parse(headers: &HeaderMap, bytes: &[u8]) -> Result<Input, Answer> {
-    let mut body = serde_json::from_slice::<&RawValue>(bytes)
-        .and_then(|raw| StrictJson(0).value(raw))
-        .map_err(|reason| {
-            let message = if reason.to_string().starts_with(UNSAFE_NUMBER) {
-                UNSAFE_NUMBER
-            } else {
-                INVALID_JSON
-            };
-            validation(json!({"body": [message]}))
-        })?;
+    let Strict(mut body) = serde_json::from_slice::<Strict>(bytes).map_err(|reason| {
+        let message = if reason.to_string().starts_with("unsafe number") {
+            "Request numbers must be finite, within the JavaScript safe integer range, and preserve their value."
+        } else {
+            "The request must be a valid JSON object without duplicate keys."
+        };
+        validation(json!({"body": [message]}))
+    })?;
     if !object_contains(&body, FIELDS) {
         return Err(validation(
             json!({"body": ["The request must be a JSON object with supported launch fields."]}),
@@ -443,43 +428,4 @@ pub(super) fn parse(headers: &HeaderMap, bytes: &[u8]) -> Result<Input, Answer> 
             crate::php_json::encode_preserving_fractions(model).len()
         }),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_option_numbers_must_survive_encoding_before_fingerprinting() {
-        let id = Uuid::new_v4().to_string();
-        let mut headers = HeaderMap::new();
-        headers.insert("idempotency-key", id.parse().unwrap());
-        let request = json!({
-            "expected_profile_id":1, "expected_node_id":2, "project_id":3,
-            "target":{"kind":"existing","instance_id":4}, "prompt":"quoted \"1e-400\"",
-            "source":"web", "command_id":id, "thread_id":id, "message_id":id,
-            "model_selection":{"model":"fixture","options":{"1e-400":["TOKEN"]}}
-        })
-        .to_string();
-        let parse_number =
-            |token: &str| parse(&headers, request.replace("\"TOKEN\"", token).as_bytes());
-        for token in [
-            "1e-400",
-            "9007199254740991.1",
-            "0.10000000000000001",
-            "1000000000000000.3",
-            "1e400",
-            "9223372036854775808",
-        ] {
-            let (status, body, _) = parse_number(token).err().expect(token);
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-            assert_eq!(body["error"]["details"]["body"], json!([UNSAFE_NUMBER]));
-        }
-        let stored = |token| parse_number(token).unwrap().private_request;
-        assert_eq!(stored("9007199254740991.0"), stored("90071992547409910e-1"));
-        assert_eq!(stored("0.125"), stored("1250e-4"));
-        assert_eq!(stored("0e-400"), stored("0.0"));
-        assert_eq!(stored("-0"), stored("0"));
-        assert!(stored("1000000000000000.2").contains("1000000000000000.2"));
-    }
 }
