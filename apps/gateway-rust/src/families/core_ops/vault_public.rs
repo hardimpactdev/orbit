@@ -710,7 +710,7 @@ mod tests {
         assert_eq!(
             replay.fingerprint,
             hex::encode(Sha256::digest(
-                br#"{"target":[],"input":"{\"url\":\"https:\\/\\/vault.orbit\"}"}"#
+                br#"{"target":[],"input":"{\"url\":\"https:\\\/\\\/vault.orbit\"}"}"#
             ))
         );
     }
