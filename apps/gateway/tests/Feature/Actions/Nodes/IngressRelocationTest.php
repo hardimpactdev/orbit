@@ -498,3 +498,30 @@ it('gives the Ingress back to the source when a first move is cancelled before i
     expect($retry->refresh()->status->value)->toBe('cancelled')
         ->and($assignment->refresh()->node_id)->toBe($target->id);
 });
+
+it('projects a settled multi-Node Rust relocation with the stock result and releases every publication hold', function (): void {
+    Http::preventStrayRequests();
+    fakeIngressRelocationDispatch();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ingressRelocationGateway();
+    $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
+    $holdCount = DB::table('route_publication_holds')->where('operation_id', $operation->id)->count();
+    expect($holdCount)->toBeGreaterThan(1);
+
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['status' => 'running', 'lock_key' => 'node_role_relocate:'.$assignment->id,
+        'state' => ['swamp_run_id' => 'engine-'.$operation->id, 'engine' => [
+            'owner' => 'rust', 'started_ms' => $at - 32000, 'finished_ms' => $at,
+            'receipt_plan' => ['kind' => 'node.role_relocate', 'revision' => 'node.role_relocate.r1'],
+            'receipt_outcome' => ['status' => 'succeeded', 'published' => true, 'dns_started' => true, 'failed_step' => null],
+        ]],
+    ])->save();
+
+    app(NodeRoleRelocateProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->result)->toMatchArray([
+        'node_id' => $target->id, 'source_node_id' => $source->id, 'role' => 'ingress', 'relocated' => true,
+    ])->and($operation->lock_key)->toBeNull()
+        ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Active)
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
+});

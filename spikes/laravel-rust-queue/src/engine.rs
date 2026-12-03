@@ -397,7 +397,7 @@ struct Dispatch {
     route_input: Option<laravel::Result<Value>>,
 }
 
-fn completed_outputs(steps: &[StepRow]) -> Outputs {
+pub(crate) fn completed_outputs(steps: &[StepRow]) -> Outputs {
     steps.iter().filter(|step| step.status == "done")
         .map(|step| (step.name.clone(), StepOutput { output: step.output.clone(), done_ms: step.done_ms }))
         .collect()
@@ -765,6 +765,7 @@ fn rule_input(input: &Value) -> laravel::Result<Value> {
 fn required_input_feature(action: &str, input: &Value) -> Option<&'static str> {
     match action {
         "http.probe" if input["status"].is_string() => Some("http.probe.status_mode"),
+        "apt.apply" if input["desired"]["archive"].is_object() => Some("apt.apply_local_archive"),
         "ufw.ensure_rule" if input["port"] == "any" && input["protocol"] == "any" =>
             Some("ufw.ensure_rule_interface_ipv4_any"),
         _ => None,

@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/{2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts},2027_04_03_000100_create_rust_cluster_router_unset_notices}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/{add,agent_rekey,converge,worker_known_hosts_runtime,ssh_operations}.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
+  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -818,6 +818,18 @@ Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted wi
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity before binding. PHP commits the owner with the steps and resource lock, then publishes the start. Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.
 
 In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a Rust owner, a frozen public pin snapshot and a worker-file hold. The Rust worker stages the bytes and sends a signed file write followed by a signed metadata read. PHP projects readiness after the worker records both receipts and verifies the digest, account IDs and mode. Cancellation or timeout stops new steps. A step that may already have reached the executor keeps the hold until it settles. [Fixture settings](/reference/gateway-environment#node-worker-first-pin-fixture)
+
+### Dedicated Ingress relocation
+
+With `node.role_relocate` in `ORBIT_RUST_RECEIPT_PLANS`, the Gateway can bind the Rust worker for a dedicated Ingress moving between managed Linux Nodes in one Cluster. PHP takes the Cluster and private DNS publication holds before moving the assignment and capturing intent. The worker describes the graph from that capture. PHP checks each serving Node's reported actions and features before storing the worker owner and graph.
+
+The worker probes the captured backends, prepares the target and checks its Router hops and public TLS before publishing private DNS. It checks both published files and the DNS socket on each publisher. The 31-second grace starts at the last publisher's verification. Source Caddy withdrawal and firewall cleanup run after that deadline. The Gateway keeps the publication holds through cancellation or timeout until every possible published order has settled. The journal check uses the Node that owned that order. PHP applies the stock terminal projection after the worker saves its outcome.
+
+| Code | Meaning |
+| --- | --- |
+| `engine.receipt_invalid` | A step's reply does not carry the required outcome. |
+| `node.relocation_verification_failed` | The bound relocation manifest or a read-back could not be verified. |
+
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
 

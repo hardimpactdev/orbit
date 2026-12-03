@@ -780,6 +780,7 @@ mod tests {
             "file.read_entries",
             "apt.index_refresh_require_packages",
             "apt.index_refresh_all_sources",
+            "apt.apply_local_archive",
             "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",

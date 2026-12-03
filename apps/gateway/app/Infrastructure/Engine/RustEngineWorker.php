@@ -10,11 +10,13 @@ use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Fleet\RustFleetReboot;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\DB;
@@ -58,6 +60,36 @@ final readonly class RustEngineWorker
             && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
     }
 
+    /** @param array<string,mixed> $intent
+     * @return list<array{name:string,node:int,target:string,action:string,after:list<string>,features:list<string>,budget_ms:int,resend_ms:int,success:string}>|null
+     */
+    public function roleRelocationManifest(array $intent, string $address): ?array
+    {
+        try {
+            $reply = $this->client(config()->string('orbit.rust_engine_socket'))->timeout(3)
+                ->post('http://127.0.0.1/engine/role-relocate/manifest', ['intent' => $intent, 'address' => $address]);
+        } catch (ConnectionException) {
+            return null;
+        }
+        $steps = $reply->json('steps');
+
+        if (! $reply->ok() || $reply->json('plan') !== RustNodeRoleRelocateAdmission::Plan || ! is_array($steps) || ! array_is_list($steps)) {
+            return null;
+        }
+
+        return array_map(static function (mixed $step): array {
+            $row = ValidatedData::object($step);
+
+            return [
+                'name' => ValidatedData::string($row['name']), 'node' => ValidatedData::integer($row['node']),
+                'target' => ValidatedData::string($row['target']), 'action' => ValidatedData::string($row['action']),
+                'after' => ValidatedData::stringList($row['after']), 'features' => ValidatedData::stringList($row['features']),
+                'budget_ms' => ValidatedData::integer($row['budget_ms']), 'resend_ms' => ValidatedData::integer($row['resend_ms']),
+                'success' => ValidatedData::string($row['success']),
+            ];
+        }, $steps);
+    }
+
     /** @param array<string, mixed> $payload */
     public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?string $kind = null): bool
     {
@@ -89,6 +121,7 @@ final readonly class RustEngineWorker
             $reply = $this->client($socket)->timeout(match (true) {
                 RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
                 RustNodeSshPlan::owns($operation) => 105,
+                $operation->kind === RustNodeRoleRelocateAdmission::Kind => 55,
                 default => 10,
             })
                 ->post('http://127.0.0.1/engine/'.$endpoint, $payload);

@@ -14,7 +14,7 @@ This procedure is incomplete and unsafe for a live Gateway; see [issue #4184](ht
 
 ## Problem
 
-Bootstrap puts `gateway` and `vpn` on one Node. Later you may want the Gateway on a new machine while the WireGuard hub and private DNS stay put. [`node:role:relocate`](/cli/node/role-relocate) does the move, and [native role relocation](/reference/node-provisioning#native-role-relocation) lists its steps. The move leaves several things for you to do by hand.
+Bootstrap puts `gateway` and `vpn` on one Node. Later you may want the Gateway on a new machine while the WireGuard hub and private DNS stay put. [`node:role:relocate`](/cli/node/role-relocate) does the move, and [native role relocation](/reference/node-provisioning#native-role-relocation) lists its steps. The move leaves several things for you to do by hand. The [Ingress relocation worker](/reference/gateway-engine#dedicated-ingress-relocation) applies to dedicated Cluster Ingress moves.
 
 ## Cause
 

@@ -172,3 +172,41 @@ fn lock_conflicts_with_a_package_manager_posix_lock() {
     drop(file);
     lock(&manager, "/var/lib/dpkg/lock-frontend", Instant::now()).unwrap();
 }
+
+#[test]
+fn a_local_archive_requires_its_signed_bytes_and_exact_single_package_plan() {
+    let manager = Manager::new(
+        None,
+        "Inst hello (2.0 local [amd64])\nConf hello (2.0 local [amd64])",
+    );
+    let archive = manager.root().join("hello.deb");
+    std::fs::write(&archive, b"different archive").unwrap();
+    let input = json!({"package":"hello","expected":{"coordinate":null,"held":false},
+    "desired":{"state":"present","version":"2.0","archive":{
+        "path":"/hello.deb","sha256":crate::sha256(b"pinned archive")
+    }}});
+    assert_eq!(
+        apt_apply(&manager, &input).unwrap_err().code,
+        "apt.archive_mismatch"
+    );
+    assert!(manager.dpkg.borrow().is_empty());
+
+    std::fs::write(&archive, b"pinned archive").unwrap();
+    manager
+        .plan
+        .replace("Inst hello (2.0 local [amd64])\nInst other (3.0 archive [amd64])");
+    assert_eq!(
+        apt_apply(&manager, &input).unwrap_err().code,
+        "apt.plan_changed"
+    );
+    assert!(manager.dpkg.borrow().is_empty());
+
+    manager
+        .plan
+        .replace("Inst hello (2.0 local [amd64])\nConf hello (2.0 local [amd64])");
+    assert_eq!(apt_apply(&manager, &input).unwrap(), 1);
+    let argv = manager.dpkg.borrow();
+    assert!(argv[8].ends_with("/package.deb"));
+    assert!(!Path::new(&argv[8]).exists());
+    assert_eq!(std::fs::read(&archive).unwrap(), b"pinned archive");
+}

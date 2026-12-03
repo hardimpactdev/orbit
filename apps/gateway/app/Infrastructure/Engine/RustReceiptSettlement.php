@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
+use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Tools\AptRepositoryProjection;

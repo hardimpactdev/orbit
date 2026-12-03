@@ -684,6 +684,8 @@ The executor takes the dpkg frontend and database locks before reading the insta
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
 
+The `apt.apply_local_archive` capability adds `desired.archive` with an absolute `.deb` path and its SHA-256. The executor checks the digest and uses a private snapshot for simulation, coordinate verification and installation. The same prior-state and single-package guards apply. The snapshot is limited to 64 MiB. The caller downloads the archive separately and requires the capability before signing the install.
+
 A successful change returns one. An unavailable lock returns `apt.lock_unavailable`. The executor journals the receipt and settles an interrupted open order using the at-most-once rule.
 
 #### One Debian package

@@ -15,6 +15,9 @@ use crate::{
     },
 };
 
+mod graph;
+pub(crate) mod worker;
+
 const CADDY_DROP_IN_DIR: &str = "/etc/systemd/system/caddy.service.d";
 const CADDY_DROP_IN: &str = "/etc/systemd/system/caddy.service.d/orbit-vpn.conf";
 const DNS_GRACE_MS: i64 = 31_000;
@@ -399,6 +402,173 @@ pub(super) fn target_firewall(
         return Err(bad());
     }
     Ok(rules)
+}
+
+pub(super) struct TargetPackage {
+    node: i64,
+    path: String,
+    version: String,
+    minimum: String,
+    digest: String,
+    urls: Vec<String>,
+}
+
+impl TargetPackage {
+    pub(super) fn freeze(intent: &Value) -> laravel::Result<Self> {
+        let bad = || invalid("node.relocation_manifest_invalid");
+        let node = node_id(&intent["target_node_id"])?;
+        let child = &intent["ingress"];
+        if intent["role"] != "ingress"
+            || child["role"] != "ingress"
+            || child["node_id"] != node
+            || child["assignment_id"] != node_id(&intent["assignment_id"])?
+            || child["packages"] != json!([])
+        {
+            return Err(bad());
+        }
+        let archive = &child["caddy_package"];
+        let path = text(archive, "path")?;
+        let version = path
+            .strip_prefix("/var/cache/apt/archives/caddy_")
+            .and_then(|path| path.strip_suffix("_linux_amd64.deb"))
+            .ok_or_else(bad)?;
+        let minimum = text(archive, "minimum_version")?;
+        if release(version)
+            .zip(release(minimum))
+            .is_none_or(|(wanted, floor)| wanted < floor)
+        {
+            return Err(bad());
+        }
+        let digest = text(archive, "sha256")?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(bad());
+        }
+        let urls: Vec<String> = archive["urls"]
+            .as_array()
+            .filter(|urls| (1..=2).contains(&urls.len()))
+            .ok_or_else(bad)?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|url| {
+                        url.starts_with("https://")
+                            && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(bad)
+            })
+            .collect::<laravel::Result<_>>()?;
+        Ok(Self {
+            node,
+            path: path.into(),
+            version: version.into(),
+            minimum: minimum.into(),
+            digest: digest.into(),
+            urls,
+        })
+    }
+
+    pub(super) fn steps(&self, after: Vec<String>) -> Vec<Step> {
+        let host = |name: &str, action, depends| {
+            Step::host(name, self.node, action, depends, 180_000, 15_000)
+        };
+        let mut steps = vec![host("target-package-cache", Action::FileRead, after)];
+        for index in 0..self.urls.len() {
+            let name = format!("target-package-download-{index}");
+            steps.push(host(
+                &name,
+                Action::FileDownloadEnsure,
+                vec![steps.last().unwrap().name.clone()],
+            ));
+        }
+        steps.push(host(
+            "target-package-prior",
+            Action::PackageRead,
+            vec![steps.last().unwrap().name.clone()],
+        ));
+        steps.push(host(
+            "target-package-install",
+            Action::AptApply,
+            vec!["target-package-prior".into()],
+        ));
+        steps.push(host(
+            "target-package-check",
+            Action::PackageRead,
+            vec!["target-package-install".into()],
+        ));
+        steps
+    }
+
+    pub(super) fn input(&self, step: &Step, outputs: &Outputs) -> laravel::Result<Option<Value>> {
+        let bad = || invalid("node.relocation_manifest_invalid");
+        if step.node_id != self.node {
+            return Err(bad());
+        }
+        Ok(Some(match step.name.as_str() {
+            "target-package-cache" => json!({"path":self.path}),
+            "target-package-prior" | "target-package-check" => json!({"package":"caddy"}),
+            "target-package-install" => {
+                let prior = observation(outputs, "target-package-prior")?;
+                if self.verify(&prior).is_ok() {
+                    return Ok(None);
+                }
+                if !prior["held"].is_boolean()
+                    || !prior["present"].is_boolean()
+                    || prior["present"] != prior["coordinate"].is_string()
+                {
+                    return Err(bad());
+                }
+                json!({"package":"caddy","expected":{"coordinate":prior["coordinate"],"held":prior["held"]},
+                    "desired":{"state":"present","version":self.version,"archive":{"path":self.path,"sha256":self.digest}}})
+            }
+            name => {
+                let index = name
+                    .strip_prefix("target-package-download-")
+                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                    .ok_or_else(bad)?;
+                let url = self.urls.get(index).ok_or_else(bad)?;
+                let live = observation(outputs, "target-package-cache")?;
+                let expected = match (live["state"].as_str(), live["type"].as_str()) {
+                    (Some("absent"), _) => json!("absent"),
+                    (Some("present"), Some("file")) => json!({"sha256":text(&live, "sha256")?}),
+                    _ => return Err(bad()),
+                };
+                json!({"path":self.path,"url":url,"sha256":self.digest,"max_bytes":67_108_864,
+                    "budget_ms":90_000,"expected":expected,"owner":owner("root","root","0644"),
+                    "redirect_hosts":["release-assets.githubusercontent.com","objects.githubusercontent.com"]})
+            }
+        }))
+    }
+
+    pub(super) fn verify(&self, observed: &Value) -> laravel::Result<()> {
+        if observed["present"] == true
+            && observed["coordinate"]
+                .as_str()
+                .and_then(release)
+                .zip(release(&self.minimum))
+                .is_some_and(|(installed, floor)| installed >= floor)
+        {
+            return Ok(());
+        }
+        Err(invalid("node.relocation_package_mismatch"))
+    }
+}
+
+fn release(version: &str) -> Option<(u32, u32, u32)> {
+    let core = version.split(['-', '+', '~']).next()?;
+    let core = core.split_once(':').map_or(core, |(_, upstream)| upstream);
+    let mut parts = core.split('.');
+    let parsed = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(parsed)
 }
 
 /// The target service starts after installing prerequisites and reloading the manager.
@@ -828,6 +998,109 @@ mod tests {
         json!({"role":"ingress", "assignment_id": 60, "source_node_id": 1, "target_node_id": 2,
             "ingress":{"node_id": 2, "role":"ingress", "assignment_id": 60, "publications":[publication(2, false), publication(3, false)]},
             "source":{"node_id": 1, "role":"ingress", "assignment_id": 60, "publications":[publication(1, true), publication(3, false)]}})
+    }
+
+    #[test]
+    fn role_relocate_graph_orders_target_and_dns_before_source_and_binds_each_node() {
+        let mut input = intent();
+        let ingress = &mut input["ingress"];
+        ingress["packages"] = json!([]);
+        ingress["caddy_package"] = json!({
+            "path":"/var/cache/apt/archives/caddy_2.11.7_linux_amd64.deb",
+            "minimum_version":"2.9.0","sha256":"f".repeat(64),"urls":["https://packages.example/caddy.deb"]
+        });
+        ingress["services"] = json!([{"name":"caddy.service","index":0}]);
+        ingress["directories"] =
+            json!([{"path":CADDY_DROP_IN_DIR,"owner":"root","group":"root","mode":"0755"}]);
+        ingress["files"] = json!([
+            {"path":CADDY_DROP_IN,"content":"drop-in","owner":"root","group":"root","mode":"0644"},
+            {"path":TRUST_FILE,"content":"root","owner":"root","group":"root","mode":"0644"}
+        ]);
+        ingress["firewall"] = json!({"desired":[["ufw","allow","in","on","orbit","to","10.44.0.2","comment","orbit:wireguard-members"]],
+        "remove":[
+            ["ufw","--force","delete","allow","in","proto","tcp","to","any","port","22","comment","orbit:public-ssh-recovery"],
+            ["ufw","--force","delete","allow","in","on","orbit","proto","tcp","to","10.44.0.2","port","22","comment","orbit:vpn-ssh"],
+            ["ufw","--force","delete","allow","in","proto","tcp","to","any","port","80","comment","orbit:ingress-http"],
+            ["ufw","--force","delete","allow","in","proto","tcp","to","any","port","443","comment","orbit:ingress-https"]
+        ]});
+        input["process_probes"] = json!([]);
+        input["router_probes"] = json!([]);
+        input["public_certificates"] = json!(["public.example"]);
+        input["source"]["ssh"] = json!({"node_id":1});
+        for key in [
+            "public_ssh",
+            "firewall",
+            "stop_units",
+            "files",
+            "directories",
+            "commands",
+            "reload_units",
+            "remove_units",
+            "stop_containers",
+            "remove_containers",
+            "certificates",
+            "ci_host",
+            "seed_listener",
+        ] {
+            input["source"][key] = json!([]);
+        }
+        let catalog = "{}
+";
+        let dns = json!({"node_id":3,"records":"# Managed by Orbit.
+",
+            "catalog":catalog,"digest":hex::encode(Sha256::digest(catalog))});
+        input["publications"] = json!([{"node_id":3,"before":{"dns":dns},"after":{"dns":dns}}]);
+        let graph = graph::Graph::freeze(&input, "10.44.0.2".parse().unwrap()).unwrap();
+        let get = |name| graph.steps.iter().find(|step| step.name == name).unwrap();
+        assert_eq!(get("target-package-install").node_id, 2);
+        assert_eq!(get("dns-3-compose").after, ["target-public-tls-0"]);
+        assert_eq!(get("dns-3-apply").node_id, 3);
+        assert_eq!(get("dns-grace").after, ["dns-3-verified"]);
+        assert_eq!(get("withdraw-caddy-1-guard").after, ["dns-grace"]);
+        assert_eq!(get("withdraw-caddy-1-apply").node_id, 1);
+    }
+
+    #[test]
+    fn role_relocate_pins_caddy_archive_and_keeps_an_installed_version_above_the_floor() {
+        let mut input = intent();
+        let digest = "f".repeat(64);
+        input["ingress"]["packages"] = json!([]);
+        input["ingress"]["caddy_package"] = json!({
+            "path":"/var/cache/apt/archives/caddy_2.11.7_linux_amd64.deb",
+            "minimum_version":"2.9.0","sha256":digest,"urls":["https://packages.example/caddy.deb"]
+        });
+        let package = TargetPackage::freeze(&input).unwrap();
+        let steps = package.steps(vec![]);
+        let mut outputs = Outputs::from([
+            (
+                "target-package-cache".into(),
+                StepOutput {
+                    output: Some(r#"{"state":"absent"}"#.into()),
+                    done_ms: Some(1),
+                },
+            ),
+            (
+                "target-package-prior".into(),
+                StepOutput {
+                    output: Some(
+                        r#"{"present":true,"coordinate":"2.6.2-5ubuntu1","held":false}"#.into(),
+                    ),
+                    done_ms: Some(2),
+                },
+            ),
+        ]);
+        assert_eq!(
+            package.input(&steps[1], &outputs).unwrap().unwrap()["expected"],
+            "absent"
+        );
+        let apply = &steps[3];
+        let pinned = package.input(apply, &outputs).unwrap().unwrap();
+        assert_eq!(pinned["desired"]["version"], "2.11.7");
+        assert_eq!(pinned["desired"]["archive"]["sha256"], digest);
+        assert_eq!(pinned["expected"]["coordinate"], "2.6.2-5ubuntu1");
+        outputs.get_mut("target-package-prior").unwrap().output =
+            Some(r#"{"present":true,"coordinate":"2.12.0","held":false}"#.into());
+        assert_eq!(package.input(apply, &outputs).unwrap(), None);
     }
 
     #[test]

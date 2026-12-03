@@ -87,13 +87,15 @@ impl Publisher {
                 15_000,
             )
         };
+        let mut compose = Step::local(
+            &self.name("compose"),
+            "node.relocation_dns_compose",
+            after,
+            90_000,
+        );
+        compose.resend_ms = 50_000;
         [
-            Step::local(
-                &self.name("compose"),
-                "node.relocation_dns_compose",
-                after,
-                90_000,
-            ),
+            compose,
             host("apply", Action::ConfigApply, vec![self.name("compose")]),
             host(
                 "socket",

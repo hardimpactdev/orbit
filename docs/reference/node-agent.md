@@ -98,6 +98,8 @@ Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.
 
+An executor that supports the dedicated Ingress relocation inputs reports `http.probe.status_mode` for HTTP status modes, `ufw.ensure_rule_interface_ipv4_any` for the member trust rule and `apt.apply_local_archive` for a signed local Debian package pin. [Executor action contracts](/reference/executor#primitives)
+
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
 For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. [Host action contracts](/reference/executor#the-host-family)
