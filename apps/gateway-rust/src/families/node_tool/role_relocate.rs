@@ -890,7 +890,7 @@ fn publications(
             return Err(invalid("node.relocation_manifest_invalid"));
         }
         if !caddy.is_null() {
-            let (content, digest) = route_caddy::captured(caddy)?;
+            let (content, digest) = crate::route_publication::validate_caddy_snapshot(caddy)?;
             publications.push(Publication {
                 node,
                 prefix: format!("{phase}-caddy-{node}"),

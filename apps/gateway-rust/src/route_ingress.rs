@@ -185,17 +185,7 @@ async fn change_once(
         )));
     }
     for &target in &nodes {
-        if tx
-            .query(
-                "select operation_id from route_publication_holds where node_id=? union all
-                     select operation_id from route_withdrawal_holds where node_id=? limit 1",
-            )
-            .bind(target)
-            .bind(target)
-            .scalar::<i64>()
-            .await?
-            .is_some()
-        {
+        if crate::route_publication::held(&mut tx, target).await? {
             return Ok(Err(error(
                 StatusCode::CONFLICT,
                 "route.publication_held",
@@ -235,8 +225,7 @@ async fn change_once(
         .statement()
         .await?;
     for target in nodes {
-        tx.query("insert into route_publication_holds (node_id,operation_id,created_at) values (?, ?, ?)")
-            .bind(target).bind(operation).bind(&at).statement().await?;
+        crate::route_publication::acquire(&mut tx, operation, target, &at).await?;
     }
     route_engine::bind(&mut tx, operation, &steps).await?;
     let answer = crate::firewall::operation_data(&mut tx, operation, false).await?;
