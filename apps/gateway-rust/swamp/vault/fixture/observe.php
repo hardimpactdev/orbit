@@ -259,7 +259,8 @@ try {
 } catch (VaultFixtureFailure $failure) {
     fwrite(STDERR, 'vault fixture: '.$failure->getMessage().PHP_EOL);
     exit(1);
-} catch (Throwable) {
-    fwrite(STDERR, "vault fixture: unexpected-fixture-failure\n");
+} catch (Throwable $failure) {
+    $type = strtolower((new ReflectionClass($failure))->getShortName());
+    fwrite(STDERR, 'vault fixture: unexpected-'.$type.'-'.$failure->getLine().PHP_EOL);
     exit(1);
 }
