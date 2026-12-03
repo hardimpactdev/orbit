@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+node() { incus exec nested-app-dev -- "$@"; }
+gateway() { incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+for runner in node orbit; do
+    "$runner" df -P / | awk 'NR == 2 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+done
+
+fixture=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+[[ $fixture =~ ^[a-f0-9]{24}$ ]]
+high_id=$((1100000000 + 16#${fixture:0:7} * 2))
+node_base="/var/lib/mig-complete-worker-$fixture"
+gateway_base="/home/orbit/mig-complete-worker-$fixture"
+port=$((30000 + 16#${fixture:0:4} % 25000))
+unit="mig-complete-worker-$fixture.service"
+node_owned= gateway_owned=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $node_owned ]]; then
+        node systemctl stop "$unit" 2>/dev/null || true
+        node systemctl reset-failed "$unit" 2>/dev/null || true
+        if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+            printf '%s\n' 'Temporary app-dev SSH service is still present.' >&2
+            exit 1
+        fi
+        node python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$node_base"
+        node test ! -e "$node_base"
+    fi
+    if [[ -n $gateway_owned ]]; then
+        orbit python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$gateway_base"
+        orbit test ! -e "$gateway_base"
+    fi
+    if (( status == 0 )); then
+        jq -n --arg revision "$revision" --argjson first_id "$high_id" \
+            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0}'
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+node mkdir -m 755 "$node_base"
+node_owned=yes
+orbit mkdir -m 700 "$gateway_base"
+gateway_owned=yes
+orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/identity"
+node ssh-keygen -q -t ed25519 -N '' -f "$node_base/host"
+orbit cat "$gateway_base/identity.pub" |
+    node sh -ec 'printf "restrict,pty " > "$1/authorized_keys"; cat >> "$1/authorized_keys"; chmod 644 "$1/authorized_keys"' _ "$node_base"
+node cat "$node_base/host.pub" |
+    orbit sh -ec 'umask 077; cat > "$1/host.pub"' _ "$gateway_base"
+orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj '/CN=Complete proof worker' -keyout "$gateway_base/ca.key" -out "$gateway_base/ca.pem" >/dev/null 2>&1
+orbit cat "$gateway_base/ca.pem" |
+    node sh -ec 'umask 077; cat > "$1/gateway-ca.pem"' _ "$node_base"
+node sh -ec 'umask 077; cat > "$1/node-worker"; chmod 700 "$1/node-worker"' _ "$node_base" < "$here/node-worker"
+orbit sh -ec 'umask 077; cat > "$1/worker-check.yml"' _ "$gateway_base" < "$here/worker-check.yml"
+git -C "$here" show "$revision:swamp/ansible/tasks/address-node.yml" |
+    orbit sh -ec 'umask 077; cat > "$1/address-node.yml"' _ "$gateway_base"
+node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=3min \
+    /usr/bin/unshare --mount "$node_base/node-worker" "$node_base" "$port"
+for _ in {1..20}; do
+    if node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"; then break; fi
+    node systemctl is-active --quiet "$unit"
+    sleep .25
+done
+node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"
+orbit sh -ec '
+    cd "$1"; export ANSIBLE_LOCAL_TEMP="$1/ansible-tmp"
+    export ANSIBLE_SSH_ARGS="-o ControlMaster=no -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$1/known_hosts"
+    timeout -k 5 90 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, \
+        -e "run=$1 target_port=$2 fixture=$3 high_id=$4" worker-check.yml >check.log 2>&1 || {
+        sed -nE '"'"'
+            s#([A-Za-z0-9+/_=-]{40,})#<redacted>#g
+            /^\[ERROR\]|^ERROR|^TASK |^(node|localhost) +:/p
+        '"'"' check.log >&2
+        exit 1
+    }
+' _ "$gateway_base" "$port" "$fixture" "$high_id"

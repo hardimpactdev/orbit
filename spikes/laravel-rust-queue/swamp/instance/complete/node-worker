@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# A fixture SSH target which sees the installed Incus socket and private mutable host paths.
+set -euo pipefail
+umask 077
+base=$1
+port=$2
+[[ $base =~ ^/var/lib/mig-complete-worker-[a-f0-9]{24}$ && $port =~ ^[0-9]{5}$ ]]
+[[ $(hostname -s) == nested-app-dev && $EUID == 0 ]]
+mount --make-rprivate /
+for path in /var/lib/orbit /etc/orbit /usr/local/libexec /tmp /var/tmp /home/orbit; do
+    directory="$base/mount-${path//\//_}"
+    mkdir "$directory"
+    mount --bind "$directory" "$path"
+done
+chmod 1777 /tmp /var/tmp
+chown orbit:orbit /home/orbit
+chmod 750 /home/orbit
+install -d -m 755 /etc/orbit/agent
+install -m 644 "$base/gateway-ca.pem" /etc/orbit/agent/ca.pem
+printf '%s\n' "${base##*worker-}" > /var/lib/orbit/complete-worker
+test -d /run/sshd
+
+cat >"$base/sshd.conf" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $base/host
+PidFile $base/sshd.pid
+AuthorizedKeysFile $base/authorized_keys
+PubkeyAuthentication yes
+PasswordAuthentication no
+PermitRootLogin no
+KbdInteractiveAuthentication no
+UsePAM yes
+AllowUsers orbit@10.45.0.1
+DisableForwarding yes
+LogLevel ERROR
+CONFIG
+/usr/sbin/sshd -t -f "$base/sshd.conf"
+exec /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"
