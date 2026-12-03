@@ -1,0 +1,87 @@
+{
+  "workflow": "metrics-disable-gateway-paired",
+  "run_id": "19391ba8-1b2d-48aa-89b3-d959561a45ff",
+  "status": "succeeded",
+  "stock_commit": "612c134218",
+  "candidate_commit": "844a26d80f",
+  "stock_php": {
+    "owner": "stock-php",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "removed",
+      "publication_cleanup": "cleaned"
+    },
+    "run_id": "21e9057d-d092-435b-bc65-cd45dba798aa",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "fences_released": true,
+    "public_outputs_redacted": true,
+    "host": {
+      "owned_containers": 0,
+      "owned_volumes": 2,
+      "retained_sentinels": 2,
+      "protected_credential_retained": true,
+      "configuration_absent": true,
+      "metrics_certificate_absent": true,
+      "site_withdrawn": true,
+      "metrics_tls_withdrawn": true,
+      "caddy_restored": true,
+      "gateway_still_served": true,
+      "unrelated_retained": true,
+      "firewall_cleared": true,
+      "exporter_removed": true,
+      "exporter_directories_retained": true
+    },
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 14,
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "terminal_ms": 27257
+  },
+  "rust": {
+    "owner": "rust",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "removed",
+      "publication_cleanup": "cleaned"
+    },
+    "run_id": "engine-2",
+    "host_engine_steps": 55,
+    "same_receipt": true,
+    "fences_released": true,
+    "public_outputs_redacted": true,
+    "host": {
+      "owned_containers": 0,
+      "owned_volumes": 2,
+      "retained_sentinels": 2,
+      "protected_credential_retained": true,
+      "configuration_absent": true,
+      "metrics_certificate_absent": true,
+      "site_withdrawn": true,
+      "metrics_tls_withdrawn": true,
+      "caddy_restored": true,
+      "gateway_still_served": true,
+      "unrelated_retained": true,
+      "firewall_cleared": true,
+      "exporter_removed": true,
+      "exporter_directories_retained": true
+    },
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 17,
+    "listener_outage": {
+      "http_status": 503,
+      "http_code": "metrics.gateway_unavailable",
+      "mcp_code": "metrics.gateway_unavailable",
+      "activities_per_request": 1
+    },
+    "php_switchback_replay": true,
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "terminal_ms": 12658
+  },
+  "leftovers": 0
+}

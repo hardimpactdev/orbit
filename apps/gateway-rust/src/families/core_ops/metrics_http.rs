@@ -4,19 +4,20 @@ use std::net::SocketAddr;
 use laravel::axum::{
     body::Bytes,
     extract::ConnectInfo,
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
 
 use super::analytics_admission::publication;
-use super::metrics_admission::{admit_enable, role_input};
+use super::metrics_admission::{admit_disable, admit_enable, role_input};
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
     credential_admission::{self, Operation, Request},
     public_http::{self, CommandAudit, PublicInput, strict_body},
 };
 
+const DISABLE: &str = "metrics:disable";
 const ENABLE: &str = "metrics:enable";
 
 pub(super) async fn enable(
@@ -189,4 +190,209 @@ async fn prepare_enable(
     })
     .await
     .unwrap_or_else(unavailable))
+}
+
+pub(super) async fn disable(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    mut headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    headers.remove("x-orbit-ingress-peer");
+    let id = activity_http::request_id(&headers);
+    laravel::task::spawn(run_disable(peer, uri, headers, bytes, id.clone()))
+        .await
+        .unwrap_or_else(|_| {
+            activity_http::gateway_response(
+                DISABLE,
+                &id,
+                Err(std::io::Error::other("Metrics disable admission task failed").into()),
+            )
+        })
+}
+
+async fn run_disable(
+    peer: SocketAddr,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+    id: String,
+) -> Response {
+    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let audit =
+        match CommandAudit::start_for(DISABLE, &id, peer, &Method::DELETE, &uri, &input.fields)
+            .await
+        {
+            Ok(audit) => audit,
+            Err(error) => return activity_http::gateway_response(DISABLE, &id, Err(error)),
+        };
+    let (status, body, _) = match prepare_disable(peer, &headers, &input.bytes, &id).await {
+        Ok(answer) => answer,
+        Err(cause) => {
+            public_http::report_failure(
+                &id,
+                DISABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("gateway.unhandled"),
+                Some(&cause),
+            );
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
+        }
+    };
+    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+        tracing::error!("Metrics disable Activity completion failed");
+    }
+    activity_http::respond(status, &id, body)
+}
+
+fn validate_disable_body(bytes: &[u8]) -> Result<(bool, bool), Answer> {
+    let object = strict_body(bytes, &["force", "purge_data"], false)?;
+    let mut details = serde_json::Map::new();
+    let force = match object.get("force") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => {
+            details.insert(
+                "force".into(),
+                json!(["The force field must be true or false."]),
+            );
+            false
+        }
+    };
+    let purge_data = match object.get("purge_data") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => {
+            details.insert(
+                "purge_data".into(),
+                json!(["The purge_data field must be true or false."]),
+            );
+            false
+        }
+    };
+    if purge_data && !force {
+        details
+            .entry("force")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("array")
+            .push(json!(
+                "The force field must be true when purge data is requested."
+            ));
+    }
+    if !details.is_empty() {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            Value::Object(details),
+        ));
+    }
+    Ok((force, purge_data))
+}
+
+async fn prepare_disable(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let consumer = match activity_http::active_peer(peer).await? {
+        Ok(consumer) => consumer,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(answer) = activity_http::gateway_access(&consumer).await? {
+        return Ok(answer);
+    }
+    let replay = match public_http::operation_identity(headers, bytes, &json!([])) {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(identity) = &replay {
+        let mut tx = gateway_db()?.begin().await?;
+        if let Some(answer) = public_http::operation_replay_receipt(
+            &mut tx,
+            admit_disable::KIND,
+            identity,
+            request_id,
+        )
+        .await?
+        {
+            return Ok(answer);
+        }
+    }
+    let (force, purge_data) = match validate_disable_body(bytes) {
+        Ok(pair) => pair,
+        Err(answer) => return Ok(answer),
+    };
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics.gateway_unavailable",
+            "The Gateway could not reach the handler for this family.",
+            json!({}),
+        )
+    };
+    let (nodes, needs_dns) = role_input::role_requirements().await?;
+    let Ok(caddy) = publication::contributions_from_worker(request_id, consumer.id, nodes).await
+    else {
+        return Ok(unavailable());
+    };
+    let dns = if needs_dns {
+        let Ok(hostnames) = credential_admission::dns_contributions(request_id, consumer.id).await
+        else {
+            return Ok(unavailable());
+        };
+        Some(hostnames)
+    } else {
+        None
+    };
+    Ok(credential_admission::send(&Request {
+        request_id: request_id.to_owned(),
+        caller: consumer.id,
+        replay,
+        operation: Operation::MetricsDisable {
+            payload: admit_disable::Request {
+                force,
+                purge_data,
+                caddy: caddy.into_iter().collect(),
+                dns,
+            },
+        },
+    })
+    .await
+    .unwrap_or_else(unavailable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_validation_matches_php_remove_metrics_request() {
+        assert_eq!(validate_disable_body(b"").unwrap(), (false, false));
+        assert_eq!(validate_disable_body(b"{}").unwrap(), (false, false));
+        assert_eq!(
+            validate_disable_body(br#"{"force":true,"purge_data":true}"#).unwrap(),
+            (true, true)
+        );
+        let (_, body, _) = validate_disable_body(br#"{"purge_data":true}"#).unwrap_err();
+        assert_eq!(
+            body["error"]["details"]["force"],
+            json!(["The force field must be true when purge data is requested."])
+        );
+        let (_, body, _) = validate_disable_body(br#"{"force":"yes","purge_data":1}"#).unwrap_err();
+        assert_eq!(
+            body["error"]["details"],
+            json!({
+                "force": ["The force field must be true or false."],
+                "purge_data": ["The purge_data field must be true or false."],
+            })
+        );
+    }
 }

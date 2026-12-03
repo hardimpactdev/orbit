@@ -294,6 +294,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics" | "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         ))
+        || (request.method() == laravel::axum::http::Method::DELETE && path == "/api/v1/metrics")
         || (matches!(
             *request.method(),
             laravel::axum::http::Method::POST | laravel::axum::http::Method::DELETE

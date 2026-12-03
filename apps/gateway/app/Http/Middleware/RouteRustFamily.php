@@ -101,6 +101,9 @@ final readonly class RouteRustFamily
             'metrics:enable' => ['metrics', 'metrics.enable'],
             'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
         ],
+        'DELETE' => [
+            'metrics:disable' => ['metrics', 'metrics.disable'],
+        ],
     ];
 
     private const array WEBSOCKET_OPERATIONS = [

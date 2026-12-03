@@ -66,9 +66,7 @@ impl NodeRow {
 #[derive(Clone, laravel::db::FromRow)]
 pub(crate) struct MetricsAssignment {
     pub(crate) id: i64,
-    #[expect(dead_code, reason = "Used by Metrics disable admission")]
     pub(crate) node_id: i64,
-    #[expect(dead_code, reason = "Used by Metrics disable admission")]
     pub(crate) status: String,
 }
 
@@ -511,6 +509,64 @@ pub(crate) struct CapturedRoleInput {
     pub(crate) files: BTreeMap<String, String>,
     pub(crate) publication_nodes: Vec<i64>,
     pub(crate) certificates: RoleCertificatePlan,
+}
+
+pub(crate) async fn capture_current_runtime_files(
+    tx: &mut AnyTransaction<'_>,
+    metrics_node: &NodeRow,
+    root: Option<&PublicRoot>,
+) -> laravel::Result<Result<Vec<(String, String)>, Answer>> {
+    let gateway = match resolve_gateway(tx).await? {
+        Ok(g) => g,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let roles = tx
+        .query("select node_id, role, status, failed_step from node_roles order by id")
+        .select_as::<RoleRow>()
+        .await?;
+    let active_nodes = tx
+        .query(
+            "select id, name, status, platform, architecture, user, wireguard_ip, ssh_host_fingerprint
+             from nodes where status = 'active' order by id",
+        )
+        .select_as::<NodeRow>()
+        .await?;
+    let mut targets = Vec::new();
+    let mut service_nodes = Vec::new();
+    for node in active_nodes {
+        let Some(selected) = exporter_selected(tx, &roles, metrics_node.id, &node).await? else {
+            continue;
+        };
+        let Some(addr) = node
+            .wireguard_ip
+            .as_deref()
+            .filter(|ip| ip.parse::<Ipv4Addr>().is_ok())
+        else {
+            return Ok(Err(reject(
+                StatusCode::CONFLICT,
+                "metrics.exporter_address_invalid",
+                "An exporter needs its recorded WireGuard IPv4.",
+            )));
+        };
+        if selected {
+            targets.push(Target {
+                name: node.name.clone(),
+                address: addr.to_owned(),
+            });
+        }
+        service_nodes.push(service_metrics_node(tx, &roles, &node, selected).await?);
+    }
+    targets.sort_by(|a, b| a.name.cmp(&b.name));
+    let gateway_ip = gateway
+        .wireguard_ip
+        .as_deref()
+        .filter(|ip| ip.parse::<Ipv4Addr>().is_ok());
+    Ok(Ok(render::public_files(
+        &targets,
+        &service_nodes,
+        gateway_ip,
+        root.map(PublicRoot::pem),
+    )?))
 }
 
 #[allow(clippy::too_many_arguments)]
