@@ -774,4 +774,64 @@ mod tests {
 "
         );
     }
+
+    #[test]
+    fn boot_readiness_ignores_disabled_processes_and_waits_for_an_empty_job() {
+        let container = json!({
+            "units": [{"name": "web.service"}],
+            "processes": [
+                {"name": "orbit-process-1.service", "desired": "running"},
+                {"name": "orbit-process-2.service", "desired": "running"}
+            ]
+        });
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
+        let receipt = |name: &str, action: &str, output: Value| StepRow {
+            id: 1,
+            name: name.into(),
+            node_id: 7,
+            action: action.into(),
+            target: "7".into(),
+            after: "[]".into(),
+            status: "done".into(),
+            sends: 1,
+            budget_ms: 5000,
+            resend_ms: 1000,
+            first_sent_ms: Some(1000),
+            resend_at_ms: None,
+            done_ms: Some(1500),
+            output: Some(output.to_string()),
+            error_code: None,
+            first_order_expires_ms: Some(6000),
+            optional: 0,
+            on_failure: 0,
+            success: Some("output".into()),
+        };
+        let mut steps = vec![
+            receipt(
+                "boot-links",
+                "file.read",
+                json!({"state": "present", "names": ["orbit-process-1.service"]}),
+            ),
+            receipt(
+                "boot-unit-0-0",
+                "systemd.unit.read",
+                json!({"active_state": "active", "job": "21"}),
+            ),
+        ];
+        let Some(Next::Step { name, spec }) = boot_units(&container, &at, &steps).unwrap() else {
+            panic!("expected the web unit read to repeat");
+        };
+        assert_eq!(name, "boot-unit-0-1");
+        assert_eq!(spec["input"]["unit"], "web.service");
+        assert_eq!(spec["not_before_ms"], 2500);
+
+        let settled = json!({"active_state": "active", "job": ""});
+        steps.push(receipt(&name, "systemd.unit.read", settled.clone()));
+        let Some(Next::Step { name, spec }) = boot_units(&container, &at, &steps).unwrap() else {
+            panic!("expected the enabled Process unit to be read");
+        };
+        assert_eq!(spec["input"]["unit"], "orbit-process-1.service");
+        steps.push(receipt(&name, "systemd.unit.read", settled));
+        assert!(boot_units(&container, &at, &steps).unwrap().is_none());
+    }
 }

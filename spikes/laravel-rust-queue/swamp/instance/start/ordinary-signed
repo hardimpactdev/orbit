@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+root=$(dirname "$(realpath "$0")")
+guest=${1:?}
+phase=${2:?}
+ph() { php -d zend.exception_ignore_args=1 "$root/ordinary-wire.php" "$1" "$root" "$guest" "${@:2}"; }
+mkdir -p "$root"/{etc/executor,data/executor/blobs,run}
+chmod 755 "$root/run"
+getent passwd >"$root/passwd"
+printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$root/passwd"
+ph key
+printf 'host\nincus\npower\n' >"$root/etc/executor/enabled"
+printf '7\n' >"$root/etc/executor/node"
+printf '16\n' >"$root/etc/executor/restore-threads"
+mount --make-rprivate /
+mount --bind "$root/etc" /etc/orbit
+mount --bind "$root/data" /var/lib/orbit
+mount --bind "$root/run" /run
+mount --bind "$root/passwd" /etc/passwd
+"$root/agent" execute serve >"$root/executor.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+for _ in {1..100}; do test -S /run/orbit-executor.sock && break; kill -0 "$pid"; sleep .05; done
+test -S /run/orbit-executor.sock
+relay() {
+    printf 'signed %s\n' "$1" >>"$root/phase"
+    ph sign "$@" | timeout 30 setpriv --reuid=61890 --regid=61890 --clear-groups "$root/agent" execute relay >"$root/$1.receipt"
+    ph verify "$@"
+}
+if [[ $phase == discard ]]; then
+    relay discard
+    ph export discard
+    exit
+fi
+for step in outer pool root-volume discard autostart drop-directory drop-in boot running running-refused; do relay "$step"; done
+# Wait for the guest manager to accept reads. The paired observation requires no queued Job.
+for step in boot-links web enabled; do
+    passed=false
+    for attempt in {1..11}; do
+        if relay "$step" "-$attempt" 2>>"$root/signed-observe.log"; then passed=true; break; fi
+        sleep 1
+    done
+    "$passed"
+done
+relay remove-marker
+printf 'signed-boot-receipts=14\n'

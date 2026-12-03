@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+phase=${1:?}
+trap 'printf "%s failed at line %s\n" "$phase" "$LINENO" >>"$here/gateway-stage"' ERR
+tag=${here##*/}
+[[ $tag =~ ^ifp-start-[a-f0-9]{12}$ && $here == "/home/orbit/orbit-start-proof/$tag" ]]
+remote="/var/lib/orbit-start-proof/$tag"
+port=$(cat "$here/port")
+node() {
+    ssh -F /dev/null -p "$port" -i "$here/client" -o BatchMode=yes -o IdentitiesOnly=yes \
+        -o "UserKnownHostsFile=$here/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=3 root@10.45.0.2 "$@"
+}
+case "$1" in
+    stock)
+        printf 'prepare stock\n' >"$here/gateway-stage"
+        node "$remote/ordinary-node" prepare stock >"$here/guest"
+        mkdir "$here/stock"
+        node "$remote/ordinary-node" discard stock >"$here/stock/discard.json"
+        python3 - "$here" "$remote" "$port" <<'PY' >"$here/stock/intent.json"
+import json
+from pathlib import Path
+import sys
+
+here, remote, port = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+guest = (here / "guest").read_text().strip()
+json.dump({
+    "ssh_execution": {
+        "identity_file": str(here / "client"),
+        "target": {"host": "10.45.0.2", "port": port, "user": "root",
+                   "host_keys": [(here / "known_hosts").read_text().strip().split(" ", 1)[1]]},
+    },
+    "asleep_marker": remote + "/stock.asleep",
+    "signed_power": True,
+    "container": {
+        "instance_id": int(guest.removeprefix("instance-")),
+        "project": "orbit-instances",
+        "name": guest,
+        "config": {"boot.autostart": "false"},
+        "network": "orbitinst0",
+        "address": "",
+        "nic_acl": "",
+        "acl": guest,
+        "mirror": remote + "/unused-mirror",
+        "root_disk_pool": "orbit-instances",
+        "root_disk_size": "4GiB",
+        "machine_name": {"hostname": "start.proof", "pretty": "start.proof"},
+        "clone": {"files": [{
+            "path": "/etc/systemd/system/t3.service.d/20-orbit-server.conf",
+            "mode": "0644",
+            "content": "[Service]\nExecStart=\nExecStart=/usr/bin/true\n",
+        }]},
+        "app_account": {"path": "/usr/local/libexec/orbit-app-user",
+                        "content": (here / "swamp/ansible/files/instance-app-user.sh").read_text()},
+        "workspace": "/srv/workspace",
+        "units": [{"name": "t3.service"}],
+        "processes": [{"name": f"orbit-process-{number}.service", "desired": "running"} for number in (881, 882)],
+    }
+}, sys.stdout)
+PY
+        export ORBIT_RUN="$here/stock" ORBIT_RUN_ID="$tag" ORBIT_OPERATION_ID=71
+        export ANSIBLE_CONFIG="$here/swamp/ansible/ansible.cfg"
+        export ANSIBLE_SSH_ARGS="-o ControlMaster=no -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$ORBIT_RUN/known_hosts"
+        printf 'ansible start\n' >>"$here/gateway-stage"
+        timeout -k 10 150 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags start -e "@$here/stock/discard.json" \
+            "$here/swamp/ansible/instance-container.yml" >"$here/stock/ansible.log" 2>&1
+        printf 'observe stock\n' >>"$here/gateway-stage"
+        node "$remote/ordinary-node" observe stock
+        ;;
+    signed)
+        printf 'prepare signed\n' >>"$here/gateway-stage"
+        node "$remote/ordinary-node" prepare signed >/dev/null
+        printf 'signed operations\n' >>"$here/gateway-stage"
+        node "$remote/ordinary-node" signed signed
+        printf 'observe signed\n' >>"$here/gateway-stage"
+        node "$remote/ordinary-node" observe signed
+        ;;
+    cleanup) node "$remote/ordinary-node" cleanup ;;
+    *) exit 2 ;;
+esac

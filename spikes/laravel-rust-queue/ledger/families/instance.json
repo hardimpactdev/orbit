@@ -924,8 +924,8 @@
     "instance.start": {
       "blockers": [
         "Rust admission stays disabled until ordinary stopped-boot postboot convergence and Fleet Start parity are verified.",
-        "The nested fleet has no tunnel-ready kept-fleet seed, nested Incus project, or inner volume fixture. The running proof requires a disposable seed and an implemented driver within the shared disk and memory limits.",
-        "No paired Swamp run has executed. The checked-in proof remains a scaffold."
+        "No tunnel-ready kept-fleet seed is present. The host maps 1,000,000 UIDs and GIDs, below the stock requirement of 1,165,536 for a converted runtime or 2,000,000 for a fresh runtime. Its cgroup caps memory and swap at 5 GiB each, and the stock guest intent specifies 12 GiB each.",
+        "The ordinary component pair passed. The Conn-owned wake slot, Club key, inner fleet resume and Doctor still require the kept-fleet case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -939,7 +939,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
+        "commit": "3aa093a03f",
         "missing_primitives": [
           "Run the nested app-account reconciliation on the current nftables guard and supplemental groups, with the old-image behavior accounted for before activation.",
           "Wire guest PHP link/settings and private names, changed PHP unit restart, and composed manager proxy environment into the start plan.",
@@ -955,7 +955,9 @@
           "Focused start planner tests passed for conditional root sizing, effective configuration and NIC refusals, and stock machine-name rendering.",
           "Focused host tests passed for guarded stopped guest writes, bounded guest boot directory enumeration, and same-read ActiveState plus Job.",
           "Focused Incus test passed for grow-only root convergence and the refusal to alter incompatible or larger roots.",
-          "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod."
+          "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod.",
+          "71 focused Gateway Pest tests with 701 assertions passed serially. Three Start planner tests cover config, egress, hostname rendering and readiness polling. The stopped write, bounded directory enumeration, guest runtime read and root growth primitive tests passed.",
+          "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers."
         ]
       },
       "kind": "instance.start",
@@ -964,12 +966,22 @@
         {
           "case_id": "instance-start-php-conn-owned-stopped-clone",
           "evidence_path": null,
-          "notes": "Workflow validation was previously recorded. No paired execution on this slice. Native proof requires a disposable tunnel-ready stopped kept-fleet clone and an implementation of the fixture driver.",
+          "notes": "Kept-fleet proof scaffold. The host ID map cannot represent the stock kept-fleet guest and this fleet has no tunnel-ready seed. The ordinary boot component proof is recorded below.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/proof.yaml"
+        },
+        {
+          "case_id": "ordinary-stopped-boot",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/start/evidence/ordinary-boot-components.json",
+          "notes": "The stock Ansible start phase with correlated signed discard and the signed Rust boot components produced the same independently observed guest effects. The native Swamp cleanup verified both guests and ACLs were absent. This case covers boot components only.",
+          "php_vs_rust_parity": true,
+          "run_id": "59c9d242-7fcd-4f6c-9d30-548092d60ac7",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T00:11:45Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/ordinary-proof.yaml"
         }
       ]
     },

@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+root=$(dirname "$(realpath "$0")")
+tag=${root##*/}
+[[ $EUID == 0 && $tag =~ ^ifp-start-[a-f0-9]{12}$ && $root == "/var/lib/orbit-start-proof/$tag" ]]
+project=orbit-instances
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+mode=${2:-stock}
+[[ $mode == stock || $mode == signed ]]
+instance_id=$((1000000000 + 2 * 16#${tag:10:7}))
+guest_name() {
+    if [[ $1 == stock ]]; then printf 'instance-%s\n' "$instance_id"
+    else printf 'instance-%s\n' "$((instance_id + 1))"; fi
+}
+name=$(guest_name "$mode")
+acl="$name"
+drop=/etc/systemd/system/t3.service.d/20-orbit-server.conf
+phase=${1:?}
+trap 'printf "%s failed at line %s\n" "$phase" "$LINENO" >>"$root/phase"' ERR
+inc() { incus --force-local --project "$project" "$@"; }
+guest() { inc exec "$name" -- "$@"; }
+push() { inc file push --create-dirs --uid 0 --gid 0 --mode 0644 - "$name$1"; }
+exists() { inc info "$1" >/dev/null 2>&1; }
+asleep="$root/$mode.asleep"
+stock_profile() {
+    inc config device add "$name" eth0 nic network=orbitinst0 "security.acls=$acl" \
+        security.acls.default.egress.action=reject security.acls.default.ingress.action=reject
+}
+prepare() {
+    if exists "$name"; then return 1; fi
+    incus --force-local --project default network acl create "$acl" --description "$tag" >/dev/null
+    inc init "$image" "$name" --no-profiles --storage orbit-instances \
+        -c "user.migration-fixture=$tag" -c security.idmap.isolated=true -c boot.autostart=false >/dev/null
+    stock_profile >/dev/null
+    inc start "$name" >/dev/null
+    local readiness
+    for _ in {1..40}; do
+        readiness=$(timeout 1 incus --force-local --project "$project" exec "$name" -- systemctl is-system-running 2>/dev/null || :)
+        [[ $readiness == starting || $readiness == running || $readiness == degraded ]] && break
+        sleep .25
+    done
+    [[ $readiness == starting || $readiness == running || $readiness == degraded ]]
+    push /etc/systemd/system/t3.service <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/bin/false
+[Install]
+WantedBy=multi-user.target
+UNIT
+    push /etc/systemd/system/orbit-process-881.service <<'UNIT'
+[Service]
+ExecStart=/usr/bin/sleep infinity
+[Install]
+WantedBy=multi-user.target
+UNIT
+    push /etc/systemd/system/orbit-process-882.service <<'UNIT'
+[Service]
+ExecStart=/usr/bin/sleep infinity
+[Install]
+WantedBy=multi-user.target
+UNIT
+    guest systemctl enable t3.service orbit-process-881.service >/dev/null 2>&1
+    guest sh -ec '
+        getent passwd www-data >/dev/null
+        if getent passwd orbit >/dev/null; then exit 1; fi
+        id -u agent >/dev/null 2>&1 || useradd -u 2750 -M agent
+        usermod -a -G www-data agent
+        mkdir -p /etc/orbit/php/conf.d
+    '
+    inc stop "$name" --timeout 20 >/dev/null
+    inc config set "$name" boot.autostart=true >/dev/null
+    touch "$asleep"
+    test "$(inc list "$name" -c s --format csv)" = STOPPED
+    printf '%s\n' "$name"
+}
+observe() {
+    test "$(inc list "$name" -c s --format csv)" = RUNNING
+    test "$(inc config get "$name" boot.autostart)" = false
+    for unit in t3.service orbit-process-881.service; do
+        local properties
+        properties=$(timeout 5 incus --force-local --project "$project" exec "$name" -- systemctl show -p ActiveState -p Job -- "$unit")
+        grep -Fxq 'ActiveState=active' <<<"$properties"
+        grep -Fxq 'Job=' <<<"$properties"
+    done
+    if guest systemctl is-active --quiet orbit-process-882.service; then return 1; fi
+    guest cat "$drop" | cmp -s - <(printf '[Service]\nExecStart=\nExecStart=/usr/bin/true\n')
+    [[ $(guest stat -c '%u:%g:%a' "$drop") == 0:0:644 ]]
+    test ! -e "$asleep"
+    printf 'booted drop-in active-idle enabled-only marker-removed\n'
+}
+clear() {
+    for mode in stock signed; do
+        name=$(guest_name "$mode")
+        if exists "$name"; then
+            [[ $(inc config get "$name" user.migration-fixture) == "$tag" ]]
+            inc delete "$name" --force >/dev/null
+        fi
+        if exists "$name"; then return 1; fi
+        if incus --force-local query "/1.0/network-acls/$name?project=default" >"$root/acl" 2>/dev/null; then
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["description"] == sys.argv[1]' "$tag" <"$root/acl"
+            incus --force-local --project default network acl delete "$name" >/dev/null
+        fi
+        if incus --force-local query "/1.0/network-acls/$name?project=default" >/dev/null 2>&1; then return 1; fi
+    done
+    printf 'guest-leftovers=0\n'
+}
+case "$1" in
+    prepare) printf 'prepare %s\n' "$mode" >>"$root/phase"; prepare ;;
+    observe) printf 'observe %s\n' "$mode" >>"$root/phase"; observe ;;
+    cleanup) clear ;;
+    discard|signed) unshare --mount "$root/ordinary-signed" "$name" "$1" ;;
+    *) exit 2 ;;
+esac

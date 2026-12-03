@@ -1,0 +1,34 @@
+{
+  "scenario_id": "ordinary-stopped-boot",
+  "scope": "stock Ansible start phase versus signed executor boot components",
+  "run_id": "59c9d242-7fcd-4f6c-9d30-548092d60ac7",
+  "stock_source": "3a3d5eb7795da930b20fce3f6a4900db1395a0a5",
+  "binary_source": "6abb6e337dcf993d9d9074df93f8979c85b4a0ba",
+  "executor_sha256": "6d6dd8f7e7018567116f80a228e8933286c5f3c47c8ff8f5b07da5277beeb969",
+  "assert_step": "assert-ordinary-boot",
+  "cleanup_assert_step": "assert-cleanup",
+  "correlated_receipts": 14,
+  "checked": [
+    "stopped file guard",
+    "server drop-in bytes and mode",
+    "autostart convergence",
+    "Btrfs root observation",
+    "bridge egress check",
+    "enabled boot-unit links",
+    "active units with empty Job",
+    "marker removal"
+  ],
+  "leftovers": 0,
+  "kept_fleet_gate": {
+    "outer_mapped_uid_count": 1000000,
+    "outer_mapped_gid_count": 1000000,
+    "converted_guest_required_mapped_id_count": 1165536,
+    "fresh_guest_required_mapped_id_count": 2000000,
+    "outer_memory_limit_bytes": 5368709120,
+    "outer_memory_swap_limit_bytes": 5368709120,
+    "stock_guest_memory_gib": 12,
+    "stock_guest_swap_gib": 12,
+    "tunnel_ready_seed_present": false
+  },
+  "component_limit": "The fixture passes a correlated signed discard into the stock Ansible start phase. The candidate uses signed local executor relay and a disposable content cache. Public Conn admission, Gateway NATS delivery, the Club key, and kept-fleet readiness require the separate full proof."
+}
