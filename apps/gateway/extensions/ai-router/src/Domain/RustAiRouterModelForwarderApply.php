@@ -144,7 +144,8 @@ final readonly class RustAiRouterModelForwarderApply
         $running = ['load_state' => 'loaded', 'active_state' => 'active', 'unit_file_state' => 'enabled'];
 
         return [
-            'bridge-identity' => $this->step($node->id, 'bridge.link.read', [...$bridge, 'ifindex' => $ifindex], [...$bridge, 'ifindex' => $ifindex]),
+            'bridge-identity' => [...$this->step($node->id, 'bridge.link.read', [...$bridge, 'ifindex' => $ifindex], [...$bridge, 'ifindex' => $ifindex]),
+                'capture' => true],
             'verify-guard-task-slot' => $this->step($router->id, 'file.private.match', $credentials['task-key'], ['matches' => true]),
             'verify-guard-anchor-slot' => $this->step($router->id, 'file.private.match', $credentials['anchor-key'], ['matches' => true]),
             'guard-current' => $credentialProbe,
@@ -216,18 +217,18 @@ final readonly class RustAiRouterModelForwarderApply
             'probe-relayed-http' => [...$this->step($id, 'http.probe', [
                 'url' => $this->forwarder->origin($bridge['address']).'/v1/responses', 'method' => 'POST', 'status' => 401, 'budget_ms' => 8000, 'namespace' => $namespace,
             ]), ...$namespaceFrom],
-            'read-forward-drop-counter' => $this->counter($id),
+            'read-forward-drop-counter' => $this->counter($id, 'forward'),
             'probe-direct-refusal' => [...$this->step($id, 'tcp.connect.read', [
                 'source' => self::ProbeAddress, 'destination' => $guard, 'budget_ms' => 6000, 'connect_ms' => 4000, 'namespace' => $namespace,
             ], ['state' => 'timed_out']), ...$namespaceFrom],
-            'verify-forward-drop' => $this->counter($id, 'read-forward-drop-counter', 'forward'),
+            'verify-forward-drop' => $this->counter($id, 'forward', 'read-forward-drop-counter'),
             'probe-host-ssh' => $this->connect($id, $node->wireguard_ip, $router->wireguard_ip.':22', 'connected'),
-            'read-output-reset-counter' => $this->counter($id),
+            'read-output-reset-counter' => $this->counter($id, 'output'),
             'probe-root-guard-refusal' => $this->connect($id, $node->wireguard_ip, $guard, 'refused'),
-            'verify-output-reset' => $this->counter($id, 'read-output-reset-counter', 'output'),
-            'read-input-reset-counter' => $this->counter($id),
+            'verify-output-reset' => $this->counter($id, 'output', 'read-output-reset-counter'),
+            'read-input-reset-counter' => $this->counter($id, 'input'),
             'probe-root-forwarder-refusal' => $this->connect($id, $bridge['address'], $listener, 'refused'),
-            'verify-input-reset' => $this->counter($id, 'read-input-reset-counter', 'input'),
+            'verify-input-reset' => $this->counter($id, 'input', 'read-input-reset-counter'),
             'remove-probe-return-route' => [...$this->step($id, 'ipv4.route.ensure', [...$return, 'state' => 'absent']), ...$bridgeFrom,
                 'cleanup_after' => 'route-probe-return', 'cleanup_if_published' => 'route-probe-return'],
             'remove-probe-default-route' => [...$this->step($id, 'ipv4.route.ensure', [...$default, 'state' => 'absent']), ...$peerBindings, 'cleanup_after' => 'route-probe-default'],
@@ -266,11 +267,13 @@ final readonly class RustAiRouterModelForwarderApply
     }
 
     /** @return array<string,mixed> */
-    private function counter(int $node, ?string $before = null, ?string $chain = null): array
+    private function counter(int $node, string $chain, ?string $before = null): array
     {
         return ['node' => $node, 'target' => $node.':'.AiRouterModelForwarder::TableScope, 'action' => 'nft.counter.read',
-            'input' => ['family' => 'inet', 'table' => AiRouterModelForwarder::Table],
-            ...($before === null ? [] : ['counter_from' => ['step' => $before, 'chain' => $chain, 'rule' => 0]])];
+            'input' => ['family' => 'inet', 'table' => AiRouterModelForwarder::Table], 'expect' => [],
+            ...($before === null
+                ? ['counter_required' => ['chain' => $chain, 'rule' => 0], 'capture' => true]
+                : ['counter_from' => ['step' => $before, 'chain' => $chain, 'rule' => 0]])];
     }
 
     /** @return array<string,mixed> */
@@ -296,7 +299,15 @@ final readonly class RustAiRouterModelForwarderApply
      */
     private function step(int $node, string $action, array $input, array $expect = []): array
     {
-        return ['node' => $node, 'action' => $action, 'input' => $input, ...($expect === [] ? [] : ['expect' => $expect])];
+        $receipt = match ($action) {
+            'netns.ensure', 'veth.pair.ensure' => ['state' => $input['state']],
+            'ipv4.address.ensure' => ['state' => $input['state'], 'address' => $input['address']],
+            'ipv4.route.ensure' => ['state' => $input['state'], 'destination' => isset($input['destination']) ? $input['destination'].'/32' : '0.0.0.0/0'],
+            default => [],
+        };
+
+        return ['node' => $node, 'action' => $action, 'input' => $input, ...($expect === [] ? [] : ['expect' => $expect]),
+            ...($receipt === [] ? [] : ['receipt_expect' => $receipt])];
     }
 
     private function ipv4(mixed $value): bool

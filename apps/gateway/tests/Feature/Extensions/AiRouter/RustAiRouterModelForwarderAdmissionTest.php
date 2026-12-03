@@ -112,12 +112,19 @@ it('protects the first forwarder before admitting its source and verifies its pr
         ->and($plan['probe-relayed-http']['namespace_from'])->toBe('create-probe-namespace');
 
     foreach (['forward' => 'drop', 'output' => 'reset', 'input' => 'reset'] as $chain => $effect) {
-        expect($plan["verify-{$chain}-{$effect}"]['counter_from'])->toBe([
-            'step' => "read-{$chain}-{$effect}-counter", 'chain' => $chain, 'rule' => 0,
-        ]);
+        $baseline = $plan["read-{$chain}-{$effect}-counter"];
+        $verified = $plan["verify-{$chain}-{$effect}"];
+        expect($baseline)->toMatchArray(['expect' => [], 'capture' => true, 'counter_required' => ['chain' => $chain, 'rule' => 0]])
+            ->and($verified)->toMatchArray(['expect' => [], 'counter_from' => [
+                'step' => "read-{$chain}-{$effect}-counter", 'chain' => $chain, 'rule' => 0,
+            ]]);
     }
 
-    expect($plan['remove-probe-return-route']['cleanup_if_published'])->toBe('route-probe-return')
+    expect($plan['bridge-identity']['capture'])->toBeTrue()
+        ->and($plan['create-probe-namespace']['receipt_expect'])->toBe(['state' => 'present'])
+        ->and($plan['create-probe-pair']['receipt_expect'])->toBe(['state' => 'present'])
+        ->and($plan['route-probe-return']['receipt_expect'])->toBe(['state' => 'present', 'destination' => '169.254.254.2/32'])
+        ->and($plan['remove-probe-return-route']['cleanup_if_published'])->toBe('route-probe-return')
         ->and($plan['remove-probe-return-route']['cleanup_after'])->toBe('route-probe-return')
         ->and($plan['remove-probe-namespace']['cleanup_if_published'])->toBe('create-probe-namespace')
         ->and($plan['remove-probe-namespace']['cleanup_after'])->toBe('create-probe-namespace')

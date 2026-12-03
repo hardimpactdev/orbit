@@ -72,8 +72,12 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
         })
     }) || (spec["expect"].as_array().is_some_and(Vec::is_empty)
         && (alternatives.is_some_and(|fields| !fields.is_empty())
+            || spec["counter_required"].is_object()
             || spec["counter_floor"].is_object()));
     exact
+        && spec["counter_required"]
+            .as_object()
+            .is_none_or(|required| counter(&value, &required["chain"], &required["rule"]).is_some())
         && spec["counter_floor"].as_object().is_none_or(|floor| {
             let Some(minimum) = floor.get("packets").and_then(Value::as_u64) else {
                 return false;
@@ -282,6 +286,9 @@ fn bind_network_resources(
             .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["counter_floor"] =
             json!({"chain":request["chain"],"rule":request["rule"],"packets":packets});
+    }
+    if !spec["counter_required"].is_null() && step.action != "nft.counter.read" {
+        return Err(engine::fail("engine.order_invalid"));
     }
     Ok(())
 }
@@ -895,6 +902,12 @@ mod tests {
         );
         before.action = "nft.counter.read".into();
         before.target = "1:ai-router-forwarder".into();
+        let baseline = json!({"expect":[],"counter_required":{"chain":"forward","rule":0}});
+        assert!(evidence(&baseline, before.output.as_deref().unwrap()));
+        assert!(!evidence(
+            &baseline,
+            r#"{"counters":[{"chain":"forward","rule":1,"packets":8}]}"#
+        ));
         let mut after = step(2, "after", None);
         after.action = before.action.clone();
         after.target = before.target.clone();
