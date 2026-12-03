@@ -13,6 +13,7 @@ pub mod instance_admission;
 pub(crate) mod project;
 pub(crate) mod proof;
 pub(crate) mod proof_pool_drain_admission;
+pub(crate) mod proof_verify_admission;
 pub mod proof_warm_pool;
 mod task_cancel_admission;
 mod task_complete_admission;
@@ -43,6 +44,7 @@ mod tasks_sync_plan;
 
 pub(super) fn register(routing: &mut Routing) {
     proof_pool_drain_admission::register(routing);
+    proof_verify_admission::register(routing);
     task_cancel_admission::register(routing);
     task_complete_admission::register(routing);
     task_pr_admission::register(routing);

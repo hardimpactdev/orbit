@@ -125,7 +125,7 @@ impl Contributions {
     }
 }
 
-pub(super) async fn provider(
+pub(crate) async fn provider(
     command: &str,
     node: Option<i64>,
     error: &'static str,

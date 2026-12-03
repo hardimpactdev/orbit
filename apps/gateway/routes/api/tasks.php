@@ -18,7 +18,6 @@ use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
 use App\Http\Middleware\RequireTaskLevel;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
@@ -58,8 +57,8 @@ Route::middleware([
             ->whereNumber('task')->name('task:comment:create');
         Route::get('tasks/{task}/comments', [TaskGroupsController::class, 'comments'])
             ->whereNumber('task')->name('task:comment:list');
-        Route::post('proof/run', [ProofRunsController::class, 'store'])->middleware(RouteRustFamily::class.':proof')->name('proof:run');
-        Route::post('proof/verify', [ProofRunsController::class, 'verify'])->middleware(RouteRustFamily::class.':proof')->name('proof');
+        Route::post('proof/run', [ProofRunsController::class, 'store'])->name('proof:run');
+        Route::post('proof/verify', [ProofRunsController::class, 'verify'])->name('proof');
         Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->name('proof:pool:drain');
         Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->name('proof:pool:resume');
 

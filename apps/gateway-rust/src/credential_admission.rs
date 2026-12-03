@@ -139,6 +139,10 @@ pub(crate) enum Operation {
         group: i64,
     },
     ProofPoolDrain {},
+    ProofVerify {
+        command: String,
+        group: Option<i64>,
+    },
     DatabaseSql {
         slug: String,
         connection: i64,
@@ -477,6 +481,17 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::ProofPoolDrain {} => Ok(invalid()),
+            Operation::ProofVerify { command, group } if request.replay.is_some() => {
+                crate::families::conn_tasks::proof_verify_admission::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    command,
+                    group,
+                )
+                .await
+            }
+            Operation::ProofVerify { .. } => Ok(invalid()),
             Operation::DatabaseSql {
                 slug,
                 connection,

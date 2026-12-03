@@ -260,7 +260,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .is_some_and(|(_, action)| actions.contains(&action))
         })
         || (request.method() == laravel::axum::http::Method::POST
-            && path == "/api/v1/proof/pool/drain");
+            && matches!(path, "/api/v1/proof/pool/drain" | "/api/v1/proof/verify"));
 
     let public_websocket = match *request.method() {
         laravel::axum::http::Method::POST => {

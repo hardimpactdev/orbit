@@ -595,6 +595,31 @@ it('forwards proof pool drain unchanged and keeps proof pool resume in PHP', fun
     expect(Activity::query()->where('command', 'proof:pool:drain')->count())->toBe(0);
 });
 
+it('forwards proof verify unchanged and keeps proof run in PHP when proof family is enabled', function (): void {
+    config(['orbit.rust_families' => 'proof', 'orbit.rust_socket' => '/test/proof.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/proof/verify' => Http::response([
+            'data' => ['id' => 911, 'kind' => 'proof.verify', 'status' => 'queued'],
+        ], 202),
+    ]);
+
+    $this->postJson('/api/v1/proof/verify', ['command' => 'firewall:allow', 'group' => 14], ['Idempotency-Key' => 'proof:14'])
+        ->assertAccepted()
+        ->assertJsonPath('data.id', 911);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/proof/verify'
+        && $request->data() === ['command' => 'firewall:allow', 'group' => 14]
+        && $request->hasHeader('Idempotency-Key', 'proof:14')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'proof')->count())->toBe(0);
+
+    // proof/run can admit instance.fleet and stays on PHP.
+    $this->postJson('/api/v1/proof/run', ['commit' => str_repeat('a', 40)], ['Idempotency-Key' => 'proof-run:1'])
+        ->assertStatus(403)
+        ->assertJsonPath('error.code', 'node_access.required');
+    Http::assertSentCount(1);
+});
+
 it('forwards task complete unchanged when tasks family is enabled', function (): void {
     config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
     Http::fake([

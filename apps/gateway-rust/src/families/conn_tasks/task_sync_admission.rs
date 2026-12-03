@@ -331,11 +331,10 @@ async fn load_copy(tx: &mut AnyTransaction<'_>, group: i64) -> laravel::Result<O
     ).bind(group).select_one_as().await
 }
 
-async fn intent(
+pub(super) async fn unended_turn(
     tx: &mut AnyTransaction<'_>,
     group: i64,
-    copy: &Copy,
-) -> laravel::Result<Result<Value, Answer>> {
+) -> laravel::Result<Option<Answer>> {
     let unended = tx.query(
         "select id from operations as earlier where target_type='task_group' and target_id = ?
             and kind = 'tasks.copy_turn' and status in ('succeeded','failed','cancelled','interrupted')
@@ -346,13 +345,23 @@ async fn intent(
                     and later.kind=earlier.kind and later.status in ('succeeded','failed','cancelled','interrupted')
                     and settled.type='integer' and settled.value=earlier.id) order by id limit 1",
     ).bind(group).scalar::<i64>().await?;
-    if let Some(operation) = unended {
-        return Ok(Err(activity_http::error(
+    Ok(unended.map(|operation| {
+        activity_http::error(
             StatusCode::CONFLICT,
             "tasks.copy_turn_unended",
             "An earlier turn may still run in the task copy or left its checkout unrestored. A check, publish or proof waits for the next task:turn, which stops that run and settles it. operation:cancel ends a running turn, and the next turn stops its run.",
-            json!({"operation_id":operation}),
-        )));
+            json!({"operation_id": operation}),
+        )
+    }))
+}
+
+async fn intent(
+    tx: &mut AnyTransaction<'_>,
+    group: i64,
+    copy: &Copy,
+) -> laravel::Result<Result<Value, Answer>> {
+    if let Some(refusal) = unended_turn(tx, group).await? {
+        return Ok(Err(refusal));
     }
     let Some(origin) = copy.repository.as_deref() else {
         return Ok(Err(error(
@@ -435,7 +444,16 @@ async fn copy_readiness(
     tx: &mut AnyTransaction<'_>,
     copy: &Copy,
 ) -> laravel::Result<Option<Answer>> {
-    if copy.status == "source_resolved" {
+    check_copy_readiness(tx, copy.instance, &copy.status, &copy.power).await
+}
+
+pub(super) async fn check_copy_readiness(
+    tx: &mut AnyTransaction<'_>,
+    instance_id: i64,
+    status: &str,
+    power: &str,
+) -> laravel::Result<Option<Answer>> {
+    if status == "source_resolved" {
         #[derive(laravel::db::FromRow)]
         struct Completion {
             id: i64,
@@ -446,7 +464,7 @@ async fn copy_readiness(
         }
         let completion = tx.query("select id,status,failed_step,error_code,result from operations
             where kind='instance.complete' and target_type='instance' and target_id=? order by id desc limit 1")
-            .bind(copy.instance).select_one_as::<Completion>().await?;
+            .bind(instance_id).select_one_as::<Completion>().await?;
         if let Some(completion) = completion.filter(|op| {
             matches!(op.status.as_str(), "failed" | "cancelled" | "interrupted")
                 && op.error_code.as_deref() != Some("operation.timed_out")
@@ -465,7 +483,7 @@ async fn copy_readiness(
                 .error_code
                 .or_else(|| result["error_code"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("operation.{}", completion.status));
-            let retry = format!("orbit instance:complete {}", copy.instance);
+            let retry = format!("orbit instance:complete {instance_id}");
             let mut details = json!({"operation_id":completion.id, "failed_step":step, "error_code":code, "retry":retry});
             if let Some(requires) = result["recovery"]["retry"]["requires"].as_str() {
                 details["requires"] = json!(requires);
@@ -478,13 +496,13 @@ async fn copy_readiness(
             )));
         }
     }
-    Ok(if copy.status != "active" {
+    Ok(if status != "active" {
         Some(error(
             StatusCode::CONFLICT,
             "tasks.copy_not_ready",
             "The task copy is not active yet.",
         ))
-    } else if copy.power != "running" {
+    } else if power != "running" {
         Some(error(
             StatusCode::CONFLICT,
             "tasks.instance_not_running",

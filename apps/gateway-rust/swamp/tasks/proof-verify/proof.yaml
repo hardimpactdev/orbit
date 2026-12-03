@@ -1,0 +1,23 @@
+id: 2a4c7d91-6e83-4b15-9c02-5f1e8a3b7d42
+name: gateway-proof-verify-admission
+version: 1
+description: Compare Proof verify admission between PHP and the managed Rust worker.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-proof-verify-admission
+      methodName: execute
+      inputs:
+        timeout: 175000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe proof-verify-admission
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("proof-verify=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("proof-verify-reverb=matched")'
+      message: Proof verify admission and committed broadcasts must match.
+      severity: high

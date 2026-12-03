@@ -5,17 +5,21 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'instance-container-intent'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -46,6 +50,23 @@ try {
 
         $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
         echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'instance-container-intent') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $instance = Instance::query()->with(['project', 'node', 'runtime'])->findOrFail($id);
+        $runtime = $instance->runtime;
+        if (! $runtime instanceof InstanceRuntime) {
+            throw new RuntimeException('The Instance has no container runtime.');
+        }
+        $fleet = $app->make(NestedFleetIntent::class)->forClone($instance, $runtime);
+        $container = $fleet === null ? null : $app->make(InstanceContainer::class)->intent($instance, $runtime);
+        echo json_encode(['instance_id' => $id, 'fleet' => $fleet, 'container' => $container], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
