@@ -74,6 +74,10 @@ switch ($action) {
         echo json_encode(DB::table('migrations')->orderBy('id')->get(), JSON_THROW_ON_ERROR);
         break;
     case 'inspect':
+        set_exception_handler(static function (Throwable $failure): never {
+            fwrite(STDERR, sprintf("Release audit exception %s at line %d\n", $failure::class, $failure->getLine()));
+            exit(1);
+        });
         $operation = Operation::query()->sole();
         $id = (int) $read('operation');
         $record = (int) $read('record');
@@ -103,6 +107,7 @@ switch ($action) {
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
         }
         $activities = DB::table('activity_log')->where('command', 'gateway:release:rollback')->orderBy('id')->get();
+        fwrite(STDERR, 'Release fixture Activity count: '.$activities->count().PHP_EOL);
         $require($activities->count() === 2, 'one Activity per HTTP and MCP request');
         $audit = ['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native];
         $eventsFile = "$base/reverb-proof/reverb.jsonl";
