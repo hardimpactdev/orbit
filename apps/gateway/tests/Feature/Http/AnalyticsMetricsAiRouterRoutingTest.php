@@ -1,0 +1,39 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Http\Middleware\RouteRustFamily;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+it('keeps non-operation routes and the excluded AI Router task guard off the Rust socket', function (string $name): void {
+    config([
+        'orbit.rust_families' => 'analytics,metrics,ai_router',
+        'orbit.rust_socket' => '/test/backend.sock',
+        'orbit.rust_excluded_operations' => 'ai_router.task_guard,instance.start,node.add,instance.fleet',
+    ]);
+
+    $route = Route::getRoutes()->getByName($name);
+    expect($route)->not->toBeNull();
+    expect($route->gatherMiddleware())->not->toContain(
+        RouteRustFamily::class.':analytics',
+        RouteRustFamily::class.':metrics',
+        RouteRustFamily::class.':ai_router',
+    );
+
+    $request = Request::create('/'.$route->uri(), $route->methods()[0]);
+    $request->setRouteResolver(static fn () => $route);
+    expect(RouteRustFamily::publicBackend($request))->toBeNull();
+})->with([
+    'analytics:credentials',
+    'analytics:credentials:set',
+    'analytics:credentials:unset',
+    'metrics:status',
+    'metrics:credentials',
+    'ai-router:status',
+    'ai-router:setup',
+    'ai-router:destroy',
+    'ai-router:account:enable',
+    'ai-router:account:disable',
+    'ai-router:task-guard',
+]);
