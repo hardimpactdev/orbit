@@ -19,6 +19,11 @@ mod activity_list;
 mod analytics_disable_r2;
 mod broadcast_stage;
 mod ci_runners;
+#[allow(
+    dead_code,
+    reason = "The shared PHP constraint matcher is used by registration qualification"
+)]
+mod composer_constraint;
 mod credential_admission;
 mod doctor_role;
 mod engine;
