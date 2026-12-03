@@ -91,6 +91,7 @@ try {
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
+        'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
         'ORBIT_EXECUTOR_SIGNING_KEY' => $signingKey,

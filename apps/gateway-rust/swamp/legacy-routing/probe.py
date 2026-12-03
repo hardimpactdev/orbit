@@ -18,10 +18,17 @@ posts = []
 def read(path,body=None,key=None):
     cmd=['curl','-sS','--noproxy','*','--max-time','10','--interface',peer,'--cacert',str(d/'routing/cert'),'-H','Accept: application/json','-w','\n%{http_code}']
     if body:
+        command = 'firewall:' + path.rsplit('/', 1)[-1]
+        before = db.execute('select count(*) from activity_log where command=?', (command,)).fetchone()[0]
         posts.append(path)
         cmd+=['-H','Content-Type: application/json','-H','Idempotency-Key: '+key,'-d',json.dumps(body)]
     raw,status=subprocess.check_output([*cmd,'https://127.0.0.1:18443/api/v1'+path],text=True).rsplit('\n',1)
-    return int(status),json.loads(raw)
+    response = json.loads(raw)
+    if body and status == '202':
+        activity = db.execute('select request_id, caller_ip, status from activity_log where command=? order by id desc limit 1', (command,)).fetchone()
+        after = db.execute('select count(*) from activity_log where command=?', (command,)).fetchone()[0]
+        require(after == before + 1 and activity == (response['meta']['request_id'], peer, 'succeeded'), activity)
+    return int(status), response
 def traffic():
     r=subprocess.run(['curl','-s','--noproxy','*','--connect-timeout','1','--max-time','2','--interface',peer,'-o','/dev/null','-w','%{http_code}','http://10.231.0.2:8443'],capture_output=True,text=True)
     return [r.stdout,r.returncode]

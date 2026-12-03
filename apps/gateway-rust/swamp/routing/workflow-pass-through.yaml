@@ -1,0 +1,71 @@
+id: ec647a37-c339-4d58-bf62-2db0fc88ee8b
+name: firewall-pass-through
+version: 1
+description: Prove firewall public HTTP and MCP admission through the ordinary Gateway and its authenticated worker fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-pt-[a-z0-9-]{1,14}$'}
+  required: [fixture]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "pt-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', B: /home/orbit/fw-proof/pass-through}
+        run: |-
+          set -eu
+          "$B/fx" up "$N"
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" init
+          sha256sum "$B/rust-gateway" "$B/routing/probe.py" "$B/php/apps/gateway/app/Http/Middleware/RouteRustFamily.php"
+- name: routing
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: public
+    task:
+      <<: *cmd
+      behaviorName: '${{ "pt-public-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          for surface in http mcp search controls; do
+            "$B/fx" in "$N" -- env FW_ROUTING_PEER=10.231.0.1 FW_ROUTING_BINARY="$B/rust-gateway" python3 "$B/routing/probe.py" "$D" /dev/null "$surface"
+          done
+  - name: verified
+    dependsOn: [{step: public, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.public.outputs.stdout.contains('"surface": "http", "passed": 4') &&
+        steps.public.outputs.stdout.contains('"surface": "mcp", "passed": 4') &&
+        steps.public.outputs.stdout.contains('"surface": "search", "passed": 4') &&
+        steps.public.outputs.stdout.contains('"tcp_spoof_denied": true')
+      message: Expected HTTP, MCP and peer-boundary parity.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: routing, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "pt-down-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          test "$D" = "$B/runs/$N"
+          result=$("$B/fx" down "$N")
+          test "$result" = "down $N left=0"
+          sudo -n rm -rf --one-file-system -- "$D"
+          test ! -e "$D"
+          test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+          echo "$result"

@@ -165,7 +165,6 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
 #[derive(Clone)]
 pub struct PhpIngress {
     pub fingerprint: Option<String>,
-    pub swamp: Option<crate::firewall_swamp::SwampContext>,
 }
 
 impl PhpIngress {
@@ -184,21 +183,20 @@ impl PhpIngress {
             return Err(StatusCode::BAD_REQUEST);
         }
         let fingerprint = fingerprint.map(str::to_owned);
-        use base64::Engine as _;
-        let swamp = headers
-            .get("x-orbit-firewall-swamp")
-            .map(|header| {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(header.as_bytes())
-                    .map_err(|_| StatusCode::BAD_REQUEST)?;
-                serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
-            })
-            .transpose()?;
-        Ok(Self { fingerprint, swamp })
+        Ok(Self { fingerprint })
     }
 }
 
 async fn original_peer(mut request: Request, next: Next) -> Result<Response, StatusCode> {
+    if request
+        .headers()
+        .get_all("x-orbit-ingress-peer")
+        .iter()
+        .count()
+        != 1
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let ip: IpAddr = request
         .headers_mut()
         .remove("x-orbit-ingress-peer")
@@ -207,8 +205,23 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 0)));
-    let ingress = PhpIngress::from_headers(request.headers())?;
-    request.extensions_mut().insert(ingress);
+    let public_firewall = request.method() == laravel::axum::http::Method::POST
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/nodes/")
+            .is_some_and(|path| {
+                path.split_once('/').is_some_and(|(_, action)| {
+                    matches!(
+                        action,
+                        "firewall-rules/allow" | "firewall-rules/deny" | "firewall-rules/remove"
+                    )
+                })
+            });
+    if !public_firewall {
+        let ingress = PhpIngress::from_headers(request.headers())?;
+        request.extensions_mut().insert(ingress);
+    }
     // In the disposable workflow, attribute a completed request independently of PHP.
     let observed = std::env::var_os("SPIKE_TRACE_FAMILY_INGRESS").map(|_| {
         (

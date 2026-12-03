@@ -36,6 +36,23 @@ final readonly class AnnounceDesiredCliVersion
             return $response;
         }
 
+        return $this->announce($response);
+    }
+
+    /** The public Rust handler checks peer identity and Node access before admitting the request. */
+    public function afterPassThrough(Request $request, Response $response, mixed $errorCode): Response
+    {
+        if (! $request->headers->has(self::ClientVersionHeader)
+            || (! $response->isSuccessful() && (! is_string($errorCode) || $response->isServerError()))
+            || in_array($errorCode, ['peer.identity_unknown', 'node_access.required', 'http.404'], true)) {
+            return $response;
+        }
+
+        return $this->announce($response);
+    }
+
+    private function announce(Response $response): Response
+    {
         try {
             $release = $this->container->make(DesiredFleetState::class)->cached()?->cli;
         } catch (Throwable) {

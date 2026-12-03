@@ -439,14 +439,8 @@ mod tests {
                     },
                     private_link: private_link.clone(),
                 };
-                let response = hold_redeem(
-                    Extension(PhpIngress {
-                        fingerprint: None,
-                        swamp: None,
-                    }),
-                    Ok(Json(input)),
-                )
-                .await;
+                let response =
+                    hold_redeem(Extension(PhpIngress { fingerprint: None }), Ok(Json(input))).await;
                 assert_eq!(response.err(), Some(StatusCode::UNPROCESSABLE_ENTITY));
             }
         })

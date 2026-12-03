@@ -49,3 +49,20 @@ swamp workflow history get 25467aad-646e-4547-ab35-8ade21721d37 --json
 ```
 
 The previous proof booted the Gateway with an injected fixture entry point in run `43f3bbb9-4cd2-4138-94a2-28a5b4efd1dd`. Its source and scripts are pinned by commit `699ade2e3aa2feab22235788b6d980ba845399ea`. The ordinary-Gateway proof adds routing coverage to the existing family behavior and real-UFW suites. [Original evidence](evidence.json) · [Current workflow](workflow-fw-family-ingress.yaml)
+
+## Public firewall pass-through
+
+The pass-through rehearsal uses the managed Unix listener and the ordinary PHP front controller. It runs allow, deny and remove through HTTP, `/mcp`, and `/mcp/search`. Each mutation retains the original peer, produces one Activity and settles after one executor order and receipt. Firewall listing uses PHP on every surface.
+
+Stage the candidate with `bash apps/gateway-rust/swamp/routing/stage-pass-through <revision> <binary>` using the existing worker fixture artifacts. In `/home/orbit/fw-proof/pass-through/repo` on the nested Gateway, run `swamp workflow run firewall-pass-through --input fixture=wr-pt-repeat --json`. Use a fresh fixture name. The same staged repository has `fw-worker-routing` for ownership and switchback. The dashboard and legacy rehearsals reuse their own Reverb and SSH fixtures.
+
+| Swamp run | Proof |
+| --- | --- |
+| `75bab24b-ade3-4146-9350-38244001e9e5` | HTTP and both MCP dispatchers, refused unknown/inactive/no-access peers, forged headers over PHP and TCP, malformed input, encoded request target, keyed replay, socket-down 503 with one redacted PHP Activity, delayed admitted reply with one Rust Activity and one executor order and receipt |
+| `667ae6fe-b8c3-4ef3-9742-9f7b603a99f5` | Sole authenticated PHP bus subscriber, retained Rust Operation ownership through switchback and restart, unrelated PHP Process work, lost-start recovery |
+| `3536f912-3470-4438-b996-c9973ff38737` | Existing PHP notice relay delivers the authorized dashboard's Operation and rule events through Rust admission, with public polling and one Activity per write or replay |
+| `47ead7de-9b76-46b4-9130-046acb34f465` | Legacy target uses the stored SSH identity and Swamp start outbox, preserves one Activity per request and performs one native run per Operation |
+
+[Pass-through evidence](pass-through-evidence.json)
+
+After the broadcaster merge, the managed [broadcast parity proof](../broadcast-parity/README.md) passed on Swamp run `53bc696e-d372-4d97-ad2a-a4851672a1bc`. The real Reverb subscriber matched each passed-through firewall admission to one Rust-published Activity create/update pair. The frames arrived after the HTTP response, in PHP's order around `operation.created`. The paired run also matched replay and checked unauthorized channel access.

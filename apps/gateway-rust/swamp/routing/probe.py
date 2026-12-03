@@ -1,12 +1,16 @@
 """One routing matrix row per invocation, inside the disposable firewall namespace."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
 import subprocess
 import time
+from threading import Event
+import uuid
 
 parser = argparse.ArgumentParser()
 parser.add_argument("fixture", type=Path)
@@ -17,6 +21,7 @@ r = args.fixture / "routing"
 db = sqlite3.connect(args.fixture / "gateway.sqlite")
 base = "https://127.0.0.1:18443"
 surface = args.surface
+caller = os.environ.get("FW_ROUTING_PEER", "127.0.0.1")
 
 
 def require(ok, message):
@@ -29,10 +34,8 @@ def trace():
             if line.startswith("family-ingress ")]
 
 
-def backend_request(verb, peer="127.0.0.1", status=None):
-    if verb == "list":
-        return ["GET", "/api/v1/firewall-rules", peer, status or 200]
-    return ["POST", "/api/v1/nodes/2/firewall-rules/" + verb, peer, status or 202]
+def backend_request(verb, peer=caller, status=202):
+    return ["POST", "/api/v1/nodes/2/firewall-rules/" + verb, peer, status]
 
 
 def audit_count(verb):
@@ -42,7 +45,8 @@ def audit_count(verb):
 
 def bus_messages(subject, key):
     # The tap also sees JetStream storage; count each delivery once on its core subject.
-    events = (json.loads(line) for line in (args.fixture / "tap.jsonl").read_text().splitlines() if line)
+    tap = args.fixture / ("tap.log" if (args.fixture / "tap.log").exists() else "tap.jsonl")
+    events = (json.loads(line) for line in tap.read_text().splitlines() if line.startswith("{"))
     return [event["body"][key] for event in events if event["via"] == "core" and event["subject"] == subject]
 
 
@@ -65,10 +69,13 @@ def toggle(owner):
     return subprocess.check_output([bundle / "start", args.fixture, bundle, owner], text=True).strip()
 
 
-def request(path, data=None, headers=(), peer="127.0.0.1", media_type="application/json"):
+def request(path, data=None, headers=(), peer=caller, media_type="application/json", endpoint=base):
     cmd = ["curl", "--silent", "--show-error", "--max-time", "25", "--noproxy", "*",
            "--interface", peer, "--cacert", str(r / "cert"), "-H", "Accept: application/json",
-           "-w", "\n%{http_code}", base + path]
+           "-w", "\n%{http_code}", endpoint + path]
+    if endpoint.startswith("http:"):
+        cmd.remove("--cacert")
+        cmd.remove(str(r / "cert"))
     for h in headers:
         cmd.extend(["-H", h])
     if data is not None:
@@ -108,7 +115,8 @@ def call(verb, port, key):
         if verb == "list":
             status, response = request("/api/v1/firewall-rules?node=2&managed=1&live=1")
         else:
-            status, response = request("/api/v1/nodes/2/firewall-rules/" + verb, body,
+            node = "%32" if verb == "allow" else "2"
+            status, response = request(f"/api/v1/nodes/{node}/firewall-rules/" + verb, body,
                                        ["Idempotency-Key: " + key])
         require(status == (200 if verb == "list" else 202), f"{verb}: {status} {response}")
         return response["data"]
@@ -174,31 +182,61 @@ if surface in ("http", "mcp", "search", "cli"):
             require(count() == prior + 1, "mutation did not create exactly one operation")
             require(rows(dest) == ([] if verb == "remove" else [(verb,)]), f"unexpected rows for {verb}")
         forwarded = trace()[before:]
-        expected = backend_request(verb)
+        expected = [] if verb == "list" else [backend_request(verb)]
+        if surface == "http" and verb == "allow":
+            expected[0][1] = "/api/v1/nodes/%32/firewall-rules/allow"
         audit_delta = audit_count(verb) - audits
         if verb == "list" and surface != "http":
             require(audit_delta in (0, 1), f"duplicate list audit: {audit_delta}")
         else:
             require(audit_delta == 1, f"{surface} {verb}: expected one Activity, got {audit_delta}")
-        require(forwarded == [expected], f"{verb} handoff {forwarded} expected {expected}")
-        evidence.append({"verb": verb, "operation": id_, "rust_trace": forwarded[0], "operation_delta": count()-prior,
+        require(forwarded == expected, f"{verb} handoff {forwarded} expected {expected}")
+        evidence.append({"verb": verb, "operation": id_, "rust_trace": next(iter(forwarded), None), "operation_delta": count()-prior,
                          "audit_delta": audit_delta, "execution": execution})
     print(json.dumps({"surface": surface, "passed": 4, "evidence": evidence}))
 elif surface == "controls":
     before = len(trace())
     prior = count()
-    list_audits = audit_count("list")
     tools_status, catalogue = request("/mcp", {"jsonrpc": "2.0", "id": 8, "method": "tools/list"})
     tools = {tool["name"] for tool in catalogue["result"]["tools"] if tool["name"].startswith("firewall-")}
     require(tools_status == 200 and tools == {"firewall-list", "firewall-allow", "firewall-deny", "firewall-remove"},
             f"unexpected MCP catalogue entries {tools}")
-    status, body = request("/api/v1/firewall-rules?node=2", peer="127.0.0.2")
-    require(status == 403 and body["error"]["code"] == "node_access.required", f"directed access {status} {body}")
-    status, body = request("/api/v1/firewall-rules", peer="127.0.0.9",
-                           headers=["X-Orbit-Ingress-Peer: 127.0.0.1", "X-Forwarded-For: 127.0.0.1"])
-    require(status == 403 and body["error"]["code"] == "peer.identity_unknown", f"unknown peer {status} {body}")
-    require(audit_count("list") == list_audits + 2, "expected one Activity for each refusal")
+    path = "/api/v1/nodes/2/firewall-rules/allow"
+    data = {"port": "31098", "api_token": "fixture-sensitive-input"}
+    spoof = ["X-Orbit-Ingress-Peer: " + caller, "X-Forwarded-For: " + caller]
+    cases = [("127.0.0.2", data, 403, "node_access.required"),
+             ("127.0.0.9", data, 403, "peer.identity_unknown"),
+             (caller, {"port": "invalid"}, 422, "validation.failed")]
+    with db:
+        db.execute("update nodes set wireguard_ip='127.0.0.3', status='failed' where id=3")
+    cases.insert(2, ("127.0.0.3", data, 403, "peer.identity_unknown"))
+    for peer, payload, expected_status, code in cases:
+        req_id = str(uuid.uuid4())
+        status, body = request(path, payload, headers=[*spoof, "X-Orbit-Request-Id: " + req_id], peer=peer)
+        require(status == expected_status and body["error"]["code"] == code, f"peer/input {status} {body}")
+        rows_ = db.execute("select caller_ip, error_code, properties from activity_log where request_id=?", (req_id,)).fetchall()
+        require(len(rows_) == 1 and rows_[0][:2] == (peer, code) and "fixture-sensitive-input" not in rows_[0][2],
+                "expected one redacted Activity for the rejection")
     access_traces = trace()[before:]
+    require(access_traces == [backend_request("allow", peer, status) for peer, _, status, _ in cases],
+            f"Rust did not check each actual peer: {access_traces}")
+    tcp_env = {**os.environ, "DB_DATABASE": str(args.fixture / "gateway.sqlite"),
+               "SPIKE_HTTP_HOST": "127.0.0.1", "SPIKE_HTTP_PORT": "18432"}
+    tcp_env.pop("SPIKE_FIREWALL_SOCKET", None)
+    tcp_env.pop("ORBIT_RUST_LISTEN_SOCKET", None)
+    binary = Path(os.environ.get("FW_ROUTING_BINARY", Path(__file__).resolve().parent / "rust-gateway"))
+    with (r / "tcp.log").open("w") as log, subprocess.Popen([binary, "serve"], env=tcp_env, stdout=log, stderr=log) as tcp:
+        try:
+            for _ in range(50):
+                ready = subprocess.run(["curl", "-s", "--noproxy", "*", "http://127.0.0.1:18432/up"],
+                                       stdout=subprocess.DEVNULL).returncode == 0
+                if ready:
+                    break
+                time.sleep(.1)
+            status, body = request(path, data, headers=spoof, peer="127.0.0.9", endpoint="http://127.0.0.1:18432")
+            require(status == 403 and body["error"]["code"] == "peer.identity_unknown", "TCP trusted forged identity")
+        finally:
+            tcp.terminate()
     before = len(trace())
     op = db.execute("select id from operations where kind='firewall.allow' and status='succeeded' order by id limit 1").fetchone()[0]
     mixed = rpc("/mcp/search", "execute_tools", {"calls": [
@@ -208,29 +246,81 @@ elif surface == "controls":
     require(len(results) == 2 and all(not row.get("isError") for row in results), f"mixed result {str(results)[:600]}")
     require(json.loads(results[1]["content"][0]["text"])["data"]["id"] == op, "wrong PHP operation")
     observed = trace()[before:]
-    require(observed == [backend_request("list")], f"mixed trace {observed}")
-    require(access_traces == [], f"unexpected backend access for refused peers: {access_traces}")
-    socket = r / "backend.sock"
+    require(observed == [], f"mixed trace {observed}")
+    audits = audit_count("allow")
+    socket_path = r / "backend.sock"
     offline = r / "offline.sock"
-    socket.rename(offline)
+    socket_path.rename(offline)
     try:
         # Only the handoff is unavailable. A write must not run again in PHP.
         status, body = request("/api/v1/nodes/2/firewall-rules/allow",
-                               {"port": "31099", "protocol": "tcp", "source": "any"}, ["Idempotency-Key: down"])
+                               {"port": "31099", "protocol": "tcp", "source": "any", "api_token": "fixture-sensitive-input"}, ["Idempotency-Key: down"])
         require(status == 503 and body["error"]["code"] == "firewall.gateway_unavailable", "expected 503")
         require(request(f"/api/v1/operations/{op}")[0] == 200, "PHP unavailable with Rust down")
+        activity = db.execute("select status, error_code, properties from activity_log where command='firewall:allow' order by id desc limit 1").fetchone()
+        require(audit_count("allow") == audits + 1 and activity[:2] == ("failed", "firewall.gateway_unavailable")
+                and "fixture-sensitive-input" not in activity[2], "expected one redacted PHP failure Activity")
         require(not rows(31099) and count() == prior, "write fell back")
     finally:
-        offline.rename(socket)
+        offline.rename(socket_path)
+    audits = audit_count("allow")
     replay = rpc("/mcp", "firewall-allow", {"node": 2, "port": "31010", "protocol": "tcp", "source": "any",
                                            "Idempotency-Key": "route-http-allow"})
     require(not replay.get("isError"), f"cross-client replay: {replay}")
     replay_id = json.loads(replay["content"][0]["text"])["operation"]["id"]
-    require(replay_id == op and count() == prior and not rows(31010), "replay repeated the removed rule")
+    require(replay_id == op and count() == prior and not rows(31010) and audit_count("allow") == audits + 1, "replay repeated the removed rule")
+    require(count() == prior, "refusal or replay admitted work")
+
+    def hold_reply(listener, released):
+        listener.settimeout(20)
+        client, _ = listener.accept()
+        with client, client.makefile("rb") as incoming, socket.socket(socket.AF_UNIX) as upstream:
+            client.settimeout(5)
+            upstream.settimeout(10)
+            upstream.connect(str(offline))
+            request_line = incoming.readline()
+            header_lines = []
+            while line := incoming.readline():
+                if line == b"\r\n":
+                    break
+                header_lines.append(line)
+            size = next(int(line.split(b":", 1)[1]) for line in header_lines if line.lower().startswith(b"content-length:"))
+            upstream.sendall(request_line + b"".join(header_lines) + b"\r\n" + incoming.read(size))
+            with upstream.makefile("rb") as response:
+                require(response.readline().split()[1] == b"202", "Rust did not accept the delayed request")
+                released.wait(20)
+
+    req_id = str(uuid.uuid4())
+    delayed_body = {"port": "31097", "protocol": "tcp", "source": "any"}
+    delayed_headers = ["Idempotency-Key: delayed-reply", "X-Orbit-Request-Id: " + req_id]
+    socket_path = r / "backend.sock"
+    socket_path.rename(offline)
+    released = Event()
+    try:
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind(str(socket_path))
+            listener.listen()
+            pending = pool.submit(hold_reply, listener, released)
+            try:
+                status, body = request(path, delayed_body, delayed_headers)
+            finally:
+                released.set()
+            pending.result()
+        require(status == 503 and body["error"]["code"] == "firewall.gateway_unavailable", "expected timeout 503")
+    finally:
+        socket_path.unlink(missing_ok=True)
+        offline.rename(socket_path)
+    activity = db.execute("select status from activity_log where request_id=?", (req_id,)).fetchall()
+    require(activity == [("succeeded",)] and count() == prior + 1, "PHP repeated the admitted operation or its audit")
+    status, body = request(path, delayed_body, ["Idempotency-Key: delayed-reply"])
+    require(status == 202 and count() == prior + 1, "retry after lost response admitted work")
+    delayed_op = body["data"]["id"]
+    wait(delayed_op, "firewall.allow")
+    delayed_effects = executor_result(delayed_op, 31097)
     print(json.dumps({"surface": surface, "passed": 7, "tools": sorted(tools),
                       "directed_denial": "403 node_access.required", "spoofed_peer_denial": "403 peer.identity_unknown",
-                      "rust_traces_for_denials": access_traces, "mixed_search": [item["name"] for item in results],
-                      "rust_unavailable": status, "php_operation_available": op, "replay_id": replay_id,
+                      "rust_traces_for_denials": access_traces, "tcp_spoof_denied": True, "mixed_search": [item["name"] for item in results],
+                      "rust_unavailable": 503, "delayed_reply": delayed_effects, "php_operation_available": op, "replay_id": replay_id,
                       "operation_delta": count() - prior}))
 else:
     engine = int((args.fixture / "pid/engine").read_text())
@@ -295,12 +385,12 @@ else:
     require(code == 200 and len(trace()) == n, "rollback list did not stay in PHP")
     rust_config = toggle("rust")
     code, rust_list = request("/api/v1/firewall-rules?node=2")
-    require(code == 200 and rust_list["data"] == php_list["data"] and trace()[n:] == [backend_request("list")],
+    require(code == 200 and rust_list["data"] == php_list["data"] and trace()[n:] == [],
             "restored Rust list differs from PHP")
     code, replay = request("/api/v1/nodes/2/firewall-rules/allow",
                            {"port": "2222", "protocol": "tcp", "source": "any"}, ["Idempotency-Key: php-ssh"])
     require(code == 202 and replay["data"]["id"] == php_op and count() == before + 2
-            and len(bus_orders()) == order_count + 1 and trace()[n:] == [backend_request("list"), backend_request("allow")],
+            and len(bus_orders()) == order_count + 1 and trace()[n:] == [backend_request("allow")],
             "restored Rust backend failed to replay the PHP admission")
     access = (r / "fpm-access.log").read_text().splitlines()
     scripts = {line.split()[0] for line in access}

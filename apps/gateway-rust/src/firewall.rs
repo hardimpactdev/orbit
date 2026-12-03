@@ -21,18 +21,16 @@
 
 use std::net::SocketAddr;
 
-use laravel::axum::Extension;
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
-use laravel::axum::response::Response;
+use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{
     Answer, active_peer, allows_serving, error, gateway_db, request_id, respond,
 };
 use crate::engine::{self, WRITER};
-use crate::firewall_ingress::PhpIngress;
 
 pub const KIND: &str = "firewall.allow";
 
@@ -84,7 +82,6 @@ pub struct Prelude {
     pub target: TargetNode,
     pub keyed: Option<(String, String)>,
     pub input: Value,
-    pub swamp: Option<crate::firewall_swamp::SwampContext>,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -107,43 +104,35 @@ pub struct Allow {
 /// The request's Idempotency-Key: none, or the header's values (PHP takes `headers->all()`).
 pub struct Admission {
     key: Option<IdempotencyKey>,
-    swamp: Option<crate::firewall_swamp::SwampContext>,
+    fields: Option<Value>,
 }
 
 impl From<Option<IdempotencyKey>> for Admission {
     fn from(key: Option<IdempotencyKey>) -> Self {
-        Self { key, swamp: None }
+        Self { key, fields: None }
     }
 }
 
 pub struct IdempotencyKey {
     values: Vec<String>,
-    fingerprint: Option<String>,
 }
 
 impl IdempotencyKey {
     pub fn from_mcp(value: String) -> Self {
         Self {
             values: vec![value],
-            fingerprint: None,
         }
     }
 
-    pub fn from_http(headers: &HeaderMap, ingress: Option<Extension<PhpIngress>>) -> Admission {
+    fn from_http(headers: &HeaderMap, fields: Value) -> Admission {
         let values: Vec<_> = headers
             .get_all("idempotency-key")
             .iter()
             .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
             .collect();
-        let (fingerprint, swamp) = ingress
-            .map(|Extension(ingress)| (ingress.fingerprint, ingress.swamp))
-            .unwrap_or_default();
         Admission {
-            key: (!values.is_empty()).then_some(Self {
-                values,
-                fingerprint,
-            }),
-            swamp,
+            key: (!values.is_empty()).then_some(Self { values }),
+            fields: Some(fields),
         }
     }
 }
@@ -151,13 +140,79 @@ impl IdempotencyKey {
 pub async fn allow(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    ingress: Option<Extension<PhpIngress>>,
+    uri: laravel::axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    http(Kind::Allow, peer, node, uri, headers, body).await
+}
+
+pub async fn http(
+    kind: Kind,
+    peer: SocketAddr,
+    node: String,
+    uri: laravel::axum::http::Uri,
+    mut headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // The Unix ingress has already consumed its relay header. A TCP copy stays outside the public handler.
+    headers.remove("x-orbit-ingress-peer");
+    // A disconnected PHP relay must not cancel an admission or leave its Activity running.
+    let response = laravel::task::spawn(http_command(kind, peer, node, uri, headers, body)).await;
+    response.unwrap_or_else(|error| {
+        tracing::error!(%error, "Firewall request task failed");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+async fn http_command(
+    kind: Kind,
+    peer: SocketAddr,
+    node: String,
+    uri: laravel::axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use crate::public_http::{CommandAudit, PublicInput};
+
     let request_id = request_id(&headers);
-    let key = IdempotencyKey::from_http(&headers, ingress);
-    let (status, body) = admitted(peer, &node, &body, key, &request_id).await;
+    let input = PublicInput::from_http(&headers, &uri, body);
+    let command = match kind {
+        Kind::Allow => "firewall:allow",
+        Kind::Deny => "firewall:deny",
+        Kind::Remove => "firewall:remove",
+    };
+    let audit = match CommandAudit::start(command, &request_id, peer, &uri, &input.fields).await {
+        Ok(audit) => audit,
+        Err(error) => {
+            let (status, body) = started(Err(error), kind.name()).await;
+            return respond(status, &request_id, body);
+        }
+    };
+    let key = IdempotencyKey::from_http(&headers, input.fields);
+    let (status, body) = match kind {
+        Kind::Allow => admitted(peer, &node, &input.bytes, key, &request_id).await,
+        Kind::Deny => {
+            crate::firewall_deny::admitted(peer, &node, &input.bytes, key, &request_id).await
+        }
+        Kind::Remove => {
+            crate::firewall_remove::admitted(peer, &node, &input.bytes, key, &request_id).await
+        }
+    };
+    let target = if body["error"]["code"] == "peer.identity_unknown" {
+        None
+    } else {
+        match target_node(&node).await {
+            Ok(node) => node.map(|node| node.id),
+            Err(error) => {
+                tracing::error!(%error, "Activity target lookup failed");
+                None
+            }
+        }
+    };
+    if let Err(error) = audit.finish(target, status.as_u16(), &body).await {
+        tracing::error!(%error, "Activity completion failed");
+    }
     respond(status, &request_id, body)
 }
 
@@ -233,6 +288,18 @@ async fn admit(
     store_rule(&prelude, &data, Kind::Allow, request_id).await
 }
 
+async fn target_node(node: &str) -> laravel::Result<Option<TargetNode>> {
+    if node.bytes().all(|b| b.is_ascii_digit()) && !node.is_empty() {
+        gateway_db()?
+            .query("select id, name, platform, public_ssh_port from nodes where id = ? limit 1")
+            .bind(node.to_owned())
+            .select_one_as::<TargetNode>()
+            .await
+    } else {
+        Ok(None)
+    }
+}
+
 /// The shared front of every firewall mutation, in PHP's order: RequireActiveWireGuardPeer (403 `peer.identity_unknown`), the
 /// `{node}` binding (404 `http.404`), RequireNodeAccess with ServingNode::Target (403 `node_access.required`), then
 /// HandleOperationIdempotency for `kind`: a malformed key is a 422, a key the kind already has replays its Operation (202) or
@@ -250,15 +317,7 @@ pub async fn prelude(
         Err(denied) => return Ok(Err(denied)),
     };
     // Route model binding: a missing or non-numeric Node is a 404 before node access.
-    let target = if node.bytes().all(|b| b.is_ascii_digit()) && !node.is_empty() {
-        gateway_db()?
-            .query("select id, name, platform, public_ssh_port from nodes where id = ? limit 1")
-            .bind(node.to_owned())
-            .select_one_as::<TargetNode>()
-            .await?
-    } else {
-        None
-    };
+    let target = target_node(node).await?;
     let Some(target) = target else {
         return Ok(Err(error(
             StatusCode::NOT_FOUND,
@@ -278,10 +337,7 @@ pub async fn prelude(
     // HandleOperationIdempotency: after access, before the Form Request.
     let keyed = match key.key {
         None => None,
-        Some(IdempotencyKey {
-            values,
-            fingerprint,
-        }) => {
+        Some(IdempotencyKey { values }) => {
             let valid = values.len() == 1
                 && (1..=128).contains(&values[0].len())
                 && values[0]
@@ -295,24 +351,24 @@ pub async fn prelude(
                     json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
                 )));
             }
-            let fingerprint =
-                fingerprint.unwrap_or_else(|| fingerprint_for(kind, target.id, content));
+            let fingerprint = fingerprint_for(kind, target.id, content);
             if let Some(replayed) = replay(kind, &values[0], &fingerprint, request_id).await? {
                 return Ok(Err(replayed));
             }
             Some((values[0].clone(), fingerprint))
         }
     };
-    let input = serde_json::from_slice::<Value>(content)
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let input = key.fields.unwrap_or_else(|| {
+        serde_json::from_slice::<Value>(content)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    });
     Ok(Ok(Prelude {
         consumer: consumer.id,
         target,
         keyed,
         input,
-        swamp: key.swamp,
     }))
 }
 
@@ -342,9 +398,9 @@ pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
             other => other.clone(),
         }
     }
-    let input = match serde_json::from_slice::<Value>(content) {
-        Ok(value) => crate::php_json::encode(&canonical(&value)),
-        Err(_) => format!(
+    let input = match crate::public_http::unique_json(content) {
+        Some(value) => crate::php_json::encode(&canonical(&value)),
+        None => format!(
             "invalid-json:{}",
             hex::encode(sha2::Sha256::digest(content))
         ),
@@ -827,14 +883,13 @@ pub async fn store_rule(
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node.id, "action": action, "port": data.port, "protocol": data.protocol, "source": data.source,
             "comment": comment(label.as_deref()), "retain": false}, "ensure": "present"}});
-    let workflow =
-        match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), node.id, &mut input) {
-            Ok(workflow) => workflow,
-            Err(answer) => {
-                tx.rollback().await?;
-                return Ok((answer, None));
-            }
-        };
+    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, node.id, &mut input).await? {
+        Ok(workflow) => workflow,
+        Err(answer) => {
+            tx.rollback().await?;
+            return Ok((answer, None));
+        }
+    };
     let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id)
         .await?
     {
@@ -848,7 +903,7 @@ pub async fn store_rule(
             return Ok((answer, None));
         }
     };
-    crate::firewall_swamp::start(&mut tx, id, node.id, workflow.as_deref()).await?;
+    crate::firewall_swamp::start(&mut tx, id, node.id, workflow).await?;
     let body = operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((
@@ -1012,20 +1067,6 @@ mod tests {
 
 #[cfg(test)]
 mod fingerprint_tests {
-    #[test]
-    fn public_tcp_headers_cannot_set_an_admissions_fingerprint() {
-        let mut headers = super::HeaderMap::new();
-        headers.insert("idempotency-key", "public".parse().unwrap());
-        headers.insert(
-            "x-orbit-ingress-fingerprint",
-            "ab".repeat(32).parse().unwrap(),
-        );
-        let key = super::IdempotencyKey::from_http(&headers, None)
-            .key
-            .unwrap();
-        assert!(key.fingerprint.is_none());
-    }
-
     /// Values from PHP's OperationRequestFingerprint::make for `firewall:allow` on Node 2 (artisan tinker, this checkout).
     #[test]
     fn the_fingerprint_matches_php() {

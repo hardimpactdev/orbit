@@ -1,54 +1,97 @@
 //! Admission for the existing PHP start queue when the Node cannot execute a firewall order.
 use laravel::axum::http::StatusCode;
 use laravel::db::AnyTransaction;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error};
 
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
-pub enum SwampContext {
-    Ready { workflow: String, ssh: Value },
-    Refused { status: u16, error: Value },
+#[derive(laravel::db::FromRow)]
+struct SshTarget {
+    wireguard_ip: Option<String>,
+    user: String,
+    ssh_host_key_type: Option<String>,
+    ssh_host_key: Option<String>,
 }
 
-pub fn plan(
+pub async fn plan(
+    tx: &mut AnyTransaction<'_>,
     routed: bool,
-    context: Option<&SwampContext>,
     node: i64,
     input: &mut Value,
-) -> Result<Option<String>, Answer> {
+) -> laravel::Result<Result<Option<&'static str>, Answer>> {
     if routed {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    capture(context, node, input).map(Some)
+    let target = tx
+        .query("select wireguard_ip, user, ssh_host_key_type, ssh_host_key from nodes where id = ?")
+        .bind(node)
+        .select_one_as::<SshTarget>()
+        .await?;
+    let Some((host, user, key_type, key)) = target
+        .and_then(|target| {
+            Some((
+                target.wireguard_ip?,
+                target.user,
+                target.ssh_host_key_type?,
+                target.ssh_host_key?,
+            ))
+        })
+        .filter(|(host, user, key_type, key)| {
+            !host.is_empty() && !user.is_empty() && !key_type.is_empty() && !key.is_empty()
+        })
+    else {
+        return Ok(Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "swamp.ssh_target_unavailable",
+            "Official SSH requires the stored target address, user and host key.",
+            json!({}),
+        )));
+    };
+    let public_key = std::env::var("ORBIT_SWAMP_SSH_PUBLIC_KEY").unwrap_or_default();
+    let public_key = public_key.trim();
+    if !valid_identity(public_key) {
+        return Ok(Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "swamp.ssh_identity_unavailable",
+            "Configure the swamp worker SSH public key before starting native SSH work.",
+            json!({}),
+        )));
+    }
+    #[derive(laravel::db::FromRow)]
+    struct Control {
+        node_id: i64,
+    }
+    let control = tx.query("select node_id from node_roles where role = 'swamp' and status in ('active', 'provisioning') limit 1")
+        .select_one_as::<Control>().await?;
+    let Some(control) = control else {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "swamp.node_missing",
+            "No Node holds the swamp role.",
+            json!({}),
+        )));
+    };
+    input["firewall"]["ssh"] = json!({
+        "control_node_id": control.node_id,
+        "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+        "public_key": public_key,
+        "target": {"name": "target", "node_id": node, "host": host, "user": user, "port": 22,
+            "host_keys": [format!("{key_type} {key}")]}
+    });
+    Ok(Ok(Some("operation-firewall-direct")))
 }
 
-/// Capture the private front door's trusted target, or return the same public error it observed.
-fn capture(context: Option<&SwampContext>, node: i64, input: &mut Value) -> Result<String, Answer> {
-    match context {
-        Some(SwampContext::Ready { workflow, ssh })
-            if !workflow.is_empty() && ssh["target"]["node_id"] == node =>
-        {
-            input["firewall"]["ssh"] = ssh.clone();
-            Ok(workflow.clone())
-        }
-        Some(SwampContext::Refused {
-            status,
-            error: reason,
-        }) => Err((
-            StatusCode::from_u16(*status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-            json!({"error":reason}),
-            None,
-        )),
-        _ => Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "spike.swamp_fallback_unavailable",
-            "The Gateway could not prepare the native firewall workflow.",
-            json!({}),
-        )),
-    }
+fn valid_identity(key: &str) -> bool {
+    use base64::Engine as _;
+    key.strip_prefix("ssh-ed25519 ")
+        .and_then(|rest| rest.split(' ').next())
+        .filter(|encoded| encoded.len() == 68 && !key.contains(['\n', '\r']))
+        .and_then(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+        })
+        .is_some_and(|bytes| bytes.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"))
 }
 
 pub async fn start(
@@ -71,26 +114,4 @@ pub async fn start(
         .statement()
         .await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_capture_for_the_admitted_target_can_supply_ssh() {
-        let mut input = json!({"firewall":{"ensure":"present"}});
-        let context = SwampContext::Ready {
-            workflow: "operation-firewall-direct".into(),
-            ssh: json!({"target":{"node_id":2}}),
-        };
-        assert!(capture(None, 2, &mut input).is_err());
-        assert!(capture(Some(&context), 1, &mut input).is_err());
-        assert!(input["firewall"]["ssh"].is_null());
-        assert_eq!(
-            capture(Some(&context), 2, &mut input).unwrap(),
-            "operation-firewall-direct"
-        );
-        assert_eq!(input["firewall"]["ssh"]["target"]["node_id"], 2);
-    }
 }
