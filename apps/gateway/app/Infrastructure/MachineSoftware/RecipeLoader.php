@@ -400,7 +400,7 @@ final readonly class RecipeLoader
                 }
                 $this->object($part, $field, [...($programless ? ['version', 'artifacts'] : ['version', 'artifacts', 'bin']),
                     ...(property_exists($part, 'trust_module') ? ['trust_module'] : []), ...(property_exists($part, 'dev_only') ? ['dev_only'] : []),
-                    ...(property_exists($part, 'node_only') ? ['node_only'] : []),
+                    ...(property_exists($part, 'node_only') ? ['node_only'] : []), ...(property_exists($part, 'install') ? ['install'] : []),
                 ]);
                 // A CLI that only agent Nodes install, through its Tool: the container agent folder leaves it out.
                 $this->require(! property_exists($part, 'node_only') || ($part->node_only === true && $folder === 'agent'), "{$field}.node_only: expected true in the agent folder, or no field.");
@@ -412,7 +412,8 @@ final readonly class RecipeLoader
                 $this->require(array_keys(get_object_vars($artifacts)) === $architectures, "{$field}.artifacts: expected exactly one amd64 pin.");
                 $artifact = $this->artifact($artifacts->{$architectures[0]}, "{$field}.artifacts.{$architectures[0]}", $name, 'artifact', $version);
                 $trustModule = property_exists($part, 'trust_module') ? $this->trustModule($part->trust_module, $folder, $artifact, $field) : null;
-                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'));
+                $install = property_exists($part, 'install') ? $this->install($part->install, $artifact, $field) : null;
+                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'), $install);
             }
             $this->require($parts !== [], "instances.{$folder}: expected at least one part.");
             // Chromium in every container loads the runtime folder's one trust module (docs/reference/development-containers.md#trust).
@@ -447,6 +448,44 @@ final readonly class RecipeLoader
         $this->require(preg_match('/^[a-z0-9][a-z0-9.+-]+$/D', $library) === 1, "{$field}.trust_module.library: expected a Debian package name.");
 
         return ['path' => $path, 'library' => $library];
+    }
+
+    /**
+     * The installer of a part that ships one, such as a Rust release's `install.sh` (docs/reference/development-containers.md#parts-that-ship-an-installer):
+     * `argv`, an argument vector that the host runs in the unpacked tarball or ZIP with a program from its own PATH, such as `sh`, first,
+     * and `remove`, the installer's own records that the host deletes afterwards, because they hold the staging path and would make
+     * every build of the same pin differ.
+     *
+     * Only the scratch folder that the installer runs in and the part's folder are for it to write. So `{part}`, the part's folder, is
+     * the only absolute location an argument names, and the vector must use it; every other path in an argument, a `--name=` value
+     * included, is relative to the scratch folder. An argument is a flag, a plain word or such a path, never one with a space, quote,
+     * `..`, an absolute path, or a path attached to a short option.
+     *
+     * @return array{argv: list<string>, remove: list<string>}
+     */
+    private function install(mixed $value, ArtifactPin $artifact, string $field): array
+    {
+        $install = $this->object($value, "{$field}.install", ['argv', 'remove']);
+        $argv = $this->strings($install->argv, "{$field}.install.argv");
+        $this->require($argv !== [] && preg_match('/^[a-z][a-z0-9-]*$/D', $argv[0]) === 1, "{$field}.install.argv: expected a program name first, such as sh.");
+        $this->require(preg_match('/\.(?:tar\.gz|tgz|tar\.xz|zip)$/', (string) parse_url($artifact->location, PHP_URL_PATH)) === 1, "{$field}.install: expected a tarball or ZIP part.");
+        $segment = '[A-Za-z0-9._,+:-]+';
+        $word = '[A-Za-z0-9._][A-Za-z0-9._,+:-]*';
+        $flag = '--?[A-Za-z0-9][A-Za-z0-9-]*';
+        $placeholder = false;
+        foreach ($argv as $position => $argument) {
+            $this->require($position === 0 || (preg_match("~^(?:{$flag}|(?:{$flag}=)?(?:\\{part\\}|{$word})(?:/{$segment})*)\$~D", $argument) === 1
+                && preg_match('~(?:^|[/=,:])\.\.(?:/|$)|[=,:]/~', $argument) !== 1), "{$field}.install.argv: [{$argument}] is not a flag, a word or a path below the scratch folder or {part}.");
+            $placeholder = $placeholder || str_contains($argument, '{part}');
+        }
+        $this->require($placeholder, "{$field}.install.argv: expected {part}, the folder that the installer fills.");
+        $remove = $this->strings($install->remove, "{$field}.install.remove");
+        foreach ($remove as $path) {
+            $this->require(preg_match('~^(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._*-]*[A-Za-z0-9._-][A-Za-z0-9._*-]*$~D', $path) === 1 && ! in_array('..', explode('/', $path), true),
+                "{$field}.install.remove: [{$path}] is not a path inside the part that holds a name, with a * only in its last segment.");
+        }
+
+        return ['argv' => $argv, 'remove' => $remove];
     }
 
     /** @param array<string, ToolPin> $tools */

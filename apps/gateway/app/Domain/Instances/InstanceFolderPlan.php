@@ -45,6 +45,50 @@ final readonly class InstanceFolderPlan
         ."  cd \"\$(dirname \"\$found\")\" && pwd -P\n  exit 0\nfi\n"
         ."echo \"laravel-lsp-root: no one Laravel application (artisan) at, above or below \$start\" >&2\nexit 1\n";
 
+    /** Where a development deploy step calls the program that installs the image's C toolchain in a default of an older image. */
+    public const string BuildToolchainPath = InstanceHostIntent::RuntimeFolder.'/current/bin/install-build-toolchain';
+
+    /**
+     * Installs the C toolchain of the container image (InstanceImage::BuildPackages) in a container built from an older image, so
+     * that the pinned Rust in this folder can link (docs/reference/development-containers.md#a-default-that-already-runs). It does
+     * nothing while every package has the dpkg status `install ok installed`: `dpkg -s` also succeeds for a package that is only
+     * unpacked or half configured, which a timeout can leave. Otherwise it finishes any unfinished setup, installs through the
+     * `sudo` of `agent`, whose development deploy step runs it, and fails unless every package is then installed.
+     */
+    public static function buildToolchain(): string
+    {
+        return str_replace('{packages}', implode(' ', InstanceImage::BuildPackages), <<<'SH'
+#!/bin/sh
+# Managed by Orbit. Installs the C toolchain of the container image in a container built from an older image.
+set -eu
+
+PACKAGES="{packages}"
+
+# A package is installed once dpkg finished its setup; `dpkg -s` also succeeds for an unpacked or half-configured one.
+missing() {
+    for package in $PACKAGES; do
+        [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" = "install ok installed" ] || return 0
+    done
+    return 1
+}
+
+if ! missing; then
+    exit 0
+fi
+
+# A deploy step runs as `agent`, whose passwordless sudo is the one root path of a container.
+sudo -n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+sudo -n apt-get update -qq
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $PACKAGES
+
+if missing; then
+    echo "install-build-toolchain: $PACKAGES are not all installed" >&2
+    exit 1
+fi
+
+SH);
+    }
+
     /**
      * @return array{runtime: array{path: string, version: string, parts: list<array<string, mixed>>},
      *     agent: array{path: string, version: string, parts: list<array<string, mixed>>, notes: array<string, string>}}
@@ -60,7 +104,7 @@ final readonly class InstanceFolderPlan
         if ($folders->vitePlus instanceof VitePlusHome) {
             $runtime = self::vitePlus($runtime, $folders->vitePlus);
         }
-        $runtime = [...$runtime, 'scripts' => ['btrfstune' => self::Btrfstune, ...($production ? [] : ['laravel-lsp-root' => self::LaravelLspRoot])], ...$mount];
+        $runtime = [...$runtime, 'scripts' => ['btrfstune' => self::Btrfstune, ...($production ? [] : ['laravel-lsp-root' => self::LaravelLspRoot, 'install-build-toolchain' => self::buildToolchain()])], ...$mount];
         // A CLI only agent Nodes install, such as grok, stays out of the containers' agent folder.
         $agent = ['path' => InstanceHostIntent::AgentFolder, 'parts' => self::parts(array_filter($folders->agent, static fn (FolderPin $pin): bool => ! $pin->nodeOnly)),
             'notes' => InstanceNotes::all(), ...$mount];
@@ -91,7 +135,7 @@ final readonly class InstanceFolderPlan
     /**
      * @param  array<string, FolderPin>  $pins
      * @return list<array{name: string, version: string, url: string, archive: string, sha256?: string, sha512?: string, bin: array<string, string>,
-     *     trust_module?: array{source: string, path: string, library: string}}>
+     *     trust_module?: array{source: string, path: string, library: string}, install?: array{argv: list<string>, remove: list<string>}}>
      */
     private static function parts(array $pins): array
     {
@@ -110,6 +154,10 @@ final readonly class InstanceFolderPlan
             $part = $pin->artifact->algorithm === 'sha256'
                 ? [...$base, 'sha256' => $pin->artifact->digest, 'bin' => $pin->bin]
                 : [...$base, 'sha512' => $pin->artifact->digest, 'bin' => $pin->bin];
+            // An installer part runs its command in the unpacked archive; the folder keeps only what the command wrote into the part.
+            if ($pin->install !== null) {
+                $part['install'] = $pin->install;
+            }
             // The trust module's package gives the folder only that module, at `TrustModule`, and nothing in `lib` or `fonts`
             // (docs/reference/development-containers.md#trust).
             $parts[] = $pin->trustModule === null ? $part : [...$part, 'trust_module' => ['source' => $pin->trustModule['path'],
