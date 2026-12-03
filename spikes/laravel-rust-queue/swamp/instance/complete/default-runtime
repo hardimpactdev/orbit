@@ -81,6 +81,9 @@ if [[ -f $base/bus-port ]]; then
         fixture_php bus-keys
     fi
     export ORBIT_ENGINE_KINDS=instance.create
+    if [[ -f $base/finalize ]]; then
+        ORBIT_ENGINE_KINDS+=,instance.finalize
+    fi
     export ORBIT_NATS_SEED ORBIT_EXECUTOR_SIGNING_KEY
     ORBIT_NATS_SEED=$(cat "$base/nats-seed")
     ORBIT_EXECUTOR_SIGNING_KEY=$(cat "$base/signing")
@@ -94,7 +97,10 @@ if [[ $phase == services ]]; then
     echo database >"$base/stage"
     touch "$base/gateway.sqlite"
     php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
-    fixture_php seed >"$base/seed.log" 2>&1
+    fixture_php seed
+    if [[ -f $base/finalize ]]; then
+        php "$base/finalize-fixture.php" "$base" device
+    fi >"$base/seed.log" 2>&1
     if [[ -f $base/bus-port ]]; then
         fixture_php bus-config
         "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
@@ -148,7 +154,7 @@ if [[ $phase == services ]]; then
     exit 1
 fi
 
-[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete)$ ]]
+[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete|reserve|finalize)$ ]]
 field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
@@ -244,7 +250,26 @@ if [[ $phase == cancel-first-completion ]]; then
     exit
 fi
 
-if [[ $phase == create ]]; then
+if [[ $phase == reserve || $phase == finalize ]]; then
+    [[ -f $base/finalize ]]
+    iid=$(( $(cat "$base/high-id") + 1 ))
+    if [[ $phase == reserve ]]; then
+        fixture_php capabilities
+        project=$(field project_id <"$base/admitted.json")
+        [[ $project =~ ^[1-9][0-9]*$ ]]
+        api --interface 127.0.0.3 -H 'Content-Type: application/json' -d '{}' \
+            "http://127.0.0.1:18431/api/v1/conn/projects/$project/reservations" >"$base/reserve-response.json"
+        reservation=$(python3 -c 'import json,re,sys; d=json.load(sys.stdin)["data"]; assert d["instance_id"]==int(sys.argv[1]) and re.fullmatch(r"[a-f0-9-]{36}",d["id"]); print(d["id"])' "$iid" <"$base/reserve-response.json")
+        printf '%s\n' "$reservation" >"$base/reservation"
+        ao=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["create_operation_id"])' <"$base/reserve-response.json")
+    else
+        reservation=$(cat "$base/reservation")
+        [[ $reservation =~ ^[a-f0-9-]{36}$ ]]
+        api --interface 127.0.0.3 -H 'Content-Type: application/json' -H "Idempotency-Key: mig-$fixture-finalize" \
+            -d '{"name":"finalize-proof"}' "http://127.0.0.1:18431/api/v1/conn/reservations/$reservation/finalize" >"$base/finalize-response.json"
+        ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.finalize" and d["target_id"]==int(sys.argv[1]); print(d["id"])' "$iid" <"$base/finalize-response.json")
+    fi
+elif [[ $phase == create ]]; then
     "$base/admit-default" "$placement" 18431 2 >"$base/admitted.json"
     ao=$(field create_operation_id <"$base/admitted.json")
     iid=$(field default_instance_id <"$base/admitted.json")
@@ -278,6 +303,14 @@ for _ in {1..240}; do
     status=$(field status <"$base/$phase-state.json")
     case $status in
         succeeded)
+            if [[ $phase == reserve ]]; then
+                php "$base/finalize-fixture.php" "$base" reserved "$reservation"
+                exit
+            fi
+            if [[ $phase == finalize ]]; then
+                php "$base/finalize-fixture.php" "$base" finalized "$reservation" "$ao"
+                exit
+            fi
             if [[ $phase == clone ]]; then
                 if [[ -f $base/composed ]]; then
                     fixture_php composed-ready "$ao"
