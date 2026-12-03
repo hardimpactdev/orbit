@@ -1,0 +1,33 @@
+{
+  "run_id": "4b6d8774-50a5-454a-aa44-343a09ed51a6",
+  "workflow": "database-server-terminal-pass-through",
+  "candidate_head": "840e4cd6ac",
+  "comparison": {
+    "admission": {
+      "candidate": "rust",
+      "stock": "php"
+    },
+    "candidate": {
+      "database_present": true,
+      "direct_registration": true,
+      "keyed_mcp_replay": true,
+      "status": "succeeded"
+    },
+    "matched": true,
+    "operation_ids": {
+      "php": 580,
+      "rust": 582
+    },
+    "reverb_frames_per_runtime": 5,
+    "scenario": "connection-create",
+    "stock": {
+      "database_present": true,
+      "direct_registration": true,
+      "keyed_mcp_replay": true,
+      "status": "succeeded"
+    }
+  },
+  "cleanup": {
+    "leftovers": 0
+  }
+}
