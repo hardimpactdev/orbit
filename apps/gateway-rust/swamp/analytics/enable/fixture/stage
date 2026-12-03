@@ -101,6 +101,9 @@ remote bash -ec '
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     mkdir "$base/outer" "$SWAMP_CONFIG_DIR"
+    if [[ -r /home/orbit/.config/swamp/auth_verified.json ]]; then
+        cp /home/orbit/.config/swamp/auth_verified.json "$SWAMP_CONFIG_DIR/"
+    fi
     cd "$base/outer"
     swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
     cp ../paired.yaml "workflows/workflow-$name.yaml"

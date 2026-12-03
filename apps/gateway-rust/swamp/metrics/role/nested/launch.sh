@@ -7,6 +7,9 @@ export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config"
 export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh"
+if [[ -r /home/orbit/.config/swamp/auth_verified.json ]]; then
+    cp /home/orbit/.config/swamp/auth_verified.json "$SWAMP_CONFIG_DIR/"
+fi
 ssh-keygen -q -t ed25519 -N '' -f "$base/host"
 ssh-keygen -q -t ed25519 -N '' -f "$base/id"
 read -r type key _ <"$base/host.pub"
@@ -21,8 +24,14 @@ if [[ $owner == stock-php ]]; then
     cp -a "$bundle/swamp/extensions" .
     cp "$bundle/grants/"*.yaml grants/
     printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
-    swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
-    swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
+    pulled=.swamp/pulled-extensions/@swamp
+    mkdir -p "$pulled"
+    for extension in ssh cfgmgmt; do
+        source=/home/orbit/orbit/swamp/$pulled/$extension
+        version=$(python3 -c 'import json,sys; print(json.load(open("extensions/models/upstream_extensions.json"))["@swamp/"+sys.argv[1]]["version"])' "$extension")
+        grep -Fxq "version: $version" "$source/manifest.yaml"
+        cp -a "$source" "$pulled/"
+    done
     swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
     for token in serve-driver user-run user-read worker-access; do
         case "$token" in
