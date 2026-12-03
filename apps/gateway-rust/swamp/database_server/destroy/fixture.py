@@ -33,7 +33,11 @@ def api(base, method, route, payload=None, key=None):
             return result.status, json.load(result)["data"]
     except HTTPError as error:
         with error:
-            return error.code, json.load(error).get("error", {}).get("code")
+            try:
+                code = json.load(error).get("error", {}).get("code")
+            except json.JSONDecodeError:
+                raise AssertionError(f"{method} {route}: HTTP {error.code} without a Gateway envelope") from None
+            return error.code, code
 
 
 def mcp_start(base, tool, selector, key, selector_name="database_server", **fields):
