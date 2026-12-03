@@ -18,7 +18,8 @@ final readonly class RustInstanceFleet
     /** Read compatibility before the create projection takes its SQLite writer. */
     public function available(): bool
     {
-        return config()->string('orbit.rust_family_sockets.instance') !== ''
+        return in_array(InstanceFleetOperation::Kind, config()->array('orbit.rust_receipt_plans'), true)
+            && config()->string('orbit.rust_family_sockets.instance') !== ''
             && $this->worker->supportsLocalPlan(self::Plan);
     }
 

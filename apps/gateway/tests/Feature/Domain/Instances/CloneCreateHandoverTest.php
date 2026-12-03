@@ -878,8 +878,22 @@ it('ends a wait cancelled before its start without running it', function (): voi
         ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->exists())->toBeFalse();
 });
 
+it('leaves Fleet on PHP by default with the instance Rust family selected', function (): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_family_sockets.instance' => '/run/instance.sock',
+        'orbit.rust_receipt_plans' => []]);
+    $this->bus = fleetBus();
+    app()->instance(MachineBus::class, $this->bus);
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $rustReady = app(RustInstanceFleet::class)->available();
+    $fleet = app(InstanceFleetOperation::class)->admit($create, rustReady: $rustReady)->refresh();
+
+    expect($rustReady)->toBeFalse()
+        ->and(RustInstanceFleet::owns($fleet))->toBeFalse()
+        ->and($fleet->lock_key)->toBeNull();
+});
+
 it('keeps the Rust Fleet admission unfenced and projects its bound settled verdict', function (): void {
-    config(['orbit.engine.kinds' => ['instance.create']]);
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_receipt_plans' => [InstanceFleetOperation::Kind]]);
     $this->bus = fleetBus();
     app()->instance(MachineBus::class, $this->bus);
     $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
@@ -917,7 +931,7 @@ it('keeps the Rust Fleet admission unfenced and projects its bound settled verdi
 });
 
 it('cancels the queued Rust Fleet with no signed start', function (): void {
-    config(['orbit.engine.kinds' => ['instance.create']]);
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_receipt_plans' => [InstanceFleetOperation::Kind]]);
     $this->bus = fleetBus();
     app()->instance(MachineBus::class, $this->bus);
     $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));

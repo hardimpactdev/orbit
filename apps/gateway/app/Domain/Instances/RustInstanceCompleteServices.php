@@ -183,6 +183,11 @@ final readonly class RustInstanceCompleteServices
             || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)) {
             return $this->refused('checkout-or-files');
         }
+        $content = ValidatedData::string($process['content']);
+        $storeType = $observed['store']['type'] ?? null;
+        if ($storeType !== (self::nodeProcess($content) ? 'symlink' : 'directory')) {
+            return $this->refused('node-store-process-shape');
+        }
         $storeChanges = $this->storeChanges($read, $at, $observed, $runtime->instance_id);
         if ($storeChanges === null) {
             return $this->refused('node-store');
@@ -194,7 +199,6 @@ final readonly class RustInstanceCompleteServices
         if ($workspaceChanges === null) {
             return $this->refused(hrtime(true) / 1e9 >= $deadline ? 'workspace-deadline' : 'workspace-inventory');
         }
-        $content = ValidatedData::string($process['content']);
         $demand = $this->nodeDemand($read, $at, ValidatedData::string($workspace), $content);
         if ($demand === null) {
             return $this->refused('node-demand');
@@ -302,7 +306,7 @@ final readonly class RustInstanceCompleteServices
             return $this->refused('node-demand-environment-override');
         }
         $pin = $facts['node-pin'];
-        if (($pin['state'] ?? null) !== 'absent' && ($pin['type'] ?? null) !== 'file') {
+        if (($pin['type'] ?? null) !== 'file') {
             return $this->refused('node-demand-pin-kind');
         }
         $home = dirname(self::PrivateStore);
@@ -315,7 +319,7 @@ final readonly class RustInstanceCompleteServices
             'node-cache' => ['action' => 'file.ensure', 'input' => ['at' => $at, 'state' => 'directory', 'path' => $cache,
                 'owner' => ['uid' => InstanceHostIntent::AppUid, 'gid' => InstanceHostIntent::AppGid, 'mode' => '0775']]],
             'node-select' => ['action' => 'vite.node.select', 'input' => $context,
-                'expect' => ['source' => ($pin['type'] ?? null) === 'file' ? '.node-version' : 'default'], 'capture' => 'node_version'],
+                'expect' => ['source' => '.node-version'], 'capture' => 'node_version'],
             'node-install' => ['action' => 'vite.node.install', 'input' => ['context' => $context],
                 'from_step' => 'node-select', 'receipt_expect' => ['integer_changes' => true]],
         ];
