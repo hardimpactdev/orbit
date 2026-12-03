@@ -11,7 +11,11 @@ assets=${4:?asset directory with NATS, Vaultwarden and Bitwarden CLI}
 mode=${5:-pair}
 [[ $mode == pair || $mode == stock-only || $mode == extended ]]
 for volume in / /srv/inner-pool; do
-    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+    used=$(df --output=pcent "$volume" | tail -1 | tr -dc 0-9)
+    if [[ $used -ge 75 ]]; then
+        printf 'Vault proof requires room for two disposable Gateways. %s is %s%% full.\n' "$volume" "$used" >&2
+        exit 1
+    fi
 done
 remote() {
     sudo -n incus exec nested-gateway \
