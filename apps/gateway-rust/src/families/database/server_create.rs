@@ -19,7 +19,7 @@ use orbit_nats::machine::{NodeCapabilities, Outcome};
 use sha2::{Digest, Sha256};
 
 use super::engine as worker;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -32,11 +32,14 @@ const KIND: &str = "database_server.create";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/database-servers", admit);
+        route.post(
+            "/v1/database-servers",
+            super::public_server_create::dispatch,
+        );
     });
 }
 
-async fn admit(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(ingress): Extension<PhpIngress>,
     headers: HeaderMap,
@@ -161,16 +164,24 @@ async fn admit(
     }.await)
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub(crate) struct Input {
     slug: String,
     node_id: i64,
     #[serde(default = "mysql")]
     driver: String,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     tag: Option<Value>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     port: Option<Value>,
 }
 
@@ -182,16 +193,16 @@ fn mysql() -> String {
     "mysql".into()
 }
 
-struct Create {
-    slug: String,
-    node_id: i64,
-    driver: String,
-    tag: String,
-    port: u16,
+pub(super) struct Create {
+    pub(super) slug: String,
+    pub(super) node_id: i64,
+    pub(super) driver: String,
+    pub(super) tag: String,
+    pub(super) port: u16,
 }
 
 impl Input {
-    fn validate(self) -> Result<Create, Answer> {
+    pub(super) fn validate(self) -> Result<Create, Answer> {
         if self.slug.len() > 63
             || !self.slug.split('-').all(|segment| {
                 !segment.is_empty()
@@ -266,12 +277,12 @@ fn valid_tag(tag: &str, driver: &str) -> bool {
 }
 
 #[derive(laravel::db::FromRow)]
-struct PublishedPort {
-    name: String,
-    mapping: String,
+pub(super) struct PublishedPort {
+    pub(super) name: String,
+    pub(super) mapping: String,
 }
 
-fn published_port(spec: &str) -> Option<u16> {
+pub(super) fn published_port(spec: &str) -> Option<u16> {
     fn port(value: &str) -> Option<u16> {
         let value = value.trim().trim_start_matches('+');
         if value.starts_with('0') {
@@ -506,8 +517,8 @@ pub(super) struct Server {
     pub driver: String,
     pub status: String,
     pub default_open: Option<bool>,
-    tag: String,
-    port: i64,
+    pub(super) tag: String,
+    pub(super) port: i64,
 }
 
 pub(super) async fn server(

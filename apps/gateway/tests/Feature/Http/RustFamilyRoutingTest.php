@@ -469,36 +469,18 @@ it('keeps excluded database writes in PHP while forwarding reads to Rust', funct
     Http::assertSentCount(1);
 });
 
-it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
-    config([
-        'orbit.rust_families' => 'database_server_create', 'orbit.rust_socket' => '/test/valkey.sock',
-        'orbit.rust_database_server_create_node' => (string) $this->target->id,
-    ]);
-    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+it('forwards database server creation input unchanged', function (string $driver): void {
+    config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
     $route = '/api/v1/database-servers';
-    $body = ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis'];
-    $this->postJson($route, $body, ['Idempotency-Key' => 'fresh-valkey'])
+    $body = ['slug' => 'server-new', 'node_id' => $this->target->id, 'driver' => $driver, 'tag' => 'custom'];
+    $this->postJson($route, $body, ['Idempotency-Key' => 'server-create'])
         ->assertAccepted()->assertJsonPath('data.id', 138);
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$route
         && $request->data() === $body
-        && $request->hasHeader('Idempotency-Key', 'fresh-valkey')
+        && $request->hasHeader('Idempotency-Key', 'server-create')
         && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
-
-    $this->postJson($route, [...$body, 'tag' => null])->assertUnprocessable();
-    $this->postJson($route, [...$body, 'driver' => 'unknown'])->assertUnprocessable();
-    $this->postJson($route, [...$body, 'driver' => 'pgsql'])->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-    $this->postJson($route, [...$body, 'tag' => '8.1.3'])->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-
-    DatabaseServer::query()->create([
-        ...$body, 'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
-    ]);
-    $this->postJson($route, $body)->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-    Http::assertSentCount(1);
-});
+})->with(['redis', 'pgsql', 'mysql']);
 
 it('serves database server reads in PHP with the Rust socket configured', function (): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/valkey.sock']);
@@ -514,11 +496,10 @@ it('serves database server reads in PHP with the Rust socket configured', functi
     Http::assertNothingSent();
 });
 
-it('returns a server create to PHP on an explicit pre-admission decline and preserves public route errors', function (string $code, int $status): void {
+it('preserves Rust errors for database server writes', function (string $code, int $status): void {
     config([
-        'orbit.rust_families' => 'database_server,database_server_create',
+        'orbit.rust_families' => 'database_server',
         'orbit.rust_socket' => '/test/valkey.sock',
-        'orbit.rust_database_server_create_node' => (string) $this->target->id,
     ]);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     Http::fake(fn () => Http::response(['error' => ['code' => $code, 'message' => 'Test reply.']], $status));
@@ -530,14 +511,8 @@ it('returns a server create to PHP on an explicit pre-admission decline and pres
         $this->deleteJson($path.'/missing'),
     ];
 
-    if ($status === 409 && $code !== 'operation.target_busy') {
-        $responses[0]->assertServiceUnavailable()->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-        $responses[1]->assertStatus($status)->assertJsonPath('error.code', $code);
-        $responses[2]->assertStatus($status)->assertJsonPath('error.code', $code);
-    } else {
-        foreach ($responses as $response) {
-            $response->assertStatus($status)->assertJsonPath('error.code', $code);
-        }
+    foreach ($responses as $response) {
+        $response->assertStatus($status)->assertJsonPath('error.code', $code);
     }
 
     Http::assertSentCount(3);

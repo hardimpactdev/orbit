@@ -19,7 +19,7 @@ use crate::{
     engine, firewall,
     firewall_ingress::PhpIngress,
     firewall_notices, firewall_swamp,
-    public_http::{CommandAudit, PublicInput, unique_json},
+    public_http::{CommandAudit, PublicInput},
 };
 
 use super::vault_catalog;
@@ -155,7 +155,15 @@ async fn prepare(
         Method::DELETE => "vault.teardown",
         _ => "vault.sync",
     };
-    let replay = match identity(headers, body, method == Method::PUT) {
+    let replay = match credential_admission::untargeted_replay(
+        headers,
+        body,
+        if method == Method::PUT {
+            &["client_secret", "master_password"]
+        } else {
+            &[]
+        },
+    ) {
         Ok(replay) => replay,
         Err(answer) => return Ok(answer),
     };
@@ -177,60 +185,6 @@ async fn prepare(
     })
     .await
     .unwrap_or_else(unavailable))
-}
-
-fn identity(headers: &HeaderMap, body: &[u8], setup: bool) -> Result<Option<Replay>, Answer> {
-    let mut keys = headers.get_all("idempotency-key").iter();
-    let Some(key) = keys.next() else {
-        return Ok(None);
-    };
-    let Some(key) = key.to_str().ok().filter(|key| {
-        keys.next().is_none()
-            && (1..=128).contains(&key.len())
-            && key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-    }) else {
-        return Err(validation(
-            "Idempotency-Key",
-            "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-        ));
-    };
-    use sha2::{Digest, Sha256};
-    let body = match unique_json(body) {
-        Some(mut value) => {
-            if setup && let Some(fields) = value.as_object_mut() {
-                fields.remove("client_secret");
-                fields.remove("master_password");
-            }
-            crate::php_json::encode(&canonical(value))
-        }
-        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
-    };
-    // Laravel fingerprints the route parameter array before the canonical input.
-    let fingerprint = hex::encode(Sha256::digest(format!(
-        "{{\"target\":[],\"input\":{}}}",
-        crate::php_json::encode(&json!(body))
-    )));
-    Ok(Some(Replay {
-        key: key.to_owned(),
-        fingerprint,
-    }))
-}
-
-fn canonical(value: Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, canonical(value)))
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into_iter()
-                .collect(),
-        ),
-        value => value,
-    }
 }
 
 fn parse(method: Method, body: &[u8]) -> Result<Admission, Answer> {
@@ -734,13 +688,19 @@ mod tests {
         )]);
         let request =
             br#"{"url":"https://vault.orbit","client_secret":"one","master_password":"two"}"#;
-        let replay = identity(&headers, request, true).unwrap().unwrap();
+        let replay = credential_admission::untargeted_replay(
+            &headers,
+            request,
+            &["client_secret", "master_password"],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             replay.fingerprint,
-            identity(
+            credential_admission::untargeted_replay(
                 &headers,
                 br#"{"master_password":"next","url":"https://vault.orbit"}"#,
-                true
+                &["client_secret", "master_password"]
             )
             .unwrap()
             .unwrap()

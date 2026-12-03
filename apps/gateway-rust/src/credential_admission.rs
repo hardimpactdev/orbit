@@ -3,14 +3,19 @@
 use std::time::Duration;
 
 use laravel::axum::{
-    Json, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+    Json,
+    extract::rejection::JsonRejection,
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::vault_public;
-use crate::families::database::{public_sql, public_update, server_close, user_create};
+use crate::families::database::{
+    public_server_create, public_sql, public_update, server_close, server_create, user_create,
+};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -58,6 +63,9 @@ pub(crate) enum Operation {
     ServerDestroy {
         slug: String,
         server: i64,
+    },
+    DatabaseServerCreate {
+        input: server_create::Input,
     },
     DatabaseUpdate {
         slug: String,
@@ -179,6 +187,15 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::DatabaseServerCreate { input } => {
+                public_server_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    input,
+                )
+                .await
+            }
             Operation::DatabaseUpdate {
                 slug,
                 connection,
@@ -232,4 +249,65 @@ fn unavailable() -> Answer {
         "The Gateway could not reach the handler for this family.",
         json!({}),
     )
+}
+
+pub(crate) fn untargeted_replay(
+    headers: &HeaderMap,
+    body: &[u8],
+    secrets: &[&str],
+) -> Result<Option<Replay>, Answer> {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
+        return Ok(None);
+    };
+    let Some(key) = key.to_str().ok().filter(|key| {
+        keys.next().is_none()
+            && (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+    }) else {
+        return Err(activity_http::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key":["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+        ));
+    };
+    use sha2::{Digest, Sha256};
+    let body = match crate::public_http::unique_json(body) {
+        Some(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                for secret in secrets {
+                    fields.remove(*secret);
+                }
+            }
+            crate::php_json::encode(&canonical(value))
+        }
+        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
+    };
+    // Laravel fingerprints the route parameter array before the canonical input.
+    let fingerprint = hex::encode(Sha256::digest(format!(
+        "{{\"target\":[],\"input\":{}}}",
+        crate::php_json::encode(&json!(body))
+    )));
+    Ok(Some(Replay {
+        key: key.to_owned(),
+        fingerprint,
+    }))
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
+        value => value,
+    }
 }

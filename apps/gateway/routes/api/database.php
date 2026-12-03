@@ -51,7 +51,7 @@ Route::middleware([
     Route::get('database-servers', [DatabaseServersController::class, 'index'])
         ->name('database:server:list');
     Route::post('database-servers', [DatabaseServersController::class, 'store'])
-        ->middleware(RouteRustFamily::class.':database_server_create')->name('database:server:create');
+        ->name('database:server:create');
     Route::get('database-servers/{database_server}', [DatabaseServersController::class, 'show'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->name('database:server:show');

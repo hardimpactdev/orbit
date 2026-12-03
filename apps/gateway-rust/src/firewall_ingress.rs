@@ -252,15 +252,13 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(connection, action)| !connection.is_empty() && action == "users");
     let public_database_server = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
-        && matches!(
-            *request.method(),
-            axum::http::Method::PATCH | axum::http::Method::DELETE
-        )
-        && request
-            .uri()
-            .path()
-            .strip_prefix("/api/v1/database-servers/")
-            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+        && ((request.method() == axum::http::Method::POST && path == "/api/v1/database-servers")
+            || (matches!(
+                *request.method(),
+                axum::http::Method::PATCH | axum::http::Method::DELETE
+            ) && path
+                .strip_prefix("/api/v1/database-servers/")
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))));
     let public_vault = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && matches!(
             (request.method(), path),
