@@ -260,6 +260,20 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
             };
             assert_caddy(case.name, &actual, &case.expected);
             super::super::validate_caddy_snapshot(&actual)?;
+            if case.name == "cluster_router_set" {
+                let after = Catalog {
+                    routes: &catalog.routes[1..],
+                    ..catalog
+                };
+                let (withdrawal, guard) =
+                    capture_withdrawal(&mut tx, case.node_id, &node, &catalog, &after).await?;
+                let desired = capture_catalog(&mut tx, case.node_id, &node, &after, None).await?;
+                let (previous, digest) = super::super::validate_caddy_snapshot(&case.expected)?;
+                assert_eq!(withdrawal["content"], desired["content"]);
+                assert_ne!(withdrawal["content"], previous);
+                assert_eq!(withdrawal["from_sha256"], digest);
+                assert_eq!(guard, json!({"caddy":digest,"caddy_content":previous}));
+            }
             if case.name == "role_add" {
                 assert!(
                     !CertificateMarkers::capture(&mut tx, case.node_id)

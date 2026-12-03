@@ -8,7 +8,7 @@ use std::{borrow::Cow, net::Ipv4Addr};
 
 use laravel::db::AnyTransaction;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     CaddyListener, CaddyNode, CaddySite,
@@ -169,6 +169,27 @@ pub async fn capture_catalog(
         None => stored,
     };
     render_catalog(node, catalog, &view)
+}
+
+/// Capture the Caddy portion of a withdrawal and its guard from one marker
+/// snapshot. The route admission supplies both whole-Node catalogs.
+pub async fn capture_withdrawal(
+    tx: &mut AnyTransaction<'_>,
+    node_id: i64,
+    node: &CaddyNode<'_>,
+    before: &Catalog<'_>,
+    after: &Catalog<'_>,
+) -> laravel::Result<(Value, Value)> {
+    ensure_available(tx, node_id).await?;
+    let certificates = CertificateMarkers::capture(tx, node_id).await?;
+    let before = render_catalog(node, before, &certificates)?;
+    let after = render_catalog(node, after, &certificates)?;
+    let (previous, digest) = super::validate_caddy_snapshot(&before)?;
+    let (desired, _) = super::validate_caddy_snapshot(&after)?;
+    Ok((
+        json!({"from_sha256":digest,"content":desired}),
+        json!({"caddy":digest,"caddy_content":previous}),
+    ))
 }
 
 fn gateway_site<'a>(input: &GatewaySite<'a>, address: Ipv4Addr) -> Site<'a> {
