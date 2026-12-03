@@ -2,6 +2,7 @@
 
 pub mod broadcast;
 pub mod container;
+pub mod container_operation;
 pub mod native_record;
 pub mod request;
 pub mod trigger;
