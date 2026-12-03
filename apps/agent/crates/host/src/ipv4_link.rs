@@ -64,12 +64,12 @@ impl VethTarget {
         system: &impl System,
         network: &Network<'_>,
     ) -> Result<Vec<Value>, Failure> {
+        // A family filter hides links that do not yet have an address in that family.
         let entries = network.json(
             system,
             &[
                 "-json",
                 "-details",
-                "-4",
                 "address",
                 "show",
                 "dev",
@@ -149,4 +149,70 @@ pub(crate) fn failed() -> Failure {
         "ipv4.command_failed",
         "cannot observe or converge the IPv4 resource",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, time::Duration};
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct EmptyVeth;
+
+    impl System for EmptyVeth {
+        fn root(&self) -> &Path {
+            Path::new("/")
+        }
+
+        fn run(&self, _: u32, _: &[String]) -> Result<String, String> {
+            Err("unexpected command".to_owned())
+        }
+
+        fn status(&self, _: u32, _: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+            Err("unexpected status".to_owned())
+        }
+
+        fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
+            Err("unexpected change".to_owned())
+        }
+
+        fn run_clean(&self, _: Duration, _: &[String]) -> Result<String, String> {
+            Err("unexpected clean command".to_owned())
+        }
+
+        fn blob(&self, _: &str) -> Result<Vec<u8>, String> {
+            Err("unexpected blob".to_owned())
+        }
+
+        fn exec_bounded(&self, _: u32, argv: &[String], _: usize) -> Result<crate::Exit, String> {
+            assert_eq!(
+                argv,
+                [IP, "-json", "-details", "address", "show", "dev", "vp0"]
+            );
+            Ok(crate::Exit {
+                code: Some(0),
+                stdout: json!([{
+                    "ifname": "vp0", "ifindex": 11, "ifalias": "a".repeat(64),
+                    "linkinfo": {"info_kind": "veth"}, "addr_info": [],
+                }])
+                .to_string()
+                .into_bytes(),
+                stderr: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn ipv4_address_read_qualifies_an_owned_veth_without_addresses() {
+        let target: VethTarget = serde_json::from_value(json!({
+            "interface": "vp0", "ifindex": 11,
+            "namespace": {"path": "/run/probes/slot/pin", "owner": "a".repeat(64), "device": 3, "inode": 4},
+        })).expect("typed target");
+        assert!(target
+            .addresses(&EmptyVeth, &Network::Host)
+            .expect("owned empty veth")
+            .is_empty());
+    }
 }
