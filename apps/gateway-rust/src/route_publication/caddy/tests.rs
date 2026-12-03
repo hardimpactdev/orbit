@@ -31,6 +31,7 @@ struct Case<'a> {
     #[serde(borrow)]
     catalog: Sources<'a>,
     expected: Value,
+    contributions: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +166,7 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
         assert_eq!(withdrawn_route_scopes(&leaves, &renewed[1..]).len(), 1);
         assert_eq!(changed_route_leaves(&leaves, &renewed[1..]).len(), 1);
 
+        let mut extension_site = None;
         for case in fixture.cases {
             if case.name == "role_remove" {
                 tx.query("update settings set value = 'published' where id = 4")
@@ -184,18 +186,78 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
                 ingress: case.ingress,
                 expects_caddy: true,
             };
+            let routes = if case.name == "analytics_tracking_after" {
+                use super::tracking::{TrackingRoute, TrackingRouter};
+
+                let mut routes = case.catalog.routes;
+                routes.retain(|route| route.scope != "route-58-router");
+                let router = TrackingRouter {
+                    node: case.node_id,
+                    ingress_upstream: "10.44.0.10".to_owned(),
+                };
+                routes.extend(
+                    TrackingRoute {
+                        id: 58,
+                        domain: "analytics.checkout.orbit",
+                        sites_published: true,
+                        retiring: false,
+                        analytics_upstream: Some("10.44.0.10:8000"),
+                        router: Some(&router),
+                        ingress: None,
+                        secondary: &[],
+                    }
+                    .sites_on(case.node_id),
+                );
+                routes
+            } else {
+                case.catalog.routes
+            };
             let catalog = Catalog {
                 gateway: case.catalog.gateway,
                 metrics: &case.catalog.metrics,
                 service_metrics: case.catalog.service_metrics,
-                routes: &case.catalog.routes,
+                routes: &routes,
                 websocket: case.catalog.websocket,
                 analytics: case.catalog.analytics,
                 activation: case.catalog.activation,
                 ..Catalog::default()
             };
             let plan = case.plan.map(|plan| &plans[plan]);
-            let actual = capture_catalog(&mut tx, case.node_id, &node, &catalog, plan).await?;
+            let actual = if let Some(contributions) = case.contributions {
+                let contributions = super::super::contributions::Contributions::from_provider(
+                    case.node_id,
+                    &serde_json::to_vec(&contributions)?,
+                )?;
+                let markers = CertificateMarkers::capture(&mut tx, case.node_id).await?;
+                let actual = contributions.with_sites(|sites| {
+                    render_catalog(
+                        &node,
+                        &Catalog {
+                            contributions: sites,
+                            ..catalog
+                        },
+                        &markers,
+                    )
+                })?;
+                let site = actual["content"]
+                    .as_str()
+                    .unwrap()
+                    .split_once("# orbit: ai-router ")
+                    .expect("extension site is absent")
+                    .1
+                    .to_owned();
+                if let Some(before) = &extension_site {
+                    assert_eq!(
+                        &site, before,
+                        "adding Analytics tracking changed the AI Router site"
+                    );
+                } else {
+                    extension_site = Some(site);
+                }
+                actual
+            } else {
+                capture_catalog(&mut tx, case.node_id, &node, &catalog, plan).await?
+            };
             assert_caddy(case.name, &actual, &case.expected);
             super::super::validate_caddy_snapshot(&actual)?;
             if case.name == "role_add" {
@@ -228,6 +290,11 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
             tx.query("delete from route_withdrawal_holds")
                 .statement()
                 .await?;
+            if case.name == "role_remove" {
+                tx.query("update settings set value = null where id = 4")
+                    .statement()
+                    .await?;
+            }
         }
         tx.rollback().await
     })

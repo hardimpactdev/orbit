@@ -61,6 +61,30 @@ jobs:
                   UUID(leg["run_id"])
               else:
                   assert leg["run_id"].startswith("engine-")
+          if len(owners) == 2:
+              stock, rust = [json.loads((directory / f"{owner}.json").read_text()) for owner in owners]
+              if "reverb_frames" in stock or "reverb_frames" in rust:
+                  # The native workflow reports its own additional within-state progress. Compare
+                  # exact public envelope fields at the lifecycle transitions across both channels.
+                  def lifecycle(leg):
+                      selected = []
+                      seen = {}
+                      for frame in leg["reverb_frames"]:
+                          data = frame["payload"]["data"]
+                          if "sequence" in data:
+                              progress = frame["channel"]
+                              status = data["status"]
+                              sequence = data.pop("sequence")
+                              previous = seen.get(progress)
+                              if previous is not None:
+                                  assert sequence >= previous[1], (leg["owner"], progress, sequence, previous)
+                              seen[progress] = (status, sequence)
+                              if previous is not None and status == previous[0]:
+                                  continue
+                          selected.append(frame)
+                      return selected
+                  assert lifecycle(stock) == lifecycle(rust), "Metrics HTTP Reverb lifecycle differs"
+                  assert stock["mcp_reverb_frames"] == rust["mcp_reverb_frames"], "Metrics MCP Reverb response differs"
           print("paired observations verified" if len(owners) == 2 else "stock observation verified")
           PYTHON
   - name: verify-observations

@@ -7,7 +7,7 @@ owner=$2
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
     -addext 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.2' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
 php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $base/native-candidate ]]; then
     cd "$base/repo"
     swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
         --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
@@ -22,6 +22,21 @@ if [[ $owner == stock-php ]]; then
         sleep 1
     done
     test -e "$base/enrolled"
+    swamp_cert="$base/cert.pem"
+    swamp_key="$base/tls.key"
+    swamp_ca="$base/cert.pem"
+    if [[ -f $base/native-candidate ]]; then
+        swamp_cert="$base/swamp-leaf.pem"
+        swamp_key="$base/swamp-leaf.key"
+        swamp_ca="$base/swamp-ca.pem"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp-proof-ca \
+            -addext 'basicConstraints=critical,CA:TRUE' -keyout "$base/swamp-ca.key" -out "$swamp_ca" >>"$base/tls.log" 2>&1
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+            -keyout "$swamp_key" -out "$base/swamp-leaf.csr" >>"$base/tls.log" 2>&1
+        printf 'subjectAltName=DNS:swamp.orbit\nextendedKeyUsage=serverAuth\n' >"$base/swamp-leaf.ext"
+        openssl x509 -req -in "$base/swamp-leaf.csr" -CA "$swamp_ca" -CAkey "$base/swamp-ca.key" -CAcreateserial \
+            -days 1 -extfile "$base/swamp-leaf.ext" -out "$swamp_cert" >>"$base/tls.log" 2>&1
+    fi
     cat >"$base/Caddyfile" <<CADDY
 {
     admin off
@@ -30,12 +45,12 @@ if [[ $owner == stock-php ]]; then
 }
 https://swamp.orbit {
     bind 127.0.0.1
-    tls $base/cert.pem $base/tls.key
+    tls $swamp_cert $swamp_key
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
     XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
-    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$swamp_ca"
     export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN
     read -r ORBIT_SWAMP_RUN_TOKEN <"$base/user-run.token"
     read -r ORBIT_SWAMP_READ_TOKEN <"$base/user-read.token"
@@ -85,6 +100,14 @@ sudo -n "$base/docker/docker" run -d --name "$name" --network host --log-driver 
     --entrypoint /entrypoint.sh ghcr.io/plausible/community-edition:v3.2.1 run >/dev/null
 before=$(sudo -n "$base/docker/docker" inspect --format '{{.Id}} {{.State.StartedAt}}' "$name")
 timeout 36 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8000/api/health; do sleep .3; done'
+if [[ -f $base/reverb.sh ]]; then
+    bash "$base/reverb.sh" "$base"
+    if [[ $owner == rust ]]; then
+        printf 'APP_KEY=%s\n' "$APP_KEY" > .env
+        export ORBIT_RUST_DIRECT_BROADCAST=true
+        export ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+    fi
+fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222
     mkdir "$base/keys"
@@ -99,9 +122,19 @@ if [[ $owner == rust ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
     export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
     export ORBIT_RUST_RECEIPT_PLANS=analytics.update
+    if [[ -f $base/native-candidate ]]; then
+        export ORBIT_RUST_RECEIPT_PLANS=''
+        export ORBIT_RUST_SWAMP_ENVIRONMENT="$base/gateway.env"
+        printf 'ORBIT_SWAMP_RUN_TOKEN=%s\n' "$ORBIT_SWAMP_RUN_TOKEN" >"$ORBIT_RUST_SWAMP_ENVIRONMENT"
+    fi
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+    export ORBIT_RUST_FAMILIES=analytics ORBIT_RUST_SOCKET="$base/http.sock"
+    env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_SWAMP_READ_TOKEN -u ORBIT_RUST_SWAMP_ENVIRONMENT ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+        "$base/worker" serve >"$base/rust-http.log" 2>&1 &
+    timeout 15 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    progress_pid=$!
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .1; done' _ "$base/consumer.log"
     sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1
     sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
@@ -109,7 +142,22 @@ if [[ $owner == rust ]]; then
 fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 -v >"$base/queue.log" 2>&1 &
+if [[ $owner == stock-php || -f $base/native-candidate ]]; then
+    progress_pid=$!
+fi
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/cert.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"
+if [[ -f $base/reverb-subscriber.php ]]; then
+    php "$base/reverb-subscriber.php" "$base" analytics:update analytics.update >"$base/reverb-subscriber.log" 2>&1 &
+    subscriber=$!
+    for _ in {1..100}; do
+        [[ ! -e $base/subscribed-private-orbit ]] || break
+        kill -0 "$subscriber"
+        sleep .1
+    done
+    test -e "$base/subscribed-private-orbit"
+    kill -STOP "$progress_pid"
+    printf '%s\n' "$progress_pid" >"$base/progress.pid"
+fi
 php "$base/observe.php" "$base" "$owner" >"$base/operation.json"
 after=$(sudo -n "$base/docker/docker" inspect --format '{{.Id}} {{.State.StartedAt}}' "$name")
 [[ "$before" == "$after" ]]

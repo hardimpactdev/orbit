@@ -323,3 +323,29 @@ it('relays each committed Rust role snapshot once through both Gateway broadcast
         ->and(json_decode($client->requests['orbit.events.node.updated']->body, true))->toBe($envelopes[1])
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });
+
+it('stages PHP settlement of a Rust-owned Operation behind committed worker progress', function (): void {
+    config(['orbit.rust_direct_broadcast' => true]);
+    $reverb = reverb_recorder();
+    $operation = new Operation([
+        'kind' => 'analytics.update', 'target_type' => 'node', 'target_id' => 7,
+        'status' => OperationStatus::Succeeded, 'sequence' => 3,
+        'state' => ['engine' => ['owner' => 'rust']],
+    ]);
+    $operation->id = 41;
+    $outbox = DB::table('rust_broadcast_outbox');
+    $outbox->insert(['event' => 'operation.updated', 'channel' => 'operation.41',
+        'snapshot' => json_encode([41, 'analytics.update', 'node', 7, 'running', 2, null], JSON_THROW_ON_ERROR)]);
+
+    DB::beginTransaction();
+    app(OperationBroadcaster::class)->changed($operation, true);
+    DB::rollBack();
+    expect($outbox->count())->toBe(1);
+
+    app(OperationBroadcaster::class)->changed($operation, true);
+    $rows = $outbox->orderBy('id')->get();
+    expect($reverb->sent)->toBe([])
+        ->and($rows->pluck('channel')->all())->toBe(['operation.41', 'operation.41', 'orbit'])
+        ->and($rows->map(fn (object $row): mixed => json_decode($row->snapshot, true, flags: JSON_THROW_ON_ERROR)[5])->all())
+        ->toBe([2, 3, 3]);
+});
