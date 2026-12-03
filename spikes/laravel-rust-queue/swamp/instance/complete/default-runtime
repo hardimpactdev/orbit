@@ -29,14 +29,20 @@ if [[ $phase == hold ]]; then
 fi
 
 [[ $(id -un) == orbit ]]
-if [[ $phase == await-native ]]; then
+if [[ $phase == await-native || $phase == await-composed ]]; then
     for _ in {1..100}; do
         [[ ! -d $base/native-request ]] || break
         sleep 1
     done
     [[ -d $base/native-request ]]
     status=0
-    timeout -k 5 90 "$base/default-runtime" "$base" retry >"$base/native-retry.json" 2>"$base/native-retry.err" || status=$?
+    case_name=retry
+    target=retry
+    if [[ $phase == await-composed ]]; then
+        case_name=composed
+        target=composed-complete
+    fi
+    timeout -k 5 90 "$base/default-runtime" "$base" "$target" >"$base/native-$case_name.json" 2>"$base/native-$case_name.err" || status=$?
     printf '%s\n' "$status" >"$base/native-exit.pending"
     mv "$base/native-exit.pending" "$base/native-exit"
     exit "$status"

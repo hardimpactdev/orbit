@@ -161,7 +161,9 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         }
         echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,
             'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null,
-            'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count()],
+            'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count(),
+            'create_handover' => true, 'ready' => $settled, 'instance_active' => $settled,
+            'captured_member_projected' => $settled, 'used_signed_services' => $composedRust && $settled],
             JSON_THROW_ON_ERROR);
         exit;
     }

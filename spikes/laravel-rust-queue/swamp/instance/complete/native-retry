@@ -2,8 +2,10 @@
 set -euo pipefail
 umask 077
 fixture=$1
+case_name=${2:-retry}
 base="/home/orbit/mig-complete-worker-$fixture"
 [[ $fixture =~ ^[a-f0-9]{24}$ && $(id -un) == orbit ]]
+[[ $case_name == retry || $case_name == composed ]]
 [[ $(realpath "$0") == "$base/native-retry" ]]
 mkdir -m 700 "$base/native-request"
 for _ in {1..100}; do
@@ -11,4 +13,4 @@ for _ in {1..100}; do
     sleep 1
 done
 [[ $(cat "$base/native-exit") == 0 ]]
-python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",",":")))' <"$base/native-retry.json"
+python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",",":")))' <"$base/native-$case_name.json"

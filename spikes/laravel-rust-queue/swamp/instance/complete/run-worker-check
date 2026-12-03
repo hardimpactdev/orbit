@@ -214,7 +214,7 @@ proxy=${HTTPS_PROXY:-${https_proxy:-}}
 egress="$fixture-egress"
 sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
     listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
-for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml; do
+for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml proof-composed-paired.yaml; do
     orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
 done
 if [[ $mode == finalize-php ]]; then
@@ -282,6 +282,29 @@ run_phase() {
     gateway nsenter -t "$pid" -m -n -- runuser -u orbit -- \
         timeout -k 5 520 "$gateway_base/default-runtime" "$gateway_base" "$1"
 }
+native_case() {
+    local phase=$1 owner=$2 workflow=$3 asset=$4
+    gateway systemd-run --quiet --unit="$retry_unit" --property=RuntimeMaxSec=3min \
+        /usr/bin/nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+        "$gateway_base/default-runtime" "$gateway_base" "$phase"
+    orbit bash -euo pipefail -c '
+        base=$1; fixture=$2; owner=$3; workflow=$4; asset=$5
+        cd "$base"
+        export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+        export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+        export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+        swamp repo init "$base/proof-repo" --tool none --no-vault --json >/dev/null 2>"$base/retry-init.log"
+        cp "$base/$asset" "$base/proof-repo/workflows/workflow-$workflow.yaml"
+        swamp workflow validate "$workflow" --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
+        swamp workflow run "$workflow" --repo-dir "$base/proof-repo" \
+            --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
+        id=$(python3 -c '"'"'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d["runId"])'"'"' <"$base/native-run.json")
+        [[ $id =~ ^[a-f0-9-]{36}$ ]]
+        swamp workflow history get "$id" --repo-dir "$base/proof-repo" --json >"$base/native-history.json" 2>"$base/retry-history.log"
+        python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
+    ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset"
+}
 create=$(run_phase create)
 deploy=$(run_phase deploy)
 node incus exec "instance-$high_id" --project orbit-instances -- \
@@ -319,7 +342,9 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         run_phase composed-definition
         run_phase clone >&2
         before=$(node_facts)
-        composed=$(run_phase composed-complete)
+        expected_owner=${mode#composed-}
+        native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
+        composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
         unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
         guest="instance-$((high_id + 1))"
@@ -327,7 +352,7 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$unit"
         actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$unit" | cut -d " " -f1)
         [[ $actual == "$(jq -er .unit_sha256 <<<"$composed")" ]]
-        composed=$(jq -ce '. + {unit_matches_and_runs:true,original_t3_live:true}' <<<"$composed")
+        composed=$(jq -ce --arg run "$native_run" '. + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true}' <<<"$composed")
         exit
     fi
     run_phase clone >&2
@@ -335,26 +360,7 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
     if [[ $mode == r5-* ]]; then
         before=$(node_facts)
         expected_owner=${mode#r5-}
-        gateway systemd-run --quiet --unit="$retry_unit" --property=RuntimeMaxSec=3min \
-            /usr/bin/nsenter -t "$pid" -m -n -- runuser -u orbit -- \
-            "$gateway_base/default-runtime" "$gateway_base" await-native
-        native_run=$(orbit bash -euo pipefail -c '
-            base=$1; fixture=$2; owner=$3
-            cd "$base"
-            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
-            export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
-            export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
-            export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
-            swamp repo init "$base/proof-repo" --tool none --no-vault --json >/dev/null 2>"$base/retry-init.log"
-            cp "$base/proof-r5-retry.yaml" "$base/proof-repo/workflows/workflow-complete-r5-retry.yaml"
-            swamp workflow validate instance-complete-r5-retry --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
-            swamp workflow run instance-complete-r5-retry --repo-dir "$base/proof-repo" \
-                --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
-            id=$(python3 -c '"'"'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d["runId"])'"'"' <"$base/native-run.json")
-            [[ $id =~ ^[a-f0-9-]{36}$ ]]
-            swamp workflow history get "$id" --repo-dir "$base/proof-repo" --json >"$base/native-history.json" 2>"$base/retry-history.log"
-            python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
-        ' _ "$gateway_base" "$fixture" "$expected_owner")
+        native_run=$(native_case await-native "$expected_owner" instance-complete-r5-retry proof-r5-retry.yaml)
         retry=$(orbit cat "$gateway_base/native-retry.json")
         [[ $(node_facts) == "$before" ]]
         retry=$(jq -ce --arg owner "$expected_owner" --arg run "$native_run" \
