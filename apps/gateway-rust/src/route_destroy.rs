@@ -802,6 +802,7 @@ pub(crate) async fn project_success(tx: &mut AnyTransaction<'_>, plan: &Value) -
         .bind(rid)
         .statement()
         .await?;
+    crate::route_publication::stage_deletion(tx, rid).await?;
     tx.query("delete from routes where id=?")
         .bind(rid)
         .statement()

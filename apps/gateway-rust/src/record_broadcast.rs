@@ -64,6 +64,45 @@ struct FirewallDeleted {
     source: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct RouteTarget {
+    id: i64,
+    instance_id: i64,
+    position: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Route {
+    id: i64,
+    kind: String,
+    project_id: Option<i64>,
+    node_id: Option<i64>,
+    cluster_id: Option<i64>,
+    generation_basis_node_id: Option<i64>,
+    domain: String,
+    provenance: String,
+    publication: String,
+    status: String,
+    failed_step: Option<String>,
+    error_code: Option<String>,
+    replaces_route_id: Option<i64>,
+    replaced_by_route_id: Option<i64>,
+    replacement_step: Option<String>,
+    target_set_step: Option<String>,
+    target: Option<RouteTarget>,
+    targets: Vec<RouteTarget>,
+    process_id: Option<i64>,
+    upstream: Option<String>,
+    analytics_instance_id: Option<i64>,
+    web_root: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RouteDeleted {
+    id: i64,
+    domain: String,
+}
+
 #[derive(Serialize)]
 struct Record<'a, T> {
     r#type: &'a str,
@@ -104,6 +143,8 @@ impl Row {
             "activity.created" | "activity.updated" => payload!(Activity),
             "firewall.created" => payload!(FirewallCreated),
             "firewall.deleted" => payload!(FirewallDeleted),
+            "route.created" | "route.updated" => payload!(Route),
+            "route.deleted" => payload!(RouteDeleted),
             _ => Ok(None),
         }
     }

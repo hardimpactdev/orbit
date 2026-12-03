@@ -438,6 +438,7 @@ async fn admit_once(
             .statement()
             .await?;
     }
+    crate::route_publication::stage_record(&mut tx, route, false).await?;
     plan["caller_node_id"] = json!(caller.id);
     plan["write_nodes"] = json!([node]);
     let operation = tx.query(
