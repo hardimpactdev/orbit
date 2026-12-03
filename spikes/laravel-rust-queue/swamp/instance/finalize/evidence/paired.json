@@ -1,0 +1,110 @@
+{
+  "case_id": "instance-finalize-reservation",
+  "recorded_at": "2026-12-03T05:51:15Z",
+  "instance": "mig-instance-shark",
+  "revision": "488ed149b3245f70f98722de01707874f273f4b6",
+  "workflow": "instance-finalize-reservation",
+  "verdict": "passed",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "agent_sha256": "c8df1c594d322a87a985a7686acd84c6a1b14ff02069105dc0738f37f828dee4",
+  "rust_worker_sha256": "407029076ee03869b9f2b7a6387e6d646ecc890a1bb78a54e02f6c9fb83e7be9",
+  "checked_absent": [
+    "disposable routers",
+    "private networks",
+    "guest containers",
+    "guest volumes",
+    "guest ACLs",
+    "T3 firewall rules",
+    "relay devices",
+    "fixture directories"
+  ],
+  "php": {
+    "stock_revision": "488ed149b3245f70f98722de01707874f273f4b6",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "first_unused_fixture_id": 1555624212,
+    "leftovers": 0,
+    "node_worker_unloaded": true,
+    "default_create": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "35b8c6b9-38ed-4d7f-9a7f-c434341992d1",
+      "failed_step": null,
+      "instance_id": 1555624212,
+      "operation_id": 2
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "308cf6c0-8c4d-426b-ae14-69e424afb287",
+      "failed_step": null,
+      "instance_id": 1555624212,
+      "operation_id": 3
+    },
+    "finalized": {
+      "instance_id": 1555624213,
+      "environment": 1,
+      "owner": "php",
+      "completion_id": 6,
+      "completion_ready": true,
+      "reservation_links_operation": true,
+      "label_live_reloaded": true,
+      "succeeded": true,
+      "http_status": 202,
+      "recorded_steps": 1,
+      "guard_applied": true,
+      "guard_run": "9f63fe8b-38e2-47f1-bcc0-6b53c497cdc2",
+      "same_commit": true,
+      "final_branch": true,
+      "same_guest": true,
+      "guest_name_files_match": true,
+      "original_session_live": true,
+      "wrapper_run": "67d20872-3c2b-48d0-991e-2ca370e45322"
+    }
+  },
+  "rust": {
+    "stock_revision": "488ed149b3245f70f98722de01707874f273f4b6",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "first_unused_fixture_id": 1332653256,
+    "leftovers": 0,
+    "node_worker_unloaded": true,
+    "default_create": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "2b4572d6-abdd-4f6f-b030-08a7aa10120e",
+      "failed_step": null,
+      "instance_id": 1332653256,
+      "operation_id": 2
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "e37ad36a-ecfa-4b8f-9bf0-bf426f06b240",
+      "failed_step": null,
+      "instance_id": 1332653256,
+      "operation_id": 3
+    },
+    "finalized": {
+      "instance_id": 1332653257,
+      "environment": 1,
+      "owner": "rust",
+      "completion_id": 6,
+      "completion_ready": true,
+      "reservation_links_operation": true,
+      "label_live_reloaded": true,
+      "succeeded": true,
+      "http_status": 202,
+      "recorded_steps": 8,
+      "guard_applied": true,
+      "guard_run": "fcd16b96-92a7-4899-a893-592606622343",
+      "same_commit": true,
+      "final_branch": true,
+      "same_guest": true,
+      "guest_name_files_match": true,
+      "original_session_live": true,
+      "wrapper_run": "54f9afd5-5e21-4084-9cc5-dc5efd403842"
+    }
+  }
+}

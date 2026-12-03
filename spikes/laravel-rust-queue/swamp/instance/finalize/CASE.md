@@ -1,6 +1,6 @@
 # Finalize a Conn reservation
 
-The [persistent stock workflow](proof.yaml) runs through the [shared Instance proof launcher](../complete/README.md). Its driver needs an authorized disposable Conn device and profile, a non-web Project with a ready cloneable default and no database, Valkey or Route plans, and a Conn Server that can reload its label in place.
+Run [`run-paired`](run-paired) with `MIG_FINALIZE_AGENT` set to the agent build that advertises guarded rename and guest HTTP probing, and `MIG_COMPLETE_RUST` set to the Rust Gateway worker. The launcher pins the Gateway source and [Swamp workflow](proof-paired.yaml) for both legs. It uses a non-web Project with a ready cloneable default and no database, Valkey or Route plans.
 
 Before Finalize, reserve through ordinary Conn ingress and wait for the real deferred Create to succeed. Record the guest identity, draft branch and commit, Conn environment identity, and original connected session. Submit the final name with a fresh caller-bound key and omit the branch. Verify the reservation's operation link, guest names and unchanged commit, the reloaded label on the same environment, continuity of the original session, and the ordinary completion child. Retire the reservation and every isolated guest, process and authority created by the run.
 
@@ -8,7 +8,7 @@ The [Complete fixture](../complete/README.md) already creates a non-web Project 
 
 Read the reservation as the reserving device and profile. Consume the returned pairing credential using the fixture Conn client, and retain its resulting session only inside the fixture. The observation must reuse that session after Finalize to verify continuity. Compare the draft and final branch against the same checkout commit from the guest. Keep raw pairing and session responses out of runner output, and use the run-owned guest ID to verify the teardown.
 
-Run `../complete/run-worker-check finalize-php` for the reservation ingress preflight. It builds and deploys a real disposable default, seeds the fixture device and profile, then submits reserve from the device address. The current isolated Gateway returns `ai_router.disabled` before it admits the reserved Create. The Conn route checks that the fixture has a model router with an applied task guard. The preflight expects the real guard check to pass before testing the rename. Both attempts removed their default guests and fixture resources.
+The fixture starts a real CLIProxyAPI on a disposable router and authenticates a request to its catalog. The stock `ai_router.task_guard` Operation installs Caddy and UFW rules on that router. It verifies refusal from the router and from the isolated Swamp worker. The router uses the checksum-verified Caddy build from app-dev. The fixture removes both guests, the router, its private network, and the worker processes after each leg.
 
 ## Bound Git mutation
 
@@ -28,4 +28,6 @@ A process-exit check staged one inode for each lock and linked it to the native 
 
 The [signed carrier check](check-guest-carrier) launches a disposable guest on app-dev and submits a signed `git.checkout` order through the rebuilt agent's relay. The run moved the draft branch at its recorded commit, replayed with zero changes, and refused a stale commit. The guest had neither an attached device nor an empty mount target after each order. The check retired the guest and its executor files. [Carrier evidence](evidence/carrier.json)
 
-The paired reservation case still needs an applied model guard in the isolated Gateway. The carrier run exercises the executor receipt and guest mutation independently of the public Conn reserve, label reload, and completion handover.
+The Rust receipt plan probes Conn through the guest's own HTTP client on loopback. The proof checks the top-level descriptor label and verifies the original bearer session again after Finalize. The Conn Server's systemd invocation stays the same. The same receipt plan retains stock's restart path when a live reload misses its deadline.
+
+Both legs returned HTTP 202 and settled successfully. PHP recorded its stock naming step. Rust settled eight steps and skipped both restart steps after the live label check. Both runs retained the original guest, commit, Conn environment and session, and admitted the ordinary completion child. [Paired evidence](evidence/paired.json)
