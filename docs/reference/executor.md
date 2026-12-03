@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `docker`, `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
+Node convergence installs the executor with the `proof` family on every managed Linux Node. The `app-dev` role adds `docker`, `firewall`, `git`, `host`, `incus`, `instance`, `power`, `process`, and `route`. The `vpn` role adds `dns` and `host`.
 
 | Path | Content |
 | --- | --- |
@@ -36,7 +36,7 @@ Node convergence installs the executor on any Linux Node whose roles enable at l
 
 ### Rollout
 
-Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically (`NodeExecutorInput::FamilySince`).
+Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically. Run `orbit node:converge <node> --base --full` to install or refresh the executor without applying roles.
 
 Configure the Gateway under `orbit.executor` in `config/orbit.php`:
 
@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, has no unrecorded frozen containers (`instance.frozen_unrecorded`), and passes the [activation proxy](#activation-proxy) check.
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, has no unrecorded frozen containers (`instance.frozen_unrecorded`), and passes the [activation proxy](#activation-proxy) check on Nodes that serve Caddy sites.
 
 | Problem | Fix |
 | --- | --- |
@@ -3515,7 +3515,7 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 ## Proof key
 
-Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. A Node whose roles enable no family gets null. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 ## Rust sleep and discard
 

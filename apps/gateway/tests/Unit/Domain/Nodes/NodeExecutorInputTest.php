@@ -7,10 +7,17 @@ use App\Domain\Nodes\RoleName;
 
 $artifacts = ['executor-linux-x86_64' => ['sha256' => str_repeat('a', 64), 'url' => 'https://example.test/orbit-executor-linux-x86_64']];
 
-it('installs the executor only on a Node whose roles enable a family', function () use ($artifacts): void {
-    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.15.0'))->toBeNull()
-        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [], $artifacts, ['k'], '0.15.0'))->toBeNull();
-});
+it('enables the proof family for managed Linux Nodes without role-specific actions', function (array $roles) use ($artifacts): void {
+    $intent = NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.56.0');
+
+    expect($intent)->toHaveKey('skip', null)->toHaveKey('enabled', "proof\n");
+})->with([
+    'production app' => [[RoleName::AppProd, RoleName::Router]],
+    'ingress' => [[RoleName::Ingress]],
+    'swamp' => [[RoleName::Swamp]],
+    'agent' => [[RoleName::Agent]],
+    'no role' => [[]],
+]);
 
 it('pins the binary digest, the keys, the Node id and the role allowlist for app-dev', function () use ($artifacts): void {
     $intent = NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev, RoleName::AppProd], $artifacts, ['k1', 'k2'], '0.15.0');
@@ -71,8 +78,8 @@ it('installs the executor on the Gateway\'s own Node, so it joins the bus and re
 });
 
 it('installs the executor on a VPN Node for the private DNS records once the pinned delivery knows the dns family', function () use ($artifacts): void {
-    expect(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.17.0'))->toBeNull()
-        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.18.0')['enabled'] ?? null)->toBe("dns\n");
+    expect(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.17.0')['enabled'])->toBe("proof\n")
+        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.18.0')['enabled'] ?? null)->toBe("dns\nproof\n");
 });
 
 it('enables the host primitives where Route steps run, app-dev and vpn, only once the pinned delivery knows the host family', function () use ($artifacts): void {
@@ -80,11 +87,11 @@ it('enables the host primitives where Route steps run, app-dev and vpn, only onc
         ->toBe("firewall\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)
         ->toBe("firewall\nhost\ninstance\npower\nprocess\nproof\nroute\n")
-        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("dns\n")
-        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("dns\nhost\n")
+        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("dns\nproof\n")
+        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("dns\nhost\nproof\n")
         // The Gateway's own Node and app-prod run no Route step, so they get no host primitive.
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("proof\n")
-        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0'))->toBeNull();
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'])->toBe("proof\n");
 });
 
 it('enables the Incus primitives on app-dev, the role that runs Incus instances, only once the pinned delivery knows the incus family', function () use ($artifacts): void {
@@ -93,7 +100,7 @@ it('enables the Incus primitives on app-dev, the role that runs Incus instances,
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)
         ->toBe("firewall\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         // A VPN Node and the Gateway's own Node hold no Incus instance.
-        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("dns\nhost\n")
+        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("dns\nhost\nproof\n")
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("proof\n");
 });
 
@@ -102,7 +109,7 @@ it('enables the Docker and Git primitives on app-dev only once the pinned delive
         ->toBe("firewall\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)
         ->toBe("docker\nfirewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
-        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("dns\nhost\n")
+        ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("dns\nhost\nproof\n")
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("proof\n");
 });
 
@@ -111,7 +118,7 @@ it('enables only families the agent executor knows, so strict systemd.unit.ensur
     // (#4285) is the `systemd.unit.strict` feature of the host family from agent 0.42.0, gated by admission on the Node's
     // report, never a family of its own.
     $known = ['dns', 'docker', 'firewall', 'git', 'host', 'incus', 'instance', 'power', 'process', 'proof', 'route'];
-    $families = array_merge(array_keys(NodeExecutorInput::FamilySince), ...array_values(NodeExecutorInput::RoleFamilies));
+    $families = array_merge(['proof'], array_keys(NodeExecutorInput::FamilySince), ...array_values(NodeExecutorInput::RoleFamilies));
 
     expect(array_values(array_diff(array_unique($families), $known)))->toBe([])
         ->and(NodeExecutorInput::FamilySince)->not->toHaveKey('systemd.unit.strict')
