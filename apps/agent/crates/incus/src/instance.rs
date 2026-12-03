@@ -609,12 +609,37 @@ enum Change {
 /// Starts or stops the instance and waits for it.
 fn change(incus: &NodeSystem, input: &Input, change: Change) -> Result<(), Failure> {
     let url = format!("/1.0/instances/{}/state?project={}", input.name, input.project);
-    let body = match change {
-        Change::Start => json!({"action": "start", "force": false}),
-        Change::Stop => json!({"action": "stop", "force": false, "timeout": incus.seconds_left()}),
-        Change::Kill => json!({"action": "stop", "force": true}),
-    };
-    settle(incus, incus.request("PUT", &url, Some(&body))?, &url)
+    if matches!(change, Change::Stop) {
+        let remaining = incus.remaining().ok_or_else(|| Failure::new(TIMEOUT, &url))?;
+        // Keep part of the original order budget for the force request and final readback.
+        let grace = remaining.saturating_sub((remaining / 2).min(Duration::from_secs(10)))
+            .min(Duration::from_secs(32));
+        let graceful = incus.until(Instant::now() + grace);
+        let body = json!({"action": "stop", "force": false, "timeout": grace.as_secs().saturating_sub(1).clamp(1, 30)});
+        if graceful.request("PUT", &url, Some(&body))
+            .and_then(|answer| settle(&graceful, answer, &url)).is_ok()
+        {
+            return Ok(());
+        }
+        let instance_url = format!("/1.0/instances/{}?project={}", input.name, input.project);
+        match read(incus, &instance_url)? {
+            Some(instance) if instance.status == "Stopped" => return Ok(()),
+            Some(instance) if !instance.ephemeral && instance.status == "Running" => {
+                return change_state(incus, &url, "stop", true);
+            }
+            _ => return Err(Failure::new(API_FAILED, format!("{url}: graceful shutdown failed and force is unsafe"))),
+        }
+    }
+    if matches!(change, Change::Start) {
+        change_state(incus, &url, "start", false)
+    } else {
+        change_state(incus, &url, "stop", true)
+    }
+}
+
+fn change_state(incus: &NodeSystem, url: &str, action: &str, force: bool) -> Result<(), Failure> {
+    let body = json!({"action": action, "force": force});
+    settle(incus, incus.request("PUT", url, Some(&body))?, url)
 }
 
 /// Copies the source snapshot into the named instance, with the source instance's type.

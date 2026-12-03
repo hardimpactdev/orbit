@@ -25,3 +25,7 @@ Set `MIG_START_AGENT` to the rebuilt Agent binary and `MIG_START_BINARY_REVISION
 The fixture uses the Gateway's internal Operation admission and receipt binding against a private database. The Gateway publishes Start on a disposable JetStream bus, and its consumer calls the Rust worker. Public Rust admission stays disabled. The worker draws all live guest orders from the Start planner. The PHP executable and CLI module path are fixture stand-ins for file convergence.
 
 The guest has the current nftables guard and both supplemental group paths. Independent reads check the restarted PHP Process, PHP settings, private names, manager environment and missing inner Incus socket. The proof requires the signed T3 restart and marker removal to finish first. It then expects terminal failure at the unavailable inner fleet, with the Operation fence released. This covers worker dispatch and settlement at that boundary. The kept-fleet seed is still required for a successful inner fleet resume and Doctor.
+
+## Recall shutdown and checkout regression
+
+`run-ordinary-pair outage` runs [outage-proof.yaml](outage-proof.yaml) on a disposable guest. It starts a unit whose process ignores SIGTERM, proves the process remains active, and sends the signed bounded stop. The fixture verifies the stopped state, delays the new boot, and submits signed checkout while the container is still stopped. It then verifies the checked-out branch and commit inside the guest, followed by fixture cleanup.

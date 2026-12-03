@@ -834,8 +834,19 @@
 - name: Stop the container
   tags: [stop]
   when: phase == 'stop' and container_read.rc == 0 and (container_read.stdout | from_json).status == 'Running'
-  ansible.builtin.command: { argv: "{{ incus_project + ['stop', '--timeout', '30', container.name] }}" }
-  changed_when: true
+  block:
+    - name: Give the container 30 seconds to stop
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '32'] + incus_project + ['stop', '--timeout', '30', container.name] }}" }
+      changed_when: true
+  rescue:
+    - name: Read the container after graceful shutdown failed
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '5', 'incus', 'query', '--', '/1.0/instances/' ~ container.name ~ '?project=' ~ container.project] }}" }
+      register: stop_readback
+      changed_when: false
+    - name: Force the container off if it is still running
+      when: (stop_readback.stdout | from_json).status != 'Stopped'
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '15'] + incus_project + ['stop', '--force', container.name] }}" }
+      changed_when: true
 
 # The branch comes from a mirror on the Node: a container cannot reach GitHub, and the read token never enters it.
 - name: Fetch the branch on the Node
@@ -1169,6 +1180,18 @@
   vars:
     target: "{{ container.commit if container.commit is not none else 'refs/remotes/origin/' ~ container.branch }}"
   block:
+    - name: Wait for the container to accept commands before checkout
+      block:
+        - name: Probe guest exec
+          ansible.builtin.command: { argv: "{{ ['timeout', '-k', '1', '2'] + as_root + ['/usr/bin/true'] }}" }
+          register: checkout_guest_ready
+          until: checkout_guest_ready.rc == 0
+          retries: 9
+          delay: 1
+          changed_when: false
+      rescue:
+        - name: Report the checkout readiness timeout
+          ansible.builtin.fail: { msg: instance.container_checkout_not_ready }
     - name: Fetch the bundle
       ansible.builtin.command:
         argv: "{{ in_workspace + ['fetch', '--quiet', container_bundle, '+refs/heads/' ~ container.branch ~ ':refs/remotes/origin/' ~ container.branch] }}"

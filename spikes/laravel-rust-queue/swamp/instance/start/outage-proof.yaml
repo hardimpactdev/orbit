@@ -1,0 +1,49 @@
+id: a8fa2cd0-2ac5-4de9-a5fe-7d83acc195fb
+name: instance-recall-outage-bounded-restart
+version: 1
+description: Stop a disposable guest with a wedged service and wait for its restart before checkout.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ifp-start-[a-f0-9]{12}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: worker
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-worker-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 330 "/home/orbit/orbit-start-proof/$FIXTURE/ordinary-gateway" outage
+  - name: assert-ordinary-boot
+    dependsOn: [{step: worker, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.worker.outputs.stdout.contains("outage-stop-and-checkout=verified")'
+      message: Check bounded shutdown and the independently observed checkout after boot.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: paired, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: cleanup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-worker-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 60 "/home/orbit/orbit-start-proof/$FIXTURE/ordinary-gateway" cleanup
+  - name: assert-cleanup
+    dependsOn: [{step: cleanup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "guest-leftovers=0"'
+      message: Require the proof guest and ACL to be absent.
+      severity: high

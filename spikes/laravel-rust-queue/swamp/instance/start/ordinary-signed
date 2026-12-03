@@ -10,7 +10,7 @@ chmod 755 "$root/run"
 getent passwd >"$root/passwd"
 printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$root/passwd"
 ph key
-printf 'host\nincus\npower\n' >"$root/etc/executor/enabled"
+printf 'host\nincus\ninstance\npower\n' >"$root/etc/executor/enabled"
 printf '7\n' >"$root/etc/executor/node"
 printf '16\n' >"$root/etc/executor/restore-threads"
 mount --make-rprivate /
@@ -31,6 +31,21 @@ relay() {
     fi
     ph verify "$@"
 }
+if [[ $phase == outage ]]; then
+    start=$SECONDS
+    relay outage-stop
+    (( SECONDS - start <= 12 ))
+    relay outage-stopped
+    (sleep 3; timeout -k 2 20 incus --force-local --project orbit-instances start "$guest") &
+    boot=$!
+    start=$SECONDS
+    relay outage-checkout
+    (( SECONDS - start >= 2 && SECONDS - start <= 30 ))
+    wait "$boot"
+    relay outage-ready
+    printf 'bounded-stop-and-ready-checkout=verified\n'
+    exit
+fi
 if [[ $phase == discard ]]; then
     relay discard
     ph export discard

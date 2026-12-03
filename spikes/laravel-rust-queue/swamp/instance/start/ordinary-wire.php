@@ -32,6 +32,13 @@ $put = static function (string $content) use ($root): array {
     return ['blob' => ['sha256' => $sha]];
 };
 [$action, $input] = match ($name) {
+    'outage-stop' => ['incus.instance.ensure', ['project' => 'orbit-instances', 'name' => $guest, 'state' => 'stopped', 'timeout_seconds' => 12]],
+    'outage-stopped', 'outage-ready' => ['incus.instance.read', [...$read, 'ready' => true]],
+    'outage-checkout' => ['instance.checkout', [
+        'project' => 'orbit-instances', 'name' => $guest, 'instance_id' => (int) substr($guest, strlen('instance-')),
+        'workspace' => '/srv/workspace', 'branch' => 'checked-out', 'expected_commit' => trim(file_get_contents($root.'/outage-commit')),
+        'environment_file' => '/srv/workspace/.env', 'group' => 33, 'environment' => $put("APP_NAME=Proof\n"),
+    ]],
     'outer', 'running' => ['incus.instance.read', $read],
     'pool' => ['incus.pool.read', ['pool' => 'orbit-instances', 'timeout_ms' => 5000]],
     'root-volume' => ['incus.volume.read', ['type' => 'container', 'pool' => 'orbit-instances', 'project' => 'orbit-instances', 'name' => $guest, 'timeout_ms' => 5000]],
@@ -60,7 +67,7 @@ $put = static function (string $content) use ($root): array {
     'remove-marker' => ['file.ensure', ['state' => 'absent', 'path' => $root.'/signed.asleep']],
 };
 $identity = $name === 'discard' ? '71' : '71:'.$name.($argv[5] ?? '');
-$target = $name === 'discard' ? substr($guest, strlen('instance-')) : '7';
+$target = in_array($name, ['discard', 'outage-checkout'], true) ? substr($guest, strlen('instance-')) : '7';
 if (in_array($phase, ['verify', 'export'], true)) {
     $lines = file($root.'/'.$name.'.receipt', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
     $last = json_decode(end($lines), true, flags: JSON_THROW_ON_ERROR);
@@ -71,6 +78,9 @@ if (in_array($phase, ['verify', 'export'], true)) {
     $status = $receipt['status'];
     $output = $status === 'output' ? json_decode($receipt['stdout'], true, flags: JSON_THROW_ON_ERROR) : [];
     $passed = match ($name) {
+        'outage-stopped' => $output['status'] === 'Stopped',
+        'outage-ready' => $output['status'] === 'Running',
+        'outage-checkout' => $output['commit'] === trim(file_get_contents($root.'/outage-commit')),
         'outer' => $output['status'] === 'Stopped'
             && $output['expanded_config']['boot.autostart'] === 'true'
             && $output['expanded_devices']['eth0']['network'] === 'orbitinst0'

@@ -78,6 +78,7 @@ PY
         printf 'observe signed\n' >>"$here/gateway-stage"
         node "$remote/ordinary-node" observe signed
         ;;
+    outage) node "$remote/outage-node" ;;
     cleanup) node "$remote/ordinary-node" cleanup ;;
     *) exit 2 ;;
 esac

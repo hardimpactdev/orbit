@@ -44,6 +44,7 @@ struct State {
     if_match: Vec<Option<String>>,
     /// A start drops the instance's own configuration keys, so only the final read-back can see it.
     start_drops_config: bool,
+    graceful_stop_times_out: bool,
     /// Storage pool names to their metadata.
     pools: BTreeMap<String, Value>,
     /// An instance name and the number of its reads still answered: the read after them finds it gone.
@@ -88,6 +89,7 @@ impl Fake {
             patch_ignored: false,
             if_match: Vec::new(),
             start_drops_config: false,
+            graceful_stop_times_out: false,
             pools: BTreeMap::new(),
             vanish: None,
             barrier: None,
@@ -388,6 +390,9 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
             accepted
         }
         ("PUT", ["instances", name, "state"]) => {
+            if body["action"] == "stop" && body["force"] == false && state.graceful_stop_times_out {
+                return error(500, "graceful shutdown timed out");
+            }
             let key = (project, (*name).to_owned());
             let status = if body["action"] == "start" {
                 "Running"
@@ -504,6 +509,19 @@ fn starts_and_stops_an_existing_instance() {
             && changing[1].contains(r#""timeout":"#),
         "{changing:?}"
     );
+}
+
+#[test]
+fn a_graceful_stop_timeout_forces_the_instance_off() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Running", None);
+    fake.state.lock().expect("state").graceful_stop_times_out = true;
+    assert_eq!(instance_ensure(&fake.order(&json!({"state": "stopped"}))), Ok(1));
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"));
+    let requests = fake.changing();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains(r#""force":false"#));
+    assert!(requests[1].contains(r#""force":true"#));
 }
 
 #[test]

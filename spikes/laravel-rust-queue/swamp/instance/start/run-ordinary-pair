@@ -15,6 +15,8 @@ if [[ $mode == worker ]]; then
     worker=$(realpath "${MIG_START_WORKER:?Pass the rebuilt worker}")
     nats=$(realpath "${MIG_START_NATS:?Pass the verified nats-server}")
     workflow=instance-start-rust-worker-boundary
+elif [[ $mode == outage ]]; then
+    workflow=instance-recall-outage-bounded-restart
 else
     [[ $mode == components ]]
 fi
@@ -87,6 +89,9 @@ cleanup() {
             jq -ce --arg run "$run_id" --arg revision "$revision" --arg agent "$agent_sha" --arg worker "$worker_sha" \
                 '. + {run_id:$run, source:$revision, executor_sha256:$agent, worker_sha256:$worker, assert_step:"assert-ordinary-boot", cleanup_assert_step:"assert-cleanup", leftovers:0}' \
                 <<<"$worker_evidence" || status=1
+        elif [[ $mode == outage ]]; then
+            jq -cen --arg run "$run_id" --arg revision "$revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
+                '{scenario_id:"recall-outage-stop-and-checkout",run_id:$run,stock_source:$revision,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",leftovers:0}'
         else
         jq -cen --arg run "$run_id" --arg revision "$revision" --arg harness "$harness_revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
             '{scenario_id:"ordinary-stopped-boot",scope:"stock Ansible start phase versus signed executor boot components",run_id:$run,stock_source:$revision,harness_source:$harness,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",correlated_receipts:25,checked:["stopped file guard","server drop-in bytes and mode","autostart convergence","Btrfs root observation","bridge egress check","enabled boot-unit links","active units with empty Job","guest app-group membership and idempotent retry","PHP link and settings","active PHP worker invocation replaced","guarded private names","marker removal"],leftovers:0}'
@@ -159,6 +164,10 @@ if [[ $mode == worker ]]; then
     managed sh -ec 'cat >"$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway" <"$nats"
     node sh -ec 'cat >"$1/worker-node"; chmod 700 "$1/worker-node"' _ "$remote" <"$here/worker-node"
     worker_sha=$(managed sha256sum "$gateway/rust-gateway" | cut -d ' ' -f1)
+fi
+if [[ $mode == outage ]]; then
+    node sh -ec 'cat >"$1/outage-node"; chmod 700 "$1/outage-node"' _ "$remote" <"$here/outage-node"
+    managed sh -ec 'cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/outage-proof.yaml"
 fi
 run_id=$(managed env HOME=/home/orbit SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     SWAMP_HOME="$gateway/swamp-home" SWAMP_CONFIG_DIR="$gateway/swamp-config" \

@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::env::{self, Merge};
 use crate::prepare::{Files, Folders};
@@ -59,6 +60,7 @@ pub fn checkout(system: &impl System, input: &Value) -> Result<String, Failure> 
     check(&input).map_err(|detail| Failure::new("instance.checkout_input_invalid", detail))?;
     let rendered = system.blob(&input.environment.blob.sha256).map_err(|detail| Failure::new("instance.checkout_content_missing", detail))?;
     let incus = Incus { system, code: "instance.container_checkout_failed" };
+    wait_for_guest(system, &input.project, &input.name, || std::thread::sleep(Duration::from_secs(1)))?;
     let files = Files { incus: &incus, project: &input.project, name: &input.name };
     let copy = Workspace { project: &input.project, name: &input.name, instance_id: input.instance_id, root: &input.workspace, group: input.group };
     identity(&incus, &copy)?;
@@ -91,6 +93,19 @@ pub fn checkout(system: &impl System, input: &Value) -> Result<String, Failure> 
         output["cleaned"] = cleaned;
     }
     Ok(output.to_string())
+}
+
+pub(crate) fn wait_for_guest(system: &impl System, project: &str, name: &str, pause: impl Fn()) -> Result<(), Failure> {
+    let argv = [crate::INCUS, "--project", project, "exec", name, "--", "/usr/bin/true"].map(str::to_owned);
+    for attempt in 0..10 {
+        if system.run_for(Duration::from_secs(2), &argv, None).is_ok() {
+            return Ok(());
+        }
+        if attempt < 9 {
+            pause();
+        }
+    }
+    Err(Failure::new("instance.container_checkout_not_ready", "the container did not accept an exec before checkout"))
 }
 
 fn check(input: &CheckoutInput) -> Result<(), String> {
