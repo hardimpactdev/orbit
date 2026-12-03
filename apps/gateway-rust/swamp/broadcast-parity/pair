@@ -39,6 +39,7 @@ client.close()
 PYTHON
 }
 
+if [[ $mode == broadcast-parity ]]; then
 as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
 <?php
 require 'vendor/autoload.php';
@@ -55,6 +56,8 @@ for ($attempt = 0; $attempt < 120; $attempt++) {
 fwrite(STDERR, "Node 3 did not report ufw.ensure_rule.\n");
 exit(1);
 PHP
+
+fi
 
 project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
 <?php
@@ -87,25 +90,28 @@ PHP
 }
 
 capture_project() {
-    local action request key operation replay id
+    local action request key operation body prior_key prior_id
     for action in inspect routine; do
+        body='{}'
+        if [[ $action == inspect ]]; then body='{"open":false}'; fi
         key=$(cat /proc/sys/kernel/random/uuid)
-        operation=
-        for replay in no yes; do
-            request=$(cat /proc/sys/kernel/random/uuid)
-            expect_status 202 "/api/v1/projects/$project/maintenance/$action" \
-                -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
-                -H "X-Orbit-Request-Id: $request" --data '{}'
-            id=$(field data id)
-            if [[ $replay == no ]]; then operation=$id; fi
-            test "$operation" = "$id"
-            printf '%s %s %s %s\n' "$action" "$replay" "$request" "$id" >>"$capture/projects"
-        done
+        request=$(cat /proc/sys/kernel/random/uuid)
+        expect_status 202 "/api/v1/projects/$project/maintenance/$action" \
+            -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+            -H "X-Orbit-Request-Id: $request" --data "$body"
+        operation=$(field data id)
+        printf '%s %s %s %s\n' "$action" no "$request" "$operation" >>"$capture/projects"
+        request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$key" "$operation")
+        printf '%s %s %s %s\n' "$action" yes "$request" "$operation" >>"$capture/projects"
+        local replay_file="$proof/project/$action.previous"
+        if [[ -s $replay_file ]]; then
+            read -r prior_key prior_id <"$replay_file"
+            request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$prior_key" "$prior_id")
+            printf '%s %s\n' "$request" "$prior_id" >>"$capture/project-cross-owner"
+        fi
+        printf '%s %s\n' "$key" "$operation" >"$replay_file"
     done
 }
-
-systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
-horizon_paused=1
 
 capture_leg() {
     local replicate=$1 leg=$2 verb key request_id id
@@ -198,13 +204,6 @@ PYTHON
     cat "$capture/ownership"
 }
 
-for replicate in 1 2 3; do
-    mkdir "$proof/$replicate"
-    capture_leg "$replicate" php
-    capture_leg "$replicate" rust
-done
-
-
 capture_project_leg() {
     local replicate=$1 leg=$2
     local capture="$proof/project/$replicate/$leg"
@@ -224,6 +223,17 @@ capture_project_leg() {
     subscriber_pid=
 }
 
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+
+if [[ $mode == broadcast-parity ]]; then
+    for replicate in 1 2 3; do
+        mkdir "$proof/$replicate"
+        capture_leg "$replicate" php
+        capture_leg "$replicate" rust
+    done
+fi
+
 for replicate in 1 2 3; do
     capture_project_leg "$replicate" php
     capture_project_leg "$replicate" rust
@@ -241,7 +251,11 @@ for line in sys.stdin:
         print(line.rstrip())
 ' >"$proof/publishers"
 
-for queue_log in "$proof"/[123]/php/php-queue.log; do
-    sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
-done
-python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
+if [[ $mode == broadcast-parity ]]; then
+    for queue_log in "$proof"/[123]/php/php-queue.log; do
+        sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
+    done
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
+else
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof" project
+fi

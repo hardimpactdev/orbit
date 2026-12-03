@@ -127,7 +127,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == database-query-import || $mode == broadcast-project ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
 done
@@ -177,7 +177,7 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
-if [[ ${1:-} == broadcast-parity ]]; then
+if [[ ${1:-} == broadcast-parity || ${1:-} == broadcast-project ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
 elif [[ ${1:-} == broadcast-recovery ]]; then

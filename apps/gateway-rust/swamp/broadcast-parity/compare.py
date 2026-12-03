@@ -168,25 +168,29 @@ def canonical(value):
 
 
 base = Path(sys.argv[1])
-samples = [(capture(path / "php"), capture(path / "rust")) for path in sorted(base.glob("[0-9]*"))]
-assert len(samples) >= 3, "The comparison requires at least three paired captures"
-for stock, routed in samples:
-    assert canonical(stock[0]) == canonical(routed[0]), ("Orbit frames differ", stock[0], routed[0])
-    assert canonical(stock[1]) == canonical(routed[1]), ("Final Operation state differs", stock[1], routed[1])
-    for index, actual in enumerate(routed[2]):
-        php_samples = [php[2][index] for php, _ in samples]
-        assert transitions(actual) in [transitions(expected) for expected in php_samples], (
-            "Visible progress differs", [transitions(expected) for expected in php_samples], transitions(actual)
-        )
-        permitted = {canonical(row) for sample in php_samples for row in sample}
-        sequences = [row["data"]["sequence"] for row in actual]
-        assert all(type(sequence) is int for sequence in sequences)
-        assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
-        for row in actual:
-            assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
-for path in sorted((base / "project").glob("[0-9]*")):
+if len(sys.argv) == 2:
+    samples = [(capture(path / "php"), capture(path / "rust")) for path in sorted(base.glob("[0-9]*"))]
+    assert len(samples) >= 3, "The comparison requires at least three paired captures"
+    for stock, routed in samples:
+        assert canonical(stock[0]) == canonical(routed[0]), ("Orbit frames differ", stock[0], routed[0])
+        assert canonical(stock[1]) == canonical(routed[1]), ("Final Operation state differs", stock[1], routed[1])
+        for index, actual in enumerate(routed[2]):
+            php_samples = [php[2][index] for php, _ in samples]
+            assert transitions(actual) in [transitions(expected) for expected in php_samples], (
+                "Visible progress differs", [transitions(expected) for expected in php_samples], transitions(actual)
+            )
+            permitted = {canonical(row) for sample in php_samples for row in sample}
+            sequences = [row["data"]["sequence"] for row in actual]
+            assert all(type(sequence) is int for sequence in sequences)
+            assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
+            for row in actual:
+                assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
+project_samples = sorted((base / "project").glob("[0-9]*"))
+assert len(project_samples) >= 3, "The comparison requires at least three Project captures"
+for path in project_samples:
     php_project = project_capture(path / "php")
     rust_project = project_capture(path / "rust")
     assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
 print("project-admission-broadcast-parity=matched")
-print("broadcast-parity=matched replay=matched unauthorized=denied")
+if len(sys.argv) == 2:
+    print("broadcast-parity=matched replay=matched unauthorized=denied")

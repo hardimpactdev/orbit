@@ -1,0 +1,23 @@
+id: 74394ad6-9f22-4a43-9060-f76e4d7d2ca3
+name: gateway-project-broadcast-parity
+version: 1
+description: Compare Project maintenance admission events from PHP and the Rust Gateway on Reverb.
+jobs:
+  - name: compare
+    steps:
+      - name: capture
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: gateway-project-broadcast-parity
+          methodName: execute
+          inputs:
+            timeout: 175000
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-project
+      - name: verdict
+        dependsOn: [{ step: capture, condition: { type: succeeded } }]
+        task:
+          type: assert
+          expr: steps.capture.outputs.stdout.contains("project-admission-broadcast-parity=matched")
+          message: PHP and Rust Project admission broadcasts differ
+          severity: high

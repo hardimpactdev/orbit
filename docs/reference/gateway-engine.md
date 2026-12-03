@@ -142,6 +142,12 @@ The `database` family routes the full SQL query endpoint through Rust. The `data
 
 The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
 
+## Project maintenance admission
+
+Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
+
+Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
 ## Task pull request plans
 
 PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.

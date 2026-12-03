@@ -1,0 +1,32 @@
+"""Replay Project admission through the ordinary Gateway's MCP endpoint."""
+from http.client import HTTPConnection
+import json
+import sqlite3
+import sys
+
+
+host, project, action, key, expected = sys.argv[1:]
+command = f"project:maintenance:{action}"
+with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+    before = db.execute("SELECT COALESCE(MAX(id), 0) FROM activity_log").fetchone()[0]
+    client = HTTPConnection(host, 18080, timeout=4)
+    arguments = {"project": int(project), "Idempotency-Key": key}
+    if action == "inspect":
+        arguments["open"] = False
+    client.request("POST", "/mcp", json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": f"project-maintenance-{action}", "arguments": arguments},
+    }), {"Accept": "application/json", "Content-Type": "application/json"})
+    response = client.getresponse()
+    assert response.status == 200, (action, response.status)
+    result = json.load(response)["result"]
+    payload = json.loads(result["content"][0]["text"])
+    assert not result.get("isError"), (action, payload.get("code"))
+    assert payload["operation"]["id"] == int(expected), (action, payload["operation"]["id"], expected)
+    client.close()
+    activities = db.execute(
+        "SELECT request_id, status FROM activity_log WHERE id > ? AND command = ?",
+        (before, command),
+    ).fetchall()
+    assert len(activities) == 1 and activities[0][1] == "succeeded", (action, activities)
+    print(activities[0][0])
