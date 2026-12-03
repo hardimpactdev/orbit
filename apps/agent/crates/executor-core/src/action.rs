@@ -429,6 +429,8 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Observe one TCP handshake from a local source. Its target is the Node.
+    TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.

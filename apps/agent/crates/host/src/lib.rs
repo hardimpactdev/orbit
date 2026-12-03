@@ -39,6 +39,7 @@
 //! - [`postgres_database_ensure`], [`postgres_dump`], [`postgres_role_ensure`], [`postgres_grant_ensure`],
 //!   [`postgres_restore`]: one `PostgreSQL` database, its snapshot, one role, or one privilege set of one role on one
 //!   database.
+//! - [`tcp_connect_read`] (`tcp.connect.read`): one TCP handshake from an explicit local source.
 //! - [`tcp_listen_read`] (`tcp.listen.read`): the listeners on one address or one port, read only.
 //! - [`user_tty_read`] (`user.tty.read`): whether one session or one tty is active, read only.
 //!
@@ -54,6 +55,7 @@ mod guest;
 mod guest_conn;
 mod guest_task;
 mod busy;
+mod tcp_connect;
 mod conn;
 mod caddy_publish;
 mod config;
@@ -151,6 +153,7 @@ pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
+pub use tcp_connect::{tcp_connect_read, TcpConnect};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;

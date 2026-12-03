@@ -37,8 +37,9 @@
     },
     "ai_router.task_guard": {
       "blockers": [
-        "Durable multi-node stages and matching receipt settlement are required.",
-        "Guard key custody and local credential-backed HTTP readback require executor contracts."
+        "Durable multi-node stages, witness receipt binding, and journal lookup on the admitted witness Node are required.",
+        "Guard key custody and local credential-backed HTTP readback still need admission and settlement.",
+        "The source-bound TCP primitive is built and unit-tested. The ordinary Gateway operation does not use it yet."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -54,11 +55,11 @@
       "implementation": {
         "missing_primitives": [
           "Guard credential-slot delivery",
-          "Bound local credential-backed guard HTTP observation",
-          "Source-qualified guard connectivity observation"
+          "Bound local credential-backed guard HTTP observation"
         ],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs",
+          "apps/agent/crates/host/src/tcp_connect.rs"
         ],
         "status": "in_progress",
         "uses_laravel_rust_012": false,
@@ -71,5 +72,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:53:33Z"
+  "updated_at": "2026-12-03T02:43:01Z"
 }

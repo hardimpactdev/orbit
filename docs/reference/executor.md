@@ -236,6 +236,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -534,6 +535,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 | `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
+| `tcp.connect.read` | A literal source IP, destination socket address and budget of 1–15000 ms | Reports `connected`, `refused` or `timed_out`. The source must bind locally. No application bytes are sent. |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
@@ -861,6 +863,8 @@ So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is o
 | `user.tty.read` | Exactly one of `{"session"}` (1 to 4194304) and `{"tty"}` (`pts/<n>`, `tty<n>`, `ttyS<n>`, `tty` or `console`) | `active` for a process that still has that session or controlling terminal on a second read; `idle` for none; `absent` when `/proc` cannot be read |
 
 Any other input answers `host.input_invalid` before a descriptor opens. A read that cannot finish answers `cgroup.busy.read_failed`, `tcp.listen.read_failed` or `user.tty.read_failed`.
+
+`tcp.connect.read` binds the requested source with an ephemeral port and makes one TCP handshake to the destination. It closes the connection without application data. An unavailable source returns `tcp.connect.source_unavailable`. Network errors other than connection refusal or the probe deadline return `tcp.connect.read_failed`, so a missing route cannot look like a refused connection.
 
 The cgroup path compared with a process is the mounted subtree's root joined to the path under the mount point. Mountinfo field 4 is that root and field 5 is the mount point. A subtree bind therefore stays busy while a member is still in the mounted cgroup.
 
@@ -2996,7 +3000,7 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.connect.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
 
 When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 

@@ -200,6 +200,7 @@ impl Run for Families {
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
+            Action::TcpConnectRead => host(order, orbit_executor_host::tcp_connect_read, json),
             Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
