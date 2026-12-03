@@ -207,6 +207,18 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 Some(json!({"name": file["name"], "disabled": disabled})),
             )
             .await?;
+        let key = format!("{ACCOUNT_PREFIX}{account}");
+        if let Some(raw) = self.cache.get(&key).await? {
+            let mut cached: Value = serde_json::from_str(&raw).map_err(|_| Error::Cache)?;
+            if !cached.is_object() {
+                return Err(Error::Cache);
+            }
+            cached["disabled"] = json!(disabled);
+            if let Some(object) = cached.as_object_mut() {
+                object.remove("status");
+            }
+            self.cache.set(&key, &cached.to_string(), None).await?;
+        }
         let snapshot = self.snapshot(now).await?;
         let mut accounts = array(&snapshot["accounts"]).to_vec();
         let mut result = json!({"id": account, "disabled": disabled});

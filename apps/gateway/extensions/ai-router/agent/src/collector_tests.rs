@@ -246,6 +246,82 @@ async fn toggle_uses_auth_filename_preserves_models_and_never_fetches_quota() {
         Err(Error::Http(404, 0.))
     );
 }
+#[tokio::test]
+async fn toggle_preserves_live_status_across_collect_tick() {
+    let cache = Memory::default();
+    let seeded = json!({
+        "id": "account",
+        "provider": "codex",
+        "disabled": true,
+        "status": "error",
+        "error": "HTTP 500",
+        "windows": [],
+        "failures": 1,
+        "checked_at": 1000.,
+        "next_check_at": 4600.
+    });
+    cache
+        .set("orbit:ai-router:account:account", &seeded.to_string(), None)
+        .await
+        .unwrap();
+    cache
+        .set(
+            SNAPSHOT_KEY,
+            &json!({
+                "accounts": [seeded],
+                "models": [],
+                "collected_at": "2026-12-03T01:18:00+00:00"
+            })
+            .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let enabled = Arc::new(Mutex::new(false));
+    let quota_calls = Arc::new(Mutex::new(0usize));
+    let api_enabled = enabled.clone();
+    let api_quota_calls = quota_calls.clone();
+    let collector = Collector::new(
+        cache.clone(),
+        api(move |method, path, body| match (method, path) {
+            ("GET", "/auth-files") => {
+                let mut f = file("codex");
+                let is_enabled = *api_enabled.lock().unwrap();
+                f["disabled"] = json!(!is_enabled);
+                f["status"] = json!(if is_enabled { "active" } else { "disabled" });
+                Ok(json!({"files": [f]}))
+            }
+            ("PATCH", "/auth-files/status") => {
+                let body = body.unwrap();
+                assert_eq!(body["name"], "account.json");
+                *api_enabled.lock().unwrap() = body["disabled"] == false;
+                Ok(json!({}))
+            }
+            ("GET", "/auth-files/models?name=account.json") => Ok(json!({"models": []})),
+            (_, "/api-call") => {
+                *api_quota_calls.lock().unwrap() += 1;
+                panic!("toggle and cached collect tick must not fetch quota");
+            }
+            _ => panic!("unexpected request: {method} {path}"),
+        }),
+    );
+    let toggled = collector.toggle("account", false, 1100.).await.unwrap();
+    assert_eq!(toggled["disabled"], false);
+    assert_eq!(toggled["status"], "enabled");
+    assert_eq!(*quota_calls.lock().unwrap(), 0);
+
+    collector.collect(1160.).await.unwrap();
+    let snapshot = collector.snapshot(1160.).await.unwrap();
+    let account = &snapshot["accounts"][0];
+    assert_eq!(account["disabled"], false);
+    assert_eq!(account["status"], "active");
+    assert_eq!(account["next_check_at"], 4600.);
+    assert_eq!(
+        cache.value("orbit:ai-router:account:account")["next_check_at"],
+        4600.
+    );
+    assert_eq!(*quota_calls.lock().unwrap(), 0);
+}
 #[test]
 fn provider_windows_and_projection_keep_the_published_contract() {
     let cases = [
