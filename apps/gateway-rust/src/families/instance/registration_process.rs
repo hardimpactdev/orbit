@@ -36,7 +36,7 @@ struct Specification {
     preset: Option<String>,
     restart_policy: Option<String>,
     #[serde(default)]
-    environment: BTreeMap<String, String>,
+    environment: Value,
     #[serde(default)]
     keep_alive: bool,
     restart_on_deploy: Option<bool>,
@@ -46,6 +46,7 @@ struct Specification {
 pub(super) struct Member {
     pub(super) id: i64,
     pub(super) name: String,
+    owner_id: i64,
     status: String,
     runtime: String,
     working_directory: Option<String>,
@@ -113,14 +114,15 @@ pub(super) async fn capture(
                 if spec.runtime != "systemd" || spec.preset.is_some() {
                     return Err(laravel::abort_with(409, "process.target_unsupported"));
                 }
-                Ok((definition, spec))
+                let environment = environment(&spec.environment)?;
+                Ok((definition, spec, environment))
             })
             .collect::<laravel::Result<Vec<_>>>()?;
-        for (definition, spec) in specs {
+        for (definition, spec, environment) in specs {
             let mut config =
                 json!({"command": spec.command, "environment_file": layout.environment_file});
-            if !spec.environment.is_empty() {
-                config["environment"] = json!(spec.environment);
+            if !environment.is_empty() {
+                config["environment"] = json!(environment);
             }
             let at = engine::now();
             let id = tx.query("insert into processes(owner_type,owner_id,source_definition_id,name,runtime,
@@ -145,7 +147,7 @@ pub(super) async fn capture(
             .statement()
             .await?;
     }
-    let members = tx.query("select id,name,status,runtime,working_directory,runtime_config,restart_policy,
+    let members = tx.query("select id,name,owner_id,status,runtime,working_directory,runtime_config,restart_policy,
           systemd_activation_hash is not null or systemd_activation_pending as activated, retired_runtime is not null as retired
           from processes where owner_type in ('instance', 'App\\Models\\Instance') and owner_id=?
           and source_definition_id is not null and status<>'removing' order by id limit 4097")
@@ -156,7 +158,53 @@ pub(super) async fn capture(
     Ok(members)
 }
 
+fn environment(value: &Value) -> laravel::Result<BTreeMap<String, String>> {
+    if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_value(value.clone())
+        .map_err(|_| engine::fail("process.installation_input_invalid"))
+}
+
 impl Member {
+    /// Bind an eligible rendered service within the running parent registration.
+    /// The caller checks executor capabilities and publishes the start after committing.
+    #[allow(
+        dead_code,
+        reason = "The public registration member dispatch will call this binder"
+    )]
+    pub(super) async fn bind_signed(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        instance: i64,
+        operation: i64,
+        native_run: uuid::Uuid,
+        deadline_ms: i64,
+        account: &SignedAccount<'_>,
+    ) -> laravel::Result<bool> {
+        let Some(files) = self.render(instance, account)? else {
+            return Ok(false);
+        };
+        let unit = crate::process_admission::RegistrationUnit {
+            process: self.id,
+            name: &self.name,
+            rendered_unit: &files.content,
+            user: account.user,
+            group: account.group,
+            uid: account.uid,
+            home: account.home,
+        };
+        crate::process_admission::admit_registration_unit(
+            tx,
+            operation,
+            native_run,
+            deadline_ms,
+            &unit,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Render the signed member selected by the stock no-domain, on-demand registration path.
     /// The caller checks checkout scope, account evidence, member count and executor capabilities.
     #[allow(
@@ -169,7 +217,8 @@ impl Member {
         account: &SignedAccount<'_>,
     ) -> laravel::Result<Option<node::Files>> {
         let invalid = || engine::fail("process.installation_input_invalid");
-        if self.runtime != "systemd"
+        if self.owner_id != instance
+            || self.runtime != "systemd"
             || self.status != "provisioning"
             || self.activated
             || self.retired
@@ -182,9 +231,7 @@ impl Member {
         let config: Value = serde_json::from_str(&self.runtime_config).map_err(|_| invalid())?;
         if !config["preset"].is_null()
             || !config["user"].is_null()
-            || !config["environment"]
-                .as_object()
-                .is_none_or(|values| values.is_empty())
+            || !environment(&config["environment"])?.is_empty()
             || !config["required_mount_paths"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
@@ -254,11 +301,16 @@ mod tests {
                     name text,runtime text,working_directory text,runtime_config text,restart_policy text,desired_state text,
                     status text,keep_alive boolean,restart_on_deploy boolean,created_at text,updated_at text,
                     systemd_activation_hash text,systemd_activation_pending boolean default 0,retired_runtime text)",
+                "create table operations (id integer, kind text, status text, node_id integer, target_id integer,
+                    lock_key text, state text, input text, cancel_requested_at text)",
+                "create table operation_engine_steps (operation_id integer, name text, node_id integer,
+                    action text, target text, after text, status text, sends integer, budget_ms integer,
+                    resend_ms integer, on_failure integer, optional integer, created_at text, updated_at text)",
                 "insert into nodes values(3,'orbit')",
                 "insert into projects values(2,'app/public')",
                 "insert into instances values(4,2,3,'/home/orbit/site',null,1,'reserved',null,null)",
                 r#"insert into process_definitions values
-                    ('worker-definition',2,'worker','{"runtime":"systemd","command":["/usr/bin/php","artisan","queue:work"]}','["development"]'),
+                    ('worker-definition',2,'worker','{"runtime":"systemd","command":["/usr/bin/php","artisan","queue:work"],"environment":[]}','["development"]'),
                     ('production-only',2,'production','{"runtime":"docker","command":[]}','["production"]')"#,
             ] {
                 db.query(sql).statement().await?;
@@ -278,6 +330,16 @@ mod tests {
             let retried = capture(&mut tx, 4, 3).await?;
             assert_eq!(retried.len(), 1);
             assert_eq!(retried[0].id, member.id);
+            let run = uuid::Uuid::new_v4();
+            tx.query("insert into operations values (9,'instance.register','running',3,4,?,?,?,null)")
+                .bind(format!("process:{}", member.id))
+                .bind(json!({"swamp_run_id": run}).to_string())
+                .bind(json!({"rust_process_member": member.id}).to_string())
+                .statement().await?;
+            assert!(member.bind_signed(&mut tx, 4, 9, run, engine::now_ms() + 60_000, &account).await?);
+            assert_eq!(tx.query("select count(*) from operation_engine_steps where operation_id=9")
+                .scalar::<i64>().await?, Some(7));
+            assert_eq!(tx.query("select count(*) from operations").scalar::<i64>().await?, Some(1));
             tx.rollback().await?;
             assert_eq!(db.query("select count(*) from processes").scalar::<i64>().await?, Some(0));
             Ok(())
