@@ -98,6 +98,8 @@ Orders for the same target execute serially under a per-target lock; different t
 
 `discard` accepts a canonical positive Instance ID even after Incus has removed its container. This lets a new order recover a lost receipt or finish cleanup without weakening the live-target check for sleep, wake, or graceful stop.
 
+The executor journal belongs to the Node that ran the step. An Operation can target a departing Node record while its signed orders target the VPN Hub. To settle a missing receipt, the Gateway looks up the step identity and target in the Hub journal.
+
 ## Primitives
 
 The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.

@@ -36,6 +36,7 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
         );
     }
 
+    /** @param array<string, mixed> $data */
     private function project(Operation $operation, array $data, bool $confirmed, bool $offline): Operation
     {
         return DB::transaction(function () use ($operation, $data, $confirmed, $offline): Operation {
@@ -66,7 +67,7 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
 
     public function applyReceipt(Operation $operation): void
     {
-        $engine = ValidatedData::object($operation->state['engine']);
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
         $outcome = ValidatedData::object($engine['receipt_outcome']);
         $status = ValidatedData::string($outcome['status']);
         if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)

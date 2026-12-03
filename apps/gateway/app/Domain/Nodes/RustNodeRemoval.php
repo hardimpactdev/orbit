@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Nodes;
 
 use App\Domain\Routes\PrivateDnsPublicationNodes;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteFileGuards;
 use App\Domain\Routes\RouteHostSteps;
 use App\Domain\Shared\LifecycleStatus;
@@ -12,6 +13,7 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\WireGuard\PeerDnsPolicy;
 use App\Models\Node;
 use App\Models\NodeRole;
+use App\Support\ValidatedData;
 
 final readonly class RustNodeRemoval
 {
@@ -29,8 +31,8 @@ final readonly class RustNodeRemoval
             || NodeRole::query()->where('role', RoleName::Router)->exists()) {
             return null;
         }
-        foreach ($snapshot['participants'] as $participant) {
-            if ($participant['peer'] || $participant['routes'] || $participant['residue']) {
+        foreach (RouteExecutionProof::objects($snapshot['participants']) as $participant) {
+            if ($participant['peer'] === true || $participant['routes'] === true || $participant['residue'] === true) {
                 return null;
             }
         }
@@ -53,38 +55,50 @@ final readonly class RustNodeRemoval
      */
     public function steps(Node $node, Node $hub, array $intent): ?array
     {
+        $dnsWrites = RouteExecutionProof::objects($intent['dns']);
+        $hubWrites = RouteExecutionProof::objects($intent['hub']);
+        $hubKey = $hub->wireguard_public_key;
+        $hubAddress = $hub->wireguard_ip;
+        $departingKey = $node->wireguard_public_key;
+        $departingAddress = $node->wireguard_ip;
         if ($intent['ssh'] !== null || $intent['peers'] !== [] || $intent['router_rules'] !== []
             || $intent['metrics_files'] !== [] || $intent['metrics_reload'] !== []
-            || count($intent['dns']) !== 1 || count($intent['hub']) !== 1
-            || ! self::key($hub->wireguard_public_key)) {
+            || count($dnsWrites) !== 1 || count($hubWrites) !== 1
+            || $hubKey === null || ! self::key($hubKey) || ! self::ipv4($hubAddress)
+            || $departingKey === null || $departingAddress === null) {
             return null;
         }
         $peers = [];
         $addresses = [];
         foreach (Node::query()->whereKeyNot($hub->id)->whereNotNull('wireguard_public_key')->get() as $peer) {
-            if (! self::key($peer->wireguard_public_key) || ! self::ipv4($peer->wireguard_ip)
-                || $peer->wireguard_public_key === $hub->wireguard_public_key
-                || isset($peers[$peer->wireguard_public_key]) || isset($addresses[$peer->wireguard_ip])) {
+            $peerKey = $peer->wireguard_public_key;
+            $address = $peer->wireguard_ip;
+            if ($peerKey === null || ! self::key($peerKey) || $address === null || ! self::ipv4($address)
+                || $peerKey === $hubKey || isset($peers[$peerKey]) || isset($addresses[$address])) {
                 return null;
             }
-            $peers[$peer->wireguard_public_key] = [$peer->wireguard_ip.'/32'];
-            $addresses[$peer->wireguard_ip] = true;
+            $peers[$peerKey] = [$address.'/32'];
+            $addresses[$address] = true;
         }
-        if (! isset($peers[$node->wireguard_public_key]) || count($peers) < 2 || count($peers) > 24) {
+        if (! isset($peers[$departingKey]) || count($peers) < 2 || count($peers) > 24) {
             return null;
         }
         $remaining = $peers;
-        unset($remaining[$node->wireguard_public_key]);
+        unset($remaining[$departingKey]);
 
-        $dns = $intent['dns'][0];
-        $records = $dns['before']['records'];
-        $beforeCatalog = $dns['before']['catalog'];
-        $afterCatalog = RouteFileGuards::canonicalCatalog($dns['after']['catalog']);
-        $before = json_decode(RouteFileGuards::canonicalCatalog($beforeCatalog), true, flags: JSON_THROW_ON_ERROR);
-        $after = json_decode($afterCatalog, true, flags: JSON_THROW_ON_ERROR);
-        unset($before['requesters'][$node->wireguard_ip]);
-        if ($dns['node_id'] !== $hub->id || $dns['after']['records'] !== $records || $before !== $after
-            || ! self::ipv4($hub->wireguard_ip)) {
+        $dns = $dnsWrites[0];
+        $prior = ValidatedData::object($dns['before']);
+        $desired = ValidatedData::object($dns['after']);
+        $records = ValidatedData::string($prior['records']);
+        $beforeCatalog = ValidatedData::string($prior['catalog']);
+        $canonicalBefore = RouteFileGuards::canonicalCatalog($beforeCatalog);
+        $afterCatalog = RouteFileGuards::canonicalCatalog(ValidatedData::string($desired['catalog']));
+        $before = ValidatedData::object(json_decode($canonicalBefore, true, flags: JSON_THROW_ON_ERROR));
+        $after = ValidatedData::object(json_decode($afterCatalog, true, flags: JSON_THROW_ON_ERROR));
+        $requesters = ValidatedData::object($before['requesters']);
+        unset($requesters[$departingAddress]);
+        $before['requesters'] = $requesters;
+        if ($dns['node_id'] !== $hub->id || $desired['records'] !== $records || $before !== $after) {
             return null;
         }
         $neighbor = null;
@@ -99,30 +113,30 @@ final readonly class RustNodeRemoval
 
         $catalogRead = $this->worker->read($hub->id, ['catalog' => ['file.read', ['path' => RouteHostSteps::Catalog]]]);
         $priorCatalog = $catalogRead['catalog']['sha256'] ?? null;
-        if (! in_array($priorCatalog, array_map(static fn (string $content): string => hash('sha256', $content),
-            [$beforeCatalog, RouteFileGuards::swampCatalog($beforeCatalog), RouteFileGuards::canonicalCatalog($beforeCatalog)]), true)) {
+        if (! is_string($priorCatalog) || ! in_array($priorCatalog, array_map(static fn (string $content): string => hash('sha256', $content),
+            [$beforeCatalog, RouteFileGuards::swampCatalog($beforeCatalog), $canonicalBefore]), true)) {
             return null;
         }
 
-        $config = $intent['hub'][0]['config'];
-        $port = $intent['hub'][0]['port'];
+        $config = ValidatedData::string($hubWrites[0]['config']);
+        $port = ValidatedData::integer($hubWrites[0]['port']);
         $path = NodeWireGuardHubInput::peerFile($node->id);
         $revision = ['uid' => 0, 'gid' => 0, 'mode' => '0600'];
-        $peerRevision = [...$revision, 'sha256' => hash('sha256', NodeWireGuardHubInput::section($node->name, $node->wireguard_public_key, $node->wireguard_ip.'/32'))];
+        $peerRevision = [...$revision, 'sha256' => hash('sha256', NodeWireGuardHubInput::section($node->name, $departingKey, $departingAddress.'/32'))];
         $configRevision = [...$revision, 'sha256' => hash('sha256', $config)];
         $interface = ['interface' => 'orbit'];
-        $key = ['public_key' => $hub->wireguard_public_key];
+        $key = ['public_key' => $hubKey];
         $link = [...$key, 'up' => true, 'listen_port' => $port, 'fwmark' => $port];
         $unit = ['unit' => 'wg-quick@orbit.service', 'budget_ms' => 30_000];
         $socket = 'orbit-private-dns.socket';
-        $query = ['server' => $hub->wireguard_ip];
+        $query = ['server' => $hubAddress];
         $file = static fn (string $path): array => ['path' => $path];
         $present = static fn (array $revision): array => ['state' => 'present', 'type' => 'file', ...$revision];
         $read = static fn (string $action, array $input, array $expect): array => ['action' => $action, 'input' => $input, 'expect' => $expect, 'capture' => true];
         $write = static fn (string $action, array $input): array => ['action' => $action, 'input' => $input];
         $answer = ['rcode' => 'NOERROR', 'authoritative' => true, 'matches' => true];
         $missing = ['rcode' => 'NXDOMAIN', 'authoritative' => true, 'matches' => false];
-        $departing = [...$query, 'name' => $node->tld, 'address' => $node->wireguard_ip];
+        $departing = [...$query, 'name' => $node->tld, 'address' => $departingAddress];
         $neighborQuery = [...$query, 'name' => PeerDnsPolicy::PRIVATE_PROBE, 'address' => $neighbor];
         $observed = $this->worker->read($hub->id, [
             'neighbor' => ['dns.private.query', $neighborQuery],
@@ -144,7 +158,7 @@ final readonly class RustNodeRemoval
             'read-departing-dns' => $read('dns.private.query', $departing, $missing),
             'ensure-hub-config' => $write('file.ensure', RouteHostSteps::plain('/etc/wireguard/orbit.conf', $config, 'root', 'root', '0600')),
             'remove-peer-file' => $write('file.ensure', $file($path)),
-            'apply-hub-peers' => $write('wireguard.peers.ensure', ['departing_key' => $node->wireguard_public_key]),
+            'apply-hub-peers' => $write('wireguard.peers.ensure', ['departing_key' => $departingKey]),
             'verify-hub-unit' => $read('systemd.unit.read', $unit, ['active_state' => 'active']),
             'verify-hub-link' => $read('wireguard.link.read', $interface, $link),
             'verify-hub-peers' => $read('wireguard.peers.read', $interface, ['peers' => $remaining]),

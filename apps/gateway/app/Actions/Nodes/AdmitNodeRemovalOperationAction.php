@@ -16,6 +16,7 @@ use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -60,7 +61,7 @@ final readonly class AdmitNodeRemovalOperationAction
             $hub = $candidate->hub($node, $snapshot);
             $execution = app(NodeRemovalInput::class)->capture($snapshot);
             $nodes = $execution['peer_configuration_nodes'];
-            $hubId = $execution['intent']['hub'][0]['hub_id'] ?? null;
+            $hubId = RouteExecutionProof::objects($execution['intent']['hub'])[0]['hub_id'] ?? null;
             if (is_int($hubId)) {
                 $nodes = array_values(array_unique([...$nodes, $hubId]));
             }

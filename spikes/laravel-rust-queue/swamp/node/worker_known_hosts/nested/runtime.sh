@@ -156,6 +156,9 @@ for i in {1..15}; do
     if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:18443/up; then break; fi
     sleep 1
 done
+if [[ $proof == remove ]]; then
+    curl --noproxy '*' --cacert "$base/cert.pem" --max-time 5 -fsS -o /dev/null https://127.0.0.2:18443/up
+fi
 if [[ -f $base/target.sh && $proof != remove ]]; then
     sudo -n systemctl start orbit-agent.service
 fi

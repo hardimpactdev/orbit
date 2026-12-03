@@ -28,7 +28,7 @@ def request(method, path, expected=200):
         })
         response = conn.getresponse()
         obj = json.load(response)
-        assert response.status == expected, (response.status, obj.get("error", {}).get("code"))
+        assert response.status == expected, f"wave14_http_status={response.status} code={obj.get('error', {}).get('code')}"
         return obj["data"]
 
 

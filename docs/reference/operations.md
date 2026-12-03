@@ -193,6 +193,8 @@ Two special rules protect data integrity:
 
 Cancelling a [Tool or first-Router Operation on Rust](/reference/gateway-engine#receipt-bound-tool-and-router-plans) stops new work. The worker reconciles outstanding mutations before it frees the locks. A release can still remove its own staging files during settlement.
 
+Cancelling signed offline Node removal stops dispatch of new steps. The worker settles any outstanding Hub mutation before releasing the peer configuration and DNS publication holds.
+
 Cancelling a signed Conn renewal after issuance waits for the guest receipt. If the Gateway can verify the unused replacement credential, it records a pending revoke and keeps the previous credential active. [Conn renewal](/reference/conn#renewal-of-an-instance-server)
 
 Cancelling a parent Operation cascades to all non-terminal children in the same transaction.

@@ -389,6 +389,8 @@ Pass `--force` to shed mutable roles; pass `--offline --force` to remove an unre
 
 A network converge holds its peer configuration through settlement. Node removal also holds the peers whose split DNS policy it updates. See [Repair one peer](/reference/private-dns#repair-one-peer).
 
+The signed offline removal plan also holds the Hub peer configuration and private DNS through settlement. The Gateway deletes the departing Node record after the Hub confirms peer file absence, the remaining live peer set, and the expected private DNS answers. [Signed admission](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
+
 ## Why it works this way
 
 ### Removal retains user data
