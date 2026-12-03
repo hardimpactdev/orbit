@@ -71,6 +71,15 @@ fn matching(result: &Value, request: &Value) -> bool {
         }
 }
 
+fn thought_level(spec: &Value) -> Option<&str> {
+    spec["options"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == "thought_level")?["value"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+}
+
 async fn finish(
     tx: &mut laravel::db::AnyTransaction<'_>,
     row: &OpRow,
@@ -104,13 +113,6 @@ async fn finish(
     state["engine"]["finished_ms"] = json!(engine::now_ms());
     // When cancellation leaves an unverified run, keep a failed turn result for the stock
     // earlier-turn reconciliation. A cancelled result is never used to update the thread.
-    let thought_level = spec["options"].as_array().and_then(|options| {
-        options
-            .iter()
-            .find(|option| option["id"] == "thought_level")
-            .and_then(|option| option["value"].as_str())
-            .filter(|value| !value.is_empty())
-    });
     let mut turn = json!({
         "state": if asked && !timeout { "asking_for_input" } else if succeeded { "done" } else { "failed" },
         "sent":sent, "launched":run.is_some(), "ended":ended,
@@ -119,7 +121,7 @@ async fn finish(
         "questions":[], "settled":[], "spent":[], "transcript":[], "usage":result["usage"],
         "sealed_result":result["sealed_result"],
     });
-    if let Some(thought_level) = thought_level {
+    if let Some(thought_level) = thought_level(spec) {
         turn["thought_level"] = json!(thought_level);
     }
     if !succeeded {
@@ -192,7 +194,7 @@ async fn advance(id: i64) -> laravel::Result<()> {
                 .as_i64()
                 .ok_or_else(|| engine::fail("engine.order_invalid"))?;
             let timed_out = now >= (started + duration * 1_000).min(deadline);
-            let ending = timed_out || row.cancel_requested_at.is_some();
+            let cancelling = row.cancel_requested_at.is_some();
             let input = |step: &StepRow| {
                 let spec = &plan["steps"][&step.name];
                 if spec["action"] != step.action
@@ -230,14 +232,12 @@ async fn advance(id: i64) -> laravel::Result<()> {
             let work = if timed_out && publication_pending {
                 None
             } else if timed_out
-                || (!send_done && ending && send.first_order_expires_ms.is_none())
+                || (!send_done && cancelling && send.first_order_expires_ms.is_none())
                 || (send_done
                     && (send.first_order_expires_ms.is_none() || output(send)["declined"] == true))
                 || (send_done && run_over(&result))
-                || (send_done && result["pending"] == true && !ending && !asked)
+                || (send_done && result["pending"] == true && !cancelling && !asked)
                 || (asked && (stop.status == "failed" || output(stop)["blocked"] == true))
-                || (send_done && now >= deadline && result["run_id"].is_null())
-                || (stop.status == "failed" && now >= deadline)
             {
                 finish(
                     &mut tx,
@@ -261,7 +261,7 @@ async fn advance(id: i64) -> laravel::Result<()> {
                         (started + duration * 1_000).min(deadline),
                     ))
                 }
-            } else if (row.cancel_requested_at.is_some() || asked)
+            } else if (cancelling || asked)
                 && result["run_id"].is_string()
                 && matches!(stop.status.as_str(), "pending" | "sent")
             {
@@ -481,4 +481,17 @@ async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
         tx.commit().await?;
     }
     advance(id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_thought_level_from_order_options() {
+        let request = json!({"options":[{"id":"thought_level","value":"high"}]});
+        assert_eq!(thought_level(&request), Some("high"));
+        let request = json!({"options":[{"id":"reasoningEffort","value":"medium"}]});
+        assert_eq!(thought_level(&request), None);
+    }
 }
