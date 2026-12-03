@@ -776,9 +776,7 @@ describe('Conn launch scope', function (): void {
         $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
         callLaunchApi($this->phone, 'GET', 'operations')->assertOk()->assertJsonPath('data', []);
         callLaunchApi($this->phone, 'GET', 'operations/'.$id)->assertNotFound();
-        foreach (['operations/', 'conn/operations/'] as $path) {
-            callLaunchApi($this->phone, 'POST', $path.$id.'/cancel')->assertNotFound();
-        }
+        callLaunchApi($this->phone, 'POST', 'operations/'.$id.'/cancel')->assertNotFound();
         expect(Operation::query()->where('kind', OperationKinds::ConnLaunch)->findOrFail($id)->cancel_requested_at)->toBeNull();
     });
 
@@ -786,7 +784,6 @@ describe('Conn launch scope', function (): void {
         $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
         $ordinary = launchNativeReceipt(Operation::query()->findOrFail($id), 'instance.create');
         callLaunchApi($this->phone, 'GET', 'operations/'.$ordinary->id)->assertOk();
-        callLaunchApi($this->desktop, 'POST', 'conn/operations/'.$ordinary->id.'/cancel')->assertNotFound();
         callLaunchApi($this->phone, 'GET', 'conn/launches/'.$ordinary->id)->assertNotFound();
         callLaunchApi($this->phone, 'POST', 'conn/launches/'.$ordinary->id.'/cancel')->assertNotFound();
         expect($ordinary->refresh()->cancel_requested_at)->toBeNull();

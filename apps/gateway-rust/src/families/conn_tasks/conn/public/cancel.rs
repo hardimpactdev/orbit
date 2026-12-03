@@ -16,9 +16,22 @@ use crate::families::conn_tasks::task_copy_completion::TaskCompletionAssistance;
 use crate::families::instance::admission::{
     CancellationOutcome, CompleteCancellation, cancel_complete,
 };
+use crate::operation_show::{Requester, owning_access};
 use crate::public_http::{CommandAudit, PublicInput, unique_json};
 
-const COMMAND: &str = "conn:operation:cancel";
+const COMMAND: &str = "operation:cancel";
+
+/// The kinds this handler cancels: the PHP route forwards `operation:cancel` here for these and runs its own action for every
+/// other kind (RouteRustFamily::RUST_CANCEL_KINDS).
+const OWNED_KINDS: &[&str] = &[
+    "conn.pairing_create",
+    "conn.pairing_revoke",
+    "conn.gateway_sessions_revoke",
+    "conn.environment_renew",
+    "conn.session_hold",
+    "instance.create",
+    "instance.complete",
+];
 
 /// Instance recovery and task-group projection run under the same lock as the Operation end.
 trait InstanceCancellation {
@@ -185,16 +198,21 @@ async fn admit(
         return Ok(super::missing());
     };
     *subject = Some((id, row.node_id));
-    if !super::enabled().await? {
-        return Ok(error(
-            StatusCode::CONFLICT,
-            "extension.disabled",
-            "The conn extension is disabled.",
-            json!({}),
-        ));
+    if !OWNED_KINDS.contains(&row.kind.as_str()) {
+        // PHP forwards only the kinds above; another kind here is a routing fault, never a cancel to answer.
+        return Ok(unhandled());
     }
-    if !super::collection_access(caller.id, super::active_gateway().await?).await? {
-        return Ok(super::denied(&caller, None));
+    // RequireNodeAccess with ServingNode::OperationOwning, then the form request: the access answer comes first.
+    let requester = Requester {
+        kind: &row.kind,
+        target_type: &row.target_type,
+        target_id: row.target_id,
+        triggered_by: row.triggered_by.as_deref(),
+        input: &row.input,
+        state: row.state.as_deref(),
+    };
+    if let Some(denied) = owning_access(&caller, row.node_id, &requester, true).await? {
+        return Ok(denied);
     }
     if !valid_body(content) {
         return Ok(error(
@@ -203,9 +221,6 @@ async fn admit(
             "The request data is invalid.",
             json!({"body": ["The request body must be an empty JSON object."]}),
         ));
-    }
-    if !owns(&mut tx, &row, caller.id).await? {
-        return Ok(super::missing());
     }
     let pending = match transition(
         &mut tx,
@@ -218,13 +233,7 @@ async fn admit(
         Ok(pending) => pending,
         Err(answer) => return Ok(answer),
     };
-    let mut data = crate::firewall::operation_data(&mut tx, id, true).await?;
-    if data["input"]
-        .as_object()
-        .is_some_and(serde_json::Map::is_empty)
-    {
-        data["input"] = json!([]);
-    }
+    let data = crate::firewall::operation_summary(&mut tx, id).await?;
     tx.commit().await?;
     *wake = pending.map(|kind| (id, kind));
     Ok((
@@ -240,31 +249,6 @@ fn valid_body(content: &[u8]) -> bool {
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0 | 11))
         || unique_json(content).and_then(|value| value.as_object().map(serde_json::Map::is_empty))
             == Some(true)
-}
-
-async fn owns(tx: &mut AnyTransaction<'_>, row: &Operation, caller: i64) -> laravel::Result<bool> {
-    let expected = match row.kind.as_str() {
-        "conn.pairing_create" | "conn.session_hold" => "conn_pairing",
-        "conn.pairing_revoke" => "conn_pairing_node",
-        "conn.gateway_sessions_revoke" | "conn.environment_renew" => "conn_environment",
-        "instance.create" | "instance.complete" => "instance",
-        _ => return Ok(false),
-    };
-    if row.target_type != expected {
-        return Ok(false);
-    }
-    if expected != "instance" {
-        let input: Value = serde_json::from_str(&row.input)?;
-        return Ok(input["caller_node_id"].as_i64() == Some(caller));
-    }
-    let node = format!("node:{caller}");
-    if row.triggered_by.as_deref() == Some(&node) {
-        return Ok(true);
-    }
-    Ok(row.kind == "instance.complete"
-        && tx.query("select id from operations where kind = 'instance.create' and target_type = 'instance'
-            and target_id = ? and triggered_by = ? limit 1")
-            .bind(row.target_id).bind(node).scalar::<i64>().await?.is_some())
 }
 
 async fn transition(
@@ -462,7 +446,6 @@ mod tests {
             };
             let mut tx = db.begin().await?;
             crate::engine::claim(&mut tx, 7).await?;
-            assert!(owns(&mut tx, &row, 23).await?);
             assert!(matches!(transition(&mut tx, 7, &row, &SettleInstance).await?, Ok(Some(Wake::RoutePromotion))));
             assert_eq!(tx.query("select status from operations where id = 7").scalar::<String>().await?.as_deref(), Some("cancelled"));
             assert_eq!(tx.query("select operation_id from instance_projection").scalar::<i64>().await?, Some(7));

@@ -596,3 +596,40 @@ it('preserves Rust errors for database server writes', function (string $code, i
     ['operation.target_busy', 409],
     ['database.executor_unavailable', 503],
 ]);
+
+it('forwards the cancel of the kinds Rust owns to the core cancel path, and runs the PHP cancel for every other kind', function (string $kind, string $targetType, bool $forwarded): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 200));
+    $operation = Operation::query()->forceCreate(['kind' => $kind, 'target_type' => $targetType, 'target_id' => 7, 'node_id' => $this->target->id,
+        'input' => [], 'state' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
+
+    $this->call('POST', '/api/v1/operations/'.$operation->id.'/cancel', [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}')
+        ->assertOk();
+
+    if ($forwarded) {
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/api/v1/operations/'.$operation->id.'/cancel')
+            && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+        expect($operation->refresh()->cancel_requested_at)->toBeNull();
+    } else {
+        Http::assertNothingSent();
+        expect($operation->refresh()->cancel_requested_at)->not->toBeNull();
+    }
+})->with([
+    'pairing create' => ['conn.pairing_create', 'conn_pairing', true],
+    'session hold' => ['conn.session_hold', 'conn_pairing', true],
+    'create' => ['instance.create', 'instance', true],
+    'complete' => ['instance.complete', 'instance', true],
+    'removal' => ['instance.destroy', 'instance', false],
+    'other kind' => ['instance.start', 'instance', false],
+]);
+
+it('answers the PHP 404 for a cancel of an Operation that does not exist', function (): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+
+    $this->call('POST', '/api/v1/operations/9999/cancel', [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}')
+        ->assertNotFound();
+
+    Http::assertNothingSent();
+});

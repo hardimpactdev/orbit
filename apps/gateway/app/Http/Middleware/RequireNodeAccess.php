@@ -112,13 +112,19 @@ final readonly class RequireNodeAccess
         return $this->required($consumer, $servingNodes[0]);
     }
 
-    /** The Node that requested an Operation follows it with access to any Node, without access to the Node that serves it. */
+    /** The Node that requested an Operation follows and cancels it with access to any Node, without access to the Node that serves it. */
     private function requestsOperation(Request $request, ServingNode $scope, Node $consumer): bool
     {
         $operation = $request->route('operation');
+        if ($scope !== ServingNode::OperationOwning || ! $operation instanceof Operation) {
+            return false;
+        }
 
-        return $scope === ServingNode::OperationOwning && $request->routeIs('operation:show')
-            && $operation instanceof Operation && OperationRequester::follows($consumer, $operation);
+        return match (true) {
+            $request->routeIs('operation:show') => OperationRequester::follows($consumer, $operation),
+            $request->routeIs('operation:cancel') => OperationRequester::cancels($consumer, $operation),
+            default => false,
+        };
     }
 
     private function isPublicProcessRoute(Request $request): bool

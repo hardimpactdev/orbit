@@ -757,7 +757,7 @@ describe('Conn OpenAPI contract', function (): void {
                 ],
             ],
         ]);
-        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/operations/{$connOp->id}/cancel"), 'POST', '/api/v1/conn/operations/{operation}/cancel', 200, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/operations/{$connOp->id}/cancel"), 'POST', '/api/v1/operations/{operation}/cancel', 200, $covered);
 
         // Cancelled operation whose result is an empty PHP array (`[]`), as engine flows write on cancellation
         $cancelledEmptyResultOp = Operation::query()->create([
@@ -908,7 +908,7 @@ describe('Conn OpenAPI contract', function (): void {
             'thread_title' => null,
         ], $managedHeaders), 'POST', '/api/v1/conn/managed/attention', 202, $covered);
 
-        // 50-56. The 7 operations Conn calls outside /api/v1/conn
+        // 50-57. The 8 operations Conn calls outside /api/v1/conn
         assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/operations/{$connOp->id}"), 'GET', '/api/v1/operations/{operation}', 200, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/instances/{$sleepingInstance->id}/wake"), 'POST', '/api/v1/instances/{instance}/wake', 202, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/realtime'), 'GET', '/api/v1/realtime', 200, $covered);
@@ -923,9 +923,9 @@ describe('Conn OpenAPI contract', function (): void {
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/task-insights?period=7d'), 'GET', '/api/v1/task-insights', 200, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/projects'), 'GET', '/api/v1/projects', 200, $covered);
 
-        // Verify 100% coverage of every /api/v1/conn operation and all 7 outside operations in docs/openapi.json
+        // Verify 100% coverage of every /api/v1/conn operation and all 8 outside operations in docs/openapi.json
         $spec = openapi_document();
-        $outside = ['operation-show', 'instance-complete', 'instance-wake', 'realtime-show', 'realtime-auth', 'task-insights', 'project-list'];
+        $outside = ['operation-show', 'operation-cancel', 'instance-complete', 'instance-wake', 'realtime-show', 'realtime-auth', 'task-insights', 'project-list'];
         $expectedOps = [];
         foreach ($spec['paths'] as $path => $methods) {
             foreach ($methods as $op) {

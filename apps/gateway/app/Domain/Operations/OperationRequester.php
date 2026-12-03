@@ -8,9 +8,10 @@ use App\Models\Node;
 use App\Models\Operation;
 
 /**
- * The Node that requested an Operation may follow it, and cancel what a retry or a removal does not own, with node access to any Node:
- * Conn callers follow their own effects without access to the Operation's serving Node (docs/reference/conn.md#cancel-a-create-or-a-completion).
- * It adds to the core rule of `ServingNode::OperationOwning`, which stays the way for every other caller.
+ * The Node that requested an Operation may follow it, and cancel it unless a removal or a reservation's finalize, with node access to
+ * any Node: Conn callers follow their own effects without access to the Operation's serving Node
+ * (docs/reference/conn.md#cancel-a-create-or-a-completion). It adds to the core rule of `ServingNode::OperationOwning`
+ * for `operation:show` and `operation:cancel`, which stays the way for every other caller.
  */
 final readonly class OperationRequester
 {

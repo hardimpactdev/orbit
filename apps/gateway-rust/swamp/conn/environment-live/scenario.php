@@ -170,7 +170,7 @@ try {
                 sort($scopes);
                 $retired = Http::withToken($initialSession)->get($environment->url.'/api/auth/session');
                 check($retired->json('authenticated') === false, 'retired-session-'.$retired->status());
-                $publicRenewal = $http->get("$base/operations/{$renewal->id}");
+                $publicRenewal = $http->get("$gateway/api/v1/operations/{$renewal->id}");
                 check($publicRenewal->ok() && ! str_contains($publicRenewal->body(), $session->token), 'renewal-public-redaction');
                 $verdict['renewal'] = ['status' => 'succeeded', 'replacement_authenticated' => true, 'old_credential_revoked' => true,
                     'redacted_public_result' => true, 'effective_scopes' => $scopes];

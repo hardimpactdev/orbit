@@ -175,7 +175,7 @@ describe("a thread's clone", function (): void {
             ->assertJsonPath('data.id', $operation->id)->assertJsonPath('data.target_id', $clone->id);
     });
 
-    it('shows the create to its requester and to a Node with access to its Node, and cancels it only for the requester', function (): void {
+    it('shows the create to its requester and to a Node with access to its Node, and cancels it for its requester or a Node with access to its Node', function (): void {
         $default = threadDefault($this->beast, 'tool');
         $operation = threadCreate($this->phone, $default->project, 'fix-login-k3j9');
         $laptop = threadNode('laptop', '10.44.0.78');
@@ -189,9 +189,10 @@ describe("a thread's clone", function (): void {
         $this->phone->accessibleNodes()->sync([$this->mini->id]);
         threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk()->assertJsonPath('data.id', $operation->id);
         $this->phone->accessibleNodes()->sync([$this->beast->id]);
-        foreach ([[$laptop, 404], [$this->phone, 200]] as [$caller, $status]) {
+        $laptop->accessibleNodes()->sync([$this->mini->id]);
+        foreach ([[$laptop, 403], [$this->phone, 200]] as [$caller, $status]) {
             test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])
-                ->call('POST', "/api/v1/conn/operations/{$operation->id}/cancel", server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
+                ->call('POST', "/api/v1/operations/{$operation->id}/cancel", server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
                 ->assertStatus($status);
         }
         expect($operation->refresh()->cancel_requested_at)->not->toBeNull();
@@ -1678,7 +1679,7 @@ describe('the Conn read of a clone\'s completion', function (): void {
 
     it('lets the creator cancel the completion of a create that ended succeeded after its cancel was requested', function (): void {
         $cancel = fn (Operation $operation) => $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])
-            ->call('POST', "/api/v1/conn/operations/{$operation->id}/cancel", [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}');
+            ->call('POST', "/api/v1/operations/{$operation->id}/cancel", [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}');
         [$create, $completion] = threadCreatedClone($this->phone, function (Operation $create) use ($cancel): void {
             $cancel($create)->assertOk()->assertJsonPath('data.status', 'running')->assertJsonPath('data.cancel_requested', true);
         });
@@ -1695,7 +1696,7 @@ describe('the Conn read of a clone\'s completion', function (): void {
         [$create, $completion] = threadCreatedClone($this->phone);
 
         // The body Conn sends: an empty JSON object.
-        $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->call('POST', "/api/v1/conn/operations/{$completion->id}/cancel",
+        $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->call('POST', "/api/v1/operations/{$completion->id}/cancel",
             [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}')->assertOk()
             ->assertJsonPath('data.status', 'cancelled')->assertJsonPath('data.result.recovery.retry.command', 'instance:complete');
 

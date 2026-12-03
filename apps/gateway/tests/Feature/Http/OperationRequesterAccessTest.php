@@ -107,3 +107,48 @@ describe('an instance lifecycle Operation', function (): void {
         requesterRead($this->sibling, $operation)->assertOk();
     });
 });
+
+function requesterCancel(Node $caller, Operation $operation): TestResponse
+{
+    return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->call('POST', '/api/v1/operations/'.$operation->id.'/cancel',
+        [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}');
+}
+
+describe('the cancel of an Operation', function (): void {
+    it('admits its requester with access to any Node for the kinds a requester cancels, and no other caller without access to its Node', function (string $kind, string $targetType): void {
+        $operation = requesterOperation($kind, $targetType, $this->serving,
+            ['triggered_by' => 'node:'.$this->requester->id, 'input' => ['caller_node_id' => $this->requester->id]]);
+
+        requesterCancel($this->isolated, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        $this->isolated->accessibleNodes()->attach($this->elsewhere->id);
+        requesterCancel($this->isolated, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        expect($operation->refresh()->cancel_requested_at)->toBeNull();
+
+        requesterCancel($this->requester, $operation)->assertOk()->assertJsonPath('data.id', $operation->id)->assertJsonPath('data.cancel_requested', true);
+        // A Node with access to the Operation's Node cancels as it did before.
+        $other = requesterOperation($kind, $targetType, $this->serving, ['input' => ['caller_node_id' => $this->requester->id]]);
+        requesterCancel($this->sibling, $other)->assertOk()->assertJsonPath('data.cancel_requested', true);
+    })->with([
+        'pairing create' => ['conn.pairing_create', 'conn_pairing'],
+        'environment renew' => ['conn.environment_renew', 'conn_environment'],
+        'create' => ['instance.create', 'instance'],
+        'complete' => ['instance.complete', 'instance'],
+    ]);
+
+    it('does not admit a requester without access to its Node for a removal or a finalize', function (string $kind): void {
+        $operation = requesterOperation($kind, 'instance', $this->serving, [
+            'triggered_by' => 'node:'.$this->requester->id, 'state' => ['conn_destroy_caller_node_id' => $this->requester->id],
+        ]);
+
+        requesterCancel($this->requester, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        expect($operation->refresh()->cancel_requested_at)->toBeNull();
+        requesterRead($this->requester, $operation)->assertOk();
+    })->with(['removal' => ['instance.destroy'], 'finalize' => ['instance.finalize']]);
+
+    it('does not admit a launch Operation to anyone', function (): void {
+        $operation = requesterOperation('conn.launch', 'conn_launch', $this->serving, ['input' => ['caller_node_id' => $this->requester->id]]);
+
+        requesterCancel($this->sibling, $operation)->assertNotFound();
+        requesterCancel($this->requester, $operation)->assertNotFound();
+    });
+});

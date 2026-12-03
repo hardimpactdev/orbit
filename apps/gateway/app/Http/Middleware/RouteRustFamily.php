@@ -27,6 +27,7 @@ use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Schedule;
 use Closure;
 use GuzzleHttp\Exception\ConnectTimeoutException;
@@ -63,7 +64,7 @@ final readonly class RouteRustFamily
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
             'conn:launch:retry' => ['conn', 'conn.launch'],
-            'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
+            'operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
             'conn:pairing:create' => ['conn', 'conn.pairing_create'],
             'conn:pairing:revoke' => ['conn', 'conn.pairing_revoke'],
@@ -109,6 +110,15 @@ final readonly class RouteRustFamily
         ],
     ];
 
+    /**
+     * The kinds whose `operation:cancel` Rust serves (apps/gateway-rust/src/families/conn_tasks/conn/public/cancel.rs `OWNED_KINDS`); the
+     * PHP action cancels every other kind.
+     */
+    private const array RUST_CANCEL_KINDS = [
+        'conn.pairing_create', 'conn.pairing_revoke', 'conn.gateway_sessions_revoke', 'conn.environment_renew', 'conn.session_hold',
+        'instance.create', 'instance.complete',
+    ];
+
     /** @return array{family: string, socket: string}|null */
     public static function publicBackend(Request $request): ?array
     {
@@ -123,7 +133,7 @@ final readonly class RouteRustFamily
             ?? self::METRICS_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
-        if ($capability === null) {
+        if ($capability === null || ($name === 'operation:cancel' && ! self::cancelsInRust($route))) {
             return null;
         }
 
@@ -136,6 +146,15 @@ final readonly class RouteRustFamily
         $socket = RustGatewayRouting::socket($family);
 
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
+    }
+
+    /** Before route binding: the raw id names the Operation, and an unknown or non-numeric one is the PHP route's 404. */
+    private static function cancelsInRust(Route $route): bool
+    {
+        $id = $route->originalParameter('operation');
+
+        return is_string($id) && ctype_digit($id)
+            && in_array(Operation::query()->whereKey($id)->value('kind'), self::RUST_CANCEL_KINDS, true);
     }
 
     public function passThrough(Request $request, string $family, string $socket): Response

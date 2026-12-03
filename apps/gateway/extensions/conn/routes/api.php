@@ -14,7 +14,6 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnInstancesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnLaunchesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnManagedTargetsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnNodesController;
-use Orbit\Extensions\Conn\Http\Controllers\ConnOperationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnPairingsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnProfilesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnProjectBranchesController;
@@ -41,7 +40,6 @@ Route::middleware([
 
     Route::middleware(RequireNodeAccess::class)->group(function (): void {
         Route::get('me', [ConnNodesController::class, 'show'])->name('conn:me');
-        Route::post('operations/{operation}/cancel', [ConnOperationsController::class, 'cancel'])->whereNumber('operation')->name('conn:operation:cancel');
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('launches', [ConnLaunchesController::class, 'index'])->name('conn:launch:list');
             Route::post('launches', [ConnLaunchesController::class, 'store'])->withoutMiddleware(RequireNodeAccess::class)->name('conn:launch:create');

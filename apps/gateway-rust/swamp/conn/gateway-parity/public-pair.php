@@ -139,7 +139,7 @@ try {
         if ($key !== null) {
             check($call($method, $route, 202, $payload, $key)['id'] === $operation->id, $kind.' HTTP replay');
         }
-        $read = $call('GET', '/api/v1/conn/operations/'.$operation->id, 200);
+        $read = $call('GET', '/api/v1/operations/'.$operation->id, 200);
         check($read['id'] === $operation->id && $read['status'] === $expected->value, $kind.' public poll');
         $result = $read['result'];
         check(! str_contains(json_encode($result, JSON_THROW_ON_ERROR), 'fixture-link-credential')

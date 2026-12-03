@@ -13,7 +13,7 @@ use crate::activity_http::{Answer, NodeRow, allows_serving, error, gateway_db};
 
 pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::Routing) {
     routing.api(|route| {
-        route.post("/v1/conn/operations/{operation}/cancel", cancel::cancel);
+        route.post("/v1/operations/{operation}/cancel", cancel::cancel);
         route.post("/v1/conn/launches", launch::create);
         route.post(
             "/v1/conn/launches/{operation_id}/cancel",
