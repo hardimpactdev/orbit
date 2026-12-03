@@ -576,7 +576,8 @@ describe('nested-fleet Projects', function (): void {
         $this->withoutMiddleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class]);
         config(['instances.nested_fleet_projects' => [$project->id]]);
         $this->patchJson('/api/v1/projects/'.$project->id, ['nested_fleet' => true])->assertOk();
-        $group = vmEraGroup($project->refresh());
+        $project->refresh()->forceFill(['source_facts_captured_at' => now()])->save();
+        $group = vmEraGroup($project);
         $before = $rows();
         expect(fn () => app(TaskProvisionIntent::class)->start($group, 'test', null))
             ->toThrow(fn (ResourceOperationException $error) => expect([$error->errorCode, $error->status])->toBe(['tasks.copy_source_unavailable', 409]));
