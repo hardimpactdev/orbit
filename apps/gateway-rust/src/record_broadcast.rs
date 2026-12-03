@@ -177,6 +177,24 @@ impl Row {
         match self.event.as_str() {
             "operation.created" | "operation.updated" => payload!(Operation),
             "activity.created" | "activity.updated" => payload!(Activity),
+            "instance.updated" => {
+                #[derive(Deserialize)]
+                struct Identity {
+                    id: i64,
+                }
+
+                // InstanceData is captured as PHP JSON by the registration settlement transaction.
+                // Keep its nested field order and escaping while adding the commit-time envelope.
+                let data: &serde_json::value::RawValue = serde_json::from_str(&self.snapshot)?;
+                let identity: Identity = serde_json::from_str(data.get())?;
+                serde_json::to_string(&Record {
+                    r#type: &self.event,
+                    id: identity.id,
+                    at: &self.at,
+                    data,
+                })
+                .map(Some)
+            }
             "firewall.created" => payload!(FirewallCreated),
             "firewall.deleted" => payload!(FirewallDeleted),
             "route.created" | "route.updated" => payload!(Route),
@@ -456,6 +474,19 @@ async fn deliver(rows: Vec<Row>, cooldown: &mut HashMap<Option<IpAddr>, Instant>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instance_envelope_preserves_the_ordered_php_snapshot() {
+        let row = super::Row {
+            id: 1,
+            event: "instance.updated".into(),
+            channel: "orbit".into(),
+            snapshot: r#"{"id":7,"project_id":2,"node_id":3,"project":{"name":"é","id":2},"checkout_path":"\/srv\/work"}"#.into(),
+            at: "2026-01-01T12:00:00+00:00".into(),
+        };
+        let expected = r#"{"type":"instance.updated","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"project_id":2,"node_id":3,"project":{"name":"é","id":2},"checkout_path":"\/srv\/work"}}"#;
+        assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
+    }
+
     #[test]
     fn firewall_envelope_matches_php_field_order_and_wire_escapes() {
         let row = super::Row {
