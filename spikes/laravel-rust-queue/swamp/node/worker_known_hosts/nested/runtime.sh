@@ -94,7 +94,8 @@ if [[ $proof == remove ]]; then
     sudo -n install -m 0600 "$base/neighbor.conf" /etc/wireguard/orbit-peers.d/3.conf
     sudo -n install -m 0644 "$base/records" /etc/dnsmasq.d/orbit-records.conf
     sudo -n install -m 0644 "$base/catalog" /var/lib/orbit/private-dns/catalog.json
-    sudo -n systemctl start wg-quick@orbit.service dnsmasq.service orbit-private-dns.socket
+    sudo -n systemctl enable --now wg-quick@orbit.service
+    sudo -n systemctl start dnsmasq.service orbit-private-dns.socket
 fi
 mkdir -m 700 "$base/keys" "$base/private"
 php "$base/bus.php" keys "$base" >"$base/bus-keys.log" 2>&1 || { echo bus-keys-failed; exit 1; }

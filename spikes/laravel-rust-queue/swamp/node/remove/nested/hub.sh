@@ -21,6 +21,8 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/wg-quick up orbit
 ExecStop=/usr/bin/wg-quick down orbit
+[Install]
+WantedBy=multi-user.target
 UNIT
 cat >/etc/systemd/system/dnsmasq.service <<'UNIT'
 [Unit]
