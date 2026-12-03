@@ -287,6 +287,7 @@ WantedBy=multi-user.target
 UNIT
     stage=publish-retained
     retained=$(seed retained-a 1 "$php")
+    release address "$target" "${retained##*-}" >/dev/null
     release retire "$target" "${retained##*-}" 1 >/dev/null
     stage=publish-live
     live=$(seed live-b 2 "$php")
