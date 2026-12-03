@@ -3,11 +3,7 @@
   "family": "gateway",
   "operations": {
     "gateway.release": {
-      "blockers": [
-        "Drain any publication that passed the legacy check-load before installing the updated dispatcher and workflow.",
-        "Host qualification passed on real disposable Incus containers with zero leftovers. Exact native failure transport remains to be verified through public admission.",
-        "Connect the host fixture to two private serving Gateway deployments and run the paired persistent Swamp proof."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -30,16 +26,16 @@
         "uses_orbit_nats": true
       },
       "kind": "gateway.release",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "retained-recovery-protocol-refusal",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/paired-retained-refusal.json",
+          "notes": "Both public rollback requests were admitted and failed at Build the release / prepare with gateway.release_recovery_incompatible. Serving SHA and unit identities held, side effects were absent, and both teardowns verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "cc068bef-dccf-4c6b-852d-57c60942a6e7",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:53:09Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/gateway/release/proof.yaml"
         }
       ]
