@@ -593,7 +593,7 @@ final readonly class InstanceContainer
             // The container phase writes these before a copy's first start, so its first boot, T3 included, reads them: the files every
             // container needs, which a seed taken before them lacks. A container that a migrate builds from the image has the files already.
             // The machine-info file is one of them: T3's first start reads its label from it (InstanceMachineName).
-            ...($source === null ? [] : ['boot_files' => [...self::bootFiles($this->folders()), InstanceMachineName::bootFile($instance)]]),
+            ...($source === null ? [] : ['boot_files' => [...self::bootFiles($this->folders(), $gateway), InstanceMachineName::bootFile($instance)]]),
             // `before_start`: the files T3 and its providers read at its start. The container phase writes them before the copy's first start, with the
             // model environment, and the file T3's unit waits for last; the agent part finds them in place.
             'files' => [
@@ -670,7 +670,7 @@ final readonly class InstanceContainer
         $gateway = Ipv4Subnet::from(ValidatedData::string(Node::query()->whereKey($runtime->node_id)->value('instance_bridge')))->usableRange()[0];
         $agent = InstanceHostIntent::AgentUid;
         $items = [];
-        foreach (self::bootFiles($folders) as $file) {
+        foreach (self::bootFiles($folders, $gateway) as $file) {
             $items[] = match (true) {
                 isset($file['source']) => ['trust' => array_intersect_key($file, array_flip(['source', 'path', 'hash_directory', 'uid', 'gid', 'mode']))],
                 isset($file['entry']) => ['nss' => array_intersect_key($file, array_flip(['home', 'directories', 'path', 'entry', 'uid', 'gid', 'mode',
@@ -963,7 +963,7 @@ final readonly class InstanceContainer
      *
      * @return list<array<string, int|string|list<string>>>
      */
-    private static function bootFiles(InstanceFolders $folders): array
+    private static function bootFiles(InstanceFolders $folders, string $gateway): array
     {
         $browser = implode(' ', self::assignments(self::browserEnvironment($folders)));
 
@@ -972,6 +972,8 @@ final readonly class InstanceContainer
             // which the image or the Node converge gave it, and an older seed has the units start nothing until its retake.
             ...array_map(static fn (array $file): array => ['path' => $file['path'], 'content' => $file['content'], 'uid' => $file['uid'],
                 'gid' => $file['gid'], 'mode' => $file['mode']], array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] !== InstanceImage::GitHubToken)),
+            // The egress proxy of the copy's own Node: its seed may come from another Node, whose address its files still name.
+            ...InstanceImage::proxyFiles($gateway),
             ['path' => '/etc/ld.so.cache', 'content' => '', 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
             ['source' => InstanceHostIntent::TrustSource, 'path' => InstanceHostIntent::TrustFile, 'hash_directory' => InstanceHostIntent::TrustDirectory,
                 'uid' => 0, 'gid' => 0, 'mode' => '0644'],

@@ -705,7 +705,7 @@ it('projects only the exact remote path and proxy host and withdraws the complet
     expect(array_column($cloneIntent['clone']['boot_files'], 'path'))
         ->toBe(['/etc/ld.so.conf.d/zz-orbit-browser.conf', '/etc/fonts/fonts.conf', '/etc/gitconfig', '/etc/sudoers.d/orbit-agent', InstanceImage::AppUserSwap,
             '/etc/systemd/system/orbit-github-token.service', '/etc/systemd/system/orbit-github-token.timer', '/etc/systemd/system/timers.target.d/90-orbit-github-token.conf',
-            '/etc/ld.so.cache', '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',
+            ...InstanceImage::ProxyPaths, '/etc/ld.so.cache', '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',
             '/home/agent/.pki/nssdb/pkcs11.txt', '/etc/systemd/system.conf.d/91-orbit-browsers.conf', '/etc/profile.d/91-orbit-browsers.sh', '/etc/machine-info'])
         ->and(collect($cloneIntent['clone']['files'])->pluck('path')->filter(fn (string $path): bool => str_contains($path, '99-orbit-node-services'))->all())->toBe([]);
     captureNodeServiceAdmission($instance);

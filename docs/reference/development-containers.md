@@ -245,6 +245,10 @@ Container `/etc/hosts` includes private hostnames from the Instance's access pla
 
 Containers have no direct DNS (`raw.dnsmasq=port=0`). All outbound HTTP/HTTPS goes through the Node's Squid egress proxy (`<gateway>:3128`). Host nftables table `orbit_instance_egress` rejects all private/special IPv4, WireGuard, local addresses, and IPv6, admitting only `127.0.0.53:53` (and parent proxy on nested fleet Nodes).
 
+Three files in each container name that proxy: apt's `90orbit-egress`, and `90-orbit-runtime.conf` and `90-orbit-runtime.sh`, the environment of units and of login shells. They come from `InstanceImage::proxyFiles`, with the address of the Node's own Instance bridge. A clone writes them before its first start. A clone made from a seed of another Node, such as a CI Node's copy of the default's seed, so names its own Node's proxy and never the seed's.
+
+The Node converge writes them into every existing container too, running, stopped or frozen. A running container's units read the new environment at their next start; apt and login shells read it at once.
+
 ### GitHub read token
 
 Every container on a Node leaves through the Node's one egress address. Composer downloads GitHub dists through `api.github.com`, so anonymous containers would share that address's 60 calls an hour. Each container's Composer uses a token of Orbit's [GitHub App](/reference/github-app) instead. npm and Bun install from their registries and never call `api.github.com`, so they get no token.

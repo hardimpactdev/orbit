@@ -1488,7 +1488,7 @@ describe('a normal Node and a normal Instance stay byte-identical to main', func
                 ->toBe(['/etc/ld.so.conf.d/zz-orbit-browser.conf', '/etc/fonts/fonts.conf', '/etc/gitconfig', '/etc/sudoers.d/orbit-agent', InstanceImage::AppUserSwap,
                     // The GitHub token's units; its program comes with the seed (InstanceContainer::bootFiles).
                     '/etc/systemd/system/orbit-github-token.service', '/etc/systemd/system/orbit-github-token.timer',
-                    '/etc/systemd/system/timers.target.d/90-orbit-github-token.conf', '/etc/ld.so.cache', '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',
+                    '/etc/systemd/system/timers.target.d/90-orbit-github-token.conf', ...InstanceImage::ProxyPaths, '/etc/ld.so.cache', '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',
                     '/home/agent/.pki/nssdb/pkcs11.txt', '/etc/systemd/system.conf.d/91-orbit-browsers.conf', '/etc/profile.d/91-orbit-browsers.sh',
                     // The presented machine name that T3's first start reads (InstanceMachineName::bootFile).
                     '/etc/machine-info']);
