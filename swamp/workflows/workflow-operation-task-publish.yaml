@@ -370,6 +370,7 @@ jobs:
     writes: true
   - name: Check the fetch
     labels: {role: swamp}
+    queueTimeout: 30
     dependsOn:
     - {step: Fetch the prerequisites, condition: {type: succeeded}}
     task:
