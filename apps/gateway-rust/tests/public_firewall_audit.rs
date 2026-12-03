@@ -121,7 +121,7 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
     .await
     .unwrap();
 
-    let mut unexpected = Vec::new();
+    let mut requests = 0;
     for (method, path) in [
         ("POST", "/api/v1/instances/1/analytics"),
         ("DELETE", "/api/v1/instances/1/analytics"),
@@ -130,32 +130,65 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
         ("PUT", "/api/v1/metrics/exporters/1"),
         ("DELETE", "/api/v1/metrics/exporters/1"),
     ] {
-        // PHP-FPM can consume multipart before the Unix handoff. The media type survives.
-        let mut client = gateway.connect().await;
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
-             Content-Type: multipart/form-data; boundary=fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        client.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        for (media, body, length, expected) in [
+            ("multipart/form-data; boundary=fixture", "", 0, 415),
+            (
+                "multipart/form-data; boundary=fixture",
+                "--fixture--",
+                11,
+                415,
+            ),
+            ("application/json", "", 0, 422),
+            ("application/json", "{", 1, 422),
+            ("application/json", "", 3 * 1024 * 1024, 413),
+        ] {
+            let mut client = gateway.connect().await;
+            // The common front door checks declared lengths. Chunking exercises the
+            // handler's own body read and Activity completion on a streaming rejection.
+            let framing = if expected == 413 {
+                "Transfer-Encoding: chunked".into()
+            } else {
+                format!("Content-Length: {length}")
+            };
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+                 Content-Type: {media}\r\n{framing}\r\nConnection: close\r\n\r\n{body}"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (reader, mut writer) = client.into_split();
+            if expected == 413 {
+                tokio::spawn(async move {
+                    let chunk = [b' '; 65536];
+                    for _ in 0..length / chunk.len() {
+                        if writer.write_all(b"10000\r\n").await.is_err()
+                            || writer.write_all(&chunk).await.is_err()
+                            || writer.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = writer.write_all(b"0\r\n\r\n").await;
+                });
+            }
+            let mut status_line = String::new();
+            let mut reader = tokio::io::BufReader::new(reader);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut status_line),
+            )
             .await
             .unwrap()
             .unwrap();
-        let status = response.lines().next().unwrap();
-        if !status.starts_with("HTTP/1.1 415 ")
-            && !(status.starts_with("HTTP/1.1 422 ")
-                && response.to_lowercase().contains("multipart"))
-        {
-            unexpected.push(format!("{method} {path}: {status}"));
+            assert!(
+                status_line.starts_with(&format!("HTTP/1.1 {expected} ")),
+                "{method} {path} {media} {length}: {status_line}"
+            );
+            requests += 1;
         }
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM operations")
-        .fetch_one(&mut gateway.db)
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    assert!(unexpected.is_empty(), "{unexpected:?}");
+    let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM operations), count(*), count(CASE WHEN status='failed' THEN 1 END) FROM activity_log")
+        .fetch_one(&mut gateway.db).await.unwrap();
+    assert_eq!(counts, (0, requests, requests));
 }
 
 #[tokio::test]
@@ -427,4 +460,52 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
 #[tokio::test]
 async fn analytics_audits_before_receiving_the_body() {
     assert_activity_after_kill("/api/v1/instances/1/analytics", "instance:analytics:enable").await;
+}
+
+#[tokio::test]
+async fn metrics_fetches_two_nodes_concurrently_within_the_relay_deadline() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (id INTEGER,node_id INTEGER,role TEXT,status TEXT,failed_step TEXT);
+         INSERT INTO node_roles VALUES (1,1,'gateway','active',NULL),(2,2,'app-dev','active',NULL);
+         ALTER TABLE nodes ADD COLUMN architecture TEXT DEFAULT 'x86_64';
+         ALTER TABLE nodes ADD COLUMN user TEXT DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT DEFAULT 'fixture';
+         INSERT INTO nodes (id,name,wireguard_ip,status,platform) VALUES (2,'app','10.44.0.2','active','linux');"
+    ).execute(&mut gateway.db).await.unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let mut client = gateway.connect().await;
+    let cutoff = (std::time::SystemTime::now() + Duration::from_secs(2))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let body = r#"{"node_id":1}"#;
+    client.write_all(format!(
+        "POST /api/v1/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Admission-Deadline-Ms: {cutoff}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()
+    ).as_bytes()).await.unwrap();
+    let mut sockets = Vec::new();
+    for _ in 0..2 {
+        sockets.push(
+            tokio::time::timeout(Duration::from_secs(3), worker.accept())
+                .await
+                .expect("both requests must arrive before either provider replies")
+                .unwrap()
+                .0,
+        );
+    }
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .expect("refusal at the PHP cutoff")
+        .unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 503 ") && response.contains("metrics.gateway_unavailable")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
 }

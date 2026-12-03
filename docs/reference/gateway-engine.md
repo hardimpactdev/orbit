@@ -914,6 +914,10 @@ With the `analytics` family enabled, the public instance Analytics enable route 
 
 The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 
+Analytics and Metrics enable, disable and exporter requests share the PHP relay's admission deadline. The listener starts Activity before reading the body. It refuses multipart bodies and a declared content type with an empty body. It reads Caddy contributions for up to eight Nodes concurrently. The private worker checks the same cutoff before committing an Operation.
+
+A public tracking host with separate Router and Ingress Nodes answers private DNS with the Router address. During a domain change, the pending replacement enters the Caddy catalog after its workload certificate checkpoint. Its Router site enters after the Router certificate checkpoint. If a Metrics enable exhausts its vault copy retries before starting, the worker releases its publication holds and marks the assignment failed at `converge:operation`.
+
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.

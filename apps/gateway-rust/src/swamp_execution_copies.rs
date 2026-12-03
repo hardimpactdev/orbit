@@ -277,23 +277,19 @@ mod tests {
             ] {
                 db.query(sql).statement().await?;
             }
-            let mut probe = db.begin().await?;
-            crate::public_http::stage_ordered_native_start(&mut probe,1,"native").await?;
-            assert_eq!(probe.query("select json_extract(state,'$.swamp_start.broadcast') from operations where id=1").scalar::<Option<String>>().await?.flatten().as_deref(), Some("rust"));
-            probe.rollback().await?;
             let mut tx = db.begin().await?;
             stage(
                 &mut tx,
                 1,
-                "operation-analytics-update-direct",
-                &[Copy::new("process-create-operation-1".into(), "fixture-secret")?],
+                "operation-metrics-enable",
+                &[Copy::new("metrics-role-operation-1".into(), "fixture-secret")?],
             )
             .await?;
             tx.commit().await?;
 
             for expected in 1..MAX_COPY_FAILURES {
                 drain_with(|key, value| async move {
-                    assert_eq!(key, "process-create-operation-1");
+                    assert_eq!(key, "metrics-role-operation-1");
                     assert_eq!(value, "fixture-secret");
                     false
                 })

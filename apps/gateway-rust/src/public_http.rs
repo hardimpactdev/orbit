@@ -557,6 +557,44 @@ impl CommandAudit {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn native_publication_workflows_use_the_admission_broadcaster() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let mut tx = gateway_db()?.begin().await?;
+            tx.query("create table operations (id integer primary key,state text)")
+                .statement()
+                .await?;
+            tx.query("create table rust_firewall_starts (operation_id integer)")
+                .statement()
+                .await?;
+            tx.query("insert into operations values (1,'{}')")
+                .statement()
+                .await?;
+            stage_ordered_native_start(&mut tx, 1, "native").await?;
+            let state = tx
+                .query("select state from operations join rust_firewall_starts on operation_id=id")
+                .scalar::<String>()
+                .await?
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&state)?,
+                json!({"swamp_start":{"workflow":"native","key":"operation:1","broadcast":"rust"}})
+            );
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn caller_bound_fingerprint_matches_php_field_order() {
         use sha2::Digest as _;

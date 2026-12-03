@@ -247,6 +247,36 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
     });
 });
 
+dataset('publication writes', [
+    ['POST', '/api/v1/instances/1/analytics'], ['DELETE', '/api/v1/instances/1/analytics'],
+    ['POST', '/api/v1/metrics'], ['DELETE', '/api/v1/metrics'],
+    ['PUT', '/api/v1/metrics/exporters/1'], ['DELETE', '/api/v1/metrics/exporters/1'],
+]);
+
+it('refuses a multipart body consumed by PHP before relaying a publication write', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $response = $this->call($method, $path, [], [], [], [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+        'CONTENT_LENGTH' => '128',
+    ], '');
+    expect($response->status())->toBeIn([415, 422])
+        ->and(Activity::query()->where('status', 'failed')->count())->toBe(1)
+        ->and(Operation::query()->count())->toBe(0);
+    Http::assertNothingSent();
+})->with('publication writes');
+
+it('records a declared oversized publication request rejected before a handler can audit it', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    // The Rust HTTP kernel rejects a declared length over 2 MiB before it assigns a request ID.
+    Http::fake(fn () => Http::response([], 413));
+    $body = '{"padding":"'.str_repeat('a', 2 * 1024 * 1024).'"}';
+    $this->call($method, $path, [], [], [], ['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) strlen($body)], $body)
+        ->assertStatus(413);
+    expect(Activity::query()->where('status', 'failed')->count())->toBe(1)
+        ->and(Operation::query()->count())->toBe(0);
+})->with('publication writes');
+
 it('sets the Analytics and Metrics admission cutoff from the remaining relay budget', function (string $method, string $path): void {
     config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
@@ -260,11 +290,7 @@ it('sets the Analytics and Metrics admission cutoff from the remaining relay bud
 
         return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
     });
-})->with([
-    ['POST', '/api/v1/instances/1/analytics'], ['DELETE', '/api/v1/instances/1/analytics'],
-    ['POST', '/api/v1/metrics'], ['DELETE', '/api/v1/metrics'],
-    ['PUT', '/api/v1/metrics/exporters/1'], ['DELETE', '/api/v1/metrics/exporters/1'],
-]);
+})->with('publication writes');
 
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
