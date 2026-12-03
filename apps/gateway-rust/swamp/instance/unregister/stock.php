@@ -64,10 +64,19 @@ function instanceRecord(string $data, Operation $operation, string $event, array
         ) : [];
         $records = array_values(array_filter($frames, static fn (array $frame): bool =>
             $frame['event'] === $event && $frame['channel'] === 'private-orbit'));
+        $terminalPositions = [];
+        foreach ($frames as $index => $frame) {
+            if ($frame['event'] === 'operation.updated' && $frame['channel'] === 'private-orbit') {
+                $notice = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
+                if ($notice['id'] === $operation->id && $notice['status'] === 'succeeded') {
+                    $terminalPositions[] = $index;
+                }
+            }
+        }
         if ($rustOwned) {
             $sends = substr_count(file_get_contents($publisherLog), $trace);
         }
-        if ($records !== [] && (! $rustOwned || $sends > 0)) {
+        if ($records !== [] && $terminalPositions !== [] && (! $rustOwned || $sends > 0)) {
             break;
         }
         usleep(100_000);
@@ -76,6 +85,10 @@ function instanceRecord(string $data, Operation $operation, string $event, array
     $record = json_decode($records[0]['data'], true, flags: JSON_THROW_ON_ERROR);
     requireFact(array_keys($record) === ['type', 'id', 'at', 'data'] && $record['type'] === $event
         && $record['id'] === $operation->target_id && $record['data'] === $expected, 'Instance record payload differs');
+    $position = array_search($records[0], $frames, true);
+    requireFact(count($terminalPositions) === 1 && $position !== false
+        && ($event === 'instance.deleted' ? $position < $terminalPositions[0] : $position > $terminalPositions[0]),
+        'Instance record order differs');
     if ($rustOwned) {
         $started = array_filter($frames, static function (array $frame) use ($operation): bool {
             if ($frame['event'] !== 'operation.updated' || $frame['channel'] !== 'private-orbit') {
@@ -89,7 +102,7 @@ function instanceRecord(string $data, Operation $operation, string $event, array
         requireFact($sends === 1, 'Rust Instance record publisher differs');
     }
 
-    return ['instance_record_reverb_parity' => true, 'rust_published_instance_record' => $rustOwned,
+    return ['instance_record_reverb_parity' => true, 'instance_record_order_matches' => true, 'rust_published_instance_record' => $rustOwned,
         'instance_record_snapshot_sha256' => hash('sha256', json_encode($record['data'], JSON_THROW_ON_ERROR))];
 }
 

@@ -27,6 +27,8 @@ jq -e '
         and $stock.source_commit == $candidate.source_commit
         and $stock.observed.instance_record_reverb_parity == true
         and $candidate.observed.instance_record_reverb_parity == true
+        and $stock.observed.instance_record_order_matches == true
+        and $candidate.observed.instance_record_order_matches == true
         and $candidate.observed.rust_published_instance_record == true
         and $stock.observed.instance_record_snapshot_sha256 == $candidate.observed.instance_record_snapshot_sha256
 ' "$scratch/pair.json" >/dev/null
