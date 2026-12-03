@@ -42,16 +42,40 @@ trait InstanceAdmission {
     ) -> impl Future<Output = laravel::Result<Option<serde_json::Value>>> + Send;
 }
 
-struct MissingInstanceAdmission;
+struct SharedInstanceAdmission;
 
-impl InstanceAdmission for MissingInstanceAdmission {
+impl InstanceAdmission for SharedInstanceAdmission {
     async fn ready_default(
         &self,
-        _tx: &mut AnyTransaction<'_>,
-        _caller: &NodeRow,
-        _project: i64,
+        tx: &mut AnyTransaction<'_>,
+        caller: &NodeRow,
+        project: i64,
     ) -> laravel::Result<Result<Instance, Answer>> {
-        Ok(Err(unavailable()))
+        #[derive(laravel::db::FromRow)]
+        struct Reachable {
+            id: i64,
+        }
+        let unrestricted =
+            super::gateway_authority(caller.id, super::active_gateway().await?).await?;
+        let reachable = tx
+            .query(
+                "select id from nodes where ? or id in (
+                select serving_node_id from node_access where consumer_node_id = ?
+            )",
+            )
+            .bind(unrestricted)
+            .bind(caller.id)
+            .select_as::<Reachable>()
+            .await?
+            .into_iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        let ready =
+            crate::families::instance::admission::default_for_conn(tx, project, &reachable).await?;
+        Ok(ready.map(|ready| Instance {
+            id: ready.instance_id,
+            node_id: ready.node_id,
+        }))
     }
 
     async fn development_retry_unit(
@@ -162,7 +186,7 @@ async fn prepare(
             fingerprint: fingerprint.to_owned(),
         },
         request_id,
-        &MissingInstanceAdmission,
+        &SharedInstanceAdmission,
         &mut created,
     )
     .await?;
