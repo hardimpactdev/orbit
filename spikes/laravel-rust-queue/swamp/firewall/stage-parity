@@ -13,7 +13,15 @@ checkout=$(git rev-parse --show-toplevel)
 swamp_dir="$checkout/spikes/laravel-rust-queue/swamp"
 bundle="/home/orbit/$name"
 tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
+created=false
+complete=false
+cleanup() {
+    rm -rf -- "$tmp"
+    if "$created" && ! "$complete"; then
+        run rm -rf -- "$bundle"
+    fi
+}
+trap cleanup EXIT
 
 run() {
     incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
@@ -34,6 +42,7 @@ mkdir pkg-root
 for package in ./*.deb; do dpkg -x "$package" pkg-root; done
 
 run mkdir -m700 "$bundle"
+created=true
 run mkdir -p "$bundle/artifacts/"{bin,lib,pkg-root,php}
 git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C "$bundle/artifacts/php" \
     --exclude='*.env*' --exclude='apps/gateway/storage' --exclude='apps/gateway/bootstrap/cache/*.php'
@@ -64,3 +73,4 @@ run bash -euc '
 for operation in allow deny remove; do
     put "$bundle/repo/workflows/workflow-core-firewall-$operation-paired.yaml" 644 "$swamp_dir/firewall/$operation/proof.yaml"
 done
+complete=true
