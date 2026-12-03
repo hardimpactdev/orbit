@@ -6,6 +6,7 @@ mod catalog_proxy;
 mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;
+pub mod change;
 pub mod checkout;
 pub mod contributions;
 pub mod topology;
