@@ -13,6 +13,7 @@ use App\Domain\Instances\Deployment\InstanceDeployProjection;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\NestedFleetIntent;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\ExecutorWake;
@@ -284,6 +285,33 @@ it('signs a headless wake without relaxing a web Instance readiness check', func
             // A web wake carries its readiness bound to the executor; a headless one probes nothing.
             ->and($payload['input'] ?? null)->toBe($web === null ? null : ['web' => ['ready_seconds' => 30]]);
     }
+});
+
+it('queues the Rust stopped Wake on the same held Operation only once', function (): void {
+    $instance = managedPowerFixture();
+    $wake = app(InstanceWake::class)->admitDeferred($instance, 'conn', null);
+    $hold = $wake->lock_key;
+    $start = $wake->state['executor_native_swamp_start'];
+    $receipt = ['status' => 'failed', 'code' => 'instance.container_stopped', 'action' => 'wake',
+        'target' => (string) $instance->id, 'operation' => (string) $wake->id];
+    $wake->forceFill(['status' => OperationStatus::Running, 'executor_result' => $receipt,
+        'state' => [...$wake->state, 'swamp_run_id' => 'engine-'.$wake->id,
+            'engine' => ['owner' => 'rust', 'wake_boot_pending' => true]]])->save();
+
+    $settlement = app(RustInstanceSettlement::class);
+    $settlement->apply($wake->id, InstanceWake::Kind);
+    $settlement->apply($wake->id, InstanceWake::Kind);
+
+    expect($hold)->not->toBeNull()
+        ->and($wake->refresh()->lock_key)->toBe($hold)
+        ->and($wake->status)->toBe(OperationStatus::Queued)
+        ->and($wake->executor_result)->toBe($receipt)
+        ->and($wake->state)->not->toHaveKey('swamp_run_id')
+        ->and($wake->state['engine'])->not->toHaveKey('wake_boot_pending')
+        ->and($wake->state[ExecutorWake::Recovery])->toBeTrue()
+        ->and($wake->state['swamp_start'])->toBe($start);
+    Queue::assertPushed(StartAdmittedSwampRun::class, 1);
+    expect(Queue::pushed(StartAdmittedSwampRun::class)->sole()->operationId)->toBe($wake->id);
 });
 
 it('hands a wake that found its container stopped to the Swamp boot and signs only a fresh order for the bound run', function (): void {
