@@ -5,6 +5,7 @@ pub(super) mod credentials;
 mod destroy;
 mod engine;
 mod import;
+pub(crate) mod owned_drop;
 pub(crate) mod public_sql;
 mod read;
 mod server_close;

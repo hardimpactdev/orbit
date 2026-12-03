@@ -819,16 +819,33 @@ mod tests {
         assert!(capture_runtime(&mut tx, &intent).await.is_err());
         for sql in [
             "create table database_connections (id integer primary key, owner_instance_id integer, node_id integer,
-                database_server_id integer, driver text, path text)",
+                database_server_id integer, driver text, path text, database text, username text,
+                test_database text, test_processes integer)",
             "create table database_connection_targets (database_connection_id integer, instance_id integer)",
-            "insert into database_connections values (1,41,3,null,'sqlite','/copy/db.sqlite'),
-                (2,41,4,8,'pgsql',null),(3,42,3,null,'sqlite','/other/db.sqlite')",
+            "create table database_servers (id integer primary key, node_id integer, driver text, port integer,
+                default_open integer, process_id integer)",
+            "create table database_users (id integer primary key, database_connection_id integer, username text)",
+            "insert into database_servers values (8,3,'pgsql',5432,0,2)",
+            "alter table operations add column error_code text",
+            "insert into database_connections values (1,41,3,null,'sqlite','/copy/db.sqlite',null,null,null,null),
+                (2,41,4,8,'pgsql',null,'copy_db','owner','copy_test',2),
+                (3,42,3,8,'pgsql',null,'other_db','shared',null,null)",
+            "insert into database_users values (1,2,'shared'),(2,2,'postgres'),(3,2,'local')",
         ] {
             tx.query(sql).statement().await.unwrap();
         }
         let databases = capture_databases(&mut tx, &intent).await.unwrap();
         assert_eq!(databases.connection_ids, vec![1, 2]);
-        assert_eq!(databases.managed_connection_ids, vec![2]);
+        assert_eq!(
+            databases.servers,
+            vec![serde_json::json!({
+                "server_id":8,"node_id":3,"intent":{"driver":"pgsql","container":"orbit-process-2-worker",
+                    "host":"10.44.0.3","port":5432,"default_open":false,
+                    "databases":["copy_db","copy_test","copy_test_test_1","copy_test_test_2"],
+                    "owners":{"copy_db":"owner","copy_test":"owner","copy_test_test_1":"owner","copy_test_test_2":"owner"},
+                    "users":["owner","local"]},
+            })]
+        );
         assert_eq!(
             databases.sqlite,
             vec![serde_json::json!({
@@ -841,6 +858,28 @@ mod tests {
             .unwrap();
         assert!(capture_databases(&mut tx, &intent).await.is_err());
         tx.query("update database_connections set path='/copy/db.sqlite' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("update database_connections set test_database='template_custom' where id=2")
+            .statement()
+            .await
+            .unwrap();
+        assert!(capture_databases(&mut tx, &intent).await.is_err());
+        tx.query("update database_connections set test_database='copy_test' where id=2")
+            .statement()
+            .await
+            .unwrap();
+        tx.query(
+            "insert into operations (kind,target_type,target_id,status,lock_key,state)
+                  values ('database.import','database_server',8,'waiting','database_server:8',
+                    '{\"engine\":{\"owner\":\"rust\"}}')",
+        )
+        .statement()
+        .await
+        .unwrap();
+        assert!(capture_databases(&mut tx, &intent).await.is_err());
+        tx.query("delete from operations where kind='database.import'")
             .statement()
             .await
             .unwrap();

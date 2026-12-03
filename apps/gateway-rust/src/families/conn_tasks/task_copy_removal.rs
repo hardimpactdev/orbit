@@ -44,12 +44,11 @@ pub struct RuntimeRemoval {
 
 pub struct DatabaseRemoval {
     pub connection_ids: Vec<i64>,
-    pub managed_connection_ids: Vec<i64>,
+    pub servers: Vec<Value>,
     pub sqlite: Vec<Value>,
 }
 
-/// Read the complete owned database inventory. Managed server identities still
-/// need their own guarded drop plans before these inputs can be admitted.
+/// Read the owned database inventory and its credential-free removal inputs.
 pub async fn capture_databases(
     tx: &mut AnyTransaction<'_>,
     container: &ContainerRemoval,
@@ -83,16 +82,17 @@ pub async fn capture_databases(
     }
     let mut result = DatabaseRemoval {
         connection_ids: Vec::with_capacity(connections.len()),
-        managed_connection_ids: Vec::new(),
+        servers: Vec::new(),
         sqlite: Vec::new(),
     };
+    let mut managed = Vec::new();
     for connection in connections {
         if connection.attached_elsewhere {
             return Err(laravel::abort_with(409, "database.connection_attached"));
         }
         result.connection_ids.push(connection.id);
         if connection.database_server_id.is_some() {
-            result.managed_connection_ids.push(connection.id);
+            managed.push(connection.id);
         } else if connection.driver == "sqlite" {
             let checkout = connection.checkout_path.as_deref().ok_or_else(conflict)?;
             let path = connection.path.as_deref().ok_or_else(conflict)?;
@@ -105,6 +105,8 @@ pub async fn capture_databases(
             }));
         }
     }
+    result.servers =
+        super::super::database::owned_drop::capture(tx, container.instance_id, &managed).await?;
     Ok(result)
 }
 
