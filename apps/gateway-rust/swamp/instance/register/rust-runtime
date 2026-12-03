@@ -30,13 +30,9 @@ wait_for() {
 }
 progress register-nats
 wait_for curl -fsS http://127.0.0.1:18222/varz
-registration_reverb
-export APP_CONFIG_CACHE="$state/data/register-config.php" ORBIT_RUST_DIRECT_BROADCAST=1
-export ORBIT_TRACE_RECORD_BROADCAST=1
-as_orbit php artisan config:cache >"$state/config-cache.log" 2>&1
+enable_rust_reverb
 launch consumer as_orbit php artisan orbit:engine-consume
-launch rust-worker as_orbit env ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-config.php" \
-    ORBIT_RUST_BROADCAST_PHP="$(command -v php)" "$base/rust-gateway" engine:worker
+launch rust-worker as_orbit env "${rust_broadcast_environment[@]}" "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
 launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
 wait_for test -S "$ORBIT_RUST_SOCKET"
@@ -57,7 +53,7 @@ wait_for as_orbit php "$base/rust.php" report
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/
-registration_subscribe
+subscribe_to_reverb
 body=$(printf '{"project_id":1,"source_path":"%s","setup":false}' "$checkout")
 progress register-request
 status=$(as_orbit curl --interface 127.0.0.2 --max-time 30 --silent --show-error \

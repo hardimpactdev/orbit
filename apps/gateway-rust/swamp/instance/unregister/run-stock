@@ -103,6 +103,8 @@ orbit bash -ec '
 ' _ "$base"
 if [[ $scenario == register || $scenario == register-rust ]]; then
     tar -cf - apps/gateway/resources/mcp/tools.json | orbit tar -xf - -C "$base/source"
+fi
+if [[ $scenario == register || $scenario == register-rust || $scenario == unregister || $scenario == unregister-rust ]]; then
     stage reverb.php "$here/../../instance-sleep/reverb.php"
     stage subscriber.php "$here/../../broadcast-parity/subscriber.php"
     stage broadcast-config.php swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php

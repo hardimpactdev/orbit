@@ -22,6 +22,8 @@ orbit instance:destroy <instance> [--yes] [--force] [--idempotency-key=KEY] [--j
 
 The CLI requires confirmation (`--yes` in JSON or noninteractive mode). `--force` allows discarding dirty or unpushed work on host checkouts and is required to destroy a non-default container Instance, but never bypasses worktree-dependent checks, replication-slot checks, or branch-mismatch checks. The API returns HTTP 202 with an Operation; reusing an `Idempotency-Key` recovers the same admission after a lost reply.
 
+A completed removal publishes `instance.deleted` with the removed Instance ID. Applying the same terminal receipt again publishes no additional removal event. [Record events](/reference/events)
+
 ## Admission checks
 
 Before stopping Schedules or recording a removal, Orbit runs a dry-run preflight across blockers, owned databases, Routes, and live host worktrees. A refusal leaves the Instance, Schedules, and Route untouched.
