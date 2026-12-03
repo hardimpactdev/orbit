@@ -628,6 +628,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
 `resolve: true` (feature `file.read_resolve`) reads one existing host path without other options. It follows each symlink component and returns `{"state":"present","resolved_path":"/absolute/path"}`. An unresolved component fails the read.
+
 `ipv4.route.ensure` takes the bridge's `interface`, IPv4 `address` and `ifindex` for `bridge`, or the peer's `interface`, `ifindex` and `namespace` pin for `namespace_veth`. The latter requires the same owner as the pin. The route has numeric protocol 242 and a 32-bit metric derived from the supplied 64-digit lowercase hexadecimal owner. The action refuses competing routes at the same destination or a mismatched route's properties. A retried order can observe its exact existing route or confirm its absence. Keep the namespace and peer in place until their route and address cleanup settles.
 
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
@@ -944,6 +945,7 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 `archive.unpack` makes one directory from one local archive. The required inputs are `archive`, `sha256`, `destination` and `format`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Invalid inputs fail with `host.input_invalid` before any write.
 
 With `owner: {uid, gid}` (feature `archive.unpack_owner`), the archive and destination must be distinct names in one canonical directory owned by the executor and protected from group or other writes. Both entries must share that directory's mount. The executor assigns the positive numeric owner and group to the staged tree, including its root and links. An identical existing tree answers 0. A different existing tree is refused.
+
 `archive.checkout.read` takes the absolute checkout `source` and an optional admitted `common_dir` for a linked worktree. It reads the Git layout controls without invoking Git or following a symlink ancestor. It verifies both sides of a linked worktree's registration, then reports its `source`, `git_dir`, `common_dir` and checkout `identity`.
 
 `archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
@@ -1117,6 +1119,7 @@ The database drop journals the original `ALLOW_CONNECTIONS` setting under the ex
 Role drop locks the role catalogue and checks database absence. `confirm_role_absence` allows a fresh order to settle an already absent role after the Gateway has a prior database-drop receipt for the same identities. The order checks the role by both name and OID. For a definitively failed create, `create_binding` carries the attempt, optional cluster, and recorded role and database OIDs. A binding with a database OID goes to the guard (feature `postgres.database.guard_create_binding`). A binding without one goes to role drop (feature `postgres.role.drop_create_binding`), which verifies that the named database is absent and requires the recorded OID and attempt comment before dropping any role.
 
 These primitives act on one named PostgreSQL database or role. The SQL journal records the setting of that database only. The inputs describe PostgreSQL resources and use no Orbit names. The Gateway supplies the names, identities and journal location. Each drop changes a present resource and confirms its absence, including a verified repeat. Each order carries typed data and the executor selects fixed SQL statements.
+
 Journal clear locks the database catalogue in one transaction. It refuses missing databases with `postgres.database_missing` and closed databases with `postgres.database_closed`. It deletes only journal rows whose `oid` and `datname` match both the live database and the admitted name list. An absent journal clears zero rows.
 
 Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
