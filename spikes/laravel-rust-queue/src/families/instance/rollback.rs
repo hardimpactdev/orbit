@@ -96,8 +96,10 @@ fn plan(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     let complete = prepared(steps, &input["rollback"]);
     let can_restore_policy = done(steps, "live-web-policy");
     if !complete || !can_restore_policy {
-        let abort =
-            input["rollback_stopping"] == true || steps.iter().any(|step| step.status == "failed");
+        let abort = input["rollback_stopping"] == true
+            || steps
+                .iter()
+                .any(|step| step.status == "failed" && !probe_step(&step.name));
         if abort {
             return Ok(park_unpublished(steps, &retained));
         }
@@ -396,6 +398,7 @@ impl Cutover<'_> {
                 step.status == "failed"
                     && !step.name.starts_with("restore-")
                     && !step.name.starts_with("drain-")
+                    && !probe_step(&step.name)
             })
             .map(|step| {
                 if step.name.contains("probe") || step.name.starts_with("public-") {
@@ -444,18 +447,13 @@ impl Cutover<'_> {
         let health = self.input["rollback"]["health_path"]
             .as_str()
             .ok_or_else(|| fail(INVALID))?;
-        for (index, route) in routes.iter().enumerate() {
-            let key = format!("{phase}-public-probe-{index}");
-            if !done(steps, &key) {
-                return Ok(Some(probe_status(
-                    &key,
-                    json!({
-                        "url":format!("https://{}{health}",domain(route)?),"status":200,"budget_ms":5000,
-                    }),
-                )));
-            }
-        }
-        Ok(None)
+        probe_window(
+            self.steps,
+            &format!("{phase}-public-probe-"),
+            routes,
+            1,
+            |domain| json!({"url":format!("https://{domain}{health}"),"status":200,"budget_ms":5000}),
+        )
     }
 
     fn restore(
@@ -468,10 +466,9 @@ impl Cutover<'_> {
         error: &'static str,
     ) -> laravel::Result<Next> {
         let steps = self.steps;
-        if steps
-            .iter()
-            .any(|step| step.name.starts_with("restore-") && step.status == "failed")
-        {
+        if steps.iter().any(|step| {
+            step.name.starts_with("restore-") && step.status == "failed" && !probe_step(&step.name)
+        }) {
             return Ok(Next::Fail("deployment.selection_unconfirmed"));
         }
         if steps
@@ -554,6 +551,18 @@ impl Cutover<'_> {
             .ok_or_else(|| fail(INVALID))?;
         let mut attempt = 0;
         loop {
+            let state_key = format!("drain-state-{attempt}");
+            if !self.steps.iter().any(|step| step.name == state_key) {
+                if crate::engine::now_ms() >= started + 600_000 {
+                    return Ok(None);
+                }
+                return Ok(Some(read_guest(&state_key, self.current, false)));
+            }
+            if output(self.steps, &state_key)?
+                .is_some_and(|state| state["state"] == "absent" || state["status"] == "Stopped")
+            {
+                return Ok(None);
+            }
             let key = format!("drain-send-queue-{attempt}");
             if let Some(step) = self.steps.iter().find(|step| step.name == key) {
                 if output(self.steps, &key)?.is_some_and(|value| value["state"] == "drained") {
@@ -700,9 +709,67 @@ fn park_unpublished(steps: &[StepRow], retained: &str) -> Next {
     Next::Fail("deployment.not_ready")
 }
 
+fn probe_step(name: &str) -> bool {
+    name.starts_with("retained-health-") || name.contains("-public-probe-")
+}
+
+struct ProbeProgress {
+    attempts: usize,
+    streak: usize,
+    first: Option<i64>,
+    last_failure: Option<i64>,
+}
+
+fn probe_progress(steps: &[StepRow], prefix: &str) -> ProbeProgress {
+    let mut progress = ProbeProgress {
+        attempts: 0,
+        streak: 0,
+        first: None,
+        last_failure: None,
+    };
+    for step in steps.iter().filter(|step| step.name.starts_with(prefix)) {
+        progress.first = progress.first.or(step.first_sent_ms);
+        progress.attempts += 1;
+        if step.status == "done" {
+            progress.streak += 1;
+        } else {
+            progress.streak = 0;
+            progress.last_failure = step.done_ms;
+        }
+    }
+    progress
+}
+
+fn probe_window(
+    steps: &[StepRow],
+    prefix: &str,
+    routes: &[Value],
+    passes: usize,
+    request: impl FnOnce(&str) -> Value,
+) -> laravel::Result<Option<Next>> {
+    if routes.is_empty() {
+        return Err(fail(INVALID));
+    }
+    let progress = probe_progress(steps, prefix);
+    if progress.streak >= routes.len() * passes {
+        return Ok(None);
+    }
+    let now = crate::engine::now_ms();
+    if progress.first.is_some_and(|first| now >= first + 60_000) {
+        return Err(fail("deployment.not_ready"));
+    }
+    let host = domain(&routes[progress.streak % routes.len()])?;
+    let key = format!("{prefix}{}", progress.attempts);
+    let mut next = probe_status(&key, request(host));
+    if let Next::Step { spec, .. } = &mut next {
+        spec["not_before_ms"] = json!(progress.last_failure.map_or(now, |at| at + 1000));
+    }
+    Ok(Some(next))
+}
+
 fn prepared(steps: &[StepRow], material: &Value) -> bool {
     material["routes"].as_array().is_some_and(|routes| {
-        !routes.is_empty() && done(steps, &format!("retained-health-{}", routes.len() * 3 - 1))
+        !routes.is_empty() && probe_progress(steps, "retained-health-").streak >= 3 * routes.len()
     })
 }
 
@@ -735,11 +802,6 @@ fn prepare(
     let php = format!("/opt/orbit-runtime/current/php/{version}/bin/php");
     let applications = applications(material)?;
     let admitted = units(material)?;
-    let route_count = material["routes"]
-        .as_array()
-        .map(Vec::len)
-        .filter(|count| *count > 0)
-        .ok_or_else(|| fail(INVALID))?;
     if !digest(&material["environment"]["sha256"]) {
         return Err(fail(INVALID));
     }
@@ -882,22 +944,12 @@ fn prepare(
         .as_str()
         .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
         .ok_or_else(|| fail(INVALID))?;
-    for round in 0..3 {
-        for (index, route) in routes.iter().enumerate() {
-            let domain = domain(route)?;
-            let probe = format!("retained-health-{}", round * route_count + index);
-            if !done(steps, &probe) {
-                return Ok(Some(probe_status(
-                    &probe,
-                    json!({
-                        "url":format!("http://{address}:8080{health}"),"status":200,"budget_ms":5000,
-                        "headers":[{"name":"Host","value":domain},{"name":"X-Forwarded-Proto","value":"https"}],
-                    }),
-                )));
-            }
-        }
-    }
-    Ok(None)
+    probe_window(steps, "retained-health-", routes, 3, |domain| {
+        json!({
+            "url":format!("http://{address}:8080{health}"),"status":200,"budget_ms":5000,
+            "headers":[{"name":"Host","value":domain},{"name":"X-Forwarded-Proto","value":"https"}],
+        })
+    })
 }
 
 fn prepare_units(
@@ -1148,7 +1200,7 @@ fn worker_unit(name: &str) -> bool {
 }
 
 fn names(value: &Value) -> laravel::Result<Vec<&str>> {
-    if value["state"] != "guest_entries" {
+    if value["state"] != "present" {
         return Err(fail(INVALID));
     }
     value["names"]
@@ -1302,6 +1354,17 @@ fn sha(value: &Value) -> laravel::Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_listing_captures_the_systemd_worker_names() {
+        let listing = json!({"state":"present","names":["orbit-frankenphp.service","orbit-process-1-worker.service"]});
+        let owned: Vec<_> = names(&listing)
+            .unwrap()
+            .into_iter()
+            .filter(|name| worker_unit(name))
+            .collect();
+        assert_eq!(owned, ["orbit-process-1-worker.service"]);
+    }
 
     #[test]
     fn retained_release_identity_binds_full_commit_artifact_and_owner() {
