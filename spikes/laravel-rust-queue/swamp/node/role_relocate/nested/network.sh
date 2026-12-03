@@ -21,6 +21,6 @@ for node in 2 3 4; do
     nsenter -t "$pid" -n ip link set lo up
     nsenter -t "$pid" -n ip addr add "10.77.0.$node/24" dev orbit
     nsenter -t "$pid" -n ip link set orbit up
-    ping -c1 -W2 "10.77.0.$node" >/dev/null
-    nsenter -t "$pid" -n ping -c1 -W2 10.77.0.1 >/dev/null
+    timeout 6 bash -c 'until ping -c1 -W1 "$1" >/dev/null; do sleep .2; done' _ "10.77.0.$node"
+    nsenter -t "$pid" -n timeout 6 bash -c 'until ping -c1 -W1 10.77.0.1 >/dev/null; do sleep .2; done'
 done
