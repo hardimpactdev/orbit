@@ -190,17 +190,10 @@ enum RegistryIntent {
     Remove(App),
 }
 
-#[derive(laravel::db::FromRow)]
-struct OperationKey {
-    id: i64,
-    fingerprint: Option<String>,
-}
-
 type Refusal = (StatusCode, &'static str);
 const NOT_FOUND: Refusal = (StatusCode::NOT_FOUND, "http.404");
 const RESERVED: Refusal = (StatusCode::CONFLICT, "websocket.app_reserved");
 const IN_USE: Refusal = (StatusCode::CONFLICT, "websocket.app_in_use");
-const KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "operation.idempotency_conflict");
 const REGISTRY_KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "websocket.idempotency_conflict");
 const NAME_INVALID: Refusal = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
 const APP_LIMIT: Refusal = (StatusCode::CONFLICT, "websocket.app_limit");
@@ -284,7 +277,7 @@ async fn public_http(
         let input = PublicInput::from_http(&headers, &uri, body);
         let (command, method) = action.command();
         let audit =
-            CommandAudit::start(command, &request_id, peer, &method, &uri, &input.fields).await;
+            CommandAudit::start_for(command, &request_id, peer, &method, &uri, &input.fields).await;
         let (status, body, _) = match audit.as_ref() {
             Ok(_) => public_admit(
                 action,
@@ -330,53 +323,42 @@ async fn public_admit(
     if let Some(answer) = gateway_access(&actor).await? {
         return Ok(answer);
     }
-    let mut keys = headers.get_all("idempotency-key").iter();
-    let (registry_key, fingerprint) = if let Some(key) = keys.next() {
-        let key = key.to_str().unwrap_or_default();
-        if keys.next().is_some()
-            || !(1..=128).contains(&key.len())
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-        {
-            return Ok(error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation.failed",
-                "The request data is invalid.",
-                json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
-            ));
+    let (registry_key, fingerprint) = match crate::public_http::idempotency_key(headers) {
+        Ok(Some(key)) => {
+            let target = name.map_or_else(|| json!([]), |name| json!({"websocket_app": name}));
+            (
+                key.to_owned(),
+                Some(crate::public_http::operation_fingerprint(
+                    Some((actor.id, action.command().0)),
+                    &crate::php_json::encode(&target),
+                    content,
+                )),
+            )
         }
-        use sha2::Digest as _;
-        let target = name.map_or_else(|| json!([]), |name| json!({"websocket_app": name}));
-        let identity = format!(
-            r#"{{"caller_node_id":{},"command":{},"target":{},"input":{}}}"#,
-            actor.id,
-            crate::php_json::encode(&json!(action.command().0)),
-            crate::php_json::encode(&target),
-            crate::php_json::encode(&json!(crate::public_http::fingerprint_input(content))),
-        );
-        (
-            key.to_owned(),
-            Some(hex::encode(sha2::Sha256::digest(identity))),
-        )
-    } else {
-        (uuid::Uuid::new_v4().to_string(), None)
+        Ok(None) => (uuid::Uuid::new_v4().to_string(), None),
+        Err(answer) => return Ok(answer),
     };
     if matches!(action, PublicChange::Create)
         && let Some(fingerprint) = fingerprint.as_deref()
     {
         let mut tx = gateway_db()?.begin().await?;
-        if let Some(previous) =
-            replay(&mut tx, action.kind(), &registry_key, Some(fingerprint)).await?
+        match crate::public_http::operation_replay(
+            &mut tx,
+            action.kind(),
+            &registry_key,
+            fingerprint,
+        )
+        .await?
         {
-            return Ok(match previous {
-                Ok(id) => (
+            Ok(Some(id)) => {
+                return Ok((
                     StatusCode::ACCEPTED,
                     json!({"data": firewall::operation_data(&mut tx, id, true).await?}),
                     None,
-                ),
-                Err((status, code)) => public_error(status, code),
-            });
+                ));
+            }
+            Ok(None) => {}
+            Err(answer) => return Ok(answer),
         }
     }
     let credentials = match action {
@@ -605,32 +587,6 @@ async fn admit(
     }
 }
 
-async fn replay(
-    tx: &mut AnyTransaction<'_>,
-    kind: &str,
-    key: &str,
-    fingerprint: Option<&str>,
-) -> laravel::Result<Option<Result<i64, Refusal>>> {
-    let Some(fingerprint) = fingerprint else {
-        return Ok(None);
-    };
-    let direct = tx.query("select id, idempotency_fingerprint as fingerprint from operations where kind = ? and idempotency_key = ?")
-        .bind(kind).bind(key).select_one_as::<OperationKey>().await?;
-    let found = match direct {
-        Some(operation) => Some(operation),
-        None => tx.query("select o.id, a.fingerprint from operation_idempotency_aliases a join operations o on o.id = a.operation_id
-                          where a.kind = ? and a.key = ?")
-            .bind(kind).bind(key).select_one_as::<OperationKey>().await?,
-    };
-    Ok(found.map(|row| {
-        if row.fingerprint.as_deref() == Some(fingerprint) {
-            Ok(row.id)
-        } else {
-            Err(KEY_CONFLICT)
-        }
-    }))
-}
-
 async fn intent(
     tx: &mut AnyTransaction<'_>,
     change: Change<'_>,
@@ -774,11 +730,12 @@ async fn record(
 ) -> laravel::Result<Result<(Value, bool), Answer>> {
     let kind = change.kind();
     let key = request.registry_key.as_str();
-    if let Some(previous) = replay(tx, kind, key, fingerprint).await? {
-        return match previous {
-            Ok(id) => Ok(Ok((firewall::operation_data(tx, id, true).await?, true))),
-            Err((status, code)) => Ok(Err(public_error(status, code))),
-        };
+    if let Some(fingerprint) = fingerprint {
+        match crate::public_http::operation_replay(tx, kind, key, fingerprint).await? {
+            Ok(Some(id)) => return Ok(Ok((firewall::operation_data(tx, id, true).await?, true))),
+            Ok(None) => {}
+            Err(answer) => return Ok(Err(answer)),
+        }
     }
 
     let pending = match intent(tx, change, request).await? {

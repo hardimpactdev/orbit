@@ -386,23 +386,12 @@ fn validate(kind: Kind, body: &[u8]) -> Result<Change, Answer> {
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
-    let mut keys = headers.get_all("Idempotency-Key").iter();
-    let Some(key) = keys.next() else {
-        return Ok(None);
-    };
-    if keys.next().is_none()
-        && let Ok(key) = key.to_str()
-        && (1..=128).contains(&key.len())
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    {
-        return Ok(Some(key));
-    }
-    Err(validation(
-        "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-        json!({}),
-    ))
+    crate::public_http::idempotency_key(headers).map_err(|_| {
+        validation(
+            "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
+            json!({}),
+        )
+    })
 }
 
 async fn accepted(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<Answer> {

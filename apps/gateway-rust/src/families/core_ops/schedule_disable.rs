@@ -47,12 +47,6 @@ struct Schedule {
     wireguard_ip: Option<String>,
 }
 
-#[derive(laravel::db::FromRow)]
-struct Replay {
-    id: i64,
-    fingerprint: Option<String>,
-}
-
 pub(super) async fn disable(
     Extension(ingress): Extension<PhpIngress>,
     Path(id): Path<Uuid>,
@@ -105,32 +99,16 @@ async fn admit(
     tx.query("update schedules set id=id where 0")
         .statement()
         .await?;
-    if let Some((key, fingerprint)) = key
-        && let Some(replay) = tx
-            .query(
-                "select id, idempotency_fingerprint as fingerprint from operations
-            where kind=? and idempotency_key=?
-            union all select operation_id as id, fingerprint from operation_idempotency_aliases
-            where kind=? and key=? limit 1",
-            )
-            .bind(KIND)
-            .bind(key)
-            .bind(KIND)
-            .bind(key)
-            .select_one_as::<Replay>()
-            .await?
-    {
-        if replay.fingerprint.as_deref() != Some(fingerprint) {
-            return Ok(Err(error(
-                StatusCode::CONFLICT,
-                "operation.idempotency_conflict",
-                "This operation kind already has the Idempotency-Key with another target or input.",
-                json!({}),
-            )));
+    if let Some((key, fingerprint)) = key {
+        match crate::public_http::operation_replay(&mut tx, KIND, key, fingerprint).await? {
+            Ok(Some(id)) => {
+                let data = operation_data(&mut tx, id, true).await?;
+                tx.commit().await?;
+                return Ok(Ok((data, false)));
+            }
+            Ok(None) => {}
+            Err(answer) => return Ok(Err(answer)),
         }
-        let data = operation_data(&mut tx, replay.id, true).await?;
-        tx.commit().await?;
-        return Ok(Ok((data, false)));
     }
 
     let id = id.to_string();

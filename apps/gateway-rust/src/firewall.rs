@@ -378,24 +378,18 @@ pub async fn prelude(
     let keyed = match key.key {
         None => None,
         Some(IdempotencyKey { values }) => {
-            let valid = values.len() == 1
-                && (1..=128).contains(&values[0].len())
-                && values[0]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
-            if !valid {
-                return Ok(Err(error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "validation.failed",
-                    "The request data is invalid.",
-                    json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
-                )));
-            }
+            let key =
+                match crate::public_http::select_idempotency_key(values.iter().map(String::as_str))
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => unreachable!("a stored key has at least one value"),
+                    Err(answer) => return Ok(Err(answer)),
+                };
             let fingerprint = fingerprint_for(kind, target.id, content);
-            if let Some(replayed) = replay(kind, &values[0], &fingerprint, request_id).await? {
+            if let Some(replayed) = replay(kind, key, &fingerprint, request_id).await? {
                 return Ok(Err(replayed));
             }
-            Some((values[0].clone(), fingerprint))
+            Some((key.to_owned(), fingerprint))
         }
     };
     let input = key.fields.unwrap_or_else(|| {
@@ -422,39 +416,11 @@ pub fn fingerprint(node: i64, content: &[u8]) -> String {
 /// `firewall_action` of allow and deny; remove has none) and the body as canonical JSON (keys sorted at every depth), or
 /// `invalid-json:<sha256>`.
 pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
-    use sha2::Digest as _;
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|k| (k.clone(), canonical(&map[k])))
-                        .collect(),
-                )
-            }
-            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-            other => other.clone(),
-        }
-    }
-    let input = match crate::public_http::unique_json(content) {
-        Some(value) => crate::php_json::encode(&canonical(&value)),
-        None => format!(
-            "invalid-json:{}",
-            hex::encode(sha2::Sha256::digest(content))
-        ),
-    };
-    // The outer array as json_encode writes it, keys in PHP's order.
     let target = match kind.route_action() {
-        Some(action) => format!("{{\"node\":{node},\"firewall_action\":\"{action}\"}}"),
-        None => format!("{{\"node\":{node}}}"),
+        Some(action) => format!(r#"{{"node":{node},"firewall_action":"{action}"}}"#),
+        None => format!(r#"{{"node":{node}}}"#),
     };
-    let outer = format!(
-        "{{\"target\":{target},\"input\":{}}}",
-        crate::php_json::encode(&json!(input))
-    );
-    hex::encode(sha2::Sha256::digest(outer.as_bytes()))
+    crate::public_http::operation_fingerprint(None, &target, content)
 }
 
 /// OperationIdempotency::replay for this kind: the Operation this key admitted, as a 202, or the conflict.
@@ -464,31 +430,14 @@ async fn replay(
     fingerprint: &str,
     request_id: &str,
 ) -> laravel::Result<Option<Answer>> {
-    #[derive(laravel::db::FromRow)]
-    struct Keyed {
-        id: i64,
-        idempotency_fingerprint: Option<String>,
-    }
-    let db = gateway_db()?;
-    let Some(found) = db
-        .query("select id, idempotency_fingerprint from operations where kind = ? and idempotency_key = ? limit 1")
-        .bind(kind.name())
-        .bind(key.to_owned())
-        .select_one_as::<Keyed>()
-        .await?
-    else {
-        return Ok(None);
-    };
-    if found.idempotency_fingerprint.as_deref() != Some(fingerprint) {
-        return Ok(Some(error(
-            StatusCode::CONFLICT,
-            "operation.idempotency_conflict",
-            "This operation kind already has the Idempotency-Key with another target or input.",
-            json!({}),
-        )));
-    }
-    let mut tx = db.begin().await?;
-    let data = operation_data(&mut tx, found.id, true).await?;
+    let mut tx = gateway_db()?.begin().await?;
+    let id =
+        match crate::public_http::operation_replay(&mut tx, kind.name(), key, fingerprint).await? {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(None),
+            Err(answer) => return Ok(Some(answer)),
+        };
+    let data = operation_data(&mut tx, id, true).await?;
     tx.commit().await?;
     Ok(Some((
         StatusCode::ACCEPTED,
