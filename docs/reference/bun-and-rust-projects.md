@@ -60,7 +60,6 @@ cd apps/agent
 cargo fmt --all -- --check
 scripts/check-crates clippy --locked --all-targets -- -D warnings
 scripts/check-crates test --locked
-cargo build --release --locked
 ```
 
 `scripts/check-crates` covers both the workspace crates and local extension crates under `apps/gateway/extensions/*/agent/`. Follow these test rules:

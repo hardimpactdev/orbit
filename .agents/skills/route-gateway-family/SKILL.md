@@ -20,3 +20,7 @@ Use the ordinary PHP front controller and its registered middleware. Select all 
 - Pin the PHP release, Rust binary, native workflow, expectations, observed results and cleanup. Record the actual web worker, socket permissions, database and bus topology. Separate an isolated fixture result from a rehearsal with production-equivalent authentication, process ownership and concurrent PHP work.
 
 Use [operation migration](../migrate-gateway-operation/SKILL.md) when a required handler still needs implementation. Executor primitives act on a single host resource. Family selection and caller admission belong in the Gateway. A receipt from the machine bus proves a different part of the path than a request arriving through the public address.
+
+## Rust builds and disk use
+
+Build the Gateway for routing proofs with `CARGO_BUILD_JOBS=2` and only the features the proof uses. Use `--release` locally only if the proof needs a release binary. Keep one `target/` per checkout or Instance. On Beast, Sabre and Shark, clean the Instance's `target/` when the branch or Instance is finished. Follow the [Cargo ownership check](../../../AGENTS.md#rust-builds-and-disk-use) for teardown and for stale artifacts after `rustup update`. Update this skill with new lessons about proof builds or disk use.

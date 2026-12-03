@@ -4,6 +4,9 @@ description: Select the pinned Rust compiler, then restore the Cargo registry, G
 # tests, so its own job saves this cache and every other job only restores it. A job that restores has no save to wait
 # for: a save after a cold build ran past the time limit and cancelled a job whose checks had all passed.
 inputs:
+  key-prefix:
+    description: Cache namespace for the build profile and target.
+    default: agent-cargo
   save:
     description: Save the cache when the job ends and no entry has its exact key. Only the job on main sets it.
     default: 'false'
@@ -33,9 +36,9 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           apps/agent/target
-        key: agent-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('apps/agent/Cargo.lock', 'apps/agent/Cargo.toml', 'apps/agent/crates/**/Cargo.toml', 'apps/gateway/extensions/*/agent/Cargo.toml') }}-dependencies
+        key: ${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('apps/agent/Cargo.lock', 'apps/agent/Cargo.toml', 'apps/agent/crates/**/Cargo.toml', 'apps/gateway/extensions/*/agent/Cargo.toml') }}-dependencies
         restore-keys: |
-          agent-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+          ${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
     - name: Restore the Cargo cache and save it when the job ends
       id: cache
       if: inputs.save == 'true'
@@ -45,6 +48,6 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           apps/agent/target
-        key: agent-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('apps/agent/Cargo.lock', 'apps/agent/Cargo.toml', 'apps/agent/crates/**/Cargo.toml', 'apps/gateway/extensions/*/agent/Cargo.toml') }}-dependencies
+        key: ${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('apps/agent/Cargo.lock', 'apps/agent/Cargo.toml', 'apps/agent/crates/**/Cargo.toml', 'apps/gateway/extensions/*/agent/Cargo.toml') }}-dependencies
         restore-keys: |
-          agent-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+          ${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-

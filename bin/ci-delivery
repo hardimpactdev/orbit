@@ -33,9 +33,10 @@ def validate(needs):
     selected = json.loads(needs['changes']['outputs']['jobs'])
     selected['proof-run'] = os.environ['PROOF_REQUIRED'] == 'true'
     selected['gateway-release'] = needs['changes']['outputs']['gateway_release'] == 'true'
-    expected = (set(needs) - {'changes'}) | {'proof-run'}
+    expected = (set(needs) - {'changes', 'agent-release'}) | {'proof-run'}
     if set(selected) != expected or any(type(value) is not bool for value in selected.values()):
         sys.exit('Incomplete build selections')
+    selected['agent-release'] = selected['agent']
     pending = {}
     # A selected proof always gates this result: proof is the test of a changed operation (ADR 0262).
     if selected['proof-run'] and os.environ['FORK_PROOF'] != 'true':

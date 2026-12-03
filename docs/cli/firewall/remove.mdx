@@ -32,7 +32,7 @@ The CLI asks `Remove firewall rule [443/tcp from any] from Node beast?`, naming 
 
 Only one firewall change can run on a Node at a time. Another change is refused with `operation.target_busy`.
 
-Orbit deletes the lines on the Node that belong to this rule alone. A line that Orbit also needs for a role or for WireGuard peer trust stays. A line that is already gone is skipped. If every line is already gone, the command still deletes the record and succeeds with `Skipped — already removed (firewall.rule_absent)`. The other rules keep their order. Removing a deny reopens the port to the sources it blocked, and removing an allow closes it to the sources it admitted. To lift a restriction without an exposure window, remove the deny before the allows, as [the change order](/cli/firewall#change-rules-without-an-exposure-window) says.
+Orbit deletes the lines on the Node that belong to this rule alone. A line that Orbit also needs for a role or for WireGuard peer trust stays. For a rule stored with protocol `any`, Orbit checks ownership separately for TCP and UDP. A line that is already gone is skipped. If every line is already gone, the command still deletes the record and succeeds with `Skipped — already removed (firewall.rule_absent)`. The other rules keep their order. Removing a deny reopens the port to the sources it blocked, and removing an allow closes it to the sources it admitted. To lift a restriction without an exposure window, remove the deny before the allows, as [the change order](/cli/firewall#change-rules-without-an-exposure-window) says.
 
 Completion deletes the rule record. A failure leaves the rule marked `failed` and does not restore lines already removed. Repeating the command finishes the removal.
 

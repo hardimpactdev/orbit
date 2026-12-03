@@ -575,15 +575,14 @@ pub fn normalize_source(source: &str) -> Result<String, ()> {
     let Some(prefix) = prefix else {
         return Ok(address.to_string());
     };
-    let canonical = prefix == "0"
-        || (prefix.len() <= 3
-            && prefix.as_bytes()[0] != b'0'
-            && prefix.bytes().all(|b| b.is_ascii_digit()));
-    let bits: u32 = if canonical && !prefix.is_empty() {
-        prefix.parse().map_err(|_| ())?
-    } else {
+    if prefix.is_empty()
+        || prefix.len() > 3
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(());
-    };
+    }
+    let bits: u32 = prefix.parse().map_err(|_| ())?;
     if bits > width {
         return Err(());
     }
@@ -1026,17 +1025,6 @@ mod tests {
                 && normalize_port("10:9").is_err()
                 && normalize_port("1:").is_err()
         );
-        assert_eq!(normalize_source("192.0.2.99/24"), Ok("192.0.2.0/24".into()));
-        assert_eq!(
-            normalize_source("2001:0db8::1/128"),
-            Ok("2001:db8::1".into())
-        );
-        assert_eq!(normalize_source("10.0.0.1"), Ok("10.0.0.1".into()));
-        assert!(
-            normalize_source("10.0.0.1/33").is_err()
-                && normalize_source("10.0.0.1/08").is_err()
-                && normalize_source(" any").is_err()
-        );
         assert!(
             source_contains("any", "10.0.0.1")
                 && !source_contains("10.0.0.0/8", "any")
@@ -1045,6 +1033,34 @@ mod tests {
         assert!(within("22", "22") && within("100:200", "1:65535") && !within("21:22", "22"));
         assert_eq!(comment(Some("  web \"x\"  ")), "orbit web x");
         assert_eq!(comment(None), "orbit");
+    }
+
+    #[test]
+    fn source_prefixes_match_php() {
+        for (source, expected) in [
+            ("10.0.0.1/", None),
+            ("10.0.0.1/+8", None),
+            ("10.0.0.1/-8", None),
+            ("10.0.0.1/08", None),
+            ("10.0.0.1/33", None),
+            ("::1/129", None),
+            ("::1/0128", None),
+            (" any", None),
+            ("any", Some("any")),
+            ("10.0.0.1", Some("10.0.0.1")),
+            ("10.0.0.1/0", Some("0.0.0.0/0")),
+            ("10.0.0.1/32", Some("10.0.0.1")),
+            ("192.0.2.99/24", Some("192.0.2.0/24")),
+            ("::1/0", Some("::/0")),
+            ("2001:0db8::1/64", Some("2001:db8::/64")),
+            ("2001:0db8::1/128", Some("2001:db8::1")),
+        ] {
+            assert_eq!(
+                normalize_source(source),
+                expected.map(str::to_owned).ok_or(()),
+                "{source}"
+            );
+        }
     }
 
     #[test]
