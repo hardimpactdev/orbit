@@ -13,29 +13,36 @@ use App\Jobs\Operations\CompleteExecutorWake;
 use App\Jobs\Operations\ProjectExecutorWake;
 use App\Models\Instance;
 use App\Models\Operation;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\MigratedDatabaseCopy;
 use Tests\Support\TestDatabaseEnvironment;
 use Tests\Support\TestDatabaseGuard;
 
 require_once __DIR__.'/ExecutorWakeTestHelpers.php';
 
+// Each test runs on its own SQLite file, a migrated copy of the shared test database: migrating the file took 1 s of the test's 5 s limit.
+uses(LazilyRefreshDatabase::class);
+
 beforeEach(function (): void {
     $this->originalDatabase = getenv(TestDatabaseEnvironment::AllocatedDatabaseVariable);
     $this->database = tempnam(sys_get_temp_dir(), TestDatabaseEnvironment::AllocatedDatabasePrefix);
+    MigratedDatabaseCopy::write($this->database);
     $this->lockHome = $this->database.'.home';
     putenv(TestDatabaseEnvironment::AllocatedDatabaseVariable.'='.$this->database);
     config(['database.connections.sqlite.database' => $this->database, 'orbit.home' => $this->lockHome]);
     TestDatabaseGuard::assertSafe(app());
     DB::purge('sqlite');
-    $this->artisan('migrate', ['--force' => true])->assertExitCode(0);
 });
 
 afterEach(function (): void {
+    // The refresh trait's teardown reads the default connection once more, after this file is gone: it reads an empty memory database.
+    config(['database.connections.sqlite.database' => ':memory:']);
     DB::purge('sqlite');
     if (isset($this->database)) {
         foreach ([$this->database, $this->database.'-wal', $this->database.'-shm'] as $path) {

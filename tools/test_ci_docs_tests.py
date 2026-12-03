@@ -14,7 +14,7 @@ class DocsTestsPolicyTest(unittest.TestCase):
         self.assertEqual('changes', JOB['needs'])
         self.assertIn("toJSON(fromJSON(needs.changes.outputs.jobs)['docs']) != 'false'", JOB['if'])
         self.assertEqual('ubuntu-26.04', JOB['runs-on'])
-        self.assertEqual(2, JOB['timeout-minutes'])
+        self.assertEqual(3, JOB['timeout-minutes'])
         self.assertNotIn('continue-on-error', JOB)
         steps = JOB['steps']
         install = next(i for i, step in enumerate(steps) if step.get('name') == 'Install Docs dependencies')
@@ -30,7 +30,8 @@ class DocsTestsPolicyTest(unittest.TestCase):
         self.assertLess(prepare, build)
         self.assertLess(build, test)
         self.assertEqual('composer test -- --fail-on-empty-test-suite', steps[test]['run'])
-        self.assertEqual({'ORBIT_CHECK_PROCESSES': '2'}, steps[test]['env'])
+        # The suite takes every worker the runner has (bin/check-processes): two of four doubled its 40 seconds on the longest step.
+        self.assertNotIn('env', steps[test])
         self.assertNotIn('if', steps[test])
         self.assertNotIn('continue-on-error', steps[test])
         script = json.loads((ROOT / 'apps/docs/composer.json').read_text())['scripts']['test']
