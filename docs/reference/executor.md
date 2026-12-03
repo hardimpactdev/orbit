@@ -459,7 +459,12 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Agent `0.16.0` introduces the `firewall` family and its `ufw.ensure_rule` action. Listing rules with `ufw.rule.list` requires agent `0.53.0` or later. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+
+| Action | Minimum agent |
+| --- | --- |
+| `ufw.ensure_rule` | `0.16.0` |
+| `ufw.rule.list` | `0.53.0` |
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
