@@ -36,6 +36,10 @@ pub(crate) fn register(routing: &mut Routing) {
         );
         route.get("/v1/firewall-rules", firewall_list::list);
         route.post("/v1/websocket-apps", websocket_admission::public_create);
+        route.post(
+            "/v1/websocket-apps/{app}/rotate",
+            websocket_admission::public_rotate,
+        );
         route.delete(
             "/v1/websocket-apps/{app}",
             websocket_admission::public_destroy,
