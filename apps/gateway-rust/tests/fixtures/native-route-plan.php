@@ -63,9 +63,16 @@ $swamp = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'fi
     'architecture' => 'x86_64', 'wireguard_ip' => '10.44.0.209', 'public_ssh_host' => '10.44.0.209', 'user' => 'orbit',
     'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-swamp-key']));
 $swamp->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
-$withVpn = ($argv[2] ?? '') === 'vpn';
+$vpnLayout = $argv[2] ?? '';
+$withVpn = in_array($vpnLayout, ['vpn', 'nested-tld-vpn'], true);
 if ($withVpn) {
     $swamp->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
+} elseif ($vpnLayout === 'colocated-vpn') {
+    $node->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
+}
+if ($vpnLayout === 'nested-tld-vpn') {
+    $swamp->forceFill(['tld' => 'sub.dev.test'])->saveQuietly();
+    $swamp->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
 }
 $project = Project::query()->create(['name' => 'Route fixture', 'slug' => 'route-fixture', 'type' => $argv[1] ?? 'node-package',
     'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => 'public']);
@@ -75,7 +82,7 @@ $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' =
     'selected_php_version' => ($argv[1] ?? '') === 'laravel-app' ? '8.5' : null,
     'source_is_laravel' => ($argv[1] ?? '') === 'laravel-app']);
 $route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'node_id' => $node->id,
-    'provenance' => 'explicit', 'publication' => 'private', 'domain' => 'fixture.dev.test', 'status' => 'pending']);
+    'provenance' => 'explicit', 'publication' => 'private', 'domain' => $vpnLayout === 'nested-tld-vpn' ? 'fixture.sub.dev.test' : 'fixture.dev.test', 'status' => 'pending']);
 $route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
 
 $domain = $route->domain;

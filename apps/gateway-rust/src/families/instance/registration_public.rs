@@ -81,7 +81,7 @@ pub(super) enum Preflight {
 #[allow(dead_code, reason = "Captured before opening the registration writer")]
 pub(super) struct VpnPublication {
     pub(super) node: i64,
-    pub(super) caddy: Contributions,
+    pub(super) separate_caddy: Option<Contributions>,
     pub(super) dns: Vec<dns::Hostname>,
 }
 
@@ -233,12 +233,21 @@ pub(super) async fn preflight(
             .await?;
         match nodes.as_slice() {
             [] => None,
-            [node] if node.id != placement.node => Some(VpnPublication {
-                node: node.id,
-                caddy: credential_admission::caddy_contributions(request_id, caller.id, node.id)
-                    .await?,
-                dns: credential_admission::dns_contributions(request_id, caller.id).await?,
-            }),
+            [node] => {
+                let separate_caddy = if node.id == placement.node {
+                    None
+                } else {
+                    Some(
+                        credential_admission::caddy_contributions(request_id, caller.id, node.id)
+                            .await?,
+                    )
+                };
+                Some(VpnPublication {
+                    node: node.id,
+                    separate_caddy,
+                    dns: credential_admission::dns_contributions(request_id, caller.id).await?,
+                })
+            }
             _ => {
                 return Ok(Err(unavailable(
                     "This Gateway cannot capture the Route publication for those Nodes.",

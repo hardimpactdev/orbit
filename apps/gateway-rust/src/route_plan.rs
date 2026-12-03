@@ -123,11 +123,7 @@ fn unavailable() -> laravel::Error {
 pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     let node = input.ssh.target.node_id;
     let user = &input.ssh.target.user;
-    if input.serving_nodes != [node]
-        || input.ingress.is_some()
-        || input.before.dns.is_some()
-        || input.after.dns.is_some()
-    {
+    if input.serving_nodes != [node] || input.ingress.is_some() {
         return Err(unavailable());
     }
     let leaf = &input.leaf;
@@ -187,12 +183,20 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
             &mut dns_artifacts,
         )?);
     }
+    let workload_dns = match (&input.before.dns, &input.after.dns) {
+        (None, None) => None,
+        (Some(_), Some(_)) if vpn.is_none() => Some(intern(
+            &mut dns_artifacts,
+            unchanged_dns(node, &input.before, &input.after)?,
+        )),
+        _ => return Err(unavailable()),
+    };
     let caddy_indexes = sparse_caddy.map(|artifact| intern(&mut caddy_artifacts, artifact));
     let pool_indexes = pool_artifacts.map(|artifact| intern(&mut pool_artifacts_out, artifact));
     let [before, after] = [0, 1].map(|index| ArtifactIndexes {
         caddy: caddy_indexes[index],
         php: pool_indexes[index],
-        dns: None,
+        dns: workload_dns,
     });
     if let Some(vpn) = vpn.filter(|vpn| vpn.ssh.target.node_id >= node) {
         vpn_publication = Some(capture_vpn(
@@ -297,9 +301,15 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         scopes.push(prior.placement.scope.clone());
         scopes.sort();
     }
+    let rendered_dns = input
+        .after
+        .dns
+        .as_deref()
+        .map(|raw| serde_json::from_str::<serde_json::Value>(raw.get()))
+        .transpose()?;
     let rendered = object! {
         "caddy": input.after.caddy.content, "php": php_snapshot(&input.after.pools, user)?,
-        "dns": None::<()>, "prepared": input.after.caddy.content, "scopes": scopes
+        "dns": rendered_dns, "prepared": input.after.caddy.content, "scopes": scopes
     };
     let mut render_rows = vec![(node, rendered)];
     if let Some(vpn) = vpn {
@@ -448,8 +458,6 @@ fn capture_vpn(
     let node = vpn.ssh.target.node_id;
     let before = &vpn.before;
     let after = &vpn.after;
-    let old_dns = before.dns.as_ref().map(|value| value.get());
-    let new_dns = after.dns.as_ref().map(|value| value.get());
     if node < 1
         || node == workload
         || vpn.ssh.control_node_id != control
@@ -457,32 +465,39 @@ fn capture_vpn(
         || before.caddy != after.caddy
         || before.pools != after.pools
         || before.certificate_scopes != after.certificate_scopes
-        || old_dns.is_none()
-        || old_dns != new_dns
     {
         return Err(unavailable());
     }
-    #[derive(Deserialize)]
-    struct Dns {
-        node_id: i64,
-        retired: serde_json::Value,
-    }
-    let captured: Dns = serde_json::from_str(old_dns.ok_or_else(unavailable)?)?;
-    if captured.node_id != node {
-        return Err(unavailable());
-    }
-    // A read-only VPN Node carries the stock no-change artifact and never
-    // enters the list of DNS writes in route_create.
-    let catalog = "{}\n";
-    let artifact = object! {
-        "node_id": node, "records": "# Managed by Orbit.\n\n", "catalog": catalog,
-        "digest": hex::encode(Sha256::digest(catalog.as_bytes())), "retired": captured.retired
-    };
+    let artifact = unchanged_dns(node, before, after)?;
     let [sparse, _] = compact_caddy(&before.caddy, &after.caddy)?;
     Ok(ArtifactIndexes {
         caddy: intern(caddy, sparse),
         php: intern(php, php_snapshot(&[], &vpn.ssh.target.user)?),
         dns: Some(intern(dns, artifact)),
+    })
+}
+
+fn unchanged_dns(node: i64, before: &Snapshot, after: &Snapshot) -> laravel::Result<Raw> {
+    let old = before.dns.as_deref().ok_or_else(unavailable)?;
+    let new = after.dns.as_deref().ok_or_else(unavailable)?;
+    if old.get() != new.get() {
+        return Err(unavailable());
+    }
+
+    #[derive(Deserialize)]
+    struct Dns {
+        node_id: i64,
+        retired: serde_json::Value,
+    }
+    let captured: Dns = serde_json::from_str(old.get())?;
+    if captured.node_id != node {
+        return Err(unavailable());
+    }
+    // A read-only DNS publication carries PHP's sparse no-change artifact.
+    let catalog = "{}\n";
+    Ok(object! {
+        "node_id": node, "records": "# Managed by Orbit.\n\n", "catalog": catalog,
+        "digest": hex::encode(Sha256::digest(catalog.as_bytes())), "retired": captured.retired
     })
 }
 
@@ -770,12 +785,13 @@ mod tests {
     }
 
     const STATIC: &str = include_str!("../tests/fixtures/native-route-static.json");
+    const COLOCATED_VPN: &str = include_str!("../tests/fixtures/native-route-colocated-vpn.json");
     const VPN: &str = include_str!("../tests/fixtures/native-route-vpn.json");
     const LARAVEL: &str = include_str!("../tests/fixtures/native-route-laravel.json");
 
     #[test]
     fn private_checkout_plans_match_php_byte_for_byte() {
-        for fixture in [STATIC, LARAVEL, VPN] {
+        for fixture in [STATIC, LARAVEL, VPN, COLOCATED_VPN] {
             let case: Case = serde_json::from_str(fixture).unwrap();
             let actual = crate::php_json::encode_ordered(&build(&case.input).unwrap()).unwrap();
             let expected = case.expected.get();
@@ -832,35 +848,44 @@ mod tests {
                 .statement()
                 .await?;
 
-                let mut case: Case = serde_json::from_str(VPN)?;
-                let vpn = case.input.readonly_vpn.as_mut().unwrap();
-                let before = capture(&mut tx, &[], &[]).await?.native_artifact(2)?;
-                let after = capture(
-                    &mut tx,
-                    &[Site {
-                        domain: &case.input.domain,
-                        node: 1,
-                        proxy: false,
-                        secondary: false,
-                    }],
-                    &[],
-                )
-                .await?
-                .native_artifact(2)?;
-                assert_eq!(
-                    crate::php_json::encode_ordered(&before)?,
-                    vpn.before.dns.as_ref().unwrap().get()
-                );
-                assert_eq!(
-                    crate::php_json::encode_ordered(&after)?,
-                    vpn.after.dns.as_ref().unwrap().get()
-                );
-                vpn.before.dns = Some(before);
-                vpn.after.dns = Some(after);
-                assert_eq!(
-                    crate::php_json::encode_ordered(&build(&case.input)?)?,
-                    case.expected.get()
-                );
+                for (fixture, node) in [(VPN, 2), (COLOCATED_VPN, 1)] {
+                    tx.query("update node_roles set node_id=? where role='vpn'")
+                        .bind(node)
+                        .statement()
+                        .await?;
+                    let mut case: Case = serde_json::from_str(fixture)?;
+                    let before = capture(&mut tx, &[], &[]).await?.native_artifact(node)?;
+                    let after = capture(
+                        &mut tx,
+                        &[Site {
+                            domain: &case.input.domain,
+                            node: 1,
+                            proxy: false,
+                            secondary: false,
+                        }],
+                        &[],
+                    )
+                    .await?
+                    .native_artifact(node)?;
+                    let (old, new) = match &mut case.input.readonly_vpn {
+                        Some(vpn) => (&mut vpn.before, &mut vpn.after),
+                        None => (&mut case.input.before, &mut case.input.after),
+                    };
+                    assert_eq!(
+                        crate::php_json::encode_ordered(&before)?,
+                        old.dns.as_ref().unwrap().get()
+                    );
+                    assert_eq!(
+                        crate::php_json::encode_ordered(&after)?,
+                        new.dns.as_ref().unwrap().get()
+                    );
+                    old.dns = Some(before);
+                    new.dns = Some(after);
+                    assert_eq!(
+                        crate::php_json::encode_ordered(&build(&case.input)?)?,
+                        case.expected.get()
+                    );
+                }
                 Ok(())
             })
             .await
@@ -890,14 +915,36 @@ mod tests {
 
     #[test]
     fn refuses_a_changed_vpn_snapshot() {
-        let mut input = serde_json::from_str::<Case>(VPN).unwrap().input;
-        let vpn = input.readonly_vpn.as_mut().unwrap();
-        let mut dns = serde_json::from_str::<Value>(vpn.after.dns.as_ref().unwrap().get()).unwrap();
-        dns["records"] =
-            serde_json::json!("# Managed by Orbit.\nhost-record=new.dev.test,10.44.0.9\n");
-        vpn.after.dns = Some(to_raw_value(&dns).unwrap());
+        for fixture in [VPN, COLOCATED_VPN] {
+            let mut input = serde_json::from_str::<Case>(fixture).unwrap().input;
+            let after = match input.readonly_vpn.as_mut() {
+                Some(vpn) => &mut vpn.after,
+                None => &mut input.after,
+            };
+            let mut dns = serde_json::from_str::<Value>(after.dns.as_ref().unwrap().get()).unwrap();
+            dns["records"] =
+                serde_json::json!("# Managed by Orbit.\nhost-record=new.dev.test,10.44.0.9\n");
+            after.dns = Some(to_raw_value(&dns).unwrap());
+            assert!(
+                build(&input)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("operation.kind_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn nested_node_tld_needs_a_dns_write_in_php() {
+        let case: Case = serde_json::from_str(include_str!(
+            "../tests/fixtures/native-route-nested-tld-vpn.json"
+        ))
+        .unwrap();
+        let expected: Value = serde_json::from_str(case.expected.get()).unwrap();
+        assert_eq!(expected["route_create"]["dns"].as_array().unwrap().len(), 1);
         assert!(
-            build(&input)
+            build(&case.input)
                 .err()
                 .unwrap()
                 .to_string()
