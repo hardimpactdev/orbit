@@ -1,13 +1,14 @@
 {
   "scenario_id": "ordinary-stopped-boot",
   "scope": "stock Ansible start phase versus signed executor boot components",
-  "run_id": "0a41e382-645c-4ee4-bfb7-0dabe28474e4",
-  "stock_source": "48428ed0f0b768f91fd18d4c1915668818b5d3ea",
-  "binary_source": "48428ed0f0b768f91fd18d4c1915668818b5d3ea",
-  "executor_sha256": "11fe5a5995e4a00ecec25a2e26425161c0e39fef23a90b9f3d1ee8aafcc2d287",
+  "run_id": "5b5e4d00-d842-4224-96ae-31f1edc62de3",
+  "stock_source": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
+  "harness_source": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
+  "binary_source": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
+  "executor_sha256": "dfc06346fb41f4d3560f6c580b28bae83718f103fb32035bf046820b1738320f",
   "assert_step": "assert-ordinary-boot",
   "cleanup_assert_step": "assert-cleanup",
-  "correlated_receipts": 23,
+  "correlated_receipts": 25,
   "checked": [
     "stopped file guard",
     "server drop-in bytes and mode",
@@ -16,11 +17,12 @@
     "bridge egress check",
     "enabled boot-unit links",
     "active units with empty Job",
+    "guest app-group membership and idempotent retry",
     "PHP link and settings",
     "active PHP worker invocation replaced",
     "guarded private names",
     "marker removal"
   ],
   "leftovers": 0,
-  "component_limit": "The stock Ansible start phase and the signed local executor relay ran on separate ordinary guests. The PHP link used a fixture executable. Gateway NATS admission and Rust worker settlement, old-image account convergence, and kept-fleet proxy and Doctor remain outside this run."
+  "component_limit": "The stock Ansible phase and signed local executor relay ran on separate ordinary guests. The PHP link used a fixture executable. The pair covered ordinary agent group repair and retry. Gateway NATS admission and Rust worker settlement, the live nested firewall and work group, and kept-fleet proxy and Doctor remain outside this run."
 }

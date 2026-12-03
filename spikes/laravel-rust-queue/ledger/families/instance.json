@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T02:51:24Z",
+  "updated_at": "2026-12-03T03:01:09Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -967,9 +967,9 @@
     },
     "instance.start": {
       "blockers": [
-        "Rust admission stays disabled until ordinary stopped-boot postboot convergence and Fleet Start parity are verified.",
+        "The ordinary Swamp pair verifies boot and postboot components through signed relay. A full NATS Start Operation proof is still missing. Stock Gateway admits instance.start only for kept-fleet clones and uses instance.wake for ordinary instances.",
         "No tunnel-ready kept-fleet seed is present. The host maps 1,000,000 UIDs and GIDs, below the stock requirement of 1,165,536 for a converted runtime or 2,000,000 for a fresh runtime. Its cgroup caps memory and swap at 5 GiB each, and the stock guest intent specifies 12 GiB each.",
-        "The ordinary component pair passed. The Conn-owned wake slot, Club key, inner fleet resume and Doctor still require the kept-fleet case."
+        "Rust Start admission stays disabled until the Conn-owned wake slot, Club key delivery, nested firewall and work-group reconciliation, fleet resume, proxy/T3 restart and Doctor are verified against the kept-fleet case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -983,9 +983,9 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "3aa093a03f",
+        "commit": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
         "missing_primitives": [
-          "Run the nested app-account reconciliation on the current nftables guard and supplemental groups, with the old-image behavior accounted for before activation.",
+          "Verify the new scoped nested firewall and supplementary work-group reconciliation on a kept-fleet guest. Old images with the legacy firewall still use stock Start for conversion.",
           "Verify production Start worker dispatch for the implemented changed-PHP service restarts. The live ordinary component proof covers the pinned restart primitive and independent invocation readback.",
           "Verify kept-fleet proxy/T3 restart and Doctor readiness against stock fixtures. Focused Gateway tests cover bound lifecycle receipt projection."
         ],
@@ -1004,7 +1004,8 @@
           "71 focused Gateway Pest tests with 701 assertions passed serially. Three Start planner tests cover config, egress, hostname rendering and readiness polling. The stopped write, bounded directory enumeration, guest runtime read and root growth primitive tests passed.",
           "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers.",
           "Five focused Start planner tests passed on the resumed branch, including guarded guest settings and private host names, stopped boot preconditions, and enabled-unit ActiveState and Job readiness.",
-          "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers."
+          "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers.",
+          "Eight focused Start planner tests passed, including manager-only proxy changes and the Incus last-start gate for T3, Doctor agent readiness and operator uniqueness. The 25-receipt ordinary pair independently verified missing agent group membership was repaired, and the second signed mutation changed nothing."
         ]
       },
       "kind": "instance.start",
@@ -1033,11 +1034,11 @@
         {
           "case_id": "ordinary-stopped-boot-postboot-components",
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/start/evidence/ordinary-boot-postboot-components.json",
-          "notes": "Separate stock and signed ordinary guests verified PHP configuration, active-worker replacement and preservation of the unmanaged hosts line. This uses signed relay and does not settle a Gateway Operation.",
-          "php_vs_rust_parity": true,
-          "run_id": "0a41e382-645c-4ee4-bfb7-0dabe28474e4",
+          "notes": "Component parity only. Separate ordinary guests verified repaired agent group membership and an idempotent retry, PHP file convergence, active-worker replacement and preservation of the unmanaged hosts line. The signed leg does not settle a Gateway Operation.",
+          "php_vs_rust_parity": false,
+          "run_id": "5b5e4d00-d842-4224-96ae-31f1edc62de3",
           "verdict": "passed",
-          "verified_at": "2026-12-03T02:46:12Z",
+          "verified_at": "2026-12-03T02:57:08Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/ordinary-proof.yaml"
         }
       ]
@@ -1101,11 +1102,7 @@
       ]
     },
     "instance.transfer": {
-      "blockers": [
-        "Git-aware overlay/exclusions and private transport, identity-bound discard and retirement, selected setup runner, staged Caddy validation and exact promotion. Published native Schedules require Swamp lifecycle support.",
-        "Isolated stock fixture driver pending.",
-        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -1113,31 +1110,31 @@
         "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/transfer-review.md",
         "path": "spikes/laravel-rust-queue/instance-copy-removal/transfer.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "One schedule-free development host checkout, distinct clustered app-dev Nodes, explicit private hostname, one Process and no SQLite.",
+        "scope_notes": "Fresh standalone non-Laravel host checkout within one active Cluster, with an explicit private Route and no Processes, Schedules, setup steps, or SQLite. Both owners preserved the public effects. Stock tar includes the synthetic source environment sentinel due to its positional-argument reset; Rust excludes the protected file.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Git-aware archive of working tree, common Git dir and worktree-specific metadata with the stock exclusions. Private authenticated cross-Node archive delivery. Path/device/inode-bound destination discard and source retirement. Selected setup commands bound to the destination account, directory and deadline. Validated destination publication."
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/transfer.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.transfer",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "host-checkout-transfers-private-route",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/transfer/evidence/host-checkout-pair.json",
+          "notes": "Stock and Rust preserved the Instance and Route IDs, exact Git identity and untracked bytes, installed the protected destination environment, validated TLS, retired the source, released the lock and removed all fixture copies.",
+          "php_vs_rust_parity": true,
+          "run_id": "7c4c809e-ebfe-429c-84eb-d1365acb0039",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:56:47Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/transfer/proof.yaml"
         }
       ]
