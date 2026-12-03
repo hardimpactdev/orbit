@@ -181,6 +181,30 @@ it('announces the cached desired CLI version on PHP firewall reads', function ()
     Http::assertNothingSent();
 });
 
+it('announces the cached desired CLI version after a firewall write passes Rust access checks', function (): void {
+    $peer = json_decode(file_get_contents(base_path('../../packages/php-sdk/fixtures/gateway/gateway-status/peer.json')), true, flags: JSON_THROW_ON_ERROR)['body']['data'];
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'app.version' => $peer['version']]);
+    app()->instance(AgentDelivery::class, new AgentDelivery(resource_path('agent/frozen-manifest.json'), '/unused'));
+    $cacheKey = 'orbit:desired-fleet-state:v1:'.hash('sha256', $peer['version']);
+    Cache::put($cacheKey, $peer['desired_fleet_state']);
+    Http::fake(['*' => Http::sequence()
+        ->push(['data' => []], 202)
+        ->push(['error' => ['code' => 'peer.identity_unknown']], 403)
+        ->push(['data' => []], 202)
+        ->push(['data' => []], 202)]);
+
+    $headers = ['X-Orbit-Client-Version' => '0.1.0'];
+    $this->postJson($this->allow, ['port' => '9001'], $headers)->assertAccepted()
+        ->assertHeader('X-Orbit-Cli-Version', $peer['desired_fleet_state']['cli']['version']);
+    $this->postJson($this->allow, ['port' => '9001'], $headers)->assertForbidden()
+        ->assertHeaderMissing('X-Orbit-Cli-Version');
+    $this->postJson($this->allow, ['port' => '9001'])->assertAccepted()
+        ->assertHeaderMissing('X-Orbit-Cli-Version');
+    Cache::forget($cacheKey);
+    $this->postJson($this->allow, ['port' => '9001'], $headers)->assertAccepted()
+        ->assertHeaderMissing('X-Orbit-Cli-Version');
+});
+
 it('answers an offline selected family without admitting the write through PHP', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     $this->postJson($this->allow, ['port' => '9001'])->assertServiceUnavailable()

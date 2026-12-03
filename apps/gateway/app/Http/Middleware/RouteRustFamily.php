@@ -111,10 +111,14 @@ final readonly class RouteRustFamily
             return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
         }
 
-        return response($upstream->body(), $upstream->status(), array_intersect_key(
+        $response = response($upstream->body(), $upstream->status(), array_intersect_key(
             array_change_key_case($upstream->headers()),
             array_fill_keys(['content-type', 'x-orbit-request-id', 'location', 'retry-after', 'cache-control'], true),
         ));
+
+        return app(AnnounceDesiredCliVersion::class)->afterPassThrough(
+            $request, $response, $upstream->failed() ? $upstream->json('error.code') : null,
+        );
     }
 
     /** @param Closure(Request): Response $next */

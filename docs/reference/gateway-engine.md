@@ -873,7 +873,7 @@ The private Rust worker recovers stalled Rust-owned firewall and Route engine gr
 
 Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for supported routes. An empty list serves every family in PHP. Existing private adapters, such as `database_user`, keep their PHP admission checks.
 
-For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording. PHP serves firewall lists and public Operation reads.
+For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state.
 
 A failed socket connect returns HTTP 503 `firewall.gateway_unavailable` and records one failed PHP Activity. When the connection fails after possible dispatch, the Operation may already exist. PHP returns 503 without retrying the write. A client can retry with the same idempotency key and request body across a switchback. Keep the engine worker available until its admitted work settles.
 
