@@ -135,8 +135,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `archive.checkout.read` | One checkout directory's Git layout and identity, read only | Built; [its contract](#an-archive) | Read the physical checkout before a transfer |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
+| `archive.unpack.new` | One new directory unpacked from a digest-checked local archive with the specified owner | Built; [its contract](#an-archive) | Publish the absent destination of a transfer and bind compensation to the installed inode |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -144,6 +146,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
+| `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
+| `directory.read` | One directory's device and inode, read only | Built; [its contract](#a-directory) | Bind a checkout's identity to retirement or discard |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
@@ -782,7 +787,19 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### A directory
+
+`directory.read` takes one absolute `path`. It returns `state: absent` for a missing name under an existing parent, or `state: present` with `identity` containing the device and inode. Every ancestor and the named directory must be free of symlinks.
+
+`directory.create.private` takes one absolute `path` under an existing parent owned by the executor. A group- or world-writable parent must have its sticky bit set. The action requires a vacant name, creates the directory with mode `0700` under the executor's account, and returns its device and inode for cleanup. The signed order runs at most once and its reply is journaled.
+
+`directory.discard` takes `path`, a private sibling `staging` path and the observed `identity`. It claims the matching directory in the private stage, checks its identity, and removes it without descending into other mounts. A retry can finish removing a matching staged directory. An already absent directory and stage answer zero changes.
+
 #### An archive
+
+`archive.checkout.read` takes the absolute checkout `source` and an optional admitted `common_dir` for a linked worktree. It reads the Git layout controls without invoking Git or following a symlink ancestor. It verifies both sides of a linked worktree's registration, then reports its `source`, `git_dir`, `common_dir` and checkout `identity`.
+
+`archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
@@ -813,7 +830,11 @@ The previous tree is kept until the destination reads back and the parent direct
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
-`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
+`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must sit outside the source. The primitive writes to the local path.
+
+The `archive.pack.checkout` feature accepts `checkout` with the absolute `git_dir` and `common_dir` and checkout `identity` from `archive.checkout.read`, plus the relative `environment` path to omit. A different device or inode causes the pack to refuse. The executor verifies the Git layout and refuses a standalone checkout that owns other worktrees or a repository that uses object alternates.
+
+The archive places the common Git directory at `.git`, omits worktree registrations and lock files, and overlays the linked worktree's own HEAD, index, ORIG_HEAD and HEAD reflog when present. An archived file that aliases the excluded environment causes the pack to refuse. The receipt adds the `archive` path and length in `bytes` for transfer.
 
 The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
 

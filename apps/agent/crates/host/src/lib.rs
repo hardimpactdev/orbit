@@ -50,6 +50,7 @@ mod account_ensure;
 mod account_file;
 mod acl;
 mod archive;
+mod directory;
 mod at;
 mod guest;
 mod guest_conn;
@@ -149,7 +150,8 @@ pub use account::{account_read, Account};
 pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
-pub use archive::{archive_pack, archive_unpack, Packed};
+pub use archive::{archive_checkout_read, archive_pack, archive_unpack, archive_unpack_new, CheckoutLayout, Packed, Unpacked};
+pub use directory::{directory_create_private, directory_discard, directory_read, DirectoryIdentity, DirectoryRead};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
@@ -803,6 +805,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
         (5, "account.ensure", &["account.ensure_assigned"]),
         (5, "account.read", &["account.read_group"]),
+        (5, "archive.pack", &["archive.pack.checkout"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.

@@ -4,19 +4,41 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Domain\Instances\Environment\InstanceEnvironmentContext;
+use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
+use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Projects\GatewaySetupSteps;
 use App\Domain\Projects\LifecyclePhase;
 use App\Domain\Projects\LifecycleStep;
 use App\Domain\Projects\ProjectLifecycleStepStore;
+use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\ApplicationDirectory;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceTransfer;
+use App\Models\Node;
+use App\Models\Operation;
+use App\Support\ValidatedData;
 
 /** Captures placement only. Native workers inspect, stop and move the actual source. */
 final readonly class NativeInstanceTransferIntent
 {
+    public function renderDestinationEnvironment(Operation $operation, Instance $instance): string
+    {
+        $plan = ValidatedData::object($operation->input['direct_transfer']);
+        $destination = ValidatedData::object($plan['destination']);
+        $node = Node::query()->findOrFail(ValidatedData::integer($plan['destination_node_id']));
+
+        return app(InstanceEnvironmentRenderer::class)->render(new InstanceEnvironmentContext(
+            instanceId: $instance->id, projectId: $instance->project_id, nodeId: $node->id, environment: 'development',
+            path: ValidatedData::string($destination['application']), executionUser: ValidatedData::string($destination['user']),
+            laravel: $instance->source_is_laravel === true, routeId: null,
+            routeDomain: ValidatedData::nullableString($operation->input['destination_domain'] ?? null),
+            nodeStatus: LifecycleStatus::Active->value, node: $node,
+        ), app(InstanceEnvironmentStore::class)->values($instance));
+    }
+
     public function assertSupported(Instance $instance, ?string $sqliteSource): void
     {
         if ($sqliteSource !== null) {

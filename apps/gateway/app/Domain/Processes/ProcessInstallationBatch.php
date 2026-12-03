@@ -14,6 +14,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
 use App\Support\ValidatedData;
+use Closure;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
@@ -73,13 +74,39 @@ final readonly class ProcessInstallationBatch
      */
     public function nativeInput(Operation $operation, string $field): array
     {
+        $members = $copies = [];
+        foreach ($this->renderTransfer($operation, $field, function (Process $process, ProcessTarget $target, array $input, array $material) use ($operation): array {
+            $node = $target->node;
+
+            return ['id' => $process->id, 'node_id' => $node->id, 'installation' => $this->native->forRenderedInstallation($input, $material, $node,
+                'process-parent-operation-'.$operation->id.'-node-'.$node->id.'-member-'.$process->id)];
+        }) as $row) {
+            $members[] = ['id' => $row['id'], 'node_id' => $row['node_id'], 'intent' => $row['installation']['intent']];
+            if (isset($row['installation']['execution_secrets']['environment'])) {
+                $copies['node_'.$row['node_id'].'_member_'.$row['id']] = $row['installation']['execution_secrets']['environment'];
+            }
+        }
+
+        return ['members' => $members, 'execution_secrets' => $copies];
+    }
+
+    /**
+     * Resolve material only after checking the exact frozen Process batch against its prospective placement.
+     *
+     * @template T
+     *
+     * @param  Closure(Process, ProcessTarget, array<string,mixed>, array<string,mixed>):T  $render
+     * @return list<T>
+     */
+    public function renderTransfer(Operation $operation, string $field, Closure $render): array
+    {
         if (! in_array($field, ['source_installations', 'destination_installations'], true)
             || ! in_array($operation->kind, ['instance.transfer', 'instance.transfer_rollback'], true)
             || $operation->target_type !== 'instance') {
             $this->refuse();
         }
 
-        return DB::transaction(function () use ($operation, $field): array {
+        return DB::transaction(function () use ($operation, $field, $render): array {
             $batch = ValidatedData::object(ValidatedData::object($operation->input['process_installations'])[$field]);
             $origin = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
             $snapshot = ValidatedData::object($batch['target']);
@@ -101,21 +128,16 @@ final readonly class ProcessInstallationBatch
             if (Arr::sortRecursive($this->capture($origin, $target, $account)) !== Arr::sortRecursive($batch)) {
                 $this->refuse();
             }
-            $members = $copies = [];
+            $members = [];
             foreach ($this->members($batch) as $member) {
                 $record = Process::query()->findOrFail(ValidatedData::integer($member['id']));
                 $view = $this->placedProcess($record, $origin->checkout_path, $placed->checkout_path);
                 $input = ValidatedData::object($member['input']);
                 $material = ValidatedData::object($this->secrets->materialFor($view, $target, $input, $account)->value);
-                $native = $this->native->forRenderedInstallation($input, $material, $node,
-                    'process-parent-operation-'.$operation->id.'-node-'.$node->id.'-member-'.$record->id);
-                $members[] = ['id' => $record->id, 'node_id' => $node->id, 'intent' => $native['intent']];
-                if (isset($native['execution_secrets']['environment'])) {
-                    $copies['node_'.$node->id.'_member_'.$record->id] = $native['execution_secrets']['environment'];
-                }
+                $members[] = $render($view, $target, $input, $material);
             }
 
-            return ['members' => $members, 'execution_secrets' => $copies];
+            return $members;
         });
     }
 

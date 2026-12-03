@@ -175,10 +175,14 @@ actions! {
     AptManagerVersion = "apt.manager_version", Host, Node, read_only;
     /// Read the APT candidate and simulated transaction for one Debian package. Its target is the Node.
     AptPlan = "apt.plan", Host, Node, read_only;
+    /// Read one checkout's physical Git layout and directory identity. Its target is the Node.
+    ArchiveCheckoutRead = "archive.checkout.read", Host, Node, read_only;
     /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
+    /// Publish a local archive into a vacant directory and answer the installed inode. Its target is the Node.
+    ArchiveUnpackNew = "archive.unpack.new", Host, Node, fenced, at_most_once;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
     /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
@@ -194,6 +198,12 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Create a vacant private directory and return its filesystem identity. Its target is the Node.
+    DirectoryCreatePrivate = "directory.create.private", Host, Node, fenced, at_most_once;
+    /// Remove one directory after matching its filesystem identity. Its target is the Node.
+    DirectoryDiscard = "directory.discard", Host, Node, fenced;
+    /// Read one directory's filesystem identity, or its absence. Its target is the Node.
+    DirectoryRead = "directory.read", Host, Node, read_only;
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;

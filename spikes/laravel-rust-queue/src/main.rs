@@ -562,6 +562,7 @@ fn main() -> ExitCode {
                     route.get("/engine/local-plans", engine_worker::local_plans);
                     route.post("/engine/instance-restore-plan", families::instance::restore::plan);
                     route.post("/engine/instance-clone-plan", families::instance::clone::plan);
+                    route.post("/engine/instance-transfer-preparation", families::instance::transfer::preparation_plan);
                 });
                 families::conn_tasks::executor::register_private_routes(routing);
                 return;

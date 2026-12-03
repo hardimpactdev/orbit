@@ -640,7 +640,7 @@ pub(in crate::families) async fn execute(
     record(operation, step, receipt).await
 }
 
-async fn record(
+pub(in crate::families) async fn record(
     operation: i64,
     step: &crate::engine::StepRow,
     result: crate::engine::receipt_bound::Receipt,

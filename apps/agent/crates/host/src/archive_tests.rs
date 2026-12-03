@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{
-    archive_pack, archive_unpack, Interrupt, ReplaceBeforePublish, RewriteDuringRead, SwapAcquire,
-    SwapAncestor, SwapArchive,
+    archive_checkout_read, archive_pack, archive_unpack, archive_unpack_new, Interrupt, ReplaceBeforePublish,
+    RewriteDuringRead, SwapAcquire, SwapAncestor, SwapArchive,
 };
 use crate::{sha256, Failure, System};
 
@@ -38,6 +38,18 @@ impl System for Root {
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("archive.unpack read blob {sha256}"))
+    }
+
+    fn user(&self, name: &str) -> Result<u32, String> {
+        (name == "fixture")
+            .then(|| rustix::process::geteuid().as_raw())
+            .ok_or_else(|| "unexpected user".into())
+    }
+
+    fn group(&self, name: &str) -> Result<u32, String> {
+        (name == "fixture")
+            .then(|| rustix::process::getegid().as_raw())
+            .ok_or_else(|| "unexpected group".into())
     }
 }
 
@@ -1140,6 +1152,150 @@ fn a_pack_does_not_follow_a_link_out_of_the_directory() {
     let again = archive_pack(&root, &input).expect("repeat");
     assert_eq!(again.changes, 0);
     assert_eq!(again.sha256, packed.sha256);
+}
+
+#[test]
+fn checkout_pack_excludes_the_protected_environment_and_preserves_a_linked_index() {
+    let root = root();
+    let common = "/work/owner/.git";
+    let git = "/work/owner/.git/worktrees/move";
+    let checkout = "/work/move";
+    write_file(&root, &format!("{common}/HEAD"), b"ref: refs/heads/base\n");
+    write_file(
+        &root,
+        &format!("{common}/config"),
+        b"[core]\n\tbare = false\n",
+    );
+    write_file(&root, &format!("{common}/index.lock"), b"excluded lock");
+    write_file(&root, &format!("{git}/HEAD"), b"ref: refs/heads/move\n");
+    write_file(&root, &format!("{git}/index"), b"selected index");
+    write_file(&root, &format!("{git}/logs/HEAD"), b"selected reflog");
+    write_file(&root, &format!("{git}/commondir"), b"../..\n");
+    write_file(&root, &format!("{git}/gitdir"), b"../../../../move/.git\n");
+    write_file(
+        &root,
+        &format!("{checkout}/.git"),
+        b"gitdir: ../owner/.git/worktrees/move\n",
+    );
+    write_file(
+        &root,
+        &format!("{checkout}/config/runtime.env"),
+        b"exclude-this-value",
+    );
+    write_file(
+        &root,
+        &format!("{checkout}/ignored-cache"),
+        b"retained ignored file",
+    );
+    let layout = archive_checkout_read(&root, &json!({"source": checkout, "common_dir": common}))
+        .expect("observe the admitted linked checkout");
+    let layout = serde_json::to_value(layout).expect("serialize checkout layout");
+    assert_eq!(layout["source"], checkout);
+    assert_eq!(layout["git_dir"], git);
+    assert_eq!(layout["common_dir"], common);
+    assert!(archive_checkout_read(&root, &json!({"source": checkout})).is_err());
+    let input = json!({
+        "source": checkout, "archive": "/work/out.tar", "format": "tar", "mode": "0600",
+        "checkout": {"git_dir": git, "common_dir": common, "environment": "config/runtime.env",
+            "identity": layout["identity"]}
+    });
+    let packed = archive_pack(&root, &input).expect("pack the exact checkout");
+    let bytes = fs::read(root.path("/work/out.tar")).expect("archive");
+    assert_eq!(packed.bytes, Some(bytes.len() as u64));
+    assert_eq!(packed.archive.as_deref(), Some("/work/out.tar"));
+    assert!(!bytes
+        .windows(18)
+        .any(|window| window == b"exclude-this-value"));
+    let unpack = order("/work/out.tar", &packed.sha256, "/work/dest", "tar");
+    archive_unpack(&root, &unpack).expect("unpack");
+    assert_eq!(
+        text(&root, "/work/dest/.git/HEAD"),
+        "ref: refs/heads/move\n"
+    );
+    assert_eq!(text(&root, "/work/dest/.git/index"), "selected index");
+    assert_eq!(text(&root, "/work/dest/.git/logs/HEAD"), "selected reflog");
+    assert_eq!(
+        text(&root, "/work/dest/ignored-cache"),
+        "retained ignored file"
+    );
+    for path in ["config/runtime.env", ".git/index.lock", ".git/worktrees"] {
+        assert!(!root.path(&format!("/work/dest/{path}")).exists());
+    }
+    assert_eq!(archive_pack(&root, &input).expect("repeat").changes, 0);
+    fs::rename(root.path(checkout), root.path("/work/retired")).expect("retire admitted checkout");
+    write_file(
+        &root,
+        &format!("{checkout}/.git"),
+        b"gitdir: ../owner/.git/worktrees/move\n",
+    );
+    assert!(archive_pack(&root, &input).is_err());
+}
+
+#[test]
+fn checkout_pack_refuses_shared_metadata_and_an_environment_alias_before_publication() {
+    let root = root();
+    write_file(&root, "/work/tree/.git/HEAD", b"ref: refs/heads/main\n");
+    write_file(
+        &root,
+        "/work/tree/.git/worktrees/other/gitdir",
+        b"another checkout\n",
+    );
+    let layout = archive_checkout_read(&root, &json!({"source": "/work/tree"})).expect("checkout layout");
+    let layout = serde_json::to_value(layout).expect("serialize checkout layout");
+    let input = json!({
+        "source": "/work/tree", "archive": "/work/out.tar", "format": "tar", "mode": "0600",
+        "checkout": {"git_dir": "/work/tree/.git", "common_dir": "/work/tree/.git", "environment": ".env",
+            "identity": layout["identity"]}
+    });
+    assert_eq!(
+        archive_pack(&root, &input).unwrap_err().code,
+        "archive.pack_failed"
+    );
+    assert!(!root.path("/work/out.tar").exists());
+    fs::remove_dir_all(root.path("/work/tree/.git/worktrees")).expect("remove dependent");
+    write_file(&root, "/work/tree/.env", b"protected");
+    fs::hard_link(root.path("/work/tree/.env"), root.path("/work/tree/shadow")).expect("alias");
+    assert_eq!(
+        archive_pack(&root, &input).unwrap_err().code,
+        "archive.pack_failed"
+    );
+    assert!(!root.path("/work/out.tar").exists());
+}
+
+#[test]
+fn absent_only_unpack_returns_the_installed_directory_and_refuses_a_second_install() {
+    let root = root();
+    write_file(&root, "/work/source/marker", b"fixture");
+    let archive = "/work/source.tar";
+    let destination = "/work/target";
+    let pack = archive_pack(
+        &root,
+        &json!({
+            "source": "/work/source",
+            "archive": archive,
+            "format": "tar",
+            "mode": "0600",
+        }),
+    )
+    .expect("pack fixture");
+    let mut unpack = order(archive, &pack.sha256, destination, "tar");
+    unpack["owner"] = json!({"user": "fixture", "group": "fixture", "mode": "0750"});
+    let report = serde_json::to_value(archive_unpack_new(&root, &unpack).expect("install"))
+        .expect("encode report");
+    let metadata = fs::symlink_metadata(root.path(destination)).expect("installed directory");
+    assert_eq!(report["path"], destination);
+    assert_eq!(
+        report["identity"],
+        json!({"device": metadata.dev(), "inode": metadata.ino()})
+    );
+    assert_eq!(mode(&root, destination), 0o750);
+    assert_eq!(text(&root, "/work/target/marker"), "fixture");
+    assert_eq!(
+        archive_unpack_new(&root, &unpack).unwrap_err().code,
+        "archive.destination_occupied"
+    );
+    assert_eq!(inode(&root, destination), metadata.ino());
+    assert_eq!(names(&root, "/work"), ["source", "source.tar", "target"]);
 }
 
 #[test]

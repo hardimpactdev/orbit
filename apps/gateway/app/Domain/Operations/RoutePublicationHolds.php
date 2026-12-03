@@ -10,6 +10,7 @@ use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Instances\RustInstanceClone;
 use App\Domain\Instances\RustInstanceRestore;
+use App\Domain\Instances\RustInstanceTransfer;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
@@ -791,6 +792,10 @@ final class RoutePublicationHolds
                 if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
                     app(RustInstanceRestore::class)->promote($operation);
 
+                    continue;
+                }
+                if ($operation->kind === RustInstanceTransfer::Kind && ($operation->input['rust_transfer_candidate'] ?? false) === true
+                    && app(RustInstanceTransfer::class)->promote($operation)) {
                     continue;
                 }
             } catch (Throwable $exception) {

@@ -23,10 +23,10 @@ jobs:
           run: >-
             set -eu;
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
-            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 80;
+            test "$(df -P / | awk 'NR == 2 { sub(/%/, "", $5); print $5 }')" -lt 75;
             driver="/run/orbit-instance-proof/$FIXTURE/driver";
             test -x "$driver";
-            timeout -k 10 180 "$driver" transfer setup "$FIXTURE" >/dev/null 2>&1;
+            timeout -k 10 180 sudo -n "$driver" transfer setup "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'fixture-ready'
     - name: check-setup
       dependsOn: [{step: setup, condition: {type: succeeded}}]
@@ -51,7 +51,7 @@ jobs:
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
             driver="/run/orbit-instance-proof/$FIXTURE/driver";
             test -x "$driver";
-            timeout -k 10 1800 "$driver" transfer act "$FIXTURE" >/dev/null 2>&1;
+            timeout -k 10 1800 sudo -n "$driver" transfer act "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'operation-checked'
     - name: check-act
       dependsOn: [{step: act, condition: {type: succeeded}}]
@@ -76,7 +76,7 @@ jobs:
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
             driver="/run/orbit-instance-proof/$FIXTURE/driver";
             test -x "$driver";
-            timeout -k 10 180 "$driver" transfer observe "$FIXTURE" >/dev/null 2>&1;
+            timeout -k 10 180 sudo -n "$driver" transfer observe "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'effects-checked'
     - name: check-observe
       dependsOn: [{step: observe, condition: {type: succeeded}}]
@@ -107,7 +107,7 @@ jobs:
             printf '%s\n' "$FIXTURE" | grep -Eq '^p1-[a-f0-9]{16}$';
             driver="/run/orbit-instance-proof/$FIXTURE/driver";
             test -x "$driver";
-            timeout -k 10 300 "$driver" transfer cleanup "$FIXTURE" >/dev/null 2>&1;
+            timeout -k 10 300 sudo -n "$driver" transfer cleanup "$FIXTURE" >/dev/null 2>&1;
             printf '%s\n' 'zero-leftovers'
     - name: check-cleanup
       dependsOn: [{step: cleanup, condition: {type: succeeded}}]

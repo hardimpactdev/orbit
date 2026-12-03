@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Check the relay itself between two disposable nested Nodes.
+set -euo pipefail
+umask 077
+binary=$(realpath -- "${1:?worker test executable}")
+[[ -x $binary ]]
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+
+check_disk() { awk 'NR > 1 {sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1}'; }
+df -P / /srv/inner-pool | check_disk
+nodes=(nested-app-dev nested-app-prod)
+for node in nested-gateway "${nodes[@]}"; do
+    incus exec "$node" -- df -P / | check_disk
+done
+
+fixture="p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+stage="/var/tmp/transfer-$fixture"
+gateway() { incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+phase=staging
+summary=
+scratch=$(mktemp -d)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for node in "${nodes[@]}"; do
+        incus exec "$node" -- python3 -c '
+import sys
+from pathlib import Path
+
+keys = Path("/home/orbit/.ssh/authorized_keys")
+marker = (" " + sys.argv[1]).encode()
+with keys.open("r+b") as handle:
+    lines = handle.readlines()
+    handle.seek(0)
+    handle.writelines(line for line in lines if not line.rstrip().endswith(marker))
+    handle.truncate()
+assert not any(line.rstrip().endswith(marker) for line in keys.read_bytes().splitlines())
+' "$fixture" || status=1
+        incus exec "$node" -- sh -ec 'rm -rf -- "$1"; test ! -e "$1"' _ "$stage" || status=1
+    done
+    gateway sh -ec 'rm -rf -- "$1"; test ! -e "$1"' _ "$stage" || status=1
+    rm -rf -- "$scratch"
+    if [[ $status == 0 && -n $summary ]]; then
+        jq -ce '. + {leftovers: 0}' <<<"$summary"
+    else
+        printf 'Transfer archive fixture failed during %s\n' "$phase" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+gateway install -d -o orbit -g orbit -m 0700 "$stage" "$stage/ssh"
+orbit ssh-keygen -q -t ed25519 -N '' -f "$stage/ssh/id_ed25519"
+for node in "${nodes[@]}"; do
+    incus exec "$node" -- mkdir -m 0700 "$stage"
+    orbit cat "$stage/ssh/id_ed25519.pub" | incus exec "$node" -- bash -ec '
+        read -r type key comment
+        [[ $type == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/]{68}$ ]]
+        keys=/home/orbit/.ssh/authorized_keys
+        [[ -f $keys && ! -L $keys ]]
+        printf "restrict,from=\"10.45.0.1\" %s %s %s\n" "$type" "$key" "$1" >>"$keys"
+    ' _ "$fixture"
+done
+
+phase=delivery
+printf 'synthetic transfer archive %s\n' "$fixture" >"$scratch/payload"
+tar -C "$scratch" -cf "$scratch/checkout.tar" payload
+digest=$(sha256sum "$scratch/checkout.tar" | cut -d ' ' -f1)
+bytes=$(stat -c %s "$scratch/checkout.tar")
+incus exec nested-app-dev -- sh -ec 'umask 077; cat >"$1"' _ "$stage/checkout.tar" <"$scratch/checkout.tar"
+source_pin=$(incus exec nested-app-dev -- cut -d ' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)
+destination_pin=$(incus exec nested-app-prod -- cut -d ' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)
+jq -cn --arg path "$stage/checkout.tar" --arg digest "$digest" --argjson bytes "$bytes" \
+    --arg source_pin "$source_pin" --arg destination_pin "$destination_pin" '
+      def endpoint($address; $key): {address: $address, port: 22, user: "orbit", host_key: $key, archive: $path};
+      {source: endpoint("10.45.0.2"; $source_pin), destination: endpoint("10.45.0.3"; $destination_pin),
+       sha256: $digest, bytes: $bytes}
+    ' | orbit sh -ec 'umask 077; cat >"$1"' _ "$stage/input"
+cp -- "$binary" "$scratch/test-worker"
+strip --strip-debug "$scratch/test-worker"
+orbit sh -ec 'umask 077; cat >"$1"; chmod 0700 "$1"' _ "$stage/test-worker" <"$scratch/test-worker"
+orbit timeout -k 5 45 env "ORBIT_HOME=$stage" "ORBIT_TRANSFER_ARCHIVE_FIXTURE=$stage/input" \
+    "$stage/test-worker" families::instance::transfer::tests::relay_transports_a_private_archive_between_nodes \
+    --exact --ignored --test-threads=2 >&2
+
+phase=observation
+actual=$(incus exec nested-app-prod -- sha256sum "$stage/checkout.tar.attempt-1" | cut -d ' ' -f1)
+[[ $actual == "$digest" ]]
+[[ $(incus exec nested-app-prod -- stat -c '%u:%a' "$stage") == 0:700 ]]
+df -P / /srv/inner-pool | check_disk
+summary=$(jq -cn --arg scenario private-archive-transport --arg fixture "$fixture" --argjson bytes "$bytes" \
+    '{scenario: $scenario, fixture: $fixture, exact_digest: true, staged_bytes: $bytes, private_destination: true}')
