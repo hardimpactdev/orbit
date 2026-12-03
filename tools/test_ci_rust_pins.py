@@ -114,12 +114,12 @@ class RustPinsTest(unittest.TestCase):
 
     def test_the_real_release_workflow_installs_the_recipes_rust_in_both_jobs(self):
         release = [found for found in pins.selections(ROOT) if found[0] == RELEASE]
-        self.assertEqual([(RELEASE, 'rust', 'shared', None)] * 2 + [(RELEASE, 'rust', 'exact', self.rust)], release)
+        self.assertEqual([(RELEASE, 'rust', 'exact', self.rust)] + [(RELEASE, 'rust', 'shared', None)] * 2, release)
 
     def test_the_release_workflow_may_take_the_shared_pin_or_the_exact_version(self):
         shared = '${{ steps.pin.outputs.rust }}'
         self.release(PIN_STEP, self.action(toolchain=shared, targets='x86_64-unknown-linux-musl'))
-        self.assertEqual([(RELEASE, 'rust', 'shared', None), (RELEASE, 'rust', 'exact', self.rust)],
+        self.assertEqual([(RELEASE, 'rust', 'exact', self.rust), (RELEASE, 'rust', 'shared', None)],
                          [found for found in pins.selections(self.root) if found[0] == RELEASE])
         self.assertEqual([], self.problems())
         self.release(self.action(toolchain=self.rust))
@@ -188,6 +188,68 @@ class RustPinsTest(unittest.TestCase):
         self.assertTrue([problem for problem in self.problems() if 'no earlier step' in problem or 'ORBIT_RUST_FALLBACK' in problem], self.problems())
         self.release(PIN_STEP, use)
         self.assertEqual([], self.problems())
+
+    def workflow(self, jobs, env=True):
+        """A release workflow from YAML text: the jobs as written (comments and all), and the workflow-level env of the fallback."""
+        self.write(CACHE, 'run: |\n  toolchain=$(bin/rust-pin rust)\n  rustup default "$toolchain"\n')
+        constant = f'env:\n  ORBIT_RUST_FALLBACK: {self.rust}\n' if env is True else (env or '')
+        self.write(RELEASE, constant + 'jobs:\n' + jobs)
+
+    def test_a_comment_on_a_job_key_does_not_move_a_step_to_another_job(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        linux = '  agent-linux:\n    steps:\n' + PIN_STEP + use
+        # The macOS job has no pin step. A comment on its key must not make the Linux job's step count for it.
+        self.workflow(linux + '  agent-macos:  # the macOS agent\n    steps:\n' + use)
+        problems = self.problems()
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn('no earlier step of the job has that id', problems[0])
+        # With its own pin step, the same commented key passes.
+        self.workflow(linux + '  agent-macos:  # the macOS agent\n    steps:\n' + PIN_STEP + use)
+        self.assertEqual([], self.problems())
+
+    def test_a_producer_of_another_output_key_does_not_write_the_one_that_is_read(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        for key in ('pinned_rust', 'xrust', 'rust_version', 'RUST'):
+            with self.subTest(key=key):
+                self.release(PIN_STEP.replace('echo "rust=$rust"', f'echo "{key}=$rust"'), use)
+                problems = self.problems()
+                self.assertEqual(1, len(problems), problems)
+                self.assertIn('writes no output `rust`', problems[0])
+        # The key as a value, a variable name or a comment is no write either.
+        for line in ('echo "x=rust=$rust" >> "$GITHUB_OUTPUT"', '# echo "rust=$rust" >> "$GITHUB_OUTPUT"', 'echo "rust=$rust"'):
+            with self.subTest(line=line):
+                self.release(PIN_STEP.replace('echo "rust=$rust" >> "$GITHUB_OUTPUT"', line), use)
+                self.assertEqual(1, len(self.problems()), self.problems())
+
+    def test_the_fallback_must_be_workflow_level_env_and_not_overridden_below_it(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        job = '  agent-linux:\n    steps:\n' + PIN_STEP + use
+        # Moved into one job's env: the workflow level has none.
+        self.workflow(f'  agent-linux:\n    env:\n      ORBIT_RUST_FALLBACK: {self.rust}\n    steps:\n' + PIN_STEP + use, env=False)
+        problems = self.problems()
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn('has no workflow-level `env` ORBIT_RUST_FALLBACK', problems[0])
+        # Overridden by a job's or a step's env under a correct workflow-level constant.
+        self.workflow(f'  agent-linux:\n    env:\n      ORBIT_RUST_FALLBACK: 1.99.0\n    steps:\n' + PIN_STEP + use)
+        self.assertIn('overrides ORBIT_RUST_FALLBACK', ' '.join(self.problems()))
+        self.workflow(job.replace('        id: pin\n', f'        id: pin\n        env:\n          ORBIT_RUST_FALLBACK: 1.99.0\n'))
+        self.assertIn('overrides ORBIT_RUST_FALLBACK', ' '.join(self.problems()))
+        # A workflow-level constant that differs from the recipe still fails.
+        self.workflow(job, env='env:\n  ORBIT_RUST_FALLBACK: 1.99.0\n')
+        self.assertTrue([problem for problem in self.problems() if f'pins rust 1.99.0, the recipe pins {self.rust}' in problem])
+        self.workflow(job)
+        self.assertEqual([], self.problems())
+
+    def test_the_pin_step_does_not_count_lines_that_are_shell_comments(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        commented = PIN_STEP.replace('          set -euo pipefail\n', '          # set -euo pipefail\n')
+        self.release(commented, use)
+        self.assertIn('lacks `set -euo pipefail`', ' '.join(self.problems()))
+
+    def test_a_workflow_that_is_not_valid_yaml_fails(self):
+        self.write(CACHE, 'run: |\n  toolchain=$(bin/rust-pin rust)\n  rustup default "$toolchain"\n')
+        self.write(RELEASE, 'jobs:\n  agent-linux:\n    steps:\n      - name: [unclosed\n')
+        self.assertTrue([problem for problem in self.problems() if 'not valid YAML' in problem], self.problems())
 
     def test_each_toolchain_step_of_the_release_workflow_is_checked(self):
         self.release(PIN_STEP, self.action(toolchain='${{ steps.pin.outputs.rust }}'), self.action(targets='aarch64-apple-darwin'))

@@ -86,9 +86,9 @@ The toolchain links with the container's `cc`, from the [image packages](#image-
 
 CI builds with the same compiler. The recipe's pin is the one version: a CI step reads it with `bin/rust-pin rust` (the agent's cache action does), or names it exactly. `tools/check_rust_pins.py`, in the CI policy tests (`tools/test_ci_rust_pins.py`), fails when no CI file selects a toolchain, when a selection is a channel such as `stable`, a loose version or a value it cannot trace, and when an exact version differs from the recipe's.
 
-It reads the agent's cache action and the release workflow: a `dtolnay/rust-toolchain` step there with no `toolchain` input, which floats to `stable`, fails it, as does a step output that no earlier step of the same job writes from a strict read of `bin/rust-pin rust`.
+It reads the agent's cache action and the release workflow, which it parses as YAML job by job. A `dtolnay/rust-toolchain` step there with no `toolchain` input, which floats to `stable`, fails it. So does a step output that no earlier step of the same job writes, under exactly that key, from a strict read of `bin/rust-pin rust`.
 
-The release workflow's `ORBIT_RUST_FALLBACK`, for release commits that predate the reader, must equal the recipe's pin.
+The release workflow's `ORBIT_RUST_FALLBACK`, for release commits that predate the reader, must be workflow-level `env` and equal the recipe's pin.
 
 CI that runs `cargo nextest` must install it the same way (`bin/rust-pin cargo-nextest`, or an exact `get.nexte.st/<version>/linux`), and the check fails when it does not. While no CI file runs nextest, the check prints that its pin is not tied yet. To move Rust, change the recipe pin: CI follows it, and a CI file that names its own version changes in the same commit.
 
