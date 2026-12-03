@@ -553,8 +553,6 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
-`veth.pair.ensure` creates both endpoint names, owner-derived MAC addresses and namespace placement in one kernel request. A later order can resume a pair created before an interruption by checking both MACs and reciprocal endpoint indexes. Linux applies the full ownership aliases in separate writes. The action verifies both aliases when the pair is ready and refuses an alias held by a different owner. A foreign endpoint or a mismatched `from` yields `veth.pair_conflict`. Attachment and bringing each endpoint up are separate writes. Confirmed absence permits repeat cleanup while the namespace pin still exists. Keep the namespace pinned until pair cleanup settles. Removing the namespace first prevents this action from proving the peer's identity.
-
 `ipv4.route.ensure` takes the bridge's `interface`, IPv4 `address` and `ifindex` for `bridge`, or the peer's `interface`, `ifindex` and `namespace` pin for `namespace_veth`. The latter requires the same owner as the pin. The route has numeric protocol 242 and a 32-bit metric derived from the supplied 64-digit lowercase hexadecimal owner. The action refuses competing routes at the same destination or a mismatched route's properties. A retried order can observe its exact existing route or confirm its absence. Keep the namespace and peer in place until their route and address cleanup settles.
 
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
@@ -3066,7 +3064,9 @@ Supply those fields in `from` to require the same namespace on a later order. A 
 
 `veth.pair.ensure` takes `host` and `peer` interface names, `state` and an optional `from` with `host_ifindex` and `peer_ifindex`. The `bridge` has `interface`, IPv4 `address` and `ifindex`. The `namespace` has `path`, `owner`, `device` and `inode`.
 
-The action checks reciprocal indexes, ownership aliases, bridge membership and endpoint state. It returns `state` and both endpoint indexes when present. Remove the pair by its host endpoint while the namespace pin is still held.
+The kernel creates both endpoints with owner-derived MAC addresses in one request. A retry verifies those MACs and the reciprocal indexes before finishing the aliases and bridge attachment. A foreign endpoint or a mismatched `from` returns `veth.pair_conflict`.
+
+The action returns `state` and both endpoint indexes when present. Keep the namespace pinned until removal confirms that both endpoints are absent.
 
 ### IPv4 route
 
