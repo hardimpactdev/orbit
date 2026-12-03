@@ -201,7 +201,8 @@ final readonly class RustInstanceCompleteServices
         }
         if (($storeChanges !== [] || $demand !== []) && ! $this->receipts->available('instance.complete', $node,
             $demand === [] ? [] : ['vite.node.select', 'vite.node.install'],
-            $storeChanges === [] ? [] : ['file.ensure.guest_directory_publish_account', 'file.ensure.guest_directory_copy'])) {
+            [...($storeChanges === [] ? [] : ['file.ensure.guest_directory_publish_account', 'file.ensure.guest_directory_copy']),
+                ...($demand === [] ? [] : ['file.read.guest_line_prefix'])])) {
             return $this->refused('node-capabilities');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
@@ -288,17 +289,20 @@ final readonly class RustInstanceCompleteServices
             'node-pin' => $this->entries($at, $workspace.'/.node-version'),
             'nvm-pin' => $this->entries($at, $workspace.'/.nvmrc'),
             'manifest' => $this->entries($at, $workspace.'/package.json'),
-            'environment' => ['file.stat', ['at' => $at, 'path' => $workspace.'/.env', 'revision' => true]],
+            'environment' => ['file.read', ['at' => $at, 'path' => $workspace.'/.env', 'line_prefix' => 'VP_NODE_VERSION=']],
         ]);
-        if ($facts === null || ($facts['nvm-pin']['state'] ?? null) !== 'absent'
-            || ($facts['manifest']['state'] ?? null) !== 'absent'
-            || (($facts['environment']['status'] ?? null) !== 'absent'
-                && ! (($facts['environment']['kind'] ?? null) === 'file' && ($facts['environment']['size'] ?? null) === 0))) {
-            return null;
+        if ($facts === null) {
+            return $this->refused('node-demand-reads');
+        }
+        if (($facts['nvm-pin']['state'] ?? null) !== 'absent' || ($facts['manifest']['state'] ?? null) !== 'absent') {
+            return $this->refused('node-demand-alternate-pin');
+        }
+        if (($facts['environment']['state'] ?? null) !== 'absent' && ($facts['environment']['found'] ?? null) !== false) {
+            return $this->refused('node-demand-environment-override');
         }
         $pin = $facts['node-pin'];
         if (($pin['state'] ?? null) !== 'absent' && ($pin['type'] ?? null) !== 'file') {
-            return null;
+            return $this->refused('node-demand-pin-kind');
         }
         $home = dirname(self::PrivateStore);
         $cache = $home.'/cache';

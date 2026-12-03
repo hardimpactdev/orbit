@@ -627,6 +627,24 @@ fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
 }
 
 #[test]
+fn guest_line_prefix_reports_presence_without_returning_any_file_bytes() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\n VP_NODE_VERSION=ignored");
+    let mut order = json!({"at": at(), "path":"/srv/environment", "line_prefix":"VP_NODE_VERSION="});
+    let read = |order: &Value| crate::file_read(&guest, order).map(|answer| json!(answer));
+    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":false}));
+    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\rVP_NODE_VERSION=24.22.1");
+    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":true}));
+    std::os::unix::fs::symlink("environment", guest.guest("/srv/link")).unwrap();
+    order["path"] = json!("/srv/link");
+    assert_eq!(read(&order).unwrap_err().code, "file.read_failed");
+    order["path"] = json!("/srv/missing");
+    assert_eq!(read(&order).unwrap(), json!({"state":"absent"}));
+    order["content"] = json!({"offset":0,"length":10});
+    assert_eq!(read(&order).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
 fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
     fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert!(argv.windows(8).any(|fields| fields == strings(&[

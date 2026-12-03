@@ -109,6 +109,11 @@ pub struct Content {
 pub enum Read {
     /// Nothing is at the path.
     Absent,
+    /// One verified guest text file was inspected without exposing its contents.
+    LinePrefix {
+        /// A line starts with the requested prefix.
+        found: bool,
+    },
     /// Something is at the path.
     Present {
         /// `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`.
@@ -193,6 +198,22 @@ pub enum Read {
 /// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
+    if input.get("line_prefix").is_some() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Prefix {
+            path: String,
+            line_prefix: String,
+        }
+        let Prefix { path, line_prefix } = parse(&input)?;
+        let at = at.as_ref().ok_or_else(|| invalid("line_prefix: a local guest"))?;
+        if !crate::bounded(&path) || line_prefix.is_empty() || line_prefix.len() > 128
+            || line_prefix.chars().any(char::is_control)
+        {
+            return Err(invalid("line_prefix: a bounded path and prefix"));
+        }
+        return guest_line_prefix(system, at, &path, &line_prefix);
+    }
     if let Some(revision) = input.get("link_revision") {
         let path = input.get("path").and_then(serde_json::Value::as_str);
         if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
@@ -288,6 +309,28 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         None => read_node(system, &input.path, range.as_ref(), guard.as_ref(), false).map_err(sealed_failure("the Node read"))?,
     };
     seal(read, &key).map_err(sealed_failure("the seal"))
+}
+
+fn guest_line_prefix(system: &impl System, at: &At, path: &str, prefix: &str) -> Result<Read, Failure> {
+    let failed = || Failure::new("file.read_failed", "cannot inspect a line prefix in the named guest file");
+    let (parent, leaf) = crate::guest::split(path).ok_or_else(failed)?;
+    let query = |argv: &[String]| At::query_local(system, std::time::Duration::from_secs(5), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let read = match guest.folder(parent).map_err(|_| failed())? {
+        Some(folder) => crate::guest::read_plain(&folder, leaf, 64 * 1024).map_err(|_| failed())?,
+        None => crate::guest::Found::Absent,
+    };
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    match read {
+        crate::guest::Found::Absent => Ok(Read::Absent),
+        crate::guest::Found::Other(_) => Err(failed()),
+        crate::guest::Found::Plain(file) => {
+            let text = std::str::from_utf8(&file.bytes).map_err(|_| failed())?;
+            let found = text.split(['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}'])
+                .any(|line| line.starts_with(prefix));
+            Ok(Read::LinePrefix { found })
+        }
+    }
 }
 
 /// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no

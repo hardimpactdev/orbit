@@ -798,6 +798,7 @@ mod tests {
             "file.read_sealed_guard",
             "file.read_entries",
             "file.read.guest_entries",
+            "file.read.guest_line_prefix",
             "file.stat.guest_revision",
             "file.stat.guest_permissions",
             "file.stat.guest_metadata",

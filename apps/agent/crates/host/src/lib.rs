@@ -917,6 +917,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
         (5, "file.read", &["file.read.guest_entries"]),
+        (5, "file.read", &["file.read.guest_line_prefix"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         (5, "file.stat", &["file.stat.guest_permissions"]),
         (5, "file.stat", &["file.stat.guest_metadata"]),

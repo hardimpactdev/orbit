@@ -261,7 +261,7 @@ it('binds a direct Node consumer to the Vite version read and refuses unknown pi
     $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'nodeDemand');
     $unit = "WorkingDirectory=/srv/workspace\nExecStart=\"/opt/orbit-runtime/current/bin/node\" \"x.js\"\n";
     $absent = ['state' => 'absent'];
-    $facts = ['node-pin' => ['type' => 'file'], 'nvm-pin' => $absent, 'manifest' => $absent, 'environment' => ['status' => 'absent']];
+    $facts = ['node-pin' => ['type' => 'file'], 'nvm-pin' => $absent, 'manifest' => $absent, 'environment' => ['found' => false]];
     $services = app(RustInstanceCompleteServices::class);
     $graph = $method->invoke($services, fn () => $facts, [], '/srv/workspace', $unit);
 
@@ -269,7 +269,7 @@ it('binds a direct Node consumer to the Vite version read and refuses unknown pi
         ->and($graph['node-select']['capture'])->toBe('node_version')
         ->and($graph['node-install']['from_step'])->toBe('node-select')
         ->and($method->invoke($services, fn () => [...$facts, 'manifest' => ['type' => 'file']], [], '/srv/workspace', $unit))->toBeNull()
-        ->and($method->invoke($services, fn () => [...$facts, 'environment' => ['kind' => 'file', 'size' => 1]], [], '/srv/workspace', $unit))->toBeNull();
+        ->and($method->invoke($services, fn () => [...$facts, 'environment' => ['found' => true]], [], '/srv/workspace', $unit))->toBeNull();
 });
 
 it('revalidates the pre-observed Complete against the live handover binding', function (): void {
