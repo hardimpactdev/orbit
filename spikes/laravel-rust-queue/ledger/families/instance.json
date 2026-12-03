@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T05:21:15Z",
+  "updated_at": "2026-12-03T05:51:29Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -65,7 +65,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Verify fresh Vite+ download and cover remaining stock private-store layouts and demand contexts. Composed stock account migration, enabled-unit recovery, PHP runtime configuration, service reconciliation, storage, Routes and inline Fleet still lack Rust parity."
+        "Cover remaining stock private-store layouts and demand contexts. Composed stock account migration, enabled-unit recovery, PHP runtime configuration, service reconciliation, storage, Routes and inline Fleet still lack Rust parity."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -79,7 +79,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "1d89e0af98",
+        "commit": "09a62431d5",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs",
@@ -150,6 +150,16 @@
           "run_id": "3c637264-0e70-4675-96ba-0b4cbda03ae1",
           "verdict": "passed",
           "verified_at": "2026-12-03T05:20:32Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed-paired.yaml"
+        },
+        {
+          "case_id": "instance-complete-runtime-fresh-fetch",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave8-runtime-fresh-fetch-paired.json",
+          "notes": "Both legs fetched Node 24.22.0 into the private store, started matching Process units and preserved checkout and T3 identity with zero leftovers. PHP proof 1e1db2aa-37fc-4b80-a85d-a63041765e3c. The Rust install receipt recorded one change.",
+          "php_vs_rust_parity": true,
+          "run_id": "3e5c30ae-172d-49d0-b70f-77414df318c8",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:44:30Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed-paired.yaml"
         }
       ]

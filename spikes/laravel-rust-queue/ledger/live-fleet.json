@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:41:23Z",
+  "updated_at": "2026-12-03T05:51:29Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -93,14 +93,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "488ed149b3",
+      "head_sha": "d67389ad1e",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -110,7 +110,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "rocess units with Node 24.22.1, preserving checkout and T3 identity with zero leftovers. The fixture used a binary copied from the recipe, so fresh download still needs proof. Finalize\u2019s real stock AI-router guard passed and its fixture has moved on to Create."
+      "summary": ". Rust reloaded Conn via SIGHUP, preserved the authenticated session, and handed off to Complete with zero leftovers. Complete\u2019s fresh-download pair also passed. Its stock failure path still needs to preserve the inactive Process diagnostics and recovery hint."
     },
     {
       "name": "mig-instance-deploy",
@@ -230,7 +230,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:41:23Z"
+      "updated_at": "2026-12-03T05:51:29Z"
     }
   },
   "in_progress_operations": {

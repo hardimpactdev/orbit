@@ -7,7 +7,8 @@ inputs:
   properties:
     fixture: {type: string, pattern: '^[a-f0-9]{24}$'}
     owner: {type: string, enum: [php, rust]}
-  required: [fixture, owner]
+    outcome: {type: string, enum: [succeeded, failed]}
+  required: [fixture, owner, outcome]
 jobs:
 - name: completion
   steps:
@@ -28,8 +29,11 @@ jobs:
       expr: >-
         steps.observe.outputs.stdout.contains('"owner":"' + inputs.owner + '"') &&
         steps.observe.outputs.stdout.contains('"create_handover":true') &&
-        steps.observe.outputs.stdout.contains('"ready":true') &&
-        steps.observe.outputs.stdout.contains('"instance_active":true') &&
+        (inputs.outcome == "succeeded"
+          ? steps.observe.outputs.stdout.contains('"ready":true') && steps.observe.outputs.stdout.contains('"instance_active":true')
+          : steps.observe.outputs.stdout.contains('"captured_failure":true')
+            && steps.observe.outputs.stdout.contains('"source_resolved":true')
+            && steps.observe.outputs.stdout.contains('"requires_definition_change":true')) &&
         steps.observe.outputs.stdout.contains('"captured_member_projected":true') &&
         (inputs.owner == "php" ? steps.observe.outputs.stdout.contains('"signed_steps":0')
           : steps.observe.outputs.stdout.contains('"used_signed_services":true'))

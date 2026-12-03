@@ -1,0 +1,61 @@
+{
+  "case_id": "instance-complete-prepared-services",
+  "revision": "09a62431d5993bb3c246a033b8a07c51c5eb444a",
+  "proof": "proof-composed-paired.yaml",
+  "fixture": {
+    "admission": "ordinary signed Create handover on a non-default non-web app-dev clone",
+    "store_before": "inherited js_runtime symlink, with the selected version absent from the source store and the shared recipe",
+    "process": "one new direct Node Process with a single .node-version pin",
+    "selected_version": "24.22.0",
+    "egress": "disposable loopback relay inherited with the seed and connected to the existing outer egress proxy"
+  },
+  "parity": {
+    "ready": true,
+    "instance_active": true,
+    "captured_process_active": true,
+    "unit_enabled_and_running": true,
+    "unit_sha256": "706f4980a933ff086518875adc8e5d57b64d8054487caaff7e25367b00d665c7",
+    "converted_private_store": true,
+    "fresh_binary_verified": true,
+    "workspace_rights": true,
+    "checkout_and_t3_retained": true
+  },
+  "php": {
+    "default_create_run_id": "54f2a59c-e509-4799-b014-3d4dcb5ea34e",
+    "default_deploy_run_id": "baddfcf7-53d4-4d6b-9926-bbce2d2dbd8b",
+    "product_run_id": "494e21b3-c15a-47fc-9012-0531832d9d41",
+    "proof_run_id": "1e1db2aa-37fc-4b80-a85d-a63041765e3c",
+    "default_id": 1202699506,
+    "clone_id": 1202699507,
+    "completion_id": 4,
+    "pinned_version_absent_at_dispatch": true,
+    "engine_steps": 0,
+    "signed_steps": 0,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "rust": {
+    "default_create_run_id": "fe8f8285-960c-4206-b224-6965fe9d5336",
+    "default_deploy_run_id": "ea7f626d-70eb-458b-84d2-1fff8c1f1128",
+    "engine_run_id": "engine-4",
+    "proof_run_id": "3e5c30ae-172d-49d0-b70f-77414df318c8",
+    "default_id": 1363515492,
+    "clone_id": 1363515493,
+    "completion_id": 4,
+    "engine_steps": 17,
+    "signed_steps": 12,
+    "node_install_changes": 1,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "post_run_cleanup": {
+    "shared_instance_state": "RUNNING",
+    "disposable_guests": 0,
+    "disposable_guest_volumes": 0,
+    "disposable_guest_acls": 0,
+    "disposable_t3_firewall_rules": 0,
+    "disposable_egress_devices": 0,
+    "transient_workers": 0,
+    "fixture_directories": 0
+  }
+}
