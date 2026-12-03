@@ -8,6 +8,14 @@ use serde_json::{Map, Value, json};
 
 #[allow(
     unused_imports,
+    reason = "Conn and Tasks use these interfaces from their dependent branches"
+)]
+pub(crate) use super::completion::{
+    CancellationOutcome, CompleteCancellation, CompleteSource, CompletionFailure,
+    CompletionFailureAssistance, cancel_complete, prepare_complete,
+};
+#[allow(
+    unused_imports,
     reason = "Downstream family callers import these admission functions"
 )]
 pub(crate) use super::default_readiness::{ReadyDefault, default_for_conn, ready_default};
