@@ -36,6 +36,38 @@ for attempt in range(260):
     if row["status"] in {"succeeded", "failed", "cancelled", "interrupted"}:
         break
     time.sleep(.5)
+if (base / "scenario").read_text().strip() == "workflow-refusal":
+    expected = {"error_code": "tasks.publish_workflow_change", "refused": [".github/workflows/check.yml"], "refused_more": 0}
+    assert row["status"] == "failed" and row["result"] == expected, row["result"]
+    with sqlite3.connect(base / "gateway.sqlite") as db:
+        raw_state, fence = db.execute("SELECT state, lock_key FROM operations WHERE id = ?", (operation,)).fetchone()
+        assert db.execute("SELECT count(*) FROM operation_engine_steps WHERE operation_id=?", (operation,)).fetchone() == (0,)
+    assert fence is None
+    state = json.loads(raw_state)
+    assert ("publish_read_provider" in state) == (base.name == "rust")
+    run = state["swamp_run_id"]
+    history = yaml.safe_load(next((base / "repo").rglob(f"workflow-run-{run}.yaml")).read_text())
+    assert history["status"] == "failed"
+    by_name = {step["stepName"]: step for job in history["jobs"] for step in job["steps"]}
+    cleanup = ("Discard the copy scratch", "Remove local scratch")
+    assert by_name["Check the base"]["status"] == "failed"
+    assert all(by_name[name]["status"] == "succeeded" for name in cleanup)
+    events = [json.loads(line) for line in (base / "forge-audit.jsonl").read_text().splitlines()]
+    assert all(event["event"] not in {"receive_pack", "same_draft_patch"} for event in events)
+    assert sum(event["event"] == "mint" for event in events) == sum(event["event"] == "revoke" for event in events)
+    remote = base / "git/example/proof.git"
+    assert subprocess.check_output(["git", "--git-dir", str(remote), "rev-parse", "refs/heads/task-1"], text=True).strip() == fixture["start"]
+    (base / "result.json").write_text(json.dumps({
+        "operation": operation, "owner": base.name,
+        "observed": {"result": row["result"], "head_updated": False, "grants_retired": True},
+        "provider_run": run, "signed_steps": [],
+        "native_workflow": history["workflowName"], "native_jobs": {
+            job["jobName"]: job["status"] for job in history["jobs"]
+        }, "native_assert": "Check the base", "native_cleanup": list(cleanup),
+        "seconds": round(time.monotonic() - started, 2),
+    }))
+    print("publish_live=passed")
+    sys.exit(0)
 assert row["status"] == "succeeded", (row["status"], row.get("error", {}).get("code"))
 expected = {
     "branch": "task-1", "commit": fixture["head"], "base_commit": fixture["start"], "default_commit": fixture["start"],

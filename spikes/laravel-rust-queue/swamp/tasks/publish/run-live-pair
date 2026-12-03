@@ -9,6 +9,8 @@ nats=$(realpath "${3:?Pass the NATS binary}")
 legs=("${4:-rust}")
 if (($# < 4)); then legs+=(stock); fi
 for owner in "${legs[@]}"; do [[ $owner == rust || $owner == stock ]]; done
+scenario=${ORBIT_TASK_PUBLISH_PROOF_SCENARIO:-success}
+[[ $scenario == success || $scenario == workflow-refusal ]]
 
 disk() {
     for volume in / /srv/inner-pool; do
@@ -150,11 +152,22 @@ for owner in "${legs[@]}"; do
             printf \"APP_ENV=local\\n\" >.env
         "
     '
+    if [[ $scenario == workflow-refusal ]]; then
+        "${guest[@]}" bash -euc '
+            cd /srv/workspace
+            mkdir -p .github/workflows
+            printf "name: Fixture\n" > .github/workflows/check.yml
+            git add .github/workflows/check.yml
+            export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+            git commit -q --amend --no-edit
+        '
+    fi
     head=$("${guest[@]}" git -C /srv/workspace rev-parse HEAD)
     tree=$("${guest[@]}" git -C /srv/workspace rev-parse 'HEAD^{tree}')
     start=$("${guest[@]}" git -C /srv/workspace rev-parse main)
     start_tree=$("${guest[@]}" git -C /srv/workspace rev-parse 'main^{tree}')
     managed mkdir -m 700 -p "$base"/{private,repo,git/example}
+    managed bash -ec 'printf "%s\n" "$2" >"$1/scenario"' _ "$base" "$scenario"
     managed bash -euc '
         printf "%s\n" "$8" >"$1/gateway-port"
         printf "{\"instance\":%s,\"head\":\"%s\",\"tree\":\"%s\",\"start\":\"%s\",\"start_tree\":\"%s\",\"host_key\":\"%s\"}\n"             "$2" "$3" "$4" "$5" "$6" "$7" >"$1/fixture.json"

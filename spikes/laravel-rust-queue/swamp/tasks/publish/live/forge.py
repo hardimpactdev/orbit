@@ -110,7 +110,7 @@ class Request(BaseHTTPRequestHandler):
             demand = json.loads(self.body(4096))
             permissions = demand["permissions"]
             if demand["repositories"] != ["proof"] or permissions not in [
-                {"contents": "write"}, {"contents": "read", "pull_requests": "read"},
+                {"contents": "write"}, {"contents": "read", "pull_requests": "read"}, {"pull_requests": "read"},
                 {"contents": "write", "pull_requests": "write"},
             ]:
                 return self.send(403)

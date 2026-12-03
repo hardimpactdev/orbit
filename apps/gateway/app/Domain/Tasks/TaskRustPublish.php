@@ -91,11 +91,13 @@ final readonly class TaskRustPublish
         $result = ValidatedData::object($data['result'] ?? []);
         $range = json_decode(ValidatedData::nullableString($result['publish_identity'] ?? null) ?? 'null', true);
         $workspace = ValidatedData::object($input['workspace']);
+        $text = ValidatedData::object($input['pull_request']);
         $started = NativeRunTimestamp::parse($data['started_at'] ?? null);
         $finished = NativeRunTimestamp::parse($data['finished_at'] ?? null);
         $deadline = OperationRunBudgets::deadline($operation);
         if (! is_array($range) || ($range['head'] ?? null) !== $input['commit']
             || ($range['tree'] ?? null) !== $input['tree'] || ($range['start'] ?? null) !== $workspace['start']
+            || ($range['pull_body_sha256'] ?? null) !== hash('sha256', ValidatedData::string($text['body']))
             || ! is_string($digest = $range['objects_sha256'] ?? null) || preg_match('/\A[a-f0-9]{64}\z/D', $digest) !== 1
             || $started === null || $finished === null || $deadline === null
             || $finished->lessThan($started) || $finished->greaterThan($deadline) || ! $deadline->isFuture()) {
@@ -183,6 +185,20 @@ final readonly class TaskRustPublish
             }
 
             return ['number' => $row->number, 'url' => $row->url, 'remote' => $remote, 'created_at' => $pull->createdAt];
+        } finally {
+            $this->github->revokeInstallationToken($grant);
+        }
+    }
+
+    /** @param array<string,mixed> $input */
+    private function publishedDraftMatches(array $input, int $number): bool
+    {
+        $grant = $this->grant($input, ['pull_requests' => 'read']);
+        try {
+            $pull = $this->github->pullRequest($grant->reveal(), $this->repository($input), $number);
+
+            return $pull->state === GitHubPullRequestState::Open && $pull->draft && ! $pull->fromFork
+                && $pull->headRef === $input['branch'] && $pull->headSha === $input['commit'];
         } finally {
             $this->github->revokeInstallationToken($grant);
         }
@@ -276,9 +292,7 @@ final readonly class TaskRustPublish
         $status = ValidatedData::string($outcome['status']);
         $result = [];
         if ($status === 'succeeded') {
-            $live = $this->read($operation->input);
-            $draft['remote'] = $operation->input['commit'];
-            if ($live === $draft) {
+            if ($this->publishedDraftMatches($operation->input, ValidatedData::integer($draft['number']))) {
                 $base = ValidatedData::object($operation->input['workspace'])['start'];
                 $result = [
                     'base' => json_encode(['base_commit' => $base, 'default_commit' => $base, 'behind_by' => 0,

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use App\Data\Tasks\StartTaskPublishData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\GitHub\GitHubAppCredentials;
+use App\Domain\GitHub\GitHubAppStore;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceSourceLayout;
@@ -18,6 +20,7 @@ use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskPublishIntent;
 use App\Domain\Tasks\TaskPublishProjection;
+use App\Domain\Tasks\TaskRustPublish;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Swamp\NativeStepFailure;
@@ -32,6 +35,9 @@ use App\Models\Task;
 use App\Models\TaskCheck;
 use App\Support\ValidatedData;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\SwampNodeFixture;
 use Tests\Support\WorkflowStartIntents;
@@ -230,6 +236,66 @@ it('names a refused environment file, its content and an unchecked content with 
     'typed read of a refusal' => ['Read the .env check', "tasks.publish_secret_content: a value of the .env is in the file 'notes/a.txt' (".str_repeat('c', 40).') in commit '.str_repeat('d', 40), 'tasks.publish_secret_content'],
     'typed read of an error' => ['Read the .env check', 'tasks.publish_secret_unchecked', 'tasks.publish_secret_unchecked'],
 ]);
+
+it('refuses Rust draft reuse when the checked body contains added waiver lines', function (): void {
+    [$group, $check] = copyPublishWorld();
+    $operation = app(TaskPublishIntent::class)->start($group, StartTaskPublishData::from(['check' => $check->id]), 'test', null);
+    $input = $operation->input;
+    $input['pull_request'] = ['body' => 'Checked body.', 'title' => 'Draft', 'draft' => true];
+    $run = '6b69badf-4f06-4f2e-82d7-21b62c1f587a';
+    $operation->update(['status' => OperationStatus::Running, 'started_at' => now()->subMinute(), 'input' => $input,
+        'state' => [...$operation->state, 'swamp_run_id' => $run, 'publish_read_provider' => []]]);
+    $workspace = ValidatedData::object($input['workspace']);
+    Http::preventStrayRequests();
+
+    $projected = app(TaskPublishProjection::class)->apply($operation->refresh(), ['run_id' => $run, 'status' => 'succeeded',
+        'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['publish_identity' => json_encode([
+            'head' => $input['commit'], 'tree' => $input['tree'], 'start' => $workspace['start'],
+            'objects_sha256' => str_repeat('c', 64),
+            'pull_body_sha256' => hash('sha256', "Checked body.\n\nDocs-unaffected: docs/reference/tasks.md: fixture"),
+        ], JSON_THROW_ON_ERROR)],
+    ]);
+
+    expect($projected->status)->toBe(OperationStatus::Failed)
+        ->and($projected->error_code)->toBe('tasks.publish_failed');
+    Http::assertNothingSent();
+});
+
+it('confirms the published draft without rechecking the live base or body', function (): void {
+    [$group, $check] = copyPublishWorld();
+    $operation = app(TaskPublishIntent::class)->start($group, StartTaskPublishData::from(['check' => $check->id]), 'test', null);
+    $input = $operation->input;
+    $expiry = now()->addMinutes(2)->utc()->format('Y-m-d\TH:i:s\Z');
+    $operation->update(['state' => [
+        'engine' => ['started_ms' => 1000, 'finished_ms' => 2000, 'receipt_outcome' => ['status' => 'succeeded', 'failed_step' => null]],
+        'publish_draft' => ['number' => 7, 'url' => 'https://github.com/example/trial/pull/7', 'created_at' => null],
+        'publish_grant' => ['expires_at' => $expiry, 'encrypted' => Crypt::encryptString('fixture-write')],
+    ]]);
+    $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    expect($key)->not->toBeFalse();
+    expect(openssl_pkey_export($key, $pem))->toBeTrue();
+    app(GitHubAppStore::class)->put(new GitHubAppCredentials(1, 'fixture', 'Fixture', 'example', 'organization', 'https://github.com/apps/fixture', $pem));
+    Http::preventStrayRequests();
+    Http::fake([
+        'api.github.com/repos/example/trial/installation' => Http::response(['id' => 19]),
+        'api.github.com/app/installations/19/access_tokens' => Http::response(['token' => 'fixture-read',
+            'expires_at' => $expiry, 'permissions' => ['pull_requests' => 'read']], 201),
+        'api.github.com/repos/example/trial/pulls/7' => Http::response(['state' => 'open', 'draft' => true, 'body' => 'Edited after push.',
+            'head' => ['ref' => $input['branch'], 'sha' => $input['commit'], 'repo' => ['full_name' => 'example/trial']],
+            'base' => ['ref' => 'main', 'sha' => str_repeat('d', 40), 'repo' => ['full_name' => 'example/trial']]]),
+        'api.github.com/installation/repositories*' => Http::response(['total_count' => 1, 'repositories' => [['full_name' => 'example/trial']]]),
+        'api.github.com/installation/token' => Http::response(null, 204),
+    ]);
+
+    $outcome = app(TaskRustPublish::class)->outcome($operation->refresh());
+
+    expect($outcome['status'])->toBe('succeeded')
+        ->and($operation->state)->not->toHaveKey('publish_grant');
+    Http::assertSentCount(6);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'https://api.github.com/app/installations/19/access_tokens'
+        && $request['permissions'] === ['pull_requests' => 'read']);
+});
 
 it('names the copy check\'s and the base check\'s refusal with its code and its paths, lines and secret names, and nothing is pushed', function (string $step, ?string $detail, array $result): void {
     [$group, $check] = copyPublishWorld();

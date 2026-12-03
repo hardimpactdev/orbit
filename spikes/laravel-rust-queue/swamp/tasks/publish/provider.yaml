@@ -578,12 +578,12 @@ jobs:
     - step: Check the .env content
       condition:
         type: succeeded
-  - name: Check the stable-base publication range
+  - name: Read the stable-base publication range
     labels:
       role: swamp
     queueTimeout: 30
     dependsOn:
-    - step: Check imported commit
+    - step: Read the .env check
       condition:
         type: succeeded
     task:
@@ -592,13 +592,55 @@ jobs:
       behaviorName: task-publish-read-stable-base
       methodName: execute
       inputs:
-        run: timeout 10 git -C "$ORBIT_REPOSITORY" merge-base --is-ancestor "$ORBIT_START" refs/heads/candidate && timeout
-          10 git -C "$ORBIT_REPOSITORY" diff --quiet "$ORBIT_START" refs/heads/candidate -- .github/workflows/
+        run: 'set -eu
+
+          umask 077
+
+          work="$ORBIT_DIRECTORY/base"
+
+          mkdir -- "$work"
+
+          repo() { timeout 10 git -C "$ORBIT_DIRECTORY/repository.git" "$@"; }
+
+          repo merge-base --is-ancestor "$ORBIT_START" refs/heads/candidate
+
+          printf "%s\n" "$ORBIT_START" >"$work/head"
+
+          cp "$work/head" "$work/base"
+
+          printf "0\n" >"$work/behind"
+
+          : >"$work/overlap"
+
+          : >"$work/merged"
+
+          repo diff --name-only --no-renames -z "$ORBIT_START" refs/heads/candidate -- .github/workflows/ >"$work/workflows"
+
+          LC_ALL=C sort -zu -o "$work/workflows" "$work/workflows"
+
+          sha256sum <"$ORBIT_DIRECTORY/pull-body" | cut -d " " -f 1'
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
           ORBIT_START: ${{ inputs.intent.workspace.start }}
-          ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
+          ORBIT_DIRECTORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() }}
+    writes: true
+  - name: Check the base
+    labels:
+      role: swamp
+    queueTimeout: 30
+    task:
+      type: behavior
+      behaviorType: '@nckrtl/task-publication-data'
+      behaviorName: ${{ "task-publish-base-read-" + string(inputs.intent.node_id) }}
+      methodName: base
+      inputs:
+        directory: ${{ steps["Create publication scratch"].outputs.stdout.trim() }}
+        exit_code: 0
+    dependsOn:
+    - step: Read the stable-base publication range
+      condition:
+        type: succeeded
 - name: cleanup
   labels:
     role: swamp
@@ -653,8 +695,7 @@ jobs:
     guard: ${{ !("Check imported commit" in steps && steps["Check imported commit"].status == "succeeded" && "Check the environment
       file" in steps && steps["Check the environment file"].status == "succeeded" && "Read the copy check" in steps && steps["Read
       the copy check"].status == "succeeded" && "Read the .env check" in steps && steps["Read the .env check"].status == "succeeded"
-      && "Check the stable-base publication range" in steps && steps["Check the stable-base publication range"].status ==
-      "succeeded") }}
+      && "Check the base" in steps && steps["Check the base"].status == "succeeded") }}
     task:
       type: behavior
       behaviorType: command/shell
@@ -662,11 +703,12 @@ jobs:
       methodName: execute
       inputs:
         run: 'python3 -c ''import json, os; print(json.dumps({field: os.environ[field] for field in ("head", "tree", "start",
-          "objects_sha256")}))'''
+          "objects_sha256", "pull_body_sha256")}))'''
         env:
           head: ${{ inputs.intent.commit }}
           tree: ${{ inputs.intent.tree }}
           start: ${{ inputs.intent.workspace.start }}
+          pull_body_sha256: ${{ steps["Read the stable-base publication range"].outputs.stdout.trim() }}
           objects_sha256: ${{ steps["Check the copy"].outputs.evidence.evidence.scan.objects_sha256 }}
   - name: Confirm the checked publication identity
     labels:
