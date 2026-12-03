@@ -116,8 +116,11 @@ if [[ $case_name == peer_dns-rust ]]; then
         $public = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
         $mcp = json_decode(file_get_contents($argv[2]), true, flags: JSON_THROW_ON_ERROR);
         $tool = json_decode($mcp["result"]["content"][0]["text"] ?? "null", true, flags: JSON_THROW_ON_ERROR);
-        if (($mcp["result"]["isError"] ?? true) || ($tool["data"]["id"] ?? null) !== ($public["data"]["id"] ?? null)) exit(1);
-    ' "$state/data/replay.json" "$state/data/mcp.json"
+        if (($mcp["result"]["isError"] ?? false) || ($tool["data"]["id"] ?? null) !== ($public["data"]["id"] ?? null)) {
+            echo "MCP replay code=", $tool["error"]["code"] ?? $mcp["error"]["code"] ?? "missing", PHP_EOL;
+            exit(1);
+        }
+    ' "$state/data/replay.json" "$state/data/mcp.json" >>"$base/progress"
     peer_file_identity | cmp "$state/peer-files.before" -
     observe_peer_dns
 else
