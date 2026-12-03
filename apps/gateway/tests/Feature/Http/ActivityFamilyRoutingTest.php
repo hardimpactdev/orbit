@@ -21,13 +21,13 @@ beforeEach(function (): void {
 
 it('switches both Activity routes together after binding and authorizing the public request', function (): void {
     Http::fake(fn () => Http::response(['data' => 'private answer']));
-    expect(config('orbit.rust_family_sockets.activity'))->toBe('');
+    expect(config('orbit.rust_families'))->toBe('');
     $this->getJson('/api/v1/activities')->assertOk()->assertJsonPath('data', []);
     $id = Activity::query()->sole()->id;
     $this->getJson('/api/v1/activities/'.$id)->assertOk()->assertJsonPath('data.id', $id);
     Http::assertNothingSent();
 
-    config(['orbit.rust_family_sockets.activity' => '/test/activity.sock']);
+    config(['orbit.rust_families' => 'activity', 'orbit.rust_socket' => '/test/activity.sock']);
     $this->getJson('/api/v1/activities')->assertOk()->assertJsonPath('data', 'private answer');
     $this->getJson('/api/v1/activities/'.$id)->assertOk()->assertJsonPath('data', 'private answer');
     $this->getJson('/api/v1/activities/absent')->assertNotFound();
@@ -37,7 +37,7 @@ it('switches both Activity routes together after binding and authorizing the pub
 });
 
 it('forwards only validated Activity filters including JSON input on GET', function (): void {
-    config(['orbit.rust_family_sockets.activity' => '/test/activity.sock']);
+    config(['orbit.rust_families' => 'activity', 'orbit.rust_socket' => '/test/activity.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
     $this->json('GET', '/api/v1/activities?limit=201&status=failed', [
         'limit' => 3, 'command' => '  node:list  ', 'unknown' => 'unused',

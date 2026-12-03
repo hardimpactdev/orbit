@@ -24,6 +24,7 @@ mod engine_worker;
 mod extension_read;
 mod extension_write;
 mod families;
+pub mod gateway_config;
 mod gateway_sqlite_file;
 mod gateway_sqlite_write;
 mod firewall;
@@ -445,6 +446,8 @@ fn main() -> ExitCode {
     let private_executor_proof = command.as_deref() == Some("serve") && executor_proof_socket.is_some();
     let worker = command.as_deref() == Some("engine:worker");
     let serving = command.as_deref() == Some("serve");
+    let gateway_socket = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").filter(|p| !p.is_empty());
+    let managed_gateway = serving && gateway_socket.is_some();
     let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
     let instance_socket = std::env::var_os("SPIKE_INSTANCE_SOCKET");
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
@@ -462,7 +465,7 @@ fn main() -> ExitCode {
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
     let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
     let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [private_task_cancel, private_executor_proof, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    if serving && [managed_gateway, private_task_cancel, private_executor_proof, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -472,7 +475,7 @@ fn main() -> ExitCode {
     let private_vault = serving && vault_socket.is_some();
     let private_route = serving && route_socket.is_some();
     let private_websocket = serving && websocket_socket.is_some();
-    if private_websocket && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
+    if (private_websocket || managed_gateway) && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
         eprintln!("WebSocket admission requires a process environment without Gateway encryption keys");
         return ExitCode::FAILURE;
     }
@@ -499,7 +502,7 @@ fn main() -> ExitCode {
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write || private_conn || private_task_cancel || private_executor_proof || worker {
+            } else if private_write || private_conn || private_task_cancel || private_executor_proof || worker || managed_gateway {
                 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
                 DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
                     .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
@@ -549,6 +552,9 @@ fn main() -> ExitCode {
                 engine::check_worker_dependencies().await?;
                 families::core_ops::schedule_cron::start();
             }
+            if managed_gateway {
+                activity_http::gateway_db()?.query("select id from operations where 0").select().await?;
+            }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
             }
@@ -575,6 +581,19 @@ fn main() -> ExitCode {
                 });
                 families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
+                return;
+            }
+            if managed_gateway {
+                routing.api(|route| {
+                    route.get("/v1/activities", activity_list::from_gateway);
+                    route.get("/v1/activities/{activity}", activity_http::from_gateway);
+                });
+                families::register(routing);
+                families::core_ops::register_private_routes(routing);
+                families::core_ops::register_analytics_disable(routing);
+                families::core_ops::register_vault(routing);
+                families::core_ops::register_websocket_routes(routing);
+                families::node_tool::register(routing);
                 return;
             }
             if private_executor_proof {
@@ -680,7 +699,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if serving && let Some(path) = executor_proof_socket.or(analytics_disable_socket).or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
+    if serving && let Some(path) = gateway_socket.or(executor_proof_socket).or(analytics_disable_socket).or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

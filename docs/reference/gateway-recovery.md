@@ -136,6 +136,14 @@ Before each run, `orbit-gateway-scheduler-claim` locks `gateway-scheduler.minute
 
 The claim records the minute the condition saw, not the minute PHP evaluates the schedule in. A run that starts at the end of one minute can still evaluate the next one. Its `check` mode only proves that the claim works as `orbit`.
 
+#### Start the Rust Gateway
+
+A container release installs the Rust Gateway binary from the same commit-specific archive and digest as its web build. The release extracts the binary into `/usr/local/libexec` before publishing the web directory. The private candidate starts `orbit-gateway-rust.service` and `orbit-gateway-rust-worker.service` and waits for their systemd ready notifications before it checks the PHP endpoint.
+
+The HTTP service validates access to the Gateway SQLite store before binding. The worker also connects to the authenticated machine bus. PHP keeps the durable NATS consumers and delegates deliveries for persisted Rust-owned Operations to the private worker. Both Rust units derive their database and bus configuration from the deployed Laravel configuration. Their journals are available through systemd.
+
+The release host role's `gateway_rust_service_user` defaults to `orbit`, the PHP Gateway account. The socket directories use mode 0700 and the sockets use mode 0600. Both listeners check the client's kernel UID. Keep both units running during a family rollback so the worker can finish accepted Operations. [Gateway environment](/reference/gateway-environment#rust-development-sockets)
+
 #### Hand the scheduler over
 
 Retire moves the scheduler stop-then-start with the other exclusive background units. The workflow performs this handover first in its quiesce phase and replays it in retire; forward releases, rollbacks and `--recover` replay the same steps:

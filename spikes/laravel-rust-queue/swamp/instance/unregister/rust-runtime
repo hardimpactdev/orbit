@@ -15,7 +15,7 @@ if [[ $case_name == peer_dns-rust ]]; then
 fi
 export SPIKE_NATIVE_DB=$state/data/native.sqlite SPIKE_NATS_SEED_FILE=$state/keys/nats-user
 export SPIKE_NATS_URL=nats://$bus_address:14222 ORBIT_NATS_PORT=14222
-export ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock ORBIT_RUST_INSTANCE_SOCKET=$state/data/instance.sock
+export ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET=$state/data/instance.sock
 progress unregister-rust-migrate
 as_orbit touch "$DB_DATABASE"
 as_orbit php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1
@@ -43,8 +43,8 @@ wait_for curl -fsS http://127.0.0.1:18222/varz
 launch consumer as_orbit php artisan orbit:engine-consume
 launch rust-worker as_orbit "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
-launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_INSTANCE_SOCKET" "$base/rust-gateway" serve
-wait_for test -S "$ORBIT_RUST_INSTANCE_SOCKET"
+launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+wait_for test -S "$ORBIT_RUST_SOCKET"
 
 mkdir -p "$guest/etc/orbit/executor" "$guest/var/lib/orbit/executor"
 mount -t tmpfs -o mode=0755 tmpfs "$guest/etc/orbit/executor"

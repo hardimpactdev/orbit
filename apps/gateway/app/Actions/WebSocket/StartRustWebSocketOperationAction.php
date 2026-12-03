@@ -7,6 +7,7 @@ namespace App\Actions\WebSocket;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketAppIssuer;
 use App\Http\Requests\WebSocket\StoreWebSocketAppRequest;
@@ -45,7 +46,7 @@ final readonly class StartRustWebSocketOperationAction
     /** @return array<string, mixed>|null */
     public function destroy(WebSocketChangeRequest $request, int $actorId, string $name): ?array
     {
-        $socket = config()->string('orbit.rust_family_sockets.websocket');
+        $socket = RustGatewayRouting::socket('websocket');
         if ($socket === '' || $name === WebSocketApp::GatewayName
             || $this->idempotency->kind !== self::Destroy || $this->idempotency->key === null) {
             return null;
@@ -64,7 +65,7 @@ final readonly class StartRustWebSocketOperationAction
     /** @return array<string, mixed>|null */
     public function create(StoreWebSocketAppRequest $request, int $actorId): ?array
     {
-        $socket = config()->string('orbit.rust_family_sockets.websocket');
+        $socket = RustGatewayRouting::socket('websocket');
         if ($socket === '' || $this->idempotency->kind !== self::Create || $this->idempotency->key === null) {
             return null;
         }
@@ -83,7 +84,7 @@ final readonly class StartRustWebSocketOperationAction
     /** @return array<string, mixed>|null */
     public function rotate(WebSocketChangeRequest $request, int $actorId, string $name): ?array
     {
-        $socket = config()->string('orbit.rust_family_sockets.websocket');
+        $socket = RustGatewayRouting::socket('websocket');
         if ($socket === '' || $name === WebSocketApp::GatewayName
             || $this->idempotency->kind !== self::Rotate || $this->idempotency->key === null) {
             return null;

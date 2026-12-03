@@ -105,7 +105,7 @@ if [[ -f $base/bus-port ]]; then
     ORBIT_EXECUTOR_SIGNING_KEY=$(cat "$base/signing")
 fi
 if [[ -x $base/rust-worker ]]; then
-    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/engine.sock"
     export SPIKE_NATS_SEED_FILE="$base/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
 fi
 if [[ -f $base/composed-rust ]]; then

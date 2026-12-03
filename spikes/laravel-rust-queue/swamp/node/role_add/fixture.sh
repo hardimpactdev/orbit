@@ -103,17 +103,17 @@ CADDY
             sed -i "s/'default' => 'null'/'default' => 'log'/" config/broadcasting.php
         fi
         if [[ "$owner" == rust ]]; then
-            export ORBIT_RUST_NODE_ROLES_SOCKET="$fixture/roles.sock"
-            SPIKE_NODE_ROLES_SOCKET="$ORBIT_RUST_NODE_ROLES_SOCKET" SPIKE_HTTP_PORT=18431 \
+            export ORBIT_RUST_FAMILIES=node_roles ORBIT_RUST_SOCKET="$fixture/roles.sock"
+            SPIKE_NODE_ROLES_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_HTTP_PORT=18431 \
                 SPIKE_NATIVE_DB="$fixture/native.sqlite" SPIKE_TRACE_FAMILY_INGRESS=1 \
                 "$bundle/candidate" serve >"$fixture/rust.log" 2>&1 &
             candidate=$!
             for ((attempt=0; attempt<50; attempt++)); do
-                [[ ! -S "$ORBIT_RUST_NODE_ROLES_SOCKET" ]] || break
+                [[ ! -S "$ORBIT_RUST_SOCKET" ]] || break
                 kill -0 "$candidate" 2>/dev/null || break
                 sleep 0.1
             done
-            [[ -S "$ORBIT_RUST_NODE_ROLES_SOCKET" ]] || { echo 'RuntimeError: Node roles socket failed to bind' >&2; exit 1; }
+            [[ -S "$ORBIT_RUST_SOCKET" ]] || { echo 'RuntimeError: Node roles socket failed to bind' >&2; exit 1; }
             if [[ -x "$bundle/nats-server" ]]; then
                 php artisan orbit:engine-consume >"$fixture/engine.log" 2>&1 &
             fi

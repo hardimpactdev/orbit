@@ -7,7 +7,7 @@ export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$state/keys/worker.pub")"
 export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=register PROOF_REGISTER_RUST=1
 export SPIKE_NATIVE_DB=$state/data/native.sqlite SPIKE_NATS_SEED_FILE=$state/keys/nats-user
 export SPIKE_NATS_URL=nats://127.0.0.4:14222 ORBIT_NATS_PORT=14222 ORBIT_RUST_ENGINE_SOCKET=$state/data/engine.sock
-export ORBIT_RUST_INSTANCE_SOCKET=$state/data/instance.sock
+export ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET=$state/data/instance.sock
 progress register-migrate
 as_orbit touch "$DB_DATABASE"
 as_orbit php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1
@@ -33,8 +33,8 @@ wait_for curl -fsS http://127.0.0.1:18222/varz
 launch consumer as_orbit php artisan orbit:engine-consume
 launch rust-worker as_orbit "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
-launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_INSTANCE_SOCKET" "$base/rust-gateway" serve
-wait_for test -S "$ORBIT_RUST_INSTANCE_SOCKET"
+launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+wait_for test -S "$ORBIT_RUST_SOCKET"
 
 mkdir -p "$guest/etc/orbit/executor" "$guest/var/lib/orbit/executor"
 mount -t tmpfs -o mode=0755 tmpfs "$guest/etc/orbit/executor"

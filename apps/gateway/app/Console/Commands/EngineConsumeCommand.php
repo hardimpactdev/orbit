@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Schedules\RustScheduleDue;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -54,8 +55,8 @@ final class EngineConsumeCommand extends Command
         $cron = $rustEngine && config()->string('orbit.schedule_material_key_file') !== '' ? app(RustScheduleDue::class) : null;
         $relayTasks = config()->string('task_cancel.rust_socket') !== '';
         $relayNotices = $relayTasks || $rustEngine
-            || config()->string('orbit.rust_family_sockets.vault') !== ''
-            || config()->string('orbit.rust_family_sockets.node_roles') !== ''
+            || RustGatewayRouting::socket('vault') !== ''
+            || RustGatewayRouting::socket('node_roles') !== ''
             || config()->string('orbit.rust_analytics_disable_socket') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');

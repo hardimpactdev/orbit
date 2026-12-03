@@ -129,7 +129,7 @@ it('creates a new user behind the server guard, without the password in the Oper
 })->with(['mysql', 'pgsql']);
 
 it('lets the selected handler decline eligibility before admitting through PHP', function (): void {
-    config(['orbit.rust_family_sockets.database_user_create' => '/test/database.sock']);
+    config(['orbit.rust_families' => 'database_user_create', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(['http://127.0.0.1/api/v1/database-connections/shop-pgsql/users' => Http::response([
         'error' => ['code' => 'database.candidate_scope_unavailable', 'message' => 'Unavailable scope'],
     ], 409)]);
@@ -146,7 +146,7 @@ it('lets the selected handler decline eligibility before admitting through PHP',
 });
 
 it('keeps writers and replication on PHP while the reader handler is selected', function (bool $replication): void {
-    config(['orbit.rust_family_sockets.database_user_create' => '/test/database.sock']);
+    config(['orbit.rust_families' => 'database_user_create', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake();
 
     $this->postJson('/api/v1/database-connections/shop-pgsql/users', [

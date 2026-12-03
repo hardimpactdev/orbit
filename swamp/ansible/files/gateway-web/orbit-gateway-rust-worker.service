@@ -1,0 +1,22 @@
+[Unit]
+Description=Orbit Gateway Rust engine worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+TimeoutStartSec=60
+User=orbit
+WorkingDirectory=/home/orbit/orbit/apps/gateway
+Environment=ORBIT_HOME=/home/orbit/.orbit
+RuntimeDirectory=orbit-gateway-rust-worker
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php engine:worker
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

@@ -79,6 +79,10 @@ additionalFiles:
   - ansible/files/swamp-gateway-token.sh
   - ansible/files/swamp-env.sh
   - ansible/files/instance-container-wake.sh
+  - ansible/files/gateway-web/orbit-gateway-rust-install
+  - ansible/files/gateway-web/orbit-gateway-rust-start.php
+  - ansible/files/gateway-web/orbit-gateway-rust.service
+  - ansible/files/gateway-web/orbit-gateway-rust-worker.service
   - ansible/files/gateway-release-guest.py
   - ansible/files/gateway-release-infrastructure.py
   - ansible/files/instance-container-power.py

@@ -532,7 +532,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['web']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/web
@@ -566,6 +566,21 @@ jobs:
         run: bun run test:browser
       - name: Build
         run: bun run build && test -s dist/index.html && test -s dist/version.json
+      - name: Build and verify the Rust Gateway
+        working-directory: spikes/laravel-rust-queue
+        env:
+          CARGO_BUILD_JOBS: "2"
+          RUST_TEST_THREADS: "2"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev libsqlite3-dev
+          rustup toolchain install 1.100.1 --profile minimal
+          if [[ "${{ github.event_name }}" == merge_group ]]; then
+            cargo +1.100.1 build --locked --release
+            install -m 0755 target/release/orbit-gateway-laravel-rust-queue ../../apps/web/dist/.orbit-gateway-rust
+          else
+            cargo +1.100.1 check --locked
+          fi
       # Main delivery promotes this build: the queue tested the commit that main receives.
       - name: Publish web build
         id: web-artifact

@@ -10,6 +10,7 @@
     container_host: { incus: "{{ release_host.incus }}" }
     # The version check below needs all three pinned packages, so a host without the metapackage gets the set.
     incus_install_package: incus
+    gateway_rust_service_user: orbit
   tasks:
     - name: Install the pinned Incus packages
       ansible.builtin.include_tasks: tasks/incus-install.yml
@@ -36,6 +37,14 @@
       loop:
         - /etc/caddy/orbit-gateway-modes
         - /etc/orbit
+
+    - name: Select the Rust Gateway service account
+      ansible.builtin.copy:
+        content: "{{ gateway_rust_service_user }}\n"
+        dest: /etc/orbit/gateway-rust-user
+        mode: "0644"
+        owner: root
+        group: root
 
     - name: Install the host release entry points
       ansible.builtin.copy:

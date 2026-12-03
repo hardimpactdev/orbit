@@ -41,22 +41,22 @@ beforeEach(function (): void {
 
 it('serves firewall in PHP by default and resumes it when the family setting is cleared', function (): void {
     Http::fake();
-    expect(config('orbit.rust_family_sockets.firewall'))->toBe('');
+    expect(config('orbit.rust_families'))->toBe('');
     $url = '/api/v1/firewall-rules?node='.$this->target->id;
     $this->getJson($url)->assertOk()->assertJsonPath('data.0.node_id', $this->target->id);
     Http::assertNothingSent();
 
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     $this->getJson($url)->assertOk();
-    config(['orbit.rust_family_sockets.firewall' => '']);
+    config(['orbit.rust_families' => '']);
     $this->getJson($url)->assertOk()->assertJsonPath('data.0.node_id', $this->target->id);
     Http::assertSentCount(1);
 });
 
 it('keeps Tool and Cluster requests on the public Gateway admission path', function (): void {
     config([
-        'orbit.rust_family_sockets.tool' => '/test/tool.sock',
-        'orbit.rust_family_sockets.cluster' => '/test/cluster.sock',
+        'orbit.rust_families' => 'tool,cluster',
+        'orbit.rust_socket' => '/test/backend.sock',
     ]);
     Http::fake();
 
@@ -73,7 +73,7 @@ it('keeps Tool and Cluster requests on the public Gateway admission path', funct
 
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    config(['orbit.rust_family_sockets.node' => '/test/node.sock']);
+    config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
     Http::fake();
 
     $this->postJson('/api/v1/nodes', [])->assertUnprocessable();
@@ -82,7 +82,7 @@ it('keeps node add on PHP when the Node family is enabled', function (): void {
 });
 
 it('forwards the matched route, normalized input and socket peer, preserving the public response and one Activity', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     $id = '11111111-2222-4333-8444-555555555555';
     $json = '{ "port": "9001", "label": "untrimmed  " }';
     Http::fake(fn () => Http::response(['data' => ['id' => 77], 'meta' => ['request_id' => $id]], 202,
@@ -113,7 +113,7 @@ it('forwards the matched route, normalized input and socket peer, preserving the
 });
 
 it('uses form fields before query defaults and keeps the original retry fingerprint when only the query changes', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
     $form = ['source' => 'any', 'label' => '   '];
     $server = ['CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'HTTP_IDEMPOTENCY_KEY' => 'form-retry'];
@@ -132,7 +132,7 @@ it('uses form fields before query defaults and keeps the original retry fingerpr
 });
 
 it('does not turn a plain-text JSON payload into mutation inputs', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
     $this->call('POST', $this->allow, server: [
         'CONTENT_TYPE' => 'text/plain', 'HTTP_X_ORBIT_INGRESS_FINGERPRINT' => str_repeat('f', 64),
@@ -141,7 +141,7 @@ it('does not turn a plain-text JSON payload into mutation inputs', function (): 
 });
 
 it('preserves backend error codes for clients and Activity', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['error' => ['code' => 'firewall.platform_unsupported', 'message' => 'Linux required.', 'details' => (object) []]], 422));
     $this->postJson($this->allow, ['port' => '9001'])->assertUnprocessable()
         ->assertJsonPath('error.code', 'firewall.platform_unsupported');
@@ -150,7 +150,7 @@ it('preserves backend error codes for clients and Activity', function (): void {
 
 it('announces the cached desired CLI version on a response served by Rust', function (): void {
     $peer = json_decode(file_get_contents(base_path('../../packages/php-sdk/fixtures/gateway/gateway-status/peer.json')), true, flags: JSON_THROW_ON_ERROR)['body']['data'];
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock', 'app.version' => $peer['version']]);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'app.version' => $peer['version']]);
     app()->instance(AgentDelivery::class, new AgentDelivery(resource_path('agent/frozen-manifest.json'), '/unused'));
     Cache::put('orbit:desired-fleet-state:v1:'.hash('sha256', $peer['version']), $peer['desired_fleet_state']);
     Http::fake(fn () => Http::response(['data' => []]));
@@ -161,7 +161,7 @@ it('announces the cached desired CLI version on a response served by Rust', func
 });
 
 it('answers an offline selected family without admitting the write through PHP', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(['*' => Http::failedConnection()]);
     $this->postJson($this->allow, ['port' => '9001'])->assertServiceUnavailable()
         ->assertJsonPath('error.code', 'firewall.gateway_unavailable');
@@ -169,8 +169,24 @@ it('answers an offline selected family without admitting the write through PHP',
         ->and(Activity::query()->where('command', 'firewall:allow')->sole()->error_code)->toBe('firewall.gateway_unavailable');
 });
 
+it('serves an excluded operation through PHP inside an enabled family', function (): void {
+    config([
+        'orbit.rust_families' => ' route, firewall ',
+        'orbit.rust_socket' => '/test/backend.sock',
+        'orbit.rust_excluded_operations' => ' firewall.allow ',
+    ]);
+    Http::fake(fn () => Http::response(['data' => ['served_by' => 'rust']]));
+
+    $this->postJson($this->allow, [])->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+    Http::assertNothingSent();
+
+    $this->getJson('/api/v1/firewall-rules')->assertOk()->assertJsonPath('data.served_by', 'rust');
+    Http::assertSentCount(1);
+});
+
 it('validates access before the idempotency header and never sends invalid header values to the socket', function (mixed $key): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();
     $headers = ['Idempotency-Key' => $key];
     $this->postJson($this->allow, ['port' => '9001'], $headers)
@@ -182,7 +198,7 @@ it('validates access before the idempotency header and never sends invalid heade
 })->with(['empty' => [''], 'multiple' => [['first', 'second']], 'line break' => ["key\r\nX-Orbit-Ingress-Peer: 127.0.0.1"]]);
 
 it('only sends the trusted Gateway SSH capture or its public error to the private firewall handler', function (): void {
-    config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock', 'orbit.rust_engine_socket' => '/test/worker.sock']);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_engine_socket' => '/test/worker.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
     $this->postJson($this->allow, ['port' => '9001'], ['X-Orbit-Firewall-Swamp' => 'untrusted'])->assertOk();
     $wire = Http::recorded()->first()[0]->header('X-Orbit-Firewall-Swamp')[0];
@@ -207,7 +223,7 @@ it('keeps the original Swamp start durable when the PHP queue rejects the enqueu
 });
 
 it('routes an enabled node family only after peer access and leaves other families on PHP', function (): void {
-    config(['orbit.rust_family_sockets.node' => '/test/node.sock']);
+    config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
     Http::fake(fn () => Http::response(['data' => ['served_by' => 'node-socket']]));
     $url = '/api/v1/nodes/'.$this->target->id;
 
@@ -232,7 +248,7 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
 
 it('routes standalone creation only on the selected PostgreSQL server', function (): void {
     config([
-        'orbit.rust_family_sockets.database_create' => '/test/database.sock',
+        'orbit.rust_families' => 'database_create', 'orbit.rust_socket' => '/test/database.sock',
         'orbit.rust_database_create_server' => 'isolated',
     ]);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
@@ -250,7 +266,7 @@ it('routes standalone creation only on the selected PostgreSQL server', function
 
     $this->postJson($url, [...$body, 'server' => 'other'])->assertNotFound();
     $this->postJson($url, [...$body, 'locale' => []])->assertUnprocessable();
-    config(['orbit.rust_family_sockets.database_create' => '']);
+    config(['orbit.rust_families' => '']);
     $this->postJson($url, $body)->assertServiceUnavailable();
     Http::assertSentCount(1);
     Http::assertSentCount(1);
@@ -301,7 +317,7 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
 });
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {
-    config(['orbit.rust_family_sockets.database_import' => '/test/database.sock']);
+    config(['orbit.rust_families' => 'database_import', 'orbit.rust_socket' => '/test/database.sock']);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     $process = Process::query()->create([
         'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'isolated',
@@ -328,7 +344,7 @@ it('sends an enabled database import through the authenticated family ingress', 
 
 it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
     config([
-        'orbit.rust_family_sockets.database_server_create' => '/test/valkey.sock',
+        'orbit.rust_families' => 'database_server_create', 'orbit.rust_socket' => '/test/valkey.sock',
         'orbit.rust_database_server_create_node' => (string) $this->target->id,
     ]);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
@@ -358,7 +374,7 @@ it('routes only fresh Valkey on the approved Node to the server creation worker'
 });
 
 it('serves database server reads in PHP with the Rust socket configured', function (): void {
-    config(['orbit.rust_family_sockets.database_server' => '/test/valkey.sock']);
+    config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/valkey.sock']);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     Http::fake();
     DatabaseServer::query()->create([
@@ -373,8 +389,8 @@ it('serves database server reads in PHP with the Rust socket configured', functi
 
 it('returns database server mutations to PHP only for explicit pre-admission declines', function (string $code, int $status): void {
     config([
-        'orbit.rust_family_sockets.database_server' => '/test/valkey.sock',
-        'orbit.rust_family_sockets.database_server_create' => '/test/valkey-create.sock',
+        'orbit.rust_families' => 'database_server,database_server_create',
+        'orbit.rust_socket' => '/test/valkey.sock',
         'orbit.rust_database_server_create_node' => (string) $this->target->id,
     ]);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);

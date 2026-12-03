@@ -55,7 +55,7 @@ it('binds a keyed fulfilled weekly routine to its worker and replays the same op
     }
 
     config(['orbit.rust_engine_socket' => $socket ?: '/fixture/worker.sock', 'orbit.engine.kinds' => ['project.routine']]);
-    config(['orbit.rust_family_sockets.project' => $socket ?: '/fixture/worker.sock']);
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => $socket ?: '/fixture/worker.sock']);
     if ($socket === false) {
         $this->postJson($url, [], ['Idempotency-Key' => 'routine-offline'])
             ->assertServiceUnavailable()->assertJsonPath('error.code', 'project.gateway_unavailable');
@@ -74,7 +74,7 @@ it('binds a keyed fulfilled weekly routine to its worker and replays the same op
         ->and($operation->state['engine']['start_pending'])->toBeTrue()
         ->and($operation->state['swamp_run_id'])->toBe('engine-'.$id)
         ->and($operation->state)->not->toHaveKey('swamp_start');
-    config(['orbit.rust_family_sockets.project' => '']);
+    config(['orbit.rust_families' => '']);
     $proof->deliverStart($operation);
     $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()->assertJsonPath('data.status', 'succeeded');
     expect($operation->refresh()->status->value)->toBe('succeeded')

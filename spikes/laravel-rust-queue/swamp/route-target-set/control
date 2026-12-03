@@ -11,7 +11,7 @@ export ORBIT_ENGINE_KINDS=route.target_set
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$D/ca/root.pem"
 if [[ $leg == rust ]]; then
     mkdir -m700 "$D/private"
-    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_ROUTE_SOCKET="$D/private/route.sock"
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/private/route.sock"
     export ORBIT_RUST_ROUTE_TARGET_SET=true
     export SPIKE_ROUTE_PHP_ROOT="$B/php/apps/gateway"
 fi

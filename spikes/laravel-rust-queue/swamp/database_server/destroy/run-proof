@@ -242,16 +242,16 @@ remote bash -ec '
         sleep 0.1
     done
     test -S "$SPIKE_FIREWALL_SOCKET"
-    export ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET="" ORBIT_RUST_DATABASE_SOCKET="" ORBIT_RUST_DATABASE_SERVER_SOCKET="" ORBIT_RUST_DATABASE_IMPORT_SOCKET="" ORBIT_RUST_DATABASE_USER_CREATE_SOCKET=""
+    export ORBIT_RUST_FAMILIES=""
     nohup php -S "10.45.0.1:$stock_port" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
     echo "$!" > "$stage/stock.pid"
-    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_SERVER_SOCKET="$stage/rust.sock" ORBIT_RUST_DATABASE_IMPORT_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_FAMILIES=database,database_server,database_import ORBIT_RUST_SOCKET="$stage/rust.sock"
     if [[ "$4" == create ]]; then
-        export ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET="$stage/rust.sock"
+        export ORBIT_RUST_FAMILIES="$ORBIT_RUST_FAMILIES,database_server_create"
         ORBIT_RUST_DATABASE_SERVER_CREATE_NODE=$(cat "$stage/node")
         export ORBIT_RUST_DATABASE_SERVER_CREATE_NODE
     elif [[ "$4" == user ]]; then
-        export ORBIT_RUST_DATABASE_USER_CREATE_SOCKET="$stage/rust.sock"
+        export ORBIT_RUST_FAMILIES="$ORBIT_RUST_FAMILIES,database_user_create"
     fi
     if [[ "$4" == close ]]; then
         source_app=$PWD

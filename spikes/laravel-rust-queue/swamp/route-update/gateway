@@ -40,15 +40,15 @@ export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")" ORBIT_ENGIN
 launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
 if [[ $owner == rust ]]; then
     mkdir -m700 "$D/sockets"
-    export ORBIT_RUST_ROUTE_SOCKET="$D/sockets/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock"
+    export ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/sockets/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock"
     export SPIKE_ROUTE_PLAN_CHECK="$B/candidate/spikes/laravel-rust-queue/bin/route-update-current.php"
     export SPIKE_ROUTE_PHP_ROOT="$php_root" SPIKE_TRACE_FAMILY_INGRESS=1
     test -r "$SPIKE_ROUTE_PLAN_CHECK" && test -r "$ORBIT_HOME/ca/root.pem" && test -r "$ORBIT_HOME/ca/root.key"
     : "${SPIKE_NATS_SEED_FILE:?}" "${ORBIT_EXECUTOR_SIGNING_KEY:?}"
-    SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" launch rust-api "$B/rust-gateway" serve
+    SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SOCKET" launch rust-api "$B/rust-gateway" serve
     launch rust-worker "$B/rust-gateway" engine:worker
-    for _ in {1..100}; do test -S "$ORBIT_RUST_ROUTE_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" && break; sleep .1; done
-    test -S "$ORBIT_RUST_ROUTE_SOCKET"; test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    for _ in {1..100}; do test -S "$ORBIT_RUST_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" && break; sleep .1; done
+    test -S "$ORBIT_RUST_SOCKET"; test -S "$ORBIT_RUST_ENGINE_SOCKET"
 else
     [[ $owner == php ]]
 fi

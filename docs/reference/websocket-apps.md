@@ -213,4 +213,4 @@ Reusing the existing public app Route avoids extra hostnames, DNS records, and T
 
 ## Rust development admission
 
-On a development Gateway, `ORBIT_RUST_WEBSOCKET_SOCKET` selects private Rust admission for sync and for keyed app creation, deletion, and rotation of unattached apps. PHP authenticates and validates the incoming request and encrypts new credentials before sending them to the listener. Reverb reports the applied revision to the Gateway, which uses that report to close the Operation. Configure `ORBIT_RUST_ENGINE_SOCKET` so the Gateway consumer relays notices from Rust.
+The `websocket` entry in `ORBIT_RUST_FAMILIES` selects private Rust admission for sync and for keyed app creation, deletion, and rotation of unattached apps. PHP authenticates and validates the incoming request and encrypts new credentials before sending them to the listener. Reverb reports the applied revision to the Gateway, which uses that report to close the Operation. Configure `ORBIT_RUST_ENGINE_SOCKET` so the Gateway consumer relays notices from Rust.

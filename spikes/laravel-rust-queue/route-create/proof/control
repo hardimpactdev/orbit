@@ -10,7 +10,7 @@ R="$D/routing"
 export ORBIT_ENGINE_KINDS=route.create
 if [[ $leg == rust ]]; then
     mkdir -m700 "$D/private"
-    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_ROUTE_SOCKET="$D/private/route.sock"
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/private/route.sock"
 fi
 mkdir -p "$D/ca"
 openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj '/CN=Orbit Route R2 proof'     -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'     -keyout "$D/ca/root.key" -out "$D/ca/root.pem" >/dev/null 2>&1

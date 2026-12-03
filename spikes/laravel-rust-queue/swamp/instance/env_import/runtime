@@ -172,7 +172,7 @@ services)
             export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
         fi
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
-        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/engine.sock"
         if [[ $case_name == sync_environment ]]; then
             export ORBIT_RUST_RECEIPT_PLANS=instance.sync_environment
         fi

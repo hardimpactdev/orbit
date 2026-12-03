@@ -19,6 +19,11 @@ checkout=/home/orbit/orbit
 app=$checkout/apps/gateway
 runtime=/opt/orbit-runtime/current
 engine=orbit-gateway-engine.service
+rust_units=(orbit-gateway-rust.service orbit-gateway-rust-worker.service)
+rust_service_account=orbit
+if [[ -f /etc/orbit/gateway-rust-user ]]; then
+  read -r rust_service_account </etc/orbit/gateway-rust-user
+fi
 # The scheduler: a timer that starts one schedule:run each minute, and that run (ADR 0269, part 3).
 scheduler=(orbit-gateway-scheduler.timer orbit-gateway-scheduler.service)
 claim=$checkout/swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim
@@ -69,9 +74,11 @@ verify_candidate() {
   if [[ $desired != "$cached" || $bind_changed == true ]] || ! enter "$candidate" systemctl is-active --quiet orbit-gateway-web.service; then
     user "$candidate" rm -f -- "$root/.gateway-env-digest"
     fresh=$(set -e; cache_config "$candidate")
+    enter "$candidate" systemctl restart "${rust_units[@]}"
     enter "$candidate" systemctl restart orbit-gateway-web.service
     printf '%s\n' "$fresh" | user "$candidate" tee "$root/.gateway-env-digest" >/dev/null
   fi
+  enter "$candidate" systemctl start "${rust_units[@]}"
   private_ready
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
@@ -883,6 +890,8 @@ case "$action" in
     for unit in "$engine" "${scheduler[@]}"; do
       enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/$unit" "/etc/systemd/system/$unit"
     done
+    enter "$prep" bash "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-rust-install" \
+      "$checkout/swamp/ansible/files/gateway-web" "$rust_service_account"
     # Prefix drop-ins reach the web, Horizon, schedule and Gateway Process units, also the Process units added later.
     for dropin in orbit-gateway-.service.d orbit-process-.service.d; do
       enter "$prep" install -D -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-fleet-proxy.conf" "/etc/systemd/system/$dropin/50-orbit-fleet-proxy.conf"
@@ -900,7 +909,8 @@ case "$action" in
     printf 'https://github.com/%s\n' "$1" | user "$prep" tee "$checkout/GATEWAY_ORIGIN" >/dev/null
     enter "$prep" install -d -m 0750 -o orbit -g orbit /home/orbit/web </dev/null
     # Run the same bounded extraction and digest validation used by host releases.
-    enter "$prep" env ORBIT_GATEWAY_WEB_GROUP=orbit ORBIT_GATEWAY_WEB_ARCHIVE_STDIN="${ORBIT_GATEWAY_WEB_ARCHIVE_STDIN:-0}" bash "$checkout/swamp/scripts/gateway-release-web.sh" "$id" "$@"
+    enter "$prep" env ORBIT_GATEWAY_WEB_GROUP=orbit ORBIT_GATEWAY_INSTALL_RUST=1 ORBIT_GATEWAY_WEB_ARCHIVE_STDIN="${ORBIT_GATEWAY_WEB_ARCHIVE_STDIN:-0}" bash "$checkout/swamp/scripts/gateway-release-web.sh" "$id" "$@"
+    enter "$prep" test -x /usr/local/libexec/orbit-gateway-rust
     user "$prep" ln -sfnT "releases/$id" /home/orbit/web/current
     # Sealed clones have independent web trees. Only the newly checked web build
     # belongs in the preparation snapshot; never traverse a symlink or a shared mount.
@@ -1041,7 +1051,7 @@ case "$action" in
       active_horizons "$prev" > "$journal/horizons"
       printf '%s\n' "$generations" > "$journal/generations"
       if grep -qxF orbit-agent-view.service "$journal/background"; then enter "$candidate" systemctl start orbit-agent-view.service; fi
-      enter "$candidate" systemctl enable orbit-gateway-web.service
+      enter "$candidate" systemctl enable orbit-gateway-web.service "${rust_units[@]}"
       # Set autostart after committing to forward recovery; a failed private build must stay disposable.
       # No on-disk or live traffic selection changes until the database has durably
       # rejected new admissions for all builders declared obsolete by this candidate.

@@ -41,13 +41,13 @@ mount --bind "$E/nsswitch.conf" /etc/nsswitch.conf
 readlink /proc/$$/ns/net""")
 replace("routing/start", '''SPIKE_FIREWALL_SOCKET="$socket" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
     for i in {1..100}; do test -S "$socket" && break; sleep .1; done
-    test -S "$socket" || { cat "$R/rust.log"; exit 1; }''', '''if [[ -n ${ORBIT_RUST_ROUTE_SOCKET:-} ]]; then
-        SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
-        for i in {1..100}; do test -S "$ORBIT_RUST_ROUTE_SOCKET" && break; sleep .1; done
-        test -S "$ORBIT_RUST_ROUTE_SOCKET"
+    test -S "$socket" || { cat "$R/rust.log"; exit 1; }''', '''if [[ -n ${ORBIT_RUST_SOCKET:-} ]]; then
+        SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
+        for i in {1..100}; do test -S "$ORBIT_RUST_SOCKET" && break; sleep .1; done
+        test -S "$ORBIT_RUST_SOCKET"
     fi''')
-replace("routing/start", 'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket" ;;',
-        'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="" ;;')
+replace("routing/start", 'start|rust) export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$socket" ;;',
+        'start|rust) : ;;')
 replace("routing/start", 'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=route-test -addext \'subjectAltName=IP:127.0.0.1\' -keyout "$R/key" -out "$R/cert" 2>/dev/null', '''openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.orbit -keyout "$R/key" -out "$R/csr" 2>/dev/null
     openssl x509 -req -in "$R/csr" -CA "$D/ca/root.pem" -CAkey "$D/ca/root.key" -set_serial 20 -days 1 -extfile <(echo subjectAltName=IP:10.231.0.1,DNS:gateway.orbit,DNS:swamp.orbit) -out "$R/cert" 2>/dev/null''')
 replace("routing/start", "https://127.0.0.1:18443 {", "https://10.231.0.1:18443, https://gateway.orbit {")

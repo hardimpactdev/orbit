@@ -12,6 +12,7 @@ use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustEngineWorker;
@@ -60,7 +61,7 @@ final readonly class RustInstanceAdmission
         $binding = ['schema' => 1, 'operation_version' => 1, 'node_id' => $instance->node_id,
             'instance_id' => $instance->id, 'runtime_id' => $runtime->id, 'project' => $runtime->incus_project,
             'container' => $runtime->container_name, 'marker' => $input['marker'], 't3_server' => $runtime->t3_port !== null];
-        $socket = config()->string('orbit.rust_family_sockets.instance');
+        $socket = RustGatewayRouting::socket('instance');
         try {
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(3)
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])

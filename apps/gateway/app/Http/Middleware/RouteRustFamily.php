@@ -12,6 +12,7 @@ use App\Domain\DatabaseConnections\RustDatabaseScope;
 use App\Domain\DatabaseServers\DatabaseServerProcess;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Processes\ProcessSpecification;
 use App\Domain\Processes\ProcessTargetResolver;
 use App\Domain\Schedules\RustScheduleCron;
@@ -51,7 +52,7 @@ final readonly class RouteRustFamily
     /** @param Closure(Request): Response $next */
     public function handle(Request $request, Closure $next, string $family): Response
     {
-        $socket = self::socket($family);
+        $socket = RustGatewayRouting::socket($family);
         if ($socket === '') {
             return $next($request);
         }
@@ -60,9 +61,11 @@ final readonly class RouteRustFamily
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
         }
-        if ($route->named('node:add')) {
+        $operation = StartsOperation::forRoute($route);
+        if ($operation !== null && RustGatewayRouting::excludes($operation->requestKind($request))) {
             return $next($request);
         }
+
         if ($family === 'instance') {
             RustInstanceAdmission::select($request, $route);
 
@@ -166,11 +169,6 @@ final readonly class RouteRustFamily
         }
 
         return $this->forward($request, $family, $socket);
-    }
-
-    private static function socket(string $family): string
-    {
-        return config()->string("orbit.rust_family_sockets.{$family}");
     }
 
     private function freshValkey(Request $request): bool

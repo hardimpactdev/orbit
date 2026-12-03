@@ -35,7 +35,7 @@ replace('routing/start', '''    SPIKE_FIREWALL_SOCKET="$socket" SPIKE_TRACE_FAMI
         for i in {1..100}; do test -S "$ORBIT_RUST_PROCESS_SOCKET" && break; sleep .1; done
         test -S "$ORBIT_RUST_PROCESS_SOCKET" || { cat "$R/rust.log"; exit 1; }
     fi''')
-replace('routing/start', 'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket" ;;', 'start|rust) unset ORBIT_RUST_FIREWALL_SOCKET ;;')
+replace('routing/start', 'start|rust) export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$socket" ;;', 'start|rust) unset ORBIT_RUST_FAMILIES ;;')
 replace('routing/start', 'firewall_owner=$([[ $action == php ]] && echo php || echo rust)',
         'process_admission=$([[ -n ${ORBIT_RUST_PROCESS_SOCKET:-} ]] && echo rust || echo php)')
 routing = root / 'routing/start'

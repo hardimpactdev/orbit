@@ -27,7 +27,7 @@ beforeEach(function (): void {
     $gateway->roles()->create(['role' => 'gateway', 'status' => 'active']);
     $this->gateway = $gateway;
     $this->withServerVariables(['REMOTE_ADDR' => $gateway->wireguard_ip]);
-    config()->set('orbit.rust_family_sockets.websocket', '/fixture/websocket.sock');
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/fixture/websocket.sock']);
     config()->set('orbit.rust_engine_socket', '/fixture/engine.sock');
 });
 
@@ -124,10 +124,10 @@ it('keeps a known attachment on stock before preparing any secret', function ():
 
 it('keeps exact public replay and reports selected drift or a bad rollout without a second write', function (): void {
     $app = app(WebSocketAppIssuer::class)->issue('target');
-    config()->set('orbit.rust_family_sockets.websocket', '');
+    config(['orbit.rust_families' => '']);
     $key = ['Idempotency-Key' => 'original'];
     $id = $this->postJson('/api/v1/websocket-apps/target/rotate', [], $key)->assertAccepted()->json('data.id');
-    config()->set('orbit.rust_family_sockets.websocket', '/fixture/websocket.sock');
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/fixture/websocket.sock']);
     $invalid = rustRotateReceipt($this->gateway->id);
     $invalid['input']['app']['instance_rollout']['requires_reload'] = false;
     Http::fakeSequence('http://127.0.0.1/api/v1/websocket-apps/target/rotate')

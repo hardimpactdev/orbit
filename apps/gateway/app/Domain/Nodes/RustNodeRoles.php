@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Nodes;
 
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Processes\CommandDeadline;
 use App\Models\Node;
@@ -43,7 +44,7 @@ final readonly class RustNodeRoles
     /** @param array<string, mixed> $input */
     private function send(Request $request, string $method, string $path, array $input): ?JsonResponse
     {
-        $socket = config()->string('orbit.rust_family_sockets.node_roles');
+        $socket = RustGatewayRouting::socket('node_roles');
         if ($socket === '') {
             return null;
         }

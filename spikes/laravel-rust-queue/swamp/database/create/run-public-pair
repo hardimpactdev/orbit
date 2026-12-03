@@ -76,9 +76,7 @@ remote sh -ec '
     umask 077
     stage=$1
     cd "$stage/gateway"
-    export ORBIT_RUST_DATABASE_SOCKET="$stage/absent.sock"
-    export ORBIT_RUST_DATABASE_SERVER_SOCKET="$ORBIT_RUST_DATABASE_SOCKET"
-    export ORBIT_RUST_DATABASE_USER_SOCKET="$ORBIT_RUST_DATABASE_SOCKET"
+    export ORBIT_RUST_FAMILIES=database,database_server,database_user ORBIT_RUST_SOCKET="$stage/absent.sock"
     nohup php -S "10.45.0.1:$2" public/index.php >"$stage/php.log" 2>&1 </dev/null &
     echo "$!" > "$stage/php.pid"
     for i in $(seq 1 50); do

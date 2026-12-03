@@ -1,0 +1,197 @@
+#!/bin/bash
+# Run only on a disposable nested Gateway, as root via the Swamp proof workflow.
+set -Eeuo pipefail
+
+[[ $(hostname) == nested-gateway && $(id -u) == 0 ]]
+root=/home/orbit/orbit
+app=$root/apps/gateway
+assets=$root/swamp/ansible/files/gateway-web
+staged=/run/orbit-rust-packaging
+php=/opt/orbit-runtime/current/php/8.5/bin/php
+web=orbit-gateway-web.service
+api=orbit-gateway-rust.service
+worker=orbit-gateway-rust-worker.service
+engine=orbit-gateway-engine.service
+units=("$web" "$api" "$worker" "$engine" nats-server.service)
+
+cd "$app"
+test -s "$staged/release.zip"
+test -x "$staged/nats-server"
+test -x "$php"
+test -x "${php%/*}/frankenphp"
+for unit in "${units[@]}"; do
+    ! systemctl cat "$unit" >/dev/null 2>&1 || { echo "existing unit: $unit" >&2; exit 1; }
+done
+test ! -e /etc/orbit/gateway-web
+test ! -e /home/orbit/web
+test ! -e /usr/local/libexec/orbit-gateway-rust
+test ! -e /usr/local/bin/nats-server
+test ! -e /etc/nats/nats.conf
+
+proof=$(mktemp -d /run/orbit-rust-proof.XXXXXXXX)
+chown orbit:orbit "$proof"
+chmod 0700 "$proof"
+
+cleanup() {
+    if [[ -n ${operation:-} && -z ${rollback:-} ]]; then
+        cache_config '' && systemctl restart "$web" && wait_web &&
+            expect_status 202 "$firewall/remove" -H 'Content-Type: application/json' --data "$rule" &&
+            wait_operation "$(field data id)" || echo 'firewall cleanup failed' >&2
+    fi
+    systemctl stop "${units[@]}" >/dev/null 2>&1 || true
+    for unit in "${units[@]}"; do
+        rm -f -- "/etc/systemd/system/$unit" "/run/systemd/system/$unit.d/90-orbit-proof.conf"
+        rmdir -- "/run/systemd/system/$unit.d" 2>/dev/null || true
+    done
+    systemctl daemon-reload
+    rm -rf -- "$proof" /home/orbit/web /etc/orbit/gateway-web
+    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/bin/nats-server /etc/nats/nats.conf
+}
+trap cleanup EXIT
+trap 'printf "proof failed at line %s\n" "$LINENO" >&2' ERR
+
+as_gateway() { runuser -u orbit -- "$@"; }
+cache_config() {
+    as_gateway bash -eu -c '
+        set -a
+        source "$1/credentials"
+        export APP_CONFIG_CACHE="$1/config.php" ORBIT_RUST_FAMILIES="$2"
+        export APP_PACKAGES_CACHE="$1/packages.php" APP_SERVICES_CACHE="$1/services.php"
+        "$3" artisan config:cache --no-interaction --quiet
+        chmod 0600 "$APP_CONFIG_CACHE"
+    ' proof "$proof" "$1" "$php"
+}
+
+# The production launcher uses the same Laravel cache and derives the NATS Gateway user from this account seed.
+as_gateway "$php" >"$proof/credentials" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+echo 'ORBIT_NATS_SEED=', App\Infrastructure\Engine\NatsCredentials::newSeed(), "\n";
+echo 'ORBIT_EXECUTOR_SIGNING_KEY=', base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair())), "\n";
+PHP
+chown orbit:orbit "$proof/credentials"
+chmod 0600 "$proof/credentials"
+bash "$assets/orbit-gateway-rust-install" "$assets" orbit
+cache_config ''
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" artisan migrate --force --no-interaction --quiet
+
+getent passwd nats >/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin nats
+install -D -m 0755 "$staged/nats-server" /usr/local/bin/nats-server
+install -d -m 0755 /etc/nats
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$config = App\Infrastructure\Engine\GatewayBus::config() ?? throw new RuntimeException('fixture bus unconfigured');
+file_put_contents(getenv('APP_CONFIG_CACHE').'.nats', $config);
+file_put_contents(getenv('APP_CONFIG_CACHE').'.unit', App\Infrastructure\Engine\GatewayBus::serverUnit($config));
+PHP
+install -m 0644 "$proof/config.php.nats" /etc/nats/nats.conf
+install -m 0644 "$proof/config.php.unit" /etc/systemd/system/nats-server.service
+
+install -d -m 0750 -o orbit -g orbit /home/orbit/web
+sha=$(git -c safe.directory="$root" -C "$root" rev-parse --short=12 HEAD)
+digest=$(sha256sum "$staged/release.zip" | cut -d' ' -f1)
+size=$(stat -c %s "$staged/release.zip")
+ORBIT_GATEWAY_INSTALL_RUST=1 ORBIT_GATEWAY_WEB_GROUP=orbit ORBIT_GATEWAY_WEB_ARCHIVE_STDIN=1 \
+    bash "$root/swamp/scripts/gateway-release-web.sh" "$sha" hardimpactdev/orbit 0 "$size" "$digest" <"$staged/release.zip"
+as_gateway ln -s "releases/$sha" /home/orbit/web/current
+test ! -e /home/orbit/web/current/.orbit-gateway-rust
+
+address=10.45.0.1
+target=3
+install -D -m 0644 "$assets/Caddyfile" /etc/orbit/gateway-web/Caddyfile
+printf 'GATEWAY_BIND_ADDRESS=%s\nGATEWAY_TRUSTED_PROXY=127.0.0.1\nGATEWAY_PORT=18080\n' "$address" >/etc/orbit/gateway-web/runtime.env
+install -m 0644 "$assets/$web" "$assets/$engine" /etc/systemd/system/
+for unit in "$web" "$api" "$worker" "$engine"; do
+    dir=/run/systemd/system/$unit.d
+    install -d "$dir"
+    printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
+done
+printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
+systemctl daemon-reload
+systemctl start nats-server.service
+proof_started=$(date --iso-8601=seconds)
+systemctl start "$api" "$worker" "$engine" "$web"
+
+http() {
+    curl --noproxy '*' -sS --max-time 4 -H 'Accept: application/json' "http://$address:18080$1" "${@:2}"
+}
+expect_status() {
+    local expected=$1
+    shift
+    test "$(http "$@" -o "$proof/reply" -w '%{http_code}')" = "$expected"
+}
+field() {
+    python3 -c 'import json, sys; value=json.load(open(sys.argv[1])); print(value[sys.argv[2]][sys.argv[3]])' "$proof/reply" "$1" "$2"
+}
+wait_operation() {
+    local operation=$1
+    for ((attempt=0; attempt<100; attempt++)); do
+        expect_status 200 "/api/v1/operations/$operation"
+        case $(field data status) in
+            succeeded) return ;;
+            failed|cancelled|interrupted) return 1 ;;
+        esac
+        sleep 0.3
+    done
+    return 1
+}
+
+wait_web() {
+    for ((attempt=0; attempt<100; attempt++)); do
+        if http /up --fail >/dev/null 2>&1; then return; fi
+        sleep 0.2
+    done
+    http /up -o /dev/null -w "Gateway /up status %{http_code}\n" >&2 || true
+    return 1
+}
+wait_web
+systemctl is-active --quiet "$api"
+systemctl is-active --quiet "$worker"
+socket=/run/orbit-gateway-rust/http.sock
+test "$(stat -c '%a:%U' "${socket%/*}")" = 700:orbit
+test "$(stat -c '%a:%U' "$socket")" = 600:orbit
+if runuser -u nobody -- curl --max-time 2 --silent --unix-socket "$socket" http://localhost/; then
+    echo 'unauthorized local account reached the listener' >&2
+    exit 1
+fi
+# Root bypasses the file modes, so this additionally exercises the server's peer check.
+test "$(curl --max-time 2 --silent --unix-socket "$socket" -o /dev/null -w '%{http_code}' http://127.0.0.1/api/v1/firewall-rules)" = 403
+
+expect_status 200 '/api/v1/firewall-rules'
+! journalctl -u "$api" --since "$proof_started" -o cat --no-pager | grep -q '^family-ingress '
+cache_config firewall
+systemctl restart "$web"
+wait_web
+firewall="/api/v1/nodes/$target/firewall-rules"
+rule='{"port":"49283","protocol":"tcp","source":"10.45.0.1/32"}'
+expect_status 202 "$firewall/allow" -H 'Content-Type: application/json' --data "$rule"
+operation=$(field data id)
+wait_operation "$operation"
+journalctl -u "$api" --since "$proof_started" -o cat --no-pager | grep -F "family-ingress [\"POST\",\"$firewall/allow\",\"$address\",202]"
+
+old_pid=$(systemctl show -p MainPID --value "$api")
+systemctl kill --kill-whom=main --signal=KILL "$api"
+for ((attempt=0; attempt<30; attempt++)); do
+    if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+test -S "$socket"
+expect_status 503 '/api/v1/firewall-rules'
+test "$(field error code)" = firewall.gateway_unavailable
+for ((attempt=0; attempt<100; attempt++)); do
+    if systemctl is-active --quiet "$api" && [[ $(systemctl show -p MainPID --value "$api") != "$old_pid" ]]; then break; fi
+    sleep 0.2
+done
+expect_status 200 '/api/v1/firewall-rules'
+
+cache_config ''
+systemctl restart "$web"
+wait_web
+expect_status 202 "$firewall/remove" -H 'Content-Type: application/json' --data "$rule"
+rollback=$(field data id)
+wait_operation "$rollback"
+! journalctl -u "$api" --since "$proof_started" -o cat --no-pager | grep -Fq "family-ingress [\"POST\",\"$firewall/remove\""
+printf 'rust_operation=%s php_operation=%s default=php sigkill=503 recovered=ready peer=denied\n' "$operation" "$rollback"

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Called inside the preparation guest. The release phase supplies the verified artifact separately.
+set -euo pipefail
+
+assets=$1
+service_account=${2:-orbit}
+[[ $service_account =~ ^[a-z_][a-z0-9_-]*$ ]]
+id "$service_account" >/dev/null
+
+for unit in orbit-gateway-rust.service orbit-gateway-rust-worker.service; do
+    rendered=$(mktemp)
+    sed "s/^User=orbit$/User=$service_account/" "$assets/$unit" >"$rendered"
+    install -o root -g root -m 0644 "$rendered" "/etc/systemd/system/$unit"
+    rm -f -- "$rendered"
+done
+systemctl daemon-reload

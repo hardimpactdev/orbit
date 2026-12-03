@@ -6,6 +6,7 @@ namespace App\Domain\Instances;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineStepRefusal;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Operation;
@@ -24,7 +25,8 @@ final readonly class RustInstanceDestroy
     public function requested(array $input): bool
     {
         return request()->routeIs('instance:destroy')
-            && config()->string('orbit.rust_family_sockets.instance') !== ''
+            && ! RustGatewayRouting::excludes(InstanceDestroyEngineFlow::Kind)
+            && RustGatewayRouting::socket('instance') !== ''
             && self::qualified($input)
             && $this->worker->supportsLocalPlan(self::Plan);
     }

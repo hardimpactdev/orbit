@@ -9,11 +9,12 @@ use std::process::ExitCode;
 use laravel::Application;
 use laravel::axum::{
     self,
-    extract::{ConnectInfo, Request},
+    extract::{ConnectInfo, Request, connect_info::Connected},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
 };
+use tokio::net::UnixListener;
 
 /// Keep the lock for the listener's entire lifetime. After a crash the lock is released
 /// by the kernel, allowing the next process to remove just its predecessor's socket.
@@ -58,25 +59,91 @@ pub(crate) fn bind_private(path: &Path) -> io::Result<(tokio::net::UnixListener,
     Ok((listener, lock))
 }
 
+#[derive(Clone, Copy)]
+struct UnixPeer(Option<u32>);
+
+impl Connected<axum::serve::IncomingStream<'_, UnixListener>> for UnixPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, UnixListener>) -> Self {
+        Self(
+            stream
+                .io()
+                .peer_cred()
+                .ok()
+                .map(|credentials| credentials.uid()),
+        )
+    }
+}
+
+fn trusted_peer_uid() -> io::Result<u32> {
+    match std::env::var("ORBIT_RUST_PHP_UID") {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ORBIT_RUST_PHP_UID")),
+        Err(std::env::VarError::NotPresent) => Ok(crate::unix_descriptor::owner()),
+        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+    }
+}
+
+fn notify_ready() -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let address = match address.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(address)?,
+    };
+    UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
 pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> ExitCode {
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .and_then(|rt| {
             rt.block_on(async {
+                let trusted_uid = trusted_peer_uid()?;
                 let app = app?;
                 app.boot().await.map_err(io::Error::other)?;
                 let (listener, _lock) = bind_private(path)?;
+                let recovery = if forward_peer {
+                    None
+                } else {
+                    Some(
+                        app.scope(async || laravel::task::spawn(crate::engine::recover_worker_runs()))
+                            .await,
+                    )
+                };
+                let mut router = app.into_router();
                 if forward_peer {
-                    let router = app.into_router().layer(middleware::from_fn(original_peer));
-                    return axum::serve(listener, router).await;
+                    router = router.layer(middleware::from_fn(original_peer));
                 }
-                let recovery = app
-                    .scope(async || laravel::task::spawn(crate::engine::recover_worker_runs()))
-                    .await;
-                tokio::select! {
-                    result = axum::serve(listener, app.into_router()) => result,
-                    result = recovery => Err(io::Error::other(format!("engine recovery stopped: {result:?}"))),
+                let router = router.layer(middleware::from_fn(
+                    move |ConnectInfo(peer): ConnectInfo<UnixPeer>,
+                          request: Request,
+                          next: Next| async move {
+                        if peer.0 != Some(trusted_uid) {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        Ok(next.run(request).await)
+                    },
+                ));
+                notify_ready()?;
+                let server = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<UnixPeer>(),
+                );
+                if let Some(recovery) = recovery {
+                    tokio::select! {
+                        result = server => result,
+                        result = recovery => Err(io::Error::other(format!("engine recovery stopped: {result:?}"))),
+                    }
+                } else {
+                    server.await
                 }
             })
         });
@@ -114,10 +181,15 @@ impl PhpIngress {
         }
         let fingerprint = fingerprint.map(str::to_owned);
         use base64::Engine as _;
-        let swamp = headers.get("x-orbit-firewall-swamp").map(|header| {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(header.as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)?;
-            serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
-        }).transpose()?;
+        let swamp = headers
+            .get("x-orbit-firewall-swamp")
+            .map(|header| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(header.as_bytes())
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+            })
+            .transpose()?;
         Ok(Self { fingerprint, swamp })
     }
 }

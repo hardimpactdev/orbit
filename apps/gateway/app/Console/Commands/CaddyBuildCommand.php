@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\NativeCaddyPublicationInput;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyfileSiteDiff;
@@ -81,7 +82,7 @@ final class CaddyBuildCommand extends Command
     {
         try {
             app(NativeCaddyPublicationInput::class)->forNode($node);
-            $operationId = config()->string('orbit.rust_family_sockets.route') !== ''
+            $operationId = RustGatewayRouting::socket('route') !== ''
                 ? app(RustCaddyBuild::class)->admit($node)
                 : $operations->execute('route.caddy_converge', 'node_route_projection', $node->id, $node->id,
                     ['reason' => 'Manual Caddy build'], 'console', null)->id;

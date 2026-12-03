@@ -32,7 +32,7 @@ beforeEach(function (): void {
 });
 
 it('selects only the strict keep-items boolean in the request body', function (): void {
-    config(['orbit.rust_family_sockets.vault' => '/test/vault.sock']);
+    config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
 
     $this->deleteJson($this->route, ['keep_items' => 'true'])->assertUnprocessable();
@@ -44,7 +44,7 @@ it('selects only the strict keep-items boolean in the request body', function ()
 });
 
 it('forwards authorized retention with its keyed identity and a redacted capture', function (): void {
-    config(['orbit.rust_family_sockets.vault' => '/test/vault.sock']);
+    config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
 
     $this->caller->accessibleNodes()->detach();
@@ -70,7 +70,7 @@ it('replays a stock keep-items receipt through the common boundary even after co
     $body = ['keep_items' => true];
     $stock = $this->deleteJson($this->route, $body, $headers)->assertAccepted()->assertJsonPath('data.status', 'succeeded');
     expect($this->settings->configuration())->toBeNull();
-    config(['orbit.rust_family_sockets.vault' => '/test/vault.sock']);
+    config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
 
     $this->deleteJson($this->route, $body, $headers)->assertAccepted()->assertJsonPath('data.id', $stock->json('data.id'));
     $this->deleteJson($this->route, ['keep_items' => false], $headers)->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
@@ -79,7 +79,7 @@ it('replays a stock keep-items receipt through the common boundary even after co
 });
 
 it('keeps the configured state when the selected socket cannot be reached', function (): void {
-    config(['orbit.rust_family_sockets.vault' => '/test/vault.sock']);
+    config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
     Http::fake(['*' => Http::failedConnection()]);
     $this->deleteJson($this->route, ['keep_items' => true])->assertServiceUnavailable()->assertJsonPath('error.code', 'vault.gateway_unavailable');
     expect($this->settings->configuration())->not->toBeNull()->and(Operation::query()->count())->toBe(0);

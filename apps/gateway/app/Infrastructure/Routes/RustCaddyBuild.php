@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Infrastructure\Routes;
 
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use Illuminate\Http\Client\ConnectionException;
@@ -14,7 +15,7 @@ final readonly class RustCaddyBuild
 {
     public function admit(Node $node): int
     {
-        $socket = config()->string('orbit.rust_family_sockets.route');
+        $socket = RustGatewayRouting::socket('route');
         if ($socket === '' || config()->string('orbit.rust_engine_socket') === '') {
             throw new ResourceOperationException('route.publication_unavailable', 'The private Caddy publication handler and worker must both be configured.', 503);
         }
