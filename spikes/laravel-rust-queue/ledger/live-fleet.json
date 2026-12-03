@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:07:54Z",
+  "updated_at": "2026-12-03T03:11:35Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -11,7 +11,7 @@
     "active_instances": 5,
     "running_subagents": 2,
     "in_progress_families_count": 3,
-    "in_progress_operations_count": 6,
+    "in_progress_operations_count": 7,
     "reviewed_families_approved": 18
   },
   "instances": [
@@ -56,7 +56,7 @@
         }
       ],
       "completed_subagents_count": 4,
-      "summary": "Vault\u2019s expanded pair passed on both owners. It covered trash replacement, marker adoption, and delete. The Rust failure cases also settled as not applied and released their fences. The same-build keep-items teardown is the final check before Vault re-review."
+      "summary": " and sync remediation re-review](conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/thread:delegated-task:command:mcp:82115c5f-35e7-479e-9e00-c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f) is underway, and the final scoped checks are running."
     },
     {
       "name": "mig-tasks-sabre",
@@ -109,7 +109,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "b3f692dd68",
+      "head_sha": "b6ae5705b5",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -126,20 +126,20 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "I\u2019ll use the Gateway migration skill and resume both workstreams. Complete will take the live Swamp slot first. Fleet stays held, and the Opus review starts once Complete and Finalize are proven."
+      "summary": "ion and installation, directory copying, and guarded publication. Finalize\u2019s descriptor-pinned helper passed the ten native Git tests. The stock Conn fixture reached reserve and returned HTTP 409. I\u2019m rerunning with diagnostics that report only the error code."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "ee275c7cf6",
+      "head_sha": "6e755e00fb",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
       ],
@@ -161,7 +161,7 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "24%",
+      "root_disk_pct": "25%",
       "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
@@ -169,10 +169,13 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "instance.complete",
+        "instance.migrate"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "d PHPStan. Stock Create now gets through its signed clone, fetch, prepare, start, checkout, and T3 steps. Its remaining failure is the SSH workspace baseline. Migrate is testing whether a fixture-owned tmpfs avoids the copied host filesystem\u2019s ID-map conflict."
+      "summary": "teway recorded the migrated Instance, first seed, retained checkout, and Route. The outer observer then hit a missing `jq` dependency. The agent switched it to installed Python and queued a rerun. Rust Migrate still needs its full runtime and settlement graph."
     },
     {
       "name": "mig-conn-shark",
@@ -208,7 +211,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "cluster",
         "tool",
@@ -262,7 +265,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:07:54Z"
+      "updated_at": "2026-12-03T03:11:35Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -270,7 +273,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:07:54Z"
+      "updated_at": "2026-12-03T03:11:35Z"
     },
     "vault": {
       "instance": "mig-core-ops-sabre",
@@ -278,7 +281,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Vault settlement and sync remediation re-review",
       "status": "running",
-      "updated_at": "2026-12-03T03:07:54Z"
+      "updated_at": "2026-12-03T03:11:35Z"
     }
   },
   "in_progress_operations": {
@@ -310,6 +313,15 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "instance.migrate": {
+      "instance": "mig-instance-provision",
+      "family": "instance",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Coordinator active on migration/instance-provision",
+      "status": "running",
+      "updated_at": "2026-12-03T03:11:35Z"
+    },
     "instance.start": {
       "instance": "mig-instance-deploy",
       "family": "instance",
@@ -324,7 +336,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Vault settlement and sync remediation re-review",
       "status": "running",
-      "updated_at": "2026-12-03T03:07:54Z"
+      "updated_at": "2026-12-03T03:11:35Z"
     }
   },
   "family_reviews": {
