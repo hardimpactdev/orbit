@@ -90,14 +90,14 @@ impl<'a> StoredCatalog<'a> {
         Self::capture_with_contributions(tx, node_id, config, contributions).await
     }
 
-    /// Build the same catalog from descriptors already obtained from the private provider.
-    pub(crate) async fn capture_with_contributions(
+    /// Use the Node-bound contributions fetched from the worker before opening the writer.
+    pub async fn capture_with_contributions(
         tx: &mut AnyTransaction<'_>,
         node_id: i64,
         config: Config<'a>,
         contributions: Contributions,
     ) -> laravel::Result<Self> {
-        contributions.assert_node(node_id)?;
+        contributions.check_node(node_id)?;
         let routes = super::catalog_routes::capture(tx, node_id).await?;
         let mut catalog = Self::from_sources(tx, node_id, config, contributions).await?;
         catalog.routes = routes;
