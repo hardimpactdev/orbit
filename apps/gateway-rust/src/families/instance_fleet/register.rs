@@ -8,6 +8,7 @@ use crate::engine::now_ms;
 use crate::families::EngineHandler;
 use crate::families::instance::admission::{
     registration_protection_available, registration_protection_order,
+    registration_reservation_matches,
 };
 
 const KIND: &str = "instance.register";
@@ -50,23 +51,9 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             && current.input == row.input
             && current.node_id == row.node_id
         {
-            let admitted = tx
-                .query(
-                    "select count(*) from instances i join nodes n on i.node_id=n.id
-                where i.id=? and i.status='reserved' and i.node_id=? and i.project_id=?
-                and i.registration_request_id=? and i.registration_source_digest is ?
-                and i.checkout_path=? and n.user=?",
-                )
-                .bind(row.target_id)
-                .bind(row.node_id)
-                .bind(input["project_id"].as_i64().ok_or_else(incompatible)?)
-                .bind(input["registration_id"].as_str().ok_or_else(incompatible)?)
-                .bind(input["source_digest"].as_str())
-                .bind(input["checkout"].as_str())
-                .bind(input["user"].as_str())
-                .scalar::<i64>()
-                .await?;
-            if admitted != Some(1) {
+            if !registration_reservation_matches(&mut tx, row.target_id, row.node_id, &input)
+                .await?
+            {
                 return Err(incompatible());
             }
             if current.cancel_requested_at.is_some() {
