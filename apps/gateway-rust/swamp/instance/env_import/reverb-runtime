@@ -28,7 +28,7 @@ CADDY
     chmod u+w "$base/reverb-app/bootstrap/cache"
     (
         cd "$base/reverb-app"
-        php "$base/reverb.php" "$base/keys/reverb-tenant"
+        BROADCAST_CONNECTION=null php "$base/reverb.php" "$base/keys/reverb-tenant"
     ) >"$base/reverb.log" 2>&1 &
     caddy run --config "$base/Caddyfile" --adapter caddyfile >"$base/caddy.log" 2>&1 &
     for ((i=0;i<100;i++)); do
