@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:31:12Z",
+  "updated_at": "2026-12-03T03:33:55Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -19,7 +19,7 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "0d5fa4e25f",
+      "head_sha": "d66a7a25c7",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
@@ -55,7 +55,7 @@
         }
       ],
       "completed_subagents_count": 8,
-      "summary": "The workspace is clean, and both filesystems are below the limit. I\u2019ll use the Gateway migration skill for the AI Router admission and proof work. The two Codex workers are handling host prerequisites and receipt recovery separately."
+      "summary": "oved Analytics and Metrics with no blocking findings. Both approvals are committed at their reviewed source pin. For AI Router, the host and receipt work has passed targeted tests, and the task guard proof harness is being prepared for a distinct witness Node."
     },
     {
       "name": "mig-tasks-sabre",
@@ -108,13 +108,13 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "a4d1d2d833",
+      "head_sha": "9651877185",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "33%",
+      "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
@@ -135,18 +135,18 @@
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "25%",
-      "inner_pool_pct": "60%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "instance"
       ],
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 3,
-      "summary": "and a tunnel-ready seed. Shark provides 1,000,000 mapped IDs and 5 GiB each. Nine focused Rust tests, 93 serial Gateway tests, and the ordinary component regression passed. The worktree is clean, and disk usage ended at 25% on `/` and 60% on `/srv/inner-pool`."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-instance-provision",
@@ -169,7 +169,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "I\u2019ll resume with the migrate-gateway-operation skill and check the current branch and subagent state before continuing Migrate. The Claude review remains gated on its paired live proof."
+      "summary": "The branch contains five proven operations. Migrate now has Gateway admission and publication-hold wiring, and its stock leg has been captured. The Rust runtime and first-seed readback are still in progress. Both filesystems are below the 75% limit."
     },
     {
       "name": "mig-conn-shark",
@@ -259,7 +259,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:31:12Z"
+      "updated_at": "2026-12-03T03:33:55Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -267,7 +267,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:31:12Z"
+      "updated_at": "2026-12-03T03:33:55Z"
     }
   },
   "in_progress_operations": {
