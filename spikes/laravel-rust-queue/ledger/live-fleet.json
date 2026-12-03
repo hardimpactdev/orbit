@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T00:50:44Z",
+  "updated_at": "2026-12-03T01:00:51Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -250,7 +250,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:50:44Z"
+      "updated_at": "2026-12-03T01:00:51Z"
     },
     "instance": {
       "instance": "mig-instance-provision",
@@ -258,7 +258,7 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "activity": "Coordinator active on migration/instance-provision",
       "status": "running",
-      "updated_at": "2026-12-03T00:50:44Z"
+      "updated_at": "2026-12-03T01:00:51Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -266,7 +266,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 14 \u2014 Node Remove end-to-end",
       "status": "running",
-      "updated_at": "2026-12-03T00:50:44Z"
+      "updated_at": "2026-12-03T01:00:51Z"
     }
   },
   "in_progress_operations": {
@@ -291,7 +291,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:50:44Z"
+      "updated_at": "2026-12-03T01:00:51Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -342,7 +342,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 14 \u2014 Node Remove end-to-end",
       "status": "running",
-      "updated_at": "2026-12-03T00:50:44Z"
+      "updated_at": "2026-12-03T01:00:51Z"
     }
   },
   "family_reviews": {
