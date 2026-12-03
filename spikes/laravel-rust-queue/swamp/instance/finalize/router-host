@@ -52,14 +52,12 @@ print(json.dumps(payload))
         systemd-run --quiet --unit=finalize-proof-router \
             /usr/local/bin/cli-proxy-api -local-model -config /etc/finalize-proof-router.yaml
     ' < "$scratch/validated-config"
-    rm -f -- "$scratch/validated-config"
     for _ in {1..40}; do
         if router ss -ltn 'sport = :8317' | grep -q '127.0.0.1:8317'; then
             router python3 -c '
 import json, sys, urllib.request, urllib.error
 try:
-    with open("/etc/finalize-proof-router.yaml") as stream:
-        key, = json.load(stream)["access"]["api-keys"]
+    key, = json.load(sys.stdin)["access"]["api-keys"]
     request = urllib.request.Request("http://127.0.0.1:8317/v1/models", headers={"Authorization": "Bearer " + key})
     with urllib.request.urlopen(request, timeout=5) as response:
         assert response.status == 200 and isinstance(json.load(response).get("data"), list)
@@ -69,7 +67,8 @@ except urllib.error.HTTPError as error:
 except (AssertionError, KeyError, ValueError, OSError):
     print("Fixture CLIProxyAPI did not verify its model catalog endpoint.", file=sys.stderr)
     sys.exit(1)
-'
+' < "$scratch/validated-config"
+            rm -f -- "$scratch/validated-config"
             exit
         fi
         sleep .25
