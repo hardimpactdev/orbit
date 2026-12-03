@@ -221,7 +221,9 @@ JQ
     done
     summary=$(orbit cat "$guest/history.json")
     jq -e --arg owner "$owner" '.owner == $owner and .status == "succeeded"' <<<"$summary" >/dev/null
-    audit=$(orbit cat "$guest/audit.json")
+    audit=$(orbit cat "$guest/audit.json" | jq -Rsc '
+        split("\n") | map(fromjson? | select(type == "object" and has("operation_id") and has("release_record_id") and has("product_run_id"))) |
+        if length == 1 then .[0] else error("Expected one proof audit record") end')
     summary=$(jq -ce --arg code_revision "$revision" --argjson audit "$audit" '. + $audit + {code_revision:$code_revision}' <<<"$summary")
     disk
 )
