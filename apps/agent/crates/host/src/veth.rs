@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{bridge_link_read, conditional::object, invalid, netns::NamespacePin, Failure, System};
 
@@ -64,6 +65,7 @@ struct Link {
     ifindex: NonZeroU32,
     link_index: Option<NonZeroU32>,
     ifalias: Option<String>,
+    address: Option<String>,
     master: Option<String>,
     linkinfo: Option<LinkInfo>,
     flags: Vec<String>,
@@ -133,8 +135,10 @@ pub fn veth_pair_ensure(system: &impl System, input: &Value) -> Result<VethPair,
     }
 
     bridge()?;
+    let owner = order.namespace.owner();
     if current.is_none() {
-        let owner = order.namespace.owner();
+        let host_mac = owned_mac(owner, "host", &order.host);
+        let peer_mac = owned_mac(owner, "peer", &order.peer);
         run(
             system,
             &[
@@ -143,15 +147,15 @@ pub fn veth_pair_ensure(system: &impl System, input: &Value) -> Result<VethPair,
                 "add",
                 "name",
                 &order.host,
-                "alias",
-                owner,
+                "address",
+                &host_mac,
                 "type",
                 "veth",
                 "peer",
                 "name",
                 &order.peer,
-                "alias",
-                owner,
+                "address",
+                &peer_mac,
                 "netns",
                 &handle,
             ],
@@ -162,6 +166,21 @@ pub fn veth_pair_ensure(system: &impl System, input: &Value) -> Result<VethPair,
     let identity = identify(&order, host_link.as_ref(), peer_link.as_ref())?.ok_or_else(failed)?;
     let host = host_link.as_ref().ok_or_else(failed)?;
     let guest = peer_link.as_ref().ok_or_else(failed)?;
+    if host.ifalias.is_none() {
+        run(
+            system,
+            &[IP, "link", "set", "dev", &order.host, "alias", owner],
+        )?;
+    }
+    if guest.ifalias.is_none() {
+        run(
+            system,
+            &peer_command(
+                &in_namespace,
+                &["link", "set", "dev", &order.peer, "alias", owner],
+            ),
+        )?;
+    }
     if host.master.is_none() {
         bridge()?;
         run(
@@ -190,10 +209,14 @@ pub fn veth_pair_ensure(system: &impl System, input: &Value) -> Result<VethPair,
     let (host_link, peer_link) = snapshot()?;
     let after = identify(&order, host_link.as_ref(), peer_link.as_ref())?;
     if after.as_ref() != Some(&identity)
-        || !host_link
+        || !host_link.as_ref().is_some_and(|host| {
+            up(host)
+                && host.ifalias.as_deref() == Some(owner)
+                && host.master.as_deref() == Some(&order.bridge.interface)
+        })
+        || !peer_link
             .as_ref()
-            .is_some_and(|host| up(host) && host.master.as_deref() == Some(&order.bridge.interface))
-        || !peer_link.as_ref().is_some_and(up)
+            .is_some_and(|peer| up(peer) && peer.ifalias.as_deref() == Some(owner))
     {
         return Err(failed());
     }
@@ -219,6 +242,20 @@ fn up(link: &Link) -> bool {
     link.flags.iter().any(|flag| flag == "UP")
 }
 
+// Linux sets both veth MACs at creation. It ignores IFLA_IFALIAS on the creation request.
+fn owned_mac(owner: &str, endpoint: &str, name: &str) -> String {
+    let digest = Sha256::digest(format!("{owner}:{endpoint}:{name}"));
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        (digest[0] & 0xfc) | 0x02,
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+    )
+}
+
 fn identify(
     order: &Input,
     host: Option<&Link>,
@@ -229,8 +266,10 @@ fn identify(
         (None, None) if order.from.is_none() || order.state == State::Absent => return Ok(None),
         _ => return Err(conflict()),
     };
-    let owned = |link: &Link| {
-        link.ifalias.as_deref() == Some(order.namespace.owner())
+    let owner = order.namespace.owner();
+    let owned = |link: &Link, endpoint: &str| {
+        link.address.as_deref() == Some(&owned_mac(owner, endpoint, &link.ifname))
+            && link.ifalias.as_deref().is_none_or(|alias| alias == owner)
             && link
                 .linkinfo
                 .as_ref()
@@ -242,8 +281,8 @@ fn identify(
     };
     if host.ifname != order.host
         || peer.ifname != order.peer
-        || !owned(host)
-        || !owned(peer)
+        || !owned(host, "host")
+        || !owned(peer, "peer")
         || host.link_index != Some(peer.ifindex)
         || peer.link_index != Some(host.ifindex)
         || host
@@ -315,23 +354,26 @@ mod tests {
     }
 
     fn endpoints() -> (Link, Link) {
-        let endpoint = |name, index, other, master| {
+        let endpoint = |kind, name, index, other, master| {
             serde_json::from_value(json!({
                 "ifname":name, "ifindex":index, "link_index":other, "master":master,
-                "ifalias":"a".repeat(64), "linkinfo":{"info_kind":"veth"}, "flags":[],
+                "ifalias":"a".repeat(64), "address":owned_mac(&"a".repeat(64), kind, name),
+                "linkinfo":{"info_kind":"veth"}, "flags":[],
             }))
             .expect("veth link")
         };
         (
-            endpoint("vh0", 10, 11, Some("br0")),
-            endpoint("vp0", 11, 10, None),
+            endpoint("host", "vh0", 10, 11, Some("br0")),
+            endpoint("peer", "vp0", 11, 10, None),
         )
     }
 
     #[test]
     fn veth_pair_recovers_an_owned_down_pair_and_requires_a_complete_pair() {
         let requested = order("present", Value::Null);
-        let (host, peer) = endpoints();
+        let (mut host, mut peer) = endpoints();
+        host.ifalias = None;
+        peer.ifalias = None;
         assert_eq!(
             serde_json::to_value(
                 identify(&requested, Some(&host), Some(&peer)).expect("owned pair")
@@ -341,6 +383,12 @@ mod tests {
         );
         assert!(identify(&requested, Some(&host), None).is_err());
         assert!(identify(&requested, None, Some(&peer)).is_err());
+        host.ifalias = Some("a".repeat(64));
+        assert!(identify(&requested, Some(&host), Some(&peer))
+            .expect("partially labeled owner")
+            .is_some());
+        peer.address = Some(owned_mac(&"b".repeat(64), "peer", "vp0"));
+        assert!(identify(&requested, Some(&host), Some(&peer)).is_err());
         assert!(identify(&requested, None, None)
             .expect("no prior pair")
             .is_none());
