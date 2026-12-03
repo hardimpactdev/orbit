@@ -65,8 +65,8 @@ $checks = [
         ? $run === 'engine-'.$operation->id && ($operation->state['engine']['finished_ms'] ?? 0) > 0
         : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
 ];
+require $base.'/public-checks.php';
 if ($owner === 'rust') {
-    require $base.'/public-checks.php';
     $checks += publicInstanceChecks($base, $operation, 'instance.run_steps', 'setup', 'http.404');
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
         && ($operation->state['engine']['local_plan'] ?? null) === 'instance.run_steps.empty_setup';
@@ -81,4 +81,5 @@ echo json_encode([
     'result' => $terminal['result'],
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
+    ...(is_file($base.'/reverb-runtime') ? ['reverb' => instanceReverbProof($base, $operation)] : []),
 ], JSON_THROW_ON_ERROR), "\n";

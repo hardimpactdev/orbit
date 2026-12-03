@@ -114,6 +114,10 @@ if [[ $case_name == php_index ]]; then
 fi
 export ORBIT_HOME="$base/orbit-home" CACHE_STORE=file LOG_CHANNEL=stderr LOG_LEVEL=warning
 export BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database
+if [[ -f $base/reverb-runtime ]]; then
+    source "$base/reverb-runtime"
+    export BROADCAST_CONNECTION=reverb
+fi
 : "${ORBIT_NATS_SEED:=}"
 export ORBIT_NATS_SEED
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
@@ -162,6 +166,15 @@ services)
     cd "$base/source/apps/gateway"
     export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/api")"
     export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+    if [[ -f $base/reverb-runtime ]]; then
+        echo reverb >"$base/stage"
+        start_reverb
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_DIRECT_BROADCAST=1
+            php "$base/broadcast-config.php" broadcast-config >"$base/keys/broadcast-projection"
+            export ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projection.php" ORBIT_RUST_BROADCAST_PHP=$(command -v php)
+        fi
+    fi
     if [[ $owner == rust ]]; then
         key_fixture="$base/setup-fixture.php"
         if [[ $case_name == env_import || $case_name == php_index ]]; then key_fixture="$base/fixture.php"; fi
@@ -241,6 +254,9 @@ services)
         kill -0 "$worker"
         if grep -q 'Enrolled' "$base/worker.log"; then
             api --fail http://127.0.0.1:18431/up >/dev/null 2>/dev/null || { sleep 1; continue; }
+            if [[ -f $base/reverb-runtime ]]; then
+                start_subscriber
+            fi
             echo ready >"$base/stage"
             touch "$base/ready"
             wait -n

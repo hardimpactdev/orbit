@@ -1,0 +1,48 @@
+# Sourced by the private Instance proof runtime after the database is seeded.
+start_reverb() {
+    local tls="$base/keys/reverb"
+    mkdir -m 700 -p "$tls" "$base/capture" "$ORBIT_HOME/ca"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj /CN=instance-proof-ca -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout "$tls/root.key" -out "$ORBIT_HOME/ca/root.pem" >/dev/null 2>&1
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' \
+        -keyout "$tls/reverb.key" -out "$tls/reverb.csr" >/dev/null 2>&1
+    openssl x509 -req -days 1 -copy_extensions copy -CAcreateserial \
+        -in "$tls/reverb.csr" -CA "$ORBIT_HOME/ca/root.pem" -CAkey "$tls/root.key" \
+        -out "$tls/reverb.pem" >/dev/null 2>&1
+    php "$base/fixture.php" "$base" websocket
+    cat >"$base/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://reverb.orbit {
+    bind 127.0.0.9
+    tls $tls/reverb.pem $tls/reverb.key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+    (
+        cd /opt/orbit/websocket
+        php "$base/reverb.php" "$base/keys/reverb-tenant"
+    ) >"$base/reverb.log" 2>&1 &
+    caddy run --config "$base/Caddyfile" --adapter caddyfile >"$base/caddy.log" 2>&1 &
+    for ((i=0;i<100;i++)); do
+        if api --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.9 https://reverb.orbit/ -o /dev/null; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
+}
+
+start_subscriber() {
+    php "$base/subscriber.php" "$base/capture" http://127.0.0.1:18431 127.0.0.1 \
+        127.0.0.9 "$ORBIT_HOME/ca/root.pem" 127.0.0.5 >"$base/subscriber.log" 2>&1 &
+    for ((i=0;i<80;i++)); do
+        if [[ -f $base/capture/subscribed-private-orbit ]]; then return; fi
+        sleep .1
+    done
+    return 1
+}

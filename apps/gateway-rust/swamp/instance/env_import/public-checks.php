@@ -42,3 +42,57 @@ function publicInstanceChecks(string $base, Operation $operation, string $kind, 
     ) === 3;
     return $checks;
 }
+
+/** @return array<string, mixed> */
+function instanceReverbProof(string $base, Operation $operation): array
+{
+    $accepted = json_decode(file_get_contents($base.'/accepted.json'), true, flags: JSON_THROW_ON_ERROR);
+    $request = $accepted['meta']['request_id'];
+    $capture = $base.'/capture/frames.jsonl';
+    $events = [];
+    for ($i = 0; $i < 70; $i++) {
+        $events = [];
+        foreach (is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
+            $frame = json_decode($line, true);
+            if (($frame['channel'] ?? null) !== 'private-orbit') {
+                continue;
+            }
+            $record = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR);
+            $event = $frame['event'];
+            $data = $record['data'];
+            $selected = ($event === 'operation.created' && $record['id'] === $operation->id)
+                || ($event === 'operation.updated' && $record['id'] === $operation->id && $data['status'] === 'succeeded')
+                || (str_starts_with($event, 'activity.') && $data['request_id'] === $request);
+            if ($selected) {
+                $events[$event][] = $data;
+            }
+        }
+        if (count($events) === 4) {
+            break;
+        }
+        usleep(100_000);
+    }
+
+    $counts = array_map(count(...), $events);
+    sort($counts);
+    if ($counts !== [1, 1, 1, 1] || ! is_file($base.'/capture/unauthorized-denied')) {
+        throw new RuntimeException('Expected one Reverb creation and settlement for the Operation and Activity.');
+    }
+    $final = $events['operation.updated'][0];
+    if ($final['status'] !== 'succeeded' || $final['sequence'] !== $operation->sequence) {
+        throw new RuntimeException('The terminal Reverb Operation differs from the public Operation.');
+    }
+
+    foreach (['activity.created', 'activity.updated'] as $event) {
+        $events[$event][0]['request_id'] = 'admission';
+        $events[$event][0]['occurred_at'] = 'timestamp';
+        if ($events[$event][0]['duration_ms'] !== null) {
+            $events[$event][0]['duration_ms'] = 0;
+        }
+        // The authorized subscriber makes its own Activity before the admitted request.
+        $events[$event][0]['id'] = 'admission';
+    }
+    ksort($events);
+
+    return $events;
+}

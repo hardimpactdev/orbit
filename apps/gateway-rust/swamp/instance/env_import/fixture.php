@@ -89,6 +89,31 @@ if ($phase === 'seed') {
     return;
 }
 
+if ($phase === 'websocket') {
+    $node = App\Models\Node::query()->create([
+        'id' => 5, 'name' => 'proof-reverb', 'status' => 'active', 'public_ssh_host' => 'localhost', 'wireguard_ip' => '127.0.0.9',
+    ]);
+    $node->roles()->firstOrCreate(['role' => App\Domain\Nodes\RoleName::WebSocket], ['status' => 'active']);
+    App\Models\DatabaseConnection::query()->create([
+        'slug' => 'fixture-reverb-valkey', 'driver' => 'redis', 'node_id' => $node->id, 'host' => '127.0.0.9', 'port' => 16379,
+    ]);
+    $manager = app(App\Infrastructure\WebSocket\NativeWebSocketCredentialManager::class);
+    $manager->ensure($node);
+    $version = app(App\Domain\WebSocket\WebSocketRegistry::class)->version();
+    App\Models\WebSocketRuntime::query()->where('node_id', $node->id)->firstOrFail()->update([
+        'state' => 'serving', 'boot_id' => (string) Illuminate\Support\Str::uuid(), 'reported_at' => now(),
+        'epoch' => $version['epoch'], 'applied_revision' => max(1, $version['revision']),
+    ]);
+    app(App\Infrastructure\WebSocket\WebSocketDnsTarget::class)->markServing($node->id);
+    $tenant = $manager->current();
+    requireFact($tenant !== null, 'websocket_tenant_available');
+    file_put_contents($base.'/keys/reverb-tenant', json_encode(
+        ['id' => $tenant->appId, 'key' => $tenant->appKey, 'secret' => $tenant->appSecret],
+        JSON_THROW_ON_ERROR,
+    ));
+    return;
+}
+
 if ($phase === 'settle') {
     $app->call([new ReconcileSwampOperations, 'handle']);
     return;
@@ -118,9 +143,9 @@ $checks = [
     'public_results_value_free' => ! str_contains($terminal.file_get_contents($base.'/accepted.json'), $imported) && ! str_contains($terminal, $old),
     'staging_absent' => glob('/tmp/orbit-env-import-'.$run.'*') === [],
 ];
+require $base.'/public-checks.php';
 if ($owner === 'rust') {
     $replay = json_decode(file_get_contents($base.'/replay.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
-    require $base.'/public-checks.php';
     $checks += publicInstanceChecks($base, $operation, 'instance.env_import', 'environment/import', 'validation.failed');
     $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['idempotent_replay'] = $replay['id'] === $operation->id;
@@ -141,4 +166,5 @@ echo json_encode([
     ...($owner === 'rust' ? ['point_reads' => $outcome['read_orders']] : []),
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
+    ...(is_file($base.'/reverb-runtime') ? ['reverb' => instanceReverbProof($base, $operation)] : []),
 ], JSON_THROW_ON_ERROR), "\n";
