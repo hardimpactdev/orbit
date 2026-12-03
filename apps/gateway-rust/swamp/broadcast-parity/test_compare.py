@@ -1,8 +1,9 @@
 """Regression tests for the firewall broadcast wire contract."""
 from copy import deepcopy
+from pathlib import Path
 import unittest
 
-from compare import compare_progress, normalize_record
+from compare import compare_progress, normalize_record, response_delta_us
 
 
 class BroadcastContractTest(unittest.TestCase):
@@ -17,6 +18,13 @@ class BroadcastContractTest(unittest.TestCase):
         self.assertEqual(self.payload["id"], "deny")
         self.assertEqual(self.payload["data"]["id"], "deny")
         self.assertEqual(self.payload["at"], "timestamp")
+
+    def test_activity_arrives_before_http_client_finishes_reading(self):
+        frame = {"event": "activity.created", "received_us": 9_615}
+        self.assertEqual(response_delta_us(Path("1/php"), frame, 10_000), -385)
+        with self.assertRaisesRegex(AssertionError, "before HTTP completion"):
+            response_delta_us(Path("1/rust"), frame, 10_000)
+        self.assertEqual(response_delta_us(Path("1/rust"), frame, 9_615), 0)
 
     def test_wrong_or_missing_rule_id(self):
         for nested in ({"id": 28}, {"id": "27"}, {}):

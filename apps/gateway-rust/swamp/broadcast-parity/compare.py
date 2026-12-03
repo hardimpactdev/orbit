@@ -26,6 +26,14 @@ def normalize_record(payload, allocated_id):
     payload["at"] = "timestamp"
 
 
+def response_delta_us(path, frame, completed_us):
+    elapsed = frame["received_us"] - completed_us
+    # PHP's terminating callback can reach the subscriber before the HTTP client finishes reading.
+    if path.name == "rust":
+        assert elapsed >= 0, (path, "before HTTP completion", elapsed, frame)
+    return elapsed
+
+
 def capture(path):
     ids = {int(value): index for index, value in enumerate((path / "ids").read_text().split(), 1)}
     requests = {value: index for index, value in enumerate((path / "requests").read_text().split(), 1)}
@@ -92,10 +100,8 @@ def capture(path):
         publishers[publisher] -= 1
         evidence = {"publisher": path.name, "channel": frame["channel"], "event": event,
                     "id": identifier, "sequence": data.get("sequence")}
-        if request in responses:
-            elapsed = frame["received_us"] - int(responses[request])
-            assert elapsed >= 0, (path, "before HTTP completion", elapsed, frame)
-            evidence["after_response_us"] = elapsed
+        if request is not None:
+            evidence["after_response_us"] = response_delta_us(path, frame, int(responses[request]))
         attributed.append(evidence)
         normalize_record(payload, allocated_id)
         records.append((channel, event, payload))
