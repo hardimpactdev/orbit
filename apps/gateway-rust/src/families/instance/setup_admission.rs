@@ -31,6 +31,28 @@ pub(super) async fn capture(
     instance: i64,
     node: i64,
 ) -> laravel::Result<Result<Value, Answer>> {
+    capture_for(tx, instance, node, "active").await
+}
+
+/// A registration owns the reserved host checkout before it starts its embedded setup list.
+#[allow(
+    dead_code,
+    reason = "The registration admission freezes its setup list"
+)]
+pub(super) async fn capture_registration(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    node: i64,
+) -> laravel::Result<Result<Value, Answer>> {
+    capture_for(tx, instance, node, "reserved").await
+}
+
+async fn capture_for(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    node: i64,
+    required_status: &str,
+) -> laravel::Result<Result<Value, Answer>> {
     let Some(checkout) = tx.query("select i.project_id as project, i.status, i.checkout_path as path, n.user,
         i.seed_path, i.seed_commit, exists(select 1 from instance_runtimes where instance_id=i.id) as runtime,
         (not exists(select 1 from node_roles where node_id=n.id and role='app-prod')
@@ -52,7 +74,7 @@ pub(super) async fn capture(
             json!({}),
         )));
     }
-    if checkout.production || checkout.status != "active" {
+    if checkout.production || checkout.status != required_status {
         return Ok(Err(error(
             StatusCode::CONFLICT,
             "instance.setup_unavailable",

@@ -8,6 +8,7 @@ pub(crate) mod environment_import;
 pub(crate) mod migrate;
 mod public;
 mod registration_checkout;
+mod registration_handoff;
 mod registration_process;
 mod registration_request;
 mod registration_response;

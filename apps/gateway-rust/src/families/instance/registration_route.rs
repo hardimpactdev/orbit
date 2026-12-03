@@ -163,14 +163,13 @@ pub(crate) async fn capture_publication(
     catalog: &crate::route_publication::catalog::StoredCatalog<'_>,
     domain: &str,
 ) -> laravel::Result<Result<Publication, Answer>> {
-    use crate::route_publication::{certificates, checkout, held};
+    use crate::route_publication::{certificates, checkout};
 
     if catalog.certificates.node_id() != node.id {
         return Err(crate::engine::fail("certificate.scope_invalid"));
     }
-    if held(tx, node.id).await? {
-        return Err(laravel::abort_with(409, "route.publication_held"));
-    }
+    // The existing registration workflow takes the publication hold just before
+    // publishing, after environment, setup and Process work.
     let before = catalog.render_stored()?;
     let route = match reserve_for_registration(tx, instance, domain).await? {
         Ok(route) => route,

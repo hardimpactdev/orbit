@@ -422,10 +422,16 @@ mod tests {
                 user: "orbit",
                 agent_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             };
+            tx.query("insert into route_publication_holds values(10,99)").statement().await?;
             let publication = crate::families::instance::registration_route::capture_publication(
                 &mut tx, 4, &certificate_node, &root, &catalog, "instance.fleet.test",
             ).await?.unwrap();
             assert_eq!(publication.route, 23);
+            assert_eq!(
+                tx.query("select operation_id from route_publication_holds where node_id=10")
+                    .scalar::<i64>().await?,
+                Some(99),
+            );
             assert_eq!(publication.leaf.placement.scope, "app-instance-4");
             assert_eq!(publication.leaf.root_hash, root.sha256());
             let before = publication.before["content"].as_str().unwrap();
