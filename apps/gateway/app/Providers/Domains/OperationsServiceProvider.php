@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Providers\Domains;
 
+use App\Console\Commands\CancelPhpTaskOperationCommand;
 use App\Console\Commands\CheckOperationCleanupCommand;
 use App\Console\Commands\RepairOperationFenceCommand;
 use App\Domain\Operations\DirectOperation;
@@ -22,7 +23,7 @@ final class OperationsServiceProvider extends ServiceProvider
 {
     public function boot(): void
     {
-        $this->commands([CheckOperationCleanupCommand::class, RepairOperationFenceCommand::class]);
+        $this->commands([CancelPhpTaskOperationCommand::class, CheckOperationCleanupCommand::class, RepairOperationFenceCommand::class]);
         Queue::before(static function (): void {
             app(SwampConnection::class)->releaseIdle();
         });

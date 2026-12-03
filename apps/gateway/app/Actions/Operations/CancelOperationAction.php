@@ -24,6 +24,7 @@ use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunSettlement;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Jobs\Proof\CancelProofGroup;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -37,10 +38,13 @@ final readonly class CancelOperationAction
 {
     public function __construct(private OperationStore $store) {}
 
-    public function execute(Operation $operation, bool $targetEnding = false): Operation
+    public function execute(Operation $operation, bool $targetEnding = false, bool $phpOwnerOnly = false): Operation
     {
-        DB::transaction(function () use ($operation): void {
+        DB::transaction(function () use ($operation, $phpOwnerOnly): void {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
+            if ($phpOwnerOnly && RustEngineWorker::owns($operation)) {
+                throw new ResourceOperationException('operation.owner_changed', 'The Operation is owned by the Rust worker.', 409);
+            }
             abort_if(in_array($operation->kind, OperationKinds::PrivateConnKinds, true), 404);
             if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 return;
@@ -100,6 +104,11 @@ final readonly class CancelOperationAction
         // one send path and its rule; while a database copy runs that path holds it, and the reconciler stays the retry.
         if ((! $operation->status->terminal() && isset($operation->state['swamp_run_id'])) || app(NativeRunCancellation::class)->outlivesTimeout($operation)) {
             $cancellation = app(NativeRunCancellation::class);
+            if ($phpOwnerOnly) {
+                $cancellation->request($operation, again: true);
+
+                return $operation;
+            }
             if ($cancellation->request($operation, again: true, reconcile: false)) {
                 defer(static function () use ($operation, $cancellation): void {
                     try {
