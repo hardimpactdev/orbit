@@ -41,7 +41,7 @@ struct CheckoutInput {
     clean: bool,
     /// Allows `reset` and `clean`, which discard tracked changes and untracked files inside this work tree.
     #[serde(default)]
-    destructive: bool,
+    destructive: LocalChanges,
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
@@ -103,19 +103,20 @@ impl<'de> Deserialize<'de> for Removal {
 }
 
 /// Whether local changes give way. The order still sends `destructive` as a boolean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum LocalChanges {
+    #[default]
     Keep,
     Discard,
 }
 
-impl LocalChanges {
-    fn of(input: &CheckoutInput) -> Self {
-        if input.destructive {
+impl<'de> Deserialize<'de> for LocalChanges {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
             Self::Discard
         } else {
             Self::Keep
-        }
+        })
     }
 }
 
@@ -192,6 +193,7 @@ pub struct CheckedOut {
 ///
 /// `git.input_invalid`, `git.destructive_not_allowed`, `git.checkout_refused`, `git.ref_symbolic`,
 /// `git.repository_refused` or `git.checkout_failed`.
+#[expect(clippy::too_many_lines, reason = "The checkout modes share the same validation and worktree lock")]
 pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failure> {
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
@@ -203,9 +205,18 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     if let Some(revision) = &input.from_checkout {
         branch(&revision.branch)?;
         commit(&revision.head)?;
-        if !input.lock_worktree || !input.recreate || input.clean || input.destructive || input.reset.is_some()
-            || input.detach.is_some() || input.add.is_some() || input.remove == Removal::Drop
-            || input.start.as_deref().is_none_or(|start| commit(start).is_err())
+        if !input.lock_worktree
+            || !input.recreate
+            || input.clean
+            || input.destructive == LocalChanges::Discard
+            || input.reset.is_some()
+            || input.detach.is_some()
+            || input.add.is_some()
+            || input.remove == Removal::Drop
+            || input
+                .start
+                .as_deref()
+                .is_none_or(|start| commit(start).is_err())
         {
             return Err(invalid("from_checkout needs a locked recreation at a full commit"));
         }
@@ -249,7 +260,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let rename_from = input.rename_from.as_deref().map(branch).transpose()?;
     let reset = input.reset.as_deref().map(commit).transpose()?;
     let excludes_file = row_two(&input)?;
-    if (reset.is_some() || input.clean) && !input.destructive {
+    if (reset.is_some() || input.clean) && input.destructive == LocalChanges::Keep {
         return Err(Failure::new(
             "git.destructive_not_allowed",
             "reset and clean need destructive",
@@ -305,7 +316,7 @@ fn rename_guarded(
         || input.rename_from.is_some()
         || input.reset.is_some()
         || input.clean
-        || input.destructive
+        || input.destructive == LocalChanges::Discard
         || input.recreate
         || input.excludes_file.is_some()
         || input.detach.is_some()
@@ -803,20 +814,13 @@ fn special(
     }
     let system = &system.targeted(input.at.as_ref(), None)?;
     if let Some(revision) = input.detach.as_deref() {
-        return detach(system, tree, revision, LocalChanges::of(input)).map(Some);
+        return detach(system, tree, revision, input.destructive).map(Some);
     }
     if let Some(add) = &input.add {
         if input.repository.is_some() {
             return Err(invalid("add takes its repository inside add"));
         }
-        return worktree_add(
-            system,
-            tree,
-            add,
-            LocalChanges::of(input),
-            input.at.as_ref(),
-        )
-        .map(Some);
+        return worktree_add(system, tree, add, input.destructive, input.at.as_ref()).map(Some);
     }
     let repository = input
         .repository
@@ -826,7 +830,7 @@ fn special(
         system,
         tree,
         repository,
-        LocalChanges::of(input),
+        input.destructive,
         input.at.as_ref(),
     )
     .map(Some)

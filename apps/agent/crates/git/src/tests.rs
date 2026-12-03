@@ -8380,12 +8380,12 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
     drop(hold);
 
-    let held = order["account"]["home"].clone();
+    let stored_home = order["account"]["home"].clone();
     order["account"]["home"] = json!("/does-not-match");
     assert_eq!(code(checkout(&s.system, &order)), "git.account_changed");
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
 
-    order["account"]["home"] = held;
+    order["account"]["home"] = stored_home;
     let current_branch = git(&tree, &["branch", "--show-current"]);
     order["recreate"] = json!(true);
     order["from_checkout"] = json!({"branch": current_branch, "head": first});
@@ -8407,8 +8407,10 @@ fn untracked_directory_pages_include_ignored_entries_and_preserve_original_bytes
 
     let s = scratch();
     let (tree, _, _) = work(&s);
+    // SAFETY: geteuid reads the effective user ID of this test process.
+    let uid = unsafe { libc::geteuid() };
     let account = Command::new(GETENT)
-        .args(["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .args(["passwd", &uid.to_string()])
         .output()
         .unwrap();
     assert!(account.status.success());
@@ -8435,8 +8437,10 @@ fn guarded_cleanup_applies_only_to_the_observed_untracked_entry() {
 
     let s = scratch();
     let (tree, _, head) = work(&s);
+    // SAFETY: geteuid reads the effective user ID of this test process.
+    let uid = unsafe { libc::geteuid() };
     let account = Command::new(GETENT)
-        .args(["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .args(["passwd", &uid.to_string()])
         .output()
         .unwrap();
     let account = String::from_utf8(account.stdout).unwrap();

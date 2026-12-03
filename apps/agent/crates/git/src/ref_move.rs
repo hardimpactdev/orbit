@@ -5,8 +5,8 @@ pub(super) use carrier::{invoke, GuardedRename};
 
 use ref_locks::{fd_path, folders, pin_directory, NativeLocks, PublishMode};
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ fn branch(name: &str) -> io::Result<()> {
             !part.is_empty()
                 && !part.starts_with('.')
                 && !part.ends_with('.')
-                && !part.ends_with(".lock")
+                && !part.as_bytes().ends_with(b".lock")
                 && !part.contains("..")
         });
     if good {
@@ -147,8 +147,6 @@ fn rewrite_config(contents: &[u8], source: &str, destination: &str) -> io::Resul
     let scratch_path = scratch.path();
     let result = (|| {
         let config = scratch_path.join("config");
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -202,6 +200,10 @@ fn rewrite_config(contents: &[u8], source: &str, destination: &str) -> io::Resul
     Ok(bytes)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn append_log(
     existing: &[u8],
     oid: &str,
@@ -358,7 +360,9 @@ fn prepare(
 fn encode(mutations: &[Mutation]) -> Vec<u8> {
     let mut result = Vec::new();
     let mut save = |bytes: Option<&[u8]>| {
-        let length = bytes.map_or(u64::MAX, |value| value.len() as u64);
+        let length = bytes.map_or(u64::MAX, |value| {
+            u64::try_from(value.len()).expect("record length fits in u64 on supported hosts")
+        });
         result.extend_from_slice(&length.to_le_bytes());
         if let Some(bytes) = bytes {
             result.extend_from_slice(bytes);
@@ -378,7 +382,7 @@ fn decode(mut data: &[u8], paths: &[String]) -> io::Result<Vec<Mutation>> {
             data.get(..8)
                 .ok_or_else(|| invalid("truncated transaction record"))?
                 .try_into()
-                .unwrap(),
+                .map_err(|_| invalid("truncated transaction record"))?,
         );
         data = &data[8..];
         if length == u64::MAX {
@@ -418,9 +422,16 @@ struct RenameRequest<'a> {
 }
 
 /// Run a guarded branch move in the invoking non-root workspace account.
+///
+/// # Errors
+/// Returns an error when the caller, request, or repository state fails the guards,
+/// or when the branch move cannot be settled.
 pub fn guarded_branch_rename(input: &str) -> Result<bool, &'static str> {
-    // SAFETY: these libc calls return the process's effective account IDs.
-    if unsafe { libc::geteuid() == 0 || libc::getegid() == 0 } {
+    // SAFETY: geteuid reads the process's effective user ID.
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: getegid reads the process's effective group ID.
+    let gid = unsafe { libc::getegid() };
+    if uid == 0 || gid == 0 {
         return Err("guarded branch rename requires a non-root account");
     }
     if input.len() > 4096 {
@@ -442,6 +453,10 @@ pub fn guarded_branch_rename(input: &str) -> Result<bool, &'static str> {
     .map_err(|_| "guarded branch rename refused or could not settle")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 fn rename(
     tree: &Path,
     sequence: &str,
@@ -473,19 +488,18 @@ fn rename(
     let home = ident.is_none().then(|| std::env::var_os("HOME")).flatten();
     let home = home.as_deref().map(Path::new);
     let actual_ident;
-    let ident = match ident {
-        Some(ident) => ident,
-        None => {
-            let output = git(&checkout_path, &["var", "GIT_COMMITTER_IDENT"], home)?;
-            if !output.status.success() {
-                return Err(invalid("could not read Git committer identity"));
-            }
-            actual_ident = String::from_utf8(output.stdout)
-                .map_err(|_| invalid("invalid Git committer identity"))?;
-            actual_ident
-                .strip_suffix('\n')
-                .ok_or_else(|| invalid("invalid Git committer identity"))?
+    let ident = if let Some(ident) = ident {
+        ident
+    } else {
+        let output = git(&checkout_path, &["var", "GIT_COMMITTER_IDENT"], home)?;
+        if !output.status.success() {
+            return Err(invalid("could not read Git committer identity"));
         }
+        actual_ident = String::from_utf8(output.stdout)
+            .map_err(|_| invalid("invalid Git committer identity"))?;
+        actual_ident
+            .strip_suffix('\n')
+            .ok_or_else(|| invalid("invalid Git committer identity"))?
     };
     let old_ref = format!("refs/heads/{source}");
     let new_ref = format!("refs/heads/{destination}");
@@ -531,7 +545,11 @@ fn rename(
             format!("refs/heads/{branch}"),
             format!("logs/refs/heads/{branch}"),
         ] {
-            held.ensure_dirs(Path::new(&parent).parent().unwrap())?;
+            held.ensure_dirs(
+                Path::new(&parent)
+                    .parent()
+                    .ok_or_else(|| invalid("missing branch parent"))?,
+            )?;
         }
     }
     let mut acquired = Vec::new();
@@ -621,6 +639,10 @@ mod tests {
             .unwrap()
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Exercise both packed and loose refs with the same fixture"
+    )]
     fn repository(tree: &Path, packed: bool) -> String {
         assert!(stock(tree, &["init", "--ref-format=files", "-b", "draft"])
             .status
