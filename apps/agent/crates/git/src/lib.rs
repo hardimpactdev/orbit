@@ -22,6 +22,8 @@ mod blob;
 mod bundle;
 mod checkout;
 mod config;
+mod cleanup;
+pub use cleanup::cleanup_entry;
 mod export;
 mod fetch;
 mod history;
@@ -1419,11 +1421,24 @@ impl NodeSystem {
         env: &[(String, String)],
         _stdin: &[u8],
     ) -> Result<Ran, Failure> {
-        use std::os::unix::process::CommandExt as _;
         #[cfg(test)]
         if let Some(script) = &self.script {
             return script.answer(argv, env);
         }
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
+        self.exec_with_file(program, arguments, env, None)
+    }
+
+    fn exec_with_file(
+        &self,
+        program: &str,
+        arguments: &[impl AsRef<std::ffi::OsStr>],
+        env: &[(String, String)],
+        inherited: Option<&OwnedFd>,
+    ) -> Result<Ran, Failure> {
+        use std::os::unix::process::CommandExt as _;
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1433,9 +1448,6 @@ impl NodeSystem {
                 "the order's budget is spent",
             ));
         }
-        let (program, arguments) = argv
-            .split_first()
-            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
         let mut command = Command::new(program);
         if program != INCUS {
             command.env_clear();
@@ -1450,10 +1462,22 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some((uid, gid)) = self.identity {
-            // SAFETY: `pre_exec` runs `drop_to` in the child after `fork` and before `exec`. It only sets that child's ids.
+        let identity = self.identity;
+        let inherited = inherited.map(AsRawFd::as_raw_fd);
+        if inherited.is_some() || identity.is_some() {
+            // SAFETY: this changes descriptor flags and identities only in the child before exec.
             unsafe {
-                command.pre_exec(move || drop_to(uid, gid));
+                command.pre_exec(move || {
+                    if let Some(fd) = inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if let Some((uid, gid)) = identity {
+                        drop_to(uid, gid)?;
+                    }
+                    Ok(())
+                });
             }
         }
         let mut child = command.spawn().map_err(|error| {

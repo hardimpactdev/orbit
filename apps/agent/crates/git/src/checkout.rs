@@ -149,14 +149,9 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
 }
 
 /// Hold the existing work tree directory's inode under the same advisory lock as other checkout writers.
-fn checkout_lock(tree: &Path, input: &CheckoutInput) -> Result<std::fs::File, Failure> {
-    use std::{os::fd::AsRawFd, os::unix::fs::OpenOptionsExt as _};
-    if input.account.is_none() || input.at.is_some() || input.add.is_some() || input.remove == Removal::Drop {
-        return Err(invalid("worktree lock requires an existing host checkout account"));
-    }
-    let file = std::fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(tree).map_err(|error| Failure::new(CODE, error.to_string()))?;
+pub(crate) fn checkout_lock(tree: &Path) -> Result<std::os::fd::OwnedFd, Failure> {
+    use std::os::fd::AsRawFd;
+    let file = crate::open_directory(tree)?;
     // SAFETY: the live file descriptor names the work tree directory for the lifetime of the lock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
@@ -206,7 +201,12 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             return Err(invalid("from_checkout needs a locked recreation at a full commit"));
         }
     }
-    let _hold = input.lock_worktree.then(|| checkout_lock(&tree, &input)).transpose()?;
+    if input.lock_worktree
+        && (input.account.is_none() || input.at.is_some() || input.add.is_some() || input.remove == Removal::Drop)
+    {
+        return Err(invalid("worktree lock requires an existing host checkout account"));
+    }
+    let _hold = input.lock_worktree.then(|| checkout_lock(&tree)).transpose()?;
     if let Some(done) = special(system, &input, &tree)? {
         return Ok(done);
     }

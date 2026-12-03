@@ -113,6 +113,7 @@ impl Run for Families {
             Action::GitBlobRead => git(order, orbit_executor_git::blob_read),
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
+            Action::GitCleanupEntry => git(order, orbit_executor_git::cleanup_entry),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
             // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
             Action::GitExportScan => scan_export(order),

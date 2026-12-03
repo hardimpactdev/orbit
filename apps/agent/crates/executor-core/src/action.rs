@@ -239,6 +239,8 @@ actions! {
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
+    /// One untracked worktree entry: remove it or make its directory writable while holding the worktree lock.
+    GitCleanupEntry = "git.cleanup_entry", Git, Node, fenced;
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;

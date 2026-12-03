@@ -8250,3 +8250,49 @@ fn untracked_directory_pages_include_ignored_entries_and_preserve_original_bytes
     assert_eq!(page(1), json!({"state": "others", "entries_hex": ["7261770aff"], "next_skip": null}));
     assert_eq!(page(2), json!({"state": "others", "entries_hex": [], "next_skip": null}));
 }
+
+#[test]
+fn guarded_cleanup_applies_only_to_the_observed_untracked_entry() {
+    use std::os::{fd::AsRawFd as _, unix::{ffi::OsStrExt as _, fs::PermissionsExt as _}};
+
+    let s = scratch();
+    let (tree, _, head) = work(&s);
+    let account = Command::new(GETENT)
+        .args(["passwd", &unsafe { libc::geteuid() }.to_string()])
+        .output()
+        .unwrap();
+    let account = String::from_utf8(account.stdout).unwrap();
+    let fields = account.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let branch = git(&tree, &["branch", "--show-current"]);
+    std::fs::create_dir(tree.join("nested")).unwrap();
+    std::fs::write(tree.join("nested/retained"), "tracked").unwrap();
+    git(&tree, &["add", "nested/retained"]);
+    git(&tree, &["commit", "--quiet", "-m", "retained"]);
+    let directory = tree.join("nested").join(std::ffi::OsStr::from_bytes(b"old\xff"));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("cache"), "cache").unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(tree.join("sentinel"), "unrelated").unwrap();
+    let mut order = json!({
+        "worktree": tree, "branch": branch, "head": head,
+        "account": {"name": fields[0], "uid": fields[2].parse::<u32>().unwrap(), "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "entry_hex": "6e65737465642f6f6c64ff2f", "change": "make_writable",
+    });
+    let directory_lock = std::fs::File::open(&tree).unwrap();
+    // SAFETY: this locks the directory opened by the test.
+    assert_eq!(unsafe { libc::flock(directory_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_busy");
+    drop(directory_lock);
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_changed");
+    order["head"] = json!(git(&tree, &["rev-parse", "HEAD"]));
+    assert!(cleanup_entry(&s.system, &order).is_ok());
+    assert_eq!(std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777, 0o700);
+    order["change"] = json!("remove");
+    assert!(cleanup_entry(&s.system, &order).is_ok());
+    assert!(!directory.exists());
+    assert_eq!(serde_json::to_value(cleanup_entry(&s.system, &order).unwrap()).unwrap(), json!({"changes": 0}));
+    order["entry_hex"] = json!("6e65737465642f72657461696e6564");
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_changed");
+    assert!(tree.join("nested/retained").is_file());
+    assert!(tree.join("sentinel").is_file());
+}

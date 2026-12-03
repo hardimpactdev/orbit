@@ -164,6 +164,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
@@ -1717,6 +1718,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.checkout` | `worktree`, optional `branch`, `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file`, `detach`, and `add` or `remove` with `repository` | `{"changes"}`, plus `branch` and `head` when the work tree is left on a branch or at a commit |
 | `git.config.ensure` | `scope` (`global` or `file`), `key`, `state`, `values`, `at` required for `global`, `file` with `scope` `file` (feature `git.config.file`), optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
+| `git.cleanup_entry` | `worktree`, pinned host `account`, observed `branch` and full `head`, `entry_hex`, and `change` of `make_writable` or `remove` | `{"changes": 1}`. An already absent removal returns `{"changes": 0}`. |
 | `git.tree.read` | `repository`, a full `commit` ID, `budget_ms`, `limit` from 1 to 128, optional `skip` and `account` | Lists directories in tree order as `directories_hex`, with `next_skip` null at the end. An incomplete listing or a scan above 8 MiB fails. |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
@@ -1724,6 +1726,8 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.export.scan` | `root`, `repository`, `head`, `start`, `user`, `objects_sha256`, `sources`, optional `body`, optional `discover` | `{"verdict", "count"}` |
 
 `git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
+
+Use `git.cleanup_entry` to change one entry below the worktree root from the `others_page` listing. Keep the trailing slash for a directory. Each call takes the nonblocking worktree lock, checks the branch, HEAD and tracked state, and rechecks the exact untracked entry. A held lock returns `git.checkout_busy`. The action opens the entry's parent without following links and runs the fixed mutation as the pinned account within 10 seconds. Split a directory cleanup into `make_writable` followed by `remove`.
 
 Set `others_page: {"limit": 128, "skip": 0}` on `git.worktree.read` with a pinned host `account` and `budget_ms`. The executor reports this mode as `git.worktree.others_page`. It returns `{"state": "others", "entries_hex", "next_skip"}` for one page of untracked entries, including ignored entries. The entry bytes retain Git's trailing slash for directories. Keep the same work tree and options and use the returned `next_skip` until it is null. The limit accepts 1 through 128, and a complete scan must fit within 8 MiB.
 
