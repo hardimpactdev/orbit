@@ -7,6 +7,7 @@ pub(crate) mod environment;
 pub(crate) mod environment_import;
 pub(crate) mod migrate;
 mod public;
+mod registration_process;
 pub(crate) mod registration_route;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
