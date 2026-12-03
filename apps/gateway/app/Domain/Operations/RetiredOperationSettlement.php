@@ -14,11 +14,12 @@ use Illuminate\Support\Facades\DB;
  */
 final readonly class RetiredOperationSettlement
 {
-    // These kinds left Orbit before versioned admission. Unknown names may belong to a newer Gateway.
+    // These kinds left Orbit at version 1. Unknown names may belong to a newer Gateway.
     private const array HistoricalKinds = [
         'fleet.recipe_pr', 'task_vm.image_refresh', 'task_vm.hub_converge', 'task_vm.resume', 'task_vm.slot_release',
         'tasks.prep', 'tasks.prep_fix', 'tasks.build', 'tasks.review_round', 'tasks.maintenance', 'tasks.package',
         'tasks.script', 'tasks.idle_save', 'tasks.turn',
+        'conn.launch', 'conn.launch_inspect', 'conn.launch_dispatch', 'conn.environment_restart',
     ];
 
     public function __construct(private OperationStore $store) {}

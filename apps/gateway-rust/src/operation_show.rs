@@ -383,3 +383,51 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         "ready_at": result.get("ready_at").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(kind: &str, status: &str) -> OperationRow {
+        OperationRow {
+            id: 42,
+            kind: kind.into(),
+            target_type: "instance".into(),
+            target_id: 9,
+            node_id: Some(2),
+            input: r#"{"launch_operation_id":3}"#.into(),
+            state: Some("{}".into()),
+            result: None,
+            status: status.into(),
+            sequence: 3,
+            current_step: None,
+            failed_step: None,
+            error_code: None,
+            attempts: 1,
+            triggered_by: Some("node:2".into()),
+            cancel_requested_at: None,
+            started_at: Some("2026-12-01 06:00:00".into()),
+            finished_at: None,
+            created_at: Some("2026-12-01 06:00:00".into()),
+            caller_node_name: None,
+        }
+    }
+
+    /// An Operation of a kind that left the registry is history: it renders under the kind it recorded.
+    #[test]
+    fn a_removed_kind_renders_under_its_recorded_kind() {
+        for kind in [
+            "conn.launch",
+            "conn.launch_inspect",
+            "conn.launch_dispatch",
+            "conn.environment_restart",
+        ] {
+            for status in ["queued", "waiting", "succeeded", "failed", "cancelled"] {
+                let shown = summary(&stored(kind, status));
+                assert_eq!(shown["kind"], kind);
+                assert_eq!(shown["status"], status);
+                assert_eq!(shown["id"], 42);
+            }
+        }
+    }
+}
