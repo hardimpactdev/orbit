@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check the read-only prerequisites for the live Fleet proof on Shark."""
+
+import json
+import re
+import subprocess
+
+
+def incus(node, *arguments):
+    return subprocess.check_output(
+        ["incus", "exec", node, "--", *arguments], text=True, timeout=30
+    )
+
+
+def main():
+    sql = """
+        select count(*) from instances i
+        join projects p on p.id=i.project_id
+        join instance_runtimes r on r.instance_id=i.id and r.node_id=i.node_id
+        where p.nested_fleet=1 and i.name='default' and i.status='active'
+            and r.incus_project='orbit-instances-nested'
+            and r.seed_commit is not null and r.seed_taken_at is not null
+    """
+    count = int(incus("nested-gateway", "python3", "-c",
+        "import sqlite3,sys; db=sqlite3.connect("
+        "'file:/home/orbit/.orbit/gateway.sqlite?mode=ro', uri=True); "
+        "print(db.execute(sys.argv[1]).fetchone()[0])", sql))
+    project = "orbit-instances-nested"
+    projects = json.loads(incus("nested-app-dev", "incus", "project", "list", "--format=json"))
+    has_project = any(entry["name"] == project for entry in projects)
+    images = json.loads(incus("nested-app-dev", "incus", "image", "list", "--all-projects", "--format=json"))
+    has_image = any(
+        re.fullmatch(r"orbit-instance-nested(?:-[a-f0-9]{12})?", alias["name"])
+        for image in images
+        if image["project"] == project
+        for alias in image["aliases"] or []
+    )
+    pools = json.loads(incus("nested-app-dev", "incus", "storage", "list", "--format=json"))
+    has_zfs_pool = any(pool["name"] == "orbit-instances" and pool["driver"] == "zfs" for pool in pools)
+    has_zfs_device = incus(
+        "nested-app-dev", "python3", "-c",
+        "from pathlib import Path; print(Path('/dev/zfs').is_char_device())",
+    ).strip() == "True"
+    report = {
+        "seeded_nested_defaults": count,
+        "nested_incus_project_present": has_project,
+        "nested_image_present": has_image,
+        "zfs_instance_pool_present": has_zfs_pool,
+        "zfs_device_present": has_zfs_device,
+        "prerequisites_present": count > 0 and has_project and has_image and has_zfs_pool and has_zfs_device,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if report["prerequisites_present"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

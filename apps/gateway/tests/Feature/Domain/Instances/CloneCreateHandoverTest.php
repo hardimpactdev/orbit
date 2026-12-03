@@ -35,6 +35,7 @@ use App\Domain\Instances\NestedFleetLayout;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
+use App\Domain\Instances\RustInstanceFleet;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
@@ -873,6 +874,76 @@ it('ends a wait cancelled before its start without running it', function (): voi
     });
 
     expect([$fleet->refresh()->status, $fleet->error_code])->toBe([OperationStatus::Cancelled, 'operation.cancelled'])
+        ->and($this->bus->starts)->toBe([])
+        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->exists())->toBeFalse();
+});
+
+it('leaves Fleet on PHP by default with the instance Rust family selected', function (): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_family_sockets.instance' => '/run/instance.sock',
+        'orbit.rust_receipt_plans' => []]);
+    $this->bus = fleetBus();
+    app()->instance(MachineBus::class, $this->bus);
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $rustReady = app(RustInstanceFleet::class)->available();
+    $fleet = app(InstanceFleetOperation::class)->admit($create, rustReady: $rustReady)->refresh();
+
+    expect($rustReady)->toBeFalse()
+        ->and(RustInstanceFleet::owns($fleet))->toBeFalse()
+        ->and($fleet->lock_key)->toBeNull();
+});
+
+it('keeps the Rust Fleet admission unfenced and projects its bound settled verdict', function (): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_receipt_plans' => [InstanceFleetOperation::Kind]]);
+    $this->bus = fleetBus();
+    app()->instance(MachineBus::class, $this->bus);
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $fleet = app(InstanceFleetOperation::class)->admit($create, rustReady: true)->refresh();
+
+    expect(RustInstanceFleet::owns($fleet))->toBeTrue()
+        ->and($fleet->status)->toBe(OperationStatus::Queued)
+        ->and($fleet->lock_key)->toBeNull()
+        ->and($fleet->input['create_operation_id'])->toBe($create->id)
+        ->and($this->bus->starts)->toContain($fleet->id)
+        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->exists())->toBeFalse();
+    $runtime = InstanceRuntime::query()->where('instance_id', $fleet->target_id)->sole();
+    expect($runtime->fleet_start_pending)->toBeTrue();
+
+    foreach (app(InstanceFleetEngineFlow::class)->steps($fleet) as $step) {
+        OperationEngineStep::query()->create(['operation_id' => $fleet->id, 'name' => $step->name,
+            'node_id' => $step->node, 'action' => $step->action, 'target' => $step->target, 'after' => $step->after,
+            'budget_ms' => $step->budgetMs, 'resend_ms' => $step->resendMs, 'optional' => $step->optional,
+            'status' => 'done', 'sends' => 0, 'output' => $step->name === 'fleet' ? '{"fleet":"ready","started":[]}' : 'not needed']);
+    }
+    $now = Engine::nowMs();
+    $fleet->update(['status' => OperationStatus::Running, 'started_at' => now(), 'dispatched_at' => now(),
+        'state' => [...$fleet->state, 'swamp_run_id' => 'engine-'.$fleet->id, 'engine' => [
+            ...$fleet->state['engine'], 'start_pending' => false, 'started_ms' => $now, 'finished_ms' => $now,
+        ]],
+    ]);
+    // Once the worker committed its outcome, replay settles through the same Fleet closer.
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $fleet->id]);
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $fleet->id]);
+
+    expect($fleet->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($fleet->result)->toBe(['instance_id' => $fleet->target_id, 'fleet' => 'ready'])
+        ->and($runtime->refresh()->fleet_start_pending)->toBeFalse()
+        ->and($runtime->fleet_ready_at)->not->toBeNull();
+});
+
+it('cancels the queued Rust Fleet with no signed start', function (): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_receipt_plans' => [InstanceFleetOperation::Kind]]);
+    $this->bus = fleetBus();
+    app()->instance(MachineBus::class, $this->bus);
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $fleet = DB::transaction(function () use ($create): Operation {
+        $wait = app(InstanceFleetOperation::class)->admit($create, rustReady: true);
+        InstanceFleetOperation::cancelFor($create->target_id);
+
+        return $wait;
+    });
+
+    expect($fleet->refresh()->status)->toBe(OperationStatus::Cancelled)
+        ->and($fleet->error_code)->toBe('operation.cancelled')
         ->and($this->bus->starts)->toBe([])
         ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->exists())->toBeFalse();
 });

@@ -13,6 +13,7 @@ use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -82,9 +83,19 @@ final readonly class InstanceFinalize implements OperationRecordCoordinator
         // The plan this finalize binds, chosen once at admission: nothing after it switches the running Operation.
         $draft = (new Operation)->forceFill(['kind' => self::Kind, 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id, 'input' => $input]);
         $input['plan'] = app(InstanceFinalizeEngineFlow::class)->plan($draft);
+        $rust = app(RustInstanceFinalize::class);
+        $prepared = $rust->prepare($instance->node_id, $input);
+        if ($prepared !== null) {
+            $input['rust_checkout'] = ['branch' => $prepared['branch'], 'commit' => $prepared['commit']];
+        }
         // The request's Idempotency-Key, when it has one, keys the finalize.
         $operation = $this->operations->create(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id));
+        if ($prepared !== null) {
+            $rust->bind($operation, $prepared['steps']);
+
+            return $operation;
+        }
         $id = $operation->id;
         DB::afterCommit(static fn () => app(self::class)->start($id));
 
@@ -96,7 +107,7 @@ final readonly class InstanceFinalize implements OperationRecordCoordinator
     {
         $operation = DB::transaction(function () use ($id): ?Operation {
             $operation = Operation::query()->whereKey($id)->lockForUpdate()->first();
-            if ($operation === null || $operation->status !== OperationStatus::Queued) {
+            if ($operation === null || $operation->status !== OperationStatus::Queued || RustReceiptPlan::owns($operation)) {
                 return null;
             }
             $this->operations->change($operation, ['status' => OperationStatus::Running, 'started_at' => now(), 'dispatched_at' => now(),
@@ -126,7 +137,14 @@ final readonly class InstanceFinalize implements OperationRecordCoordinator
         foreach (Operation::query()->where('kind', self::Kind)->whereIn('status', [OperationStatus::Queued, OperationStatus::Running])->get() as $operation) {
             try {
                 $deadline = OperationRunBudgets::deadline($operation);
-                if ($deadline !== null && ! $deadline->isFuture()) {
+                if (RustReceiptPlan::owns($operation)) {
+                    app(RustInstanceFinalize::class)->settle($operation);
+                    if ($operation->refresh()->status === OperationStatus::Queued && $operation->created_at?->lte(now()->subSeconds(self::LostStartSeconds))) {
+                        app(RustInstanceFinalize::class)->nudge($operation->id);
+                    } elseif (Engine::owns($operation) && ($deadline === null || $deadline->isFuture())) {
+                        app(Engine::class)->nudgeIfStalled($operation);
+                    }
+                } elseif ($deadline !== null && ! $deadline->isFuture()) {
                     $this->close($operation, null, 'operation.timed_out', null);
                 } elseif ($operation->status === OperationStatus::Queued && $operation->created_at?->lte(now()->subSeconds(self::LostStartSeconds))) {
                     $this->start($operation->id);

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "family": "instance-shark",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T06:12:59Z",
+  "commit": "5104570ded73976590b9866241319d6cc9192390",
+  "blocking_findings": [],
+  "notes": [
+    "Read-only re-review resolved the sole Wake finding from e2a1b49653. The Gateway regression covers same-row lock and receipt preservation and one boot queue on replay. The reviewer did not rerun tests.",
+    "Approval covers ten proven operations, Wake in progress pending paired live stopped-guest boot evidence, and Fleet blocked on Shark nested-ZFS hardware with explicit opt-in admission and reviewed component evidence.",
+    "This verdict covers the revised Slice 1 ledger only. Release readiness and operations assigned to Slices 2 and 3 are outside its scope."
+  ]
+}

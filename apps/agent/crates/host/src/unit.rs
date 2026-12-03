@@ -29,7 +29,8 @@ static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1
 #[serde(deny_unknown_fields)]
 struct Input {
     unit: String,
-    enabled: bool,
+    /// Omit for a strict guest start or stop that preserves the unit's boot policy.
+    enabled: Option<bool>,
     /// Optional only with `strict`, which then converges the boot policy alone.
     #[serde(default)]
     state: Option<State>,
@@ -104,7 +105,7 @@ pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
 pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Result<Ensured, Failure> {
     // `null` is not absence: only an omitted field takes its default. The positional form keeps its four fields, so a
     // new field is only ever named.
-    if ["state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation"]
+    if ["enabled", "state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation"]
         .iter()
         .any(|field| input.get(field).is_some_and(serde_json::Value::is_null))
         || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL)
@@ -113,6 +114,10 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     }
     let (input, at) = crate::at::take(input)?;
     let input: Input = parse(&input)?;
+    if input.enabled.is_none() && !(at.is_some() && input.strict && input.state.is_some()
+        && input.reset_failed.is_none() && input.try_restart.is_none()) {
+        return Err(invalid("enabled: required except for a strict guest start or stop"));
+    }
     if at.is_some() && !input.strict && input.try_restart != Some(true) {
         return Err(invalid("at takes strict"));
     }
@@ -146,6 +151,7 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
 /// The non-strict converge: one deadline, `--no-block` starts and stops, and a poll until the unit has settled.
 fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, Failure> {
     let failed = |detail: String| Failure::new("unit.ensure_failed", detail);
+    let want_enabled = input.enabled.ok_or_else(|| invalid("enabled"))?;
     // The budget bounds the whole action: every call gets at most the time left, and a start or stop does not wait on the
     // unit (`--no-block`); the action polls the unit itself.
     let deadline = system.now() + Duration::from_millis(input.budget_ms);
@@ -175,7 +181,7 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
     }
     // A unit systemd has not loaded cannot be started. The removal order clears its failed state and leaves it absent.
     if input.reset_failed == Some(true) && !loaded {
-        if input.enabled || want_running {
+        if want_enabled || want_running {
             return Err(failed(format!("{} is not loaded", input.unit)));
         }
         let (_, running, was_failed, _) = settled().map_err(failed)?;
@@ -184,8 +190,8 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
         }
         return Ok(Ensured { changes, report: None });
     }
-    if enabled != input.enabled {
-        systemctl(&[if input.enabled { "enable" } else { "disable" }]).map_err(failed)?;
+    if enabled != want_enabled {
+        systemctl(&[if want_enabled { "enable" } else { "disable" }]).map_err(failed)?;
         changes += 1;
     }
     if running != want_running {
@@ -194,7 +200,7 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
     }
     let (enabled, running, still_failed, _) = settled().map_err(failed)?;
     // A cleared failure must not still be `failed`. `failed` is stopped for the activity check, so it is compared on its own.
-    if (enabled, running) != (input.enabled, want_running) || (input.reset_failed == Some(true) && still_failed) {
+    if (enabled, running) != (want_enabled, want_running) || (input.reset_failed == Some(true) && still_failed) {
         return Err(failed(format!("{} read-back", input.unit)));
     }
     Ok(Ensured { changes, report: None })
@@ -230,7 +236,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     let systemctl = |args: &[&str], code| commands.systemctl(args, code);
     let mut changes = 0;
     let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
-    if before.reload {
+    if input.enabled.is_some() && before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
         let exit = commands.run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
         if exit.code != Some(0) {
@@ -247,7 +253,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     }
     if before.load != "loaded" {
         // A removed unit stays absent: reset its failed state and do not enable, start, or stop it.
-        if input.reset_failed == Some(true) && !input.enabled && input.state != Some(State::Running) {
+        if input.reset_failed == Some(true) && input.enabled == Some(false) && input.state != Some(State::Running) {
             let after = shown(&systemctl, input, at, "unit.read_failed")?;
             let started = matches!(after.active.as_str(), "active" | "activating" | "reloading");
             let stopped = input.state != Some(State::Stopped) || after.active == "inactive";
@@ -258,10 +264,10 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         }
         return Err(Failure::new("unit.missing", format!("{} load state {}", input.unit, before.load)));
     }
-    let file = if input.enabled { "enabled" } else { "disabled" };
+    let file = input.enabled.map(|enabled| if enabled { "enabled" } else { "disabled" });
     let active = input.state.map(|state| if state == State::Running { "active" } else { "inactive" });
-    if before.file != file {
-        systemctl(&[if input.enabled { "enable" } else { "disable" }], "unit.apply_failed")?;
+    if let Some(file) = file.filter(|file| before.file != *file) {
+        systemctl(&[if file == "enabled" { "enable" } else { "disable" }], "unit.apply_failed")?;
         changes += 1;
     }
     if let Some(active) = active.filter(|active| before.active != *active) {
@@ -278,7 +284,8 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     // With no `state`, the activity check below does not run. A requested reset must leave the failed state.
     let still_failed = input.reset_failed == Some(true) && after.active == "failed";
     // With `at`, convergence also needs systemd to have loaded the unit file as it is now.
-    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) || after.reload || still_failed {
+    let wrong_policy = file.map_or(after.file != before.file, |file| after.file != file || after.reload);
+    if after.load != "loaded" || wrong_policy || active.is_some_and(|active| after.active != active) || still_failed {
         return Err(Failure::new(
             "unit.state_mismatch",
             format!("{}: LoadState={} ActiveState={} SubState={} UnitFileState={}", input.unit, after.load, after.active, after.sub, after.file),
@@ -394,14 +401,17 @@ impl<S: System> UnitCommands<'_, S> {
 
     fn require_running(&self) -> Result<(), Failure> {
         let Some(at) = self.at else { return Ok(()); };
-        let code = "unit.apply_failed";
         let limit = Duration::from_millis(self.input.budget_ms);
-        let exit = self.system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
-        if exit.code != Some(0) {
-            return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
-        }
-        at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
+        require_running(self.system, at, limit, "unit.apply_failed")
     }
+}
+
+fn require_running(system: &impl System, at: &At, limit: Duration, code: &'static str) -> Result<(), Failure> {
+    let exit = system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
+    if exit.code != Some(0) {
+        return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
+    }
+    at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
 }
 
 /// One run as `try_restart` reads it.
@@ -515,7 +525,7 @@ struct Reload {
 /// marker. A repeat with the same nonce answers 0 and does not reload. A different nonce is a new change. Without `files`,
 /// an all-`no` show does not reload. With `force: true`, the action instead runs an explicit reload and requires its
 /// successful exit, without checking `NeedDaemonReload`. The two options are mutually exclusive. Neither starts or
-/// restarts a service.
+/// restarts a service. `at` is supported with `force: true` and runs the fixed reload in the running guest.
 ///
 /// # Errors
 ///
@@ -537,7 +547,8 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
     if input.get("reloaded").is_some_and(serde_json::Value::is_null) || input.get("budget_ms").is_some_and(serde_json::Value::is_null) {
         return Err(invalid("reloaded"));
     }
-    let input: ManagerInput = parse(input)?;
+    let (input, at) = crate::at::take(input)?;
+    let input: ManagerInput = parse(&input)?;
     if !input.reloaded || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("reloaded"));
     }
@@ -545,8 +556,19 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
         return Err(invalid("files"));
     }
     let limit = Duration::from_millis(input.budget_ms);
+    if let Some(at) = &at {
+        if !input.force {
+            return Err(invalid("at takes force: true"));
+        }
+        require_running(system, at, limit, "manager.ensure_failed")?;
+    }
     let run = |argv: &[&str]| {
-        let exit = system.run_for(limit, &strings(argv)).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+        let command = strings(argv);
+        let command = match &at {
+            Some(at) => at.exec(limit, &command),
+            None => command,
+        };
+        let exit = system.run_for(limit, &command).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
             Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("systemctl {} outlasted {} ms", argv.get(1).copied().unwrap_or("show"), input.budget_ms))),

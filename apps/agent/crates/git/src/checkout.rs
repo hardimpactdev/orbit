@@ -30,6 +30,9 @@ struct CheckoutInput {
     /// A branch the work tree may be on instead: it takes the new name when the new branch does not exist yet.
     #[serde(default)]
     rename_from: Option<String>,
+    /// Rename only when the checkout is on the expected branch and commit.
+    #[serde(default, deserialize_with = "crate::given")]
+    guarded_rename: Option<crate::ref_move::GuardedRename>,
     /// The commit the branch and every tracked file must hold; it discards local changes, so it needs `destructive`.
     #[serde(default)]
     reset: Option<String>,
@@ -163,6 +166,9 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
+    if let Some(intent) = &input.guarded_rename {
+        return rename_guarded(system, &input, &tree, intent);
+    }
     if let Some(done) = special(system, &input, &tree)? {
         return Ok(done);
     }
@@ -225,6 +231,33 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
     after_switch(system, &tree, wanted, reset, &input, changes)
+}
+
+fn rename_guarded(
+    system: &NodeSystem,
+    input: &CheckoutInput,
+    tree: &Path,
+    intent: &crate::ref_move::GuardedRename,
+) -> Result<CheckedOut, Failure> {
+    if input.at.is_none()
+        || input.start.is_some()
+        || input.rename_from.is_some()
+        || input.reset.is_some()
+        || input.clean
+        || input.destructive
+        || input.recreate
+        || input.excludes_file.is_some()
+        || input.detach.is_some()
+        || input.add.is_some()
+        || input.remove != Removal::Keep
+        || input.repository.is_some()
+    {
+        return Err(invalid("guarded rename is a guest branch order of its own"));
+    }
+    let destination = branch(input.branch.as_deref().ok_or_else(|| invalid("branch is required"))?)?;
+    let system = system.targeted(input.at.as_ref(), Some(10_000))?;
+    require_repository(&system, CODE, tree, crate::Kind::WorkTree)?;
+    crate::ref_move::invoke(&system, tree, destination, intent)
 }
 
 /// Resets and cleans after the switch, then reads the branch back.

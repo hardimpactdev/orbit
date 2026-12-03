@@ -85,6 +85,9 @@ struct Request {
     at: Option<At>,
     /// A named private network namespace pinned to its admitted owner and identity.
     namespace: Option<crate::netns::NamespacePin>,
+    /// Run a plain loopback GET with the guest's own curl through Incus.
+    #[serde(default)]
+    guest_exec: bool,
     method: Option<Method>,
     /// What a `POST` sends, on curl's standard input.
     body: Option<String>,
@@ -263,6 +266,7 @@ impl Request {
                     && crate::at::project_name(&at.instance.project)
                     && !at.instance.project.contains('\0')
             })
+            && (!self.guest_exec || self.guest_get())
             && self
                 .body
                 .as_ref()
@@ -285,6 +289,21 @@ impl Request {
                 .is_none_or(|spec| resolve_matches(&self.url, spec))
     }
 
+    fn guest_get(&self) -> bool {
+        self.at.is_some()
+            && matches!(self.method, None | Some(Method::Get))
+            && self.body.is_none()
+            && self.headers.is_empty()
+            && self.ca.is_none()
+            && self.resolve.is_none()
+            && !self.insecure
+            && self
+                .url
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(port, _)| port.parse::<u16>().is_ok_and(|port| port != 0))
+    }
+
     fn met(&self, body: &[u8]) -> bool {
         self.contains.iter().all(|text| holds(body, text))
             && !self.lacks.iter().any(|text| holds(body, text))
@@ -297,14 +316,29 @@ impl Request {
     /// curl's command line: the fixed flags, then the request's own.
     fn argv(&self, pid: Option<u32>, seconds: &str) -> Vec<String> {
         let mut argv = Vec::new();
-        if let Some(pid) = pid {
+        if let Some(at) = self.at.as_ref().filter(|_| self.guest_exec) {
+            argv.extend(strings(&[
+                INCUS,
+                "--project",
+                &at.instance.project,
+                "exec",
+                "--disable-stdin",
+                &at.instance.name,
+                "--",
+                "/usr/bin/env",
+                "-i",
+                CURL,
+            ]));
+        } else if let Some(pid) = pid {
             argv.extend([
                 NSENTER.to_owned(),
                 format!("--net=/proc/{pid}/ns/net"),
                 "--".to_owned(),
             ]);
         }
-        argv.push(CURL.to_owned());
+        if !self.guest_exec {
+            argv.push(CURL.to_owned());
+        }
         argv.extend(strings(&CURL_FIRST));
         argv.extend(strings(&["--globoff", "--silent", "--show-error"]));
         if self.status.is_none() {
@@ -576,6 +610,62 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         return Err(unmet("the answer came after the budget"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod guest_exec_tests {
+    use serde_json::{json, Value};
+
+    use super::Request;
+
+    #[test]
+    fn guest_exec_probes_the_named_guests_loopback_get_without_a_shell() {
+        let admitted = json!({
+            "url": "http://127.0.0.1:3773/.well-known/t3/environment",
+            "budget_ms": 1500,
+            "at": {"instance": {"project": "p1", "name": "guest"}},
+            "guest_exec": true,
+            "answer": "body",
+        });
+        let request: Request = serde_json::from_value(admitted.clone()).unwrap();
+        assert!(request.valid());
+        let argv = request.argv(Some(42), "1.5");
+        assert_eq!(
+            &argv[..10],
+            [
+                "/usr/bin/incus",
+                "--project",
+                "p1",
+                "exec",
+                "--disable-stdin",
+                "guest",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "/usr/bin/curl"
+            ]
+        );
+        assert!(argv.windows(2).any(|pair| pair == ["--noproxy", "*"]));
+        assert_eq!(
+            argv.last(),
+            Some(&admitted["url"].as_str().unwrap().to_owned())
+        );
+        for (field, invalid) in [
+            ("url", json!("http://10.44.0.2:3773/")),
+            ("url", json!("http://127.0.0.1:0/")),
+            ("method", json!("POST")),
+            (
+                "headers",
+                json!([{"name":"Authorization","value":"placeholder"}]),
+            ),
+            ("at", Value::Null),
+        ] {
+            let mut input = admitted.clone();
+            input[field] = invalid;
+            let request: Request = serde_json::from_value(input).unwrap();
+            assert!(!request.valid(), "{field}");
+        }
+    }
 }
 
 /// Match the final HTTP status emitted by curl. A transport failure's 000 never matches.

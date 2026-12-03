@@ -70,7 +70,7 @@ pub use acl::acl_ensure;
 pub use acl_read::{acl_read, AclRead, AclRule};
 pub use api::NodeSystem;
 pub use config::config_ensure;
-pub use device::device_ensure;
+pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};
@@ -215,6 +215,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
         (9, "incus.instance.read", &["incus.instance.read_devices"]),
+        (9, "incus.snapshot.ensure", &["incus.snapshot.ensure_created_at"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
         // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.

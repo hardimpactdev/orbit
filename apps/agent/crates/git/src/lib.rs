@@ -27,6 +27,7 @@ mod fetch;
 mod history;
 mod push;
 mod read;
+mod ref_move;
 mod reference;
 #[cfg(test)]
 mod tests;
@@ -44,12 +45,13 @@ use serde::Deserialize;
 pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
-pub use config::config_ensure;
+pub use config::{config_ensure, config_read, IdentityPresent};
 pub use export::{bind_export, export_scan};
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use push::ref_push;
 pub use read::worktree_read;
+pub use ref_move::guarded_branch_rename;
 pub use reference::ref_ensure;
 
 const GIT: &str = "/usr/bin/git";
@@ -88,6 +90,11 @@ impl Failure {
             unresolved: false,
             detail: redact(&detail.into(), &[]),
         }
+    }
+
+    /// A temporary helper bind could not be changed under its verified guest identity.
+    pub fn from_guest_bind() -> Self {
+        Self::new("git.checkout_refused", "could not change the guarded rename helper device")
     }
 
     fn unresolved(mut self) -> Self {
@@ -135,6 +142,7 @@ pub struct NodeSystem {
     blobs: PathBuf,
     /// The instance Git runs in, when the order names `at`.
     guest: Option<Guest>,
+    guest_bind: Option<GuestBind>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
@@ -388,6 +396,9 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
 }
 
+/// Conditionally update the temporary read-only device for a verified guest.
+pub type GuestBind = fn(&serde_json::Value, &serde_json::Value) -> Result<u32, Failure>;
+
 impl NodeSystem {
     /// A system that reads blobs from this cache folder.
     #[must_use]
@@ -395,6 +406,7 @@ impl NodeSystem {
         Self {
             blobs: blobs.into(),
             guest: None,
+            guest_bind: None,
             deadline: None,
             settings: Vec::new(),
             home: None,
@@ -412,6 +424,13 @@ impl NodeSystem {
             #[cfg(test)]
             fail_at: None,
         }
+    }
+
+    /// Permit the fixed guarded-rename helper to mount its verified executable.
+    #[must_use]
+    pub fn with_guest_bind(mut self, bind: GuestBind) -> Self {
+        self.guest_bind = Some(bind);
+        self
     }
 
     /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
@@ -2428,7 +2447,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
         // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
         // bounded branch and stash lists, and stash entries left out.
-        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.worktree.head_tree"]),
+        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.index_flags", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.worktree.head_tree"]),
         // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
         // `not_remotes`, `skip`, and `tips_refs` with blob lists.
         (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
@@ -2444,6 +2463,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
         // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
         (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        (8, "git.checkout", &["git.checkout.guarded_rename"]),
         // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
         (8, "git.fetch", &["git.fetch.init"]),
         // `git.config.ensure` takes `scope: file` and removes one key's values from that file.

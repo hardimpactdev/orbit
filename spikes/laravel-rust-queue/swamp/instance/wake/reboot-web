@@ -1,0 +1,31 @@
+#!/bin/bash
+# Run as root inside a disposable proof guest.
+set -euo pipefail
+
+case "${1:?install or check}" in
+    install)
+        install -d -m 755 /var/lib/orbit-wake-proof
+        printf '%s\n' 'wake fixture ready' > /var/lib/orbit-wake-proof/index.html
+        cat > /etc/systemd/system/orbit-wake-proof-web.service <<'UNIT'
+[Unit]
+Description=Disposable Wake proof web service
+After=network.target
+
+[Service]
+User=nobody
+ExecStart=/usr/bin/python3 -m http.server 8080 --directory /var/lib/orbit-wake-proof
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        systemctl daemon-reload
+        systemctl enable --now orbit-wake-proof-web.service
+        ;;
+    check)
+        systemctl is-enabled --quiet orbit-wake-proof-web.service
+        systemctl is-active --quiet orbit-wake-proof-web.service
+        [[ $(curl -q --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8080/) == 'wake fixture ready' ]]
+        ;;
+    *) exit 2 ;;
+esac

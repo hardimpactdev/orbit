@@ -129,6 +129,7 @@ impl Run for Families {
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
+            Action::GitConfigRead => git(order, orbit_executor_git::config_read),
             // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
             Action::GitExportScan => scan_export(order),
             Action::GitFetch => git(order, orbit_executor_git::fetch),
@@ -188,6 +189,8 @@ impl Run for Families {
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
             Action::PackageRead => host(order, orbit_executor_host::package_read, json),
+            Action::PhpVersionRead => host(order, orbit_executor_host::php_version_read, json),
+            Action::PhpactorIndexEnsure => host(order, orbit_executor_host::phpactor_index_ensure, json),
             Action::PlatformRead => host(order, orbit_executor_host::platform_read, json),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::PostgresAclEnsure => database(order, |key| orbit_executor_host::postgres_acl_ensure(order, key)),
@@ -252,6 +255,8 @@ impl Run for Families {
             Action::ValkeyEndpointAuthenticate => database(order, |key| orbit_executor_host::valkey_endpoint_authenticate(order, key)),
             Action::ValkeyEndpointRead => host(order, orbit_executor_host::valkey_endpoint_read, json),
             Action::VethPairEnsure => host(order, orbit_executor_host::veth_pair_ensure, json),
+            Action::ViteNodeInstall => host(order, orbit_executor_host::vite_node_install, json),
+            Action::ViteNodeSelect => host(order, orbit_executor_host::vite_node_select, json),
             Action::Wake => self.wake(order),
             Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
             Action::WireguardLinkRead => host(order, orbit_executor_host::wireguard_link_read, json),
@@ -422,19 +427,21 @@ fn log(line: &str) {
     eprintln!("{line}");
 }
 
-/// Runs the executor mode with its arguments (`serve` or `relay`) and returns the process's exit code, as the agent's
-/// other modes do.
+/// Runs the executor service, relay, or typed guest helper and returns its exit code.
 pub fn main(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["serve"] => serve(),
+        ["git-guarded-branch-rename", input] => orbit_executor_git::guarded_branch_rename(input)
+            .map(|changed| println!("{}", u32::from(changed)))
+            .map_err(str::to_owned),
         ["relay"] => relay::relay(
             Path::new(SOCKET_PATH),
             io::stdin().lock(),
             io::stdout().lock(),
         )
         .map_err(|error| error.to_string()),
-        _ => Err("usage: orbit-agent execute serve | orbit-agent execute relay".to_owned()),
+        _ => Err("usage: orbit-agent execute serve | relay | git-guarded-branch-rename".to_owned()),
     };
     match result {
         Ok(()) => 0,
@@ -863,7 +870,9 @@ fn git<T: serde::Serialize>(
     order: &VerifiedOrder,
     primitive: fn(&orbit_executor_git::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_git::Failure>,
 ) -> Outcome {
-    let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH);
+    let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH).with_guest_bind(|order, guard| {
+        orbit_executor_incus::device_bind_guarded(order, guard).map_err(|_| orbit_executor_git::Failure::from_guest_bind())
+    });
     primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));

@@ -39,6 +39,8 @@ enum Input {
         #[serde(default)]
         expect_absent: bool,
     },
+    /// Converge one file through the named account, preserving an existing file's group.
+    AccountFile { path: String, content: BlobRef, user: String, uid: u32, mode: String },
     /// Change the group and mode of an existing plain file owned by the named user.
     Metadata { path: String, owner: Owner },
     /// A folder, made with its parents when missing.
@@ -77,6 +79,14 @@ enum InInput {
     /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
     /// `source_sha256` when it is set.
     File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
+    /// Atomically publish one staged file under a sibling name as a numeric guest account.
+    Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
+    /// Converge ownership or mode on the observed guest inode without replacing it.
+    Metadata { at: At, path: String, from_revision: crate::GuestRevision, uid: Option<u32>, mode: Option<String> },
+    /// Publish an observed guest directory, leaving any exchanged symlink at the staged name.
+    PublishDirectory { at: At, publication: crate::guest_directory::Publish },
+    /// Copy one guest directory into an absent staging name as the named numeric account.
+    CopyDirectory { at: At, copy: crate::guest_directory::Copy },
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
@@ -159,6 +169,10 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
                 _ => return Err(failed(format!("{path} read-back"))),
             }
             Ok(u32::from(changed))
+        }
+        Input::AccountFile { path, content, user, uid, mode } => {
+            let mode = crate::mode(&mode).filter(|mode| mode & !0o777 == 0).ok_or_else(|| invalid("account file mode"))?;
+            crate::account_file::ensure(system, &path, &user, uid, mode, &content)
         }
         Input::Metadata { path, owner } => {
             if !absolute(&path) || !owner.valid() {
@@ -328,6 +342,14 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             }
             Ok(1)
         }
+        InInput::Move { at, path, staged, sha256, uid, gid } => {
+            crate::guest_file_move::publish(system, &at, &path, &staged, &sha256, uid, gid)
+        }
+        InInput::Metadata { at, path, from_revision, uid, mode } => {
+            crate::guest_metadata::ensure(system, &at, &path, &from_revision, uid, mode.as_deref())
+        }
+        InInput::PublishDirectory { at, publication } => crate::guest_directory::publish(system, &at, publication),
+        InInput::CopyDirectory { at, copy } => crate::guest_directory::copy(system, &at, copy),
         InInput::Directory { at, path, owner } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
                 return Err(invalid("directory"));

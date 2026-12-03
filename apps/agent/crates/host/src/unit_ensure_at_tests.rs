@@ -268,3 +268,23 @@ fn try_restart_in_the_guest_replaces_only_the_pinned_active_run() {
     );
     assert_eq!(stopped.argvs(), [strings(&["/usr/bin/incus", "query", QUERY])]);
 }
+
+#[test]
+fn guest_unit_activity_omits_boot_changes_for_a_static_unit() {
+    let guest = Guest::new("active", "static", "yes");
+    let mut input = order(&json!({"state": "stopped"}));
+    input.as_object_mut().unwrap().remove("enabled");
+    assert_eq!(unit_ensure(&guest, &input).unwrap(), 1);
+    input["state"] = json!("running");
+    assert_eq!(unit_ensure(&guest, &input).unwrap(), 1);
+    assert_eq!(*guest.file.borrow(), "static");
+    assert!(guest.argvs().contains(&inside(&["stop", "--", "web.service"])));
+    assert!(guest.argvs().contains(&inside(&["start", "--", "web.service"])));
+    assert!(!guest.argvs().iter().flatten().any(|arg| matches!(arg.as_str(), "enable" | "disable" | "daemon-reload")));
+
+    input["enabled"] = Value::Null;
+    assert_eq!(unit_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+    input.as_object_mut().unwrap().remove("enabled");
+    input.as_object_mut().unwrap().remove("at");
+    assert_eq!(unit_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+}

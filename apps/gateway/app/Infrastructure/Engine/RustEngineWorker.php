@@ -9,7 +9,9 @@ use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Fleet\RustFleetReboot;
 use App\Domain\GatewayReleases\RustRetainedRelease;
+use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Nodes\RustNodeSshPlan;
@@ -122,6 +124,10 @@ final readonly class RustEngineWorker
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
         }
+        if ($endpoint === 'event' && $operation->kind === RustInstanceEnvironmentSync::Kind
+            && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
+            return true;
+        }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
             if ((RustHostControl::owns($operation) || RustNodeSshPlan::owns($operation)) && ! $operation->status->terminal()) {
@@ -134,22 +140,11 @@ final readonly class RustEngineWorker
         if ($endpoint === 'event') {
             app(TaskRustForge::class)->prepare($operation);
         }
-        try {
-            $reply = $this->client($socket)->timeout(match (true) {
-                RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
-                RustNodeSshPlan::owns($operation) => 105,
-                $operation->kind === RustNodeRoleRelocateAdmission::Kind => 55,
-                default => 10,
-            })
-                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
-        } catch (ConnectionException) {
-            throw new RuntimeException('engine.rust_worker_unavailable');
-        }
-        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
-            throw new MalformedMessage('engine.receipt_invalid');
-        }
-        if ($reply->status() !== 204) {
-            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        $this->deliver($socket, $endpoint, $payload, $this->deliveryTimeout($operation));
+        if (RustInstanceDestroy::owns($operation)) {
+            while (app(RustInstanceDestroy::class)->resolveWithdrawal($operationId)) {
+                $this->deliver($socket, 'event', ['subject' => 'orbit.engine.start', 'operation' => $operationId]);
+            }
         }
 
         if ($retainedRelease !== null) {
@@ -175,6 +170,33 @@ final readonly class RustEngineWorker
         }
 
         return true;
+    }
+
+    private function deliveryTimeout(Operation $operation): int
+    {
+        return match (true) {
+            RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
+            RustNodeSshPlan::owns($operation) => 105,
+            $operation->kind === RustNodeRoleRelocateAdmission::Kind => 55,
+            default => 10,
+        };
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function deliver(string $socket, string $endpoint, array $payload, int $timeout = 10): void
+    {
+        try {
+            $reply = $this->client($socket)->timeout($timeout)
+                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
+        } catch (ConnectionException) {
+            throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
+            throw new MalformedMessage('engine.receipt_invalid');
+        }
+        if ($reply->status() !== 204) {
+            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        }
     }
 
     private function observeHostJournal(Operation $operation, string $socket): void

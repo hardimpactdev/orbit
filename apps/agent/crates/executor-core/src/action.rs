@@ -270,6 +270,8 @@ actions! {
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Check whether one global Git identity key is configured for a guest account.
+    GitConfigRead = "git.config.read", Git, Node, read_only;
     /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
     /// Its target is the Node.
     GitExportScan = "git.export.scan", Git, Node, read_only;
@@ -400,6 +402,10 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// Read one guest PHP CLI version under a non-root account.
+    PhpVersionRead = "php.version.read", Host, Node, read_only;
+    /// Build one Phpactor index in a verified local guest under a non-root account.
+    PhpactorIndexEnsure = "phpactor.index.ensure", Host, Node, fenced, at_most_once;
     /// Read host OS release and machine architecture.
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
@@ -523,6 +529,10 @@ actions! {
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
     /// Converge one owned veth pair across a qualified bridge and pinned namespace.
     VethPairEnsure = "veth.pair.ensure", Host, Node, fenced;
+    /// Converge one resolved Node version in a guest account's private Vite+ store.
+    ViteNodeInstall = "vite.node.install", Host, Node, fenced;
+    /// Resolve one Vite+ Node selection as a guest account in one working directory.
+    ViteNodeSelect = "vite.node.select", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Replace the managed split-DNS hook of a local peer under the peer writer lock.

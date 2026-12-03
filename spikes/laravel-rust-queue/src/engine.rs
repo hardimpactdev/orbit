@@ -510,7 +510,7 @@ pub async fn on_receipt(node: i64, line: Value, message_id: Option<String>) -> l
         if step.is_none() && kind != "instance.wake" {
             return Ok(());
         }
-        let delivery = if matches!(kind.as_str(), "instance.sleep" | "instance.wake") {
+        let delivery = if matches!(kind.as_str(), "instance.fleet" | "instance.sleep" | "instance.wake") {
             json!({"line": line, "message_id": message_id})
         } else {
             line

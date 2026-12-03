@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+phase=${1:?}
+fixture=${2:?}
+gateway_base=${3:?}
+[[ $fixture =~ ^p1-[a-f0-9]{16}$ && $gateway_base == "/home/orbit/mig-env-$fixture" ]]
+base=/var/lib/php-index-$fixture
+port=$((30000 + 16#${fixture:3:4} % 25000))
+relay="$fixture-php-index-relay.service"
+bus_unit="$fixture-php-index-bus.service"
+executor_unit="$fixture-php-index-executor.service"
+bus_port=$((40000 + 16#${fixture:7:4} % 20000))
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+gateway() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+case $phase in
+prepare)
+    node df -P / | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+    node mkdir -m 700 "$base"
+    orbit touch "$gateway_base/index-node-owned"
+    node sh -ec 'cat >"$1/node-fixture"; chmod 700 "$1/node-fixture"' _ "$base" <"$here/node-fixture"
+    git show "${4:?}:swamp/scripts/instance_clone.py" |
+        node sh -ec 'cat >"$1/instance_clone.py"' _ "$base"
+    orbit sh -ec 'cat >"$1/ssh-relay.py"' _ "$gateway_base" <"$here/ssh-relay.py"
+    orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/keys/identity"
+    orbit cat "$gateway_base/keys/identity.pub" | node sh -ec 'printf "restrict " >"$1/authorized_keys"; cat >>"$1/authorized_keys"' _ "$base"
+    node timeout -k 10 180 "$base/node-fixture" prepare "$fixture" "$port"
+    node cat "$base/host.pub" | orbit sh -ec 'cat >"$1/keys/host.pub"' _ "$gateway_base"
+    node cat /etc/orbit/agent/ca.pem | orbit tee "$gateway_base/keys/index-root.pem" >/dev/null
+    node cat "$base/seed-commit" | orbit sh -ec 'cat >"$1/index-seed"' _ "$gateway_base"
+    printf '%s\n' "$((1600000000 + 16#${fixture:3:7}))" | orbit sh -ec 'cat >"$1/index-instance"' _ "$gateway_base"
+    gateway systemd-run --quiet --uid=orbit --unit="$relay" --property=RuntimeMaxSec=25min \
+        /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
+    for _ in {1..20}; do
+        if orbit test -S "$gateway_base/node-ssh.sock"; then exit 0; fi
+        gateway systemctl is-active --quiet "$relay"
+        sleep .25
+    done
+    exit 1
+    ;;
+stage-executor)
+    node sh -ec 'cat >"$1/executor"; chmod 700 "$1/executor"' _ "$base" <"$here/executor"
+    node sh -ec 'cat >"$1/orbit-agent"; chmod 700 "$1/orbit-agent"' _ "$base" <"${4:?}"
+    gateway systemd-run --quiet --uid=orbit --unit="$bus_unit" --property=RuntimeMaxSec=25min         /usr/bin/python3 "$gateway_base/ssh-relay.py" nats-outer "$gateway_base" "$bus_port"
+    printf '%s\n' "$bus_port" | orbit tee "$gateway_base/index-bus-port" >/dev/null
+    printf '%s\n' "$executor_unit" | orbit tee "$gateway_base/index-executor-unit" >/dev/null
+    ;;
+cleanup)
+    if node systemctl is-active --quiet "$executor_unit"; then node systemctl stop "$executor_unit"; fi
+    if gateway systemctl is-active --quiet "$bus_unit"; then gateway systemctl stop "$bus_unit"; fi
+    node systemctl reset-failed "$executor_unit" 2>/dev/null || true
+    gateway systemctl reset-failed "$bus_unit" 2>/dev/null || true
+    [[ $(node systemctl show -p MainPID --value "$executor_unit") == 0 ]]
+    [[ $(gateway systemctl show -p MainPID --value "$bus_unit") == 0 ]]
+    if gateway systemctl is-active --quiet "$relay"; then gateway systemctl stop "$relay"; fi
+    gateway systemctl reset-failed "$relay" 2>/dev/null || true
+    [[ $(gateway systemctl show -p MainPID --value "$relay") == 0 ]]
+    if orbit test -f "$gateway_base/index-node-owned"; then
+        if node test -x "$base/node-fixture"; then node "$base/node-fixture" cleanup "$fixture"; fi
+        node rm -rf -- "$base"
+        node test ! -e "$base"
+        orbit rm -- "$gateway_base/index-node-owned"
+    fi
+    ;;
+*) exit 2 ;;
+esac

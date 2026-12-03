@@ -25,6 +25,7 @@ struct Box {
     location: &'static str,
     clustered: bool,
     status: &'static str,
+    config: Value,
     /// One pid per state query; the last stays.
     pids: RefCell<Vec<u32>>,
     /// The kernel name in the init's UTS namespace; `lost` drops a set.
@@ -48,6 +49,7 @@ impl Box {
             location: "none",
             clustered: false,
             status: "Running",
+            config: json!({}),
             pids: RefCell::new(vec![PID]),
             uts: RefCell::new("old".to_owned()),
             lost: false,
@@ -102,7 +104,7 @@ impl System for Box {
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
-            return Ok(json!({"type": self.kind, "status": self.status, "location": self.location}).to_string());
+            return Ok(json!({"type": self.kind, "status": self.status, "location": self.location, "expanded_config": self.config}).to_string());
         }
         if argv == strings(&["/usr/bin/incus", "query", "/1.0"]) {
             return Ok(json!({"environment": {"server_name": "beast", "server_clustered": self.clustered}}).to_string());
@@ -548,6 +550,220 @@ fn guest_process_facts_are_bound_to_the_same_active_invocation() {
 }
 
 #[test]
+fn guest_file_stat_reports_exact_change_time_and_lstat_size() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/source", b"fixture");
+    let source = guest.guest("/srv/source");
+    let link = guest.guest("/srv/link");
+    std::os::unix::fs::symlink("source", &link).expect("a link");
+    let mut input = json!({"at": at(), "revision": true, "path": "/srv/source"});
+    let read = |input: &Value| serde_json::to_value(crate::file_stat(&guest, input).expect("stat")).expect("json");
+    for (name, path, kind) in [
+        ("/srv/source", source, "file"),
+        ("/srv/link", link, "symlink"),
+        ("/srv", guest.guest("/srv"), "directory"),
+    ] {
+        input["path"] = json!(name);
+        let expected = path.symlink_metadata().expect("metadata");
+        assert_eq!(read(&input), json!({
+            "status": "revision", "kind": kind, "ctime_unix_seconds": expected.ctime(),
+            "ctime_nanoseconds": expected.ctime_nsec(), "size": expected.len(),
+        }));
+    }
+
+    input["path"] = json!("/srv/missing");
+    assert_eq!(read(&input), json!({"status": "absent"}));
+    input["path"] = json!("/srv/missing/source");
+    assert_eq!(crate::file_stat(&guest, &input).unwrap_err().code, "file.stat_failed");
+}
+
+#[test]
+fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/source", b"fixture");
+    let path = guest.guest("/srv/source");
+    let before = path.metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("2750 {} 2\n", before.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("33 {} 1\n", before.gid()).as_bytes());
+    let read = |path| {
+        let input = json!({"at": at(), "revision": true, "metadata": true, "path": path});
+        json!(crate::file_stat(&guest, &input).unwrap())["metadata"].clone()
+    };
+    let original = read("/srv/source");
+    assert_eq!(original["uid"], 2750);
+    assert_eq!(original["gid"], 33);
+    assert_eq!(original["revision"]["inode"], before.ino());
+    let mut order = json!({"at": at(), "state": "metadata", "path": "/srv/source", "mode": "0610",
+        "from_revision": original["revision"]});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
+    assert_eq!(path.metadata().unwrap().ino(), before.ino());
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+
+    let updated = read("/srv/source");
+    assert_eq!(updated["mode"], "0610");
+    order["from_revision"] = updated["revision"].clone();
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
+
+    std::fs::hard_link(&path, guest.guest("/srv/hard")).unwrap();
+    let linked = read("/srv/source");
+    assert_eq!(linked["links"], 2);
+    order["from_revision"] = linked["revision"].clone();
+    order["uid"] = json!(2751);
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+
+    std::os::unix::fs::symlink("source", guest.guest("/srv/link")).unwrap();
+    let link = read("/srv/link");
+    order["from_revision"] = link["revision"].clone();
+    order["path"] = json!("/srv/link");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "host.input_invalid");
+    assert_eq!(read("/srv/source")["mode"], "0610");
+
+    let _socket = std::os::unix::net::UnixListener::bind(guest.guest("/srv/socket")).unwrap();
+    order["path"] = json!("/srv/socket");
+    order["from_revision"] = read("/srv/socket")["revision"].clone();
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "host.input_invalid");
+
+    order["path"] = json!("/srv/source");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+}
+
+#[test]
+fn guest_line_prefix_reports_presence_without_returning_any_file_bytes() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\n VP_NODE_VERSION=ignored");
+    let mut order = json!({"at": at(), "path":"/srv/environment", "line_prefix":"VP_NODE_VERSION="});
+    let read = |order: &Value| crate::file_read(&guest, order).map(|answer| json!(answer));
+    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":false}));
+    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\rVP_NODE_VERSION=24.22.1");
+    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":true}));
+    std::os::unix::fs::symlink("environment", guest.guest("/srv/link")).unwrap();
+    order["path"] = json!("/srv/link");
+    assert_eq!(read(&order).unwrap_err().code, "file.read_failed");
+    order["path"] = json!("/srv/missing");
+    assert_eq!(read(&order).unwrap(), json!({"state":"absent"}));
+    order["content"] = json!({"offset":0,"length":10});
+    assert_eq!(read(&order).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
+fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert!(argv.windows(8).any(|fields| fields == strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--", "/usr/bin/mv",
+        ])));
+        let move_at = argv.iter().position(|part| part == "/usr/bin/mv").unwrap();
+        let arguments = &argv[move_at + 1..];
+        assert_eq!(&arguments[1..4], strings(&["--no-copy", "--no-target-directory", "--"]));
+        let output = std::process::Command::new("/usr/bin/mv")
+            .args(&arguments[..4])
+            .args(arguments[4..].iter().map(|path| guest.guest(path)))
+            .output().unwrap();
+        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.write("/proc/4242/root/srv/source/marker", b"private");
+    guest.write("/proc/4242/root/shared/marker", b"shared");
+    let folder = guest.guest("/srv").metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
+    let live = guest.guest("/srv/live");
+    std::os::unix::fs::symlink("../shared", &live).unwrap();
+    let revision = |path| {
+        let input = json!({"at": at(), "revision": true, "metadata": true, "path": path});
+        json!(crate::file_stat(&guest, &input).unwrap())["metadata"]["revision"].clone()
+    };
+    let source = revision("/srv/source");
+    let old = revision("/srv/live");
+    let mut order = json!({"at": at(), "state":"publish_directory", "publication":{
+        "path":"/srv/live","staged":"/srv/source","from_revision":source,"replacing":source,"uid":1000,"gid":1001
+    }});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"shared");
+    order["publication"]["replacing"] = old;
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"private");
+    assert_eq!(std::fs::read(guest.guest("/shared/marker")).unwrap(), b"shared");
+    assert_eq!(std::fs::read_link(guest.guest("/srv/source")).unwrap(), Path::new("../shared"));
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
+
+    order["publication"] = json!({"path":"/srv/new","staged":"/srv/live","from_revision":revision("/srv/live"),"uid":1000,"gid":1001});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert!(!live.exists());
+    assert_eq!(std::fs::read(guest.guest("/srv/new/marker")).unwrap(), b"private");
+}
+
+#[test]
+fn guest_directory_copy_uses_an_absent_staging_name_and_the_admitted_account() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/cp", "--archive", "--no-preserve=ownership", "--update=none-fail",
+            "--no-target-directory", "--", "/shared/version", "/srv/stage",
+        ])));
+        guest.write("/proc/4242/root/srv/stage/bin/node", b"fixture");
+        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.write("/proc/4242/root/shared/version/bin/node", b"fixture");
+    let folder = guest.guest("/srv").metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
+    let mut order = json!({"at": at(), "state":"copy_directory", "copy":{
+        "source":"/shared/version","path":"/srv/stage","uid":1000,"gid":1001
+    }});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(guest.guest("/srv/stage/bin/node")).unwrap(), b"fixture");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    std::os::unix::fs::symlink("version", guest.guest("/shared/link")).unwrap();
+    order["copy"]["source"] = json!("/shared/link");
+    order["copy"]["path"] = json!("/srv/new");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/cp")).count(), 1);
+}
+
+#[test]
+fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
+    fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(
+            argv.get(4..10),
+            Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
+        );
+        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&["/usr/bin/mv", "--no-copy", "-T", "--", "/srv/pending", "/srv/current"])));
+        std::fs::rename(guest.guest("/srv/pending"), guest.guest("/srv/current"))
+            .map_err(|error| error.to_string())?;
+        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(move_file);
+    guest.write("/proc/4242/root/srv/pending", b"v2");
+    guest.write("/proc/4242/root/srv/current", b"v1");
+    let info = guest.guest("/srv/pending").metadata().expect("metadata");
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", info.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", info.gid()).as_bytes());
+    let mut input = json!({"at": at(), "state": "move", "path": "/srv/current", "staged": "/srv/pending",
+        "sha256": crate::sha256(b"v2"), "uid": 1000, "gid": 1001});
+
+    input["sha256"] = json!(crate::sha256(b"wrong"));
+    assert_eq!(crate::file_ensure(&guest, &input).unwrap_err().code, "file.guest_move_failed");
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("old live"), b"v1");
+
+    input["sha256"] = json!(crate::sha256(b"v2"));
+    assert_eq!(crate::file_ensure(&guest, &input).expect("publish"), 1);
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("new live"), b"v2");
+    assert!(!guest.guest("/srv/pending").exists());
+    assert_eq!(crate::file_ensure(&guest, &input).expect("replay"), 0);
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/mv")).count(), 1);
+}
+
+#[test]
 fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use crypto_box::SecretKey;
@@ -627,4 +843,217 @@ fn tcp_connect_at_refuses_a_guest_that_shares_the_hosts_network_namespace() {
     let failure = crate::tcp_connect_read(&rig, &input).expect_err("shared namespace");
     assert_eq!(failure.code, "tcp.connect.read_failed");
     assert_eq!(rig.queries(), 3);
+}
+
+#[test]
+fn phpactor_index_runs_a_fixed_index_build_for_the_admitted_guest_account() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        if argv.ends_with(&strings(&["/usr/bin/getent", "--", "passwd", "1000"])) {
+            let uid = if guest.invocation.get() == 5 { 0 } else { 1000 };
+            let gid = if guest.invocation.get() == 4 { 1002 } else { 1001 };
+            return Ok(Exit { code: Some(0), stdout: format!("worker:x:{uid}:{gid}::/home/user:/bin/bash\n").into_bytes(), stderr: Vec::new() });
+        }
+        assert_eq!(argv.get(11..20), Some(strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--", "/usr/bin/env", "-i",
+        ]).as_slice()));
+        let code = if argv.iter().any(|arg| arg == "/usr/bin/test") {
+            let flag = argv[argv.len()-2].as_str();
+            let path = argv.last().unwrap().as_str();
+            if guest.invocation.get() == 1 || path.ends_with("/php") || (guest.invocation.get() == 3 && flag == "-L") { 0 } else { 1 }
+        } else {
+            assert!(argv.ends_with(&strings(&[
+                "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "USER=worker", "LOGNAME=worker", "PATH=/runtime/bin:/usr/bin",
+                "/usr/bin/timeout", "--kill-after=10", "20", "/usr/bin/nice", "-n", "19", "/usr/bin/ionice", "-c", "3",
+                "/runtime/bin/phpactor", "index:build", "--no-interaction", "--no-ansi",
+            ])));
+            0
+        };
+        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    let mut input = json!({"at": at(), "user": "worker", "uid": 1000, "gid": 1001, "home": "/home/user", "checkout": "/workspace/app",
+        "php": "/runtime/bin/php", "phpactor": "/runtime/bin/phpactor", "phpactor_part": "/runtime/phpactor",
+        "search_path": ["/runtime/bin", "/usr/bin"], "seconds": 20});
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Updated);
+    guest.invocation.set(2);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Skipped);
+    guest.invocation.set(3);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "phpactor.index_failed");
+    for mismatch in [4, 5] {
+        guest.invocation.set(mismatch);
+        assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().detail, "the admitted guest account does not match");
+    }
+    input["uid"] = json!(0);
+    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "index:build")).count(), 1);
+}
+
+#[test]
+fn php_version_uses_a_fixed_non_root_call_and_returns_only_the_version() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/env", "-i", "HOME=/home/user", "LC_ALL=C", "/runtime/bin/php", "-v",
+        ])));
+        let banner = if guest.invocation.get() == 1 { "PHP 8.5.2 (cli) (built)\nprivate later line" } else { "other output" };
+        Ok(Exit { code: Some(0), stdout: banner.as_bytes().to_vec(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(1);
+    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "php": "/runtime/bin/php"});
+    let answer = crate::php_version_read(&guest, &input).unwrap();
+    assert_eq!(serde_json::to_value(answer).unwrap(), json!({"version":"8.5.2"}));
+    guest.invocation.set(2);
+    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "php.version_unavailable");
+    input["uid"] = json!(0);
+    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "host.input_invalid");
+}
+
+#[test]
+fn vite_node_select_uses_one_guest_working_directory_and_bounds_the_selection() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "VP_HOME=/private/vite",
+            "TMPDIR=/private/cache", "VP_NO_UPDATE_CHECK=1", "PATH=/usr/bin:/bin", "VP_NODE_VERSION=24",
+            "/runtime/bin/vp", "env", "current", "node", "--json",
+        ])));
+        let bin = if guest.invocation.get() == 1 { "/private/vite-other/js_runtime/bin/node" }
+            else { "/private/vite/js_runtime/node/24.1.0/bin/node" };
+        Ok(Exit {
+            code: Some(0),
+            stdout: json!({"node": {"version":"24.1.0","bin_path":bin,"source":"VP_NODE_VERSION",
+                "source_path":null,"private": "suppressed"}}).to_string().into_bytes(),
+            stderr: if guest.invocation.get() == 2 { b"invalid Node version".to_vec() } else { Vec::new() },
+        })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(0);
+    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
+        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp", "version_hint": "24"});
+    let result = json!(crate::vite_node_select(&guest, &input).unwrap());
+    assert_eq!(result, json!({"version":"24.1.0","bin_path":"/private/vite/js_runtime/node/24.1.0/bin/node",
+        "source":"VP_NODE_VERSION","source_path":null}));
+    for rejected in [1, 2] {
+        guest.invocation.set(rejected);
+        assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "vite.node_unavailable");
+    }
+    input["uid"] = json!(0);
+    assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
+fn vite_node_install_runs_only_for_an_absent_version_and_verifies_its_binary() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert!(argv.iter().any(|arg| arg == "--init-groups"));
+        let code = if argv.ends_with(&strings(&["/runtime/bin/vp", "env", "install", "24.1.0"])) {
+            assert!(argv.contains(&"HTTPS_PROXY=http://10.253.1.1:3128".to_owned()));
+            assert!(argv.contains(&"NO_PROXY=localhost,127.0.0.1,::1".to_owned()));
+            assert!(!argv.iter().any(|arg| arg.starts_with("LD_PRELOAD=")));
+            if guest.invocation.get() == 0 {
+                guest.invocation.set(1);
+            }
+            0
+        } else {
+            assert!(argv.ends_with(&strings(&["/usr/bin/test", "-f", "/private/vite/js_runtime/node/24.1.0/bin/node"])));
+            i32::from(guest.invocation.get() != 1)
+        };
+        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(0);
+    guest.config = json!({
+        "environment.HTTPS_PROXY": "http://10.253.1.1:3128",
+        "environment.NO_PROXY": "localhost,127.0.0.1,::1",
+        "environment.LD_PRELOAD": "/workspace/lib.so"
+    });
+    let mut input = json!({"context": {"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
+        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp"}, "version": "24.1.0"});
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 1);
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 0);
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "install")).count(), 1);
+    guest.invocation.set(2);
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "vite.node_unavailable");
+    input["version"] = json!("--help");
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
+fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
+    let guest = Box::new();
+    for name in ["a.php", "b.txt", "folder/nested.php"] {
+        guest.write(&format!("/proc/{PID}/root/srv/{name}"), b"proof");
+    }
+    std::os::unix::fs::symlink("/srv", guest.guest("/etc/linked")).unwrap();
+    let observe = |path, after: Option<&str>| {
+        let mut order = json!({"at": at(), "path": path, "entries": {"limit": 2}});
+        if let Some(after) = after {
+            order["entries"]["after"] = json!(after);
+        }
+        crate::file_read(&guest, &order).map(|answer| json!(answer))
+    };
+    assert_eq!(
+        observe("/srv", None).unwrap(),
+        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["a.php","b.txt"], "truncated":true}})
+    );
+    assert_eq!(
+        observe("/srv", Some("b.txt")).unwrap(),
+        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["folder"], "truncated":false}})
+    );
+    assert_eq!(
+        observe("/etc/linked", None).unwrap(),
+        json!({"state":"present", "type":"symlink", "listing":{"state":"target", "target":"/srv"}})
+    );
+    assert_eq!(observe("/etc/linked/a.php", None).unwrap_err().code, "file.read_failed");
+    let swap = guest.states.get() + 2;
+    guest.hook.set(Some((swap, |guest| guest.pids.replace(vec![5151]).clear())));
+    assert_eq!(observe("/srv", None).unwrap_err().code, "file.read_failed");
+}
+
+#[test]
+fn guest_file_stat_reports_mapped_owner_and_acl_presence_without_following_links() {
+    let guest = Box::new();
+    let folder = guest.guest("/srv");
+    let metadata = folder.metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("2750 {} 1\n", metadata.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("33 {} 1\n", metadata.gid()).as_bytes());
+    std::os::unix::fs::symlink("srv", guest.guest("/link")).unwrap();
+
+    let mut order = json!({"at": at(), "revision": true, "permissions": true, "path": "/srv"});
+    let read = |order: &Value| crate::file_stat(&guest, order).map(|answer| json!(answer));
+    let before = read(&order).unwrap();
+    assert_eq!(
+        before["permissions"],
+        json!({"uid": 2750, "gid": 33, "mode": format!("{:04o}", metadata.mode() & 0o7777),
+            "access_acl": false, "default_acl": false})
+    );
+
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, mode, id) in [(1u16, 7u16, u32::MAX), (2, 5, 123), (4, 5, u32::MAX), (16, 5, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(mode.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    for name in [crate::acl::ACCESS, crate::acl::DEFAULT] {
+        rustix::fs::setxattr(&folder, name, &acl, rustix::fs::XattrFlags::empty()).unwrap();
+    }
+    let after = read(&order).unwrap();
+    assert_eq!(after["permissions"]["access_acl"], true);
+    assert_eq!(after["permissions"]["default_acl"], true);
+
+    order["path"] = json!("/link");
+    assert_eq!(read(&order).unwrap_err().code, "file.stat_failed");
+    order["path"] = json!("/srv/missing");
+    assert_eq!(read(&order).unwrap(), json!({"status":"absent"}));
 }

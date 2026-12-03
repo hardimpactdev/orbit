@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# A fixture SSH target which sees the installed Incus socket and private mutable host paths.
+set -euo pipefail
+umask 077
+base=$1
+port=$2
+[[ $base =~ ^/var/lib/mig-complete-worker-[a-f0-9]{24}$ && $port =~ ^[0-9]{5}$ ]]
+[[ $(hostname -s) == nested-app-dev && $EUID == 0 ]]
+mount --make-rprivate /
+for path in /var/lib/orbit /etc/orbit /usr/local/libexec /tmp /var/tmp /home/orbit; do
+    directory="$base/mount-${path//\//_}"
+    mkdir "$directory"
+    mount --bind "$directory" "$path"
+done
+chmod 1777 /tmp /var/tmp
+chown orbit:orbit /home/orbit
+chmod 750 /home/orbit
+install -d -m 755 /etc/orbit/agent
+install -m 644 "$base/gateway-ca.pem" /etc/orbit/agent/ca.pem
+printf '%s\n' "${base##*worker-}" > /var/lib/orbit/complete-worker
+test -d /run/sshd
+if [[ -f $base/bus-port ]]; then
+    read -r bus_port <"$base/bus-port"
+    [[ $bus_port =~ ^[0-9]{5}$ ]]
+    mkdir "$base/run"
+    mount --bind "$base/run" /run
+    mkdir /run/sshd
+    install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
+    printf '2\n' > /etc/orbit/executor/node
+    printf '16\n' > /etc/orbit/executor/restore-threads
+    printf 'host\nincus\ninstance\ngit\n' > /etc/orbit/executor/enabled
+    printf '{"url":"nats://10.45.0.1:%s"}\n' "$bus_port" > /etc/orbit/executor/nats.json
+    (
+        for _ in {1..600}; do
+            if [[ -s $base/signing.pub ]]; then
+                install -m 644 "$base/signing.pub" /etc/orbit/executor/gateway.pub
+                agent=/usr/local/bin/orbit-agent
+                if [[ -x $base/proof-agent ]]; then agent="$base/proof-agent"; fi
+                exec "$agent" execute serve
+            fi
+            sleep .25
+        done
+        exit 1
+    ) >"$base/executor.log" 2>&1 &
+fi
+if [[ -f $base/origin-port ]]; then
+    read -r origin_port <"$base/origin-port"
+    [[ $origin_port =~ ^[0-9]{5}$ ]]
+    cat /etc/ssl/certs/ca-certificates.crt "$base/origin/tls-cert" >"$base/ca-bundle"
+    chmod 644 "$base/ca-bundle"
+    mount --bind "$base/ca-bundle" /etc/ssl/certs/ca-certificates.crt
+    /usr/bin/python3 "$base/git-origin" serve "$base/origin" --port "$origin_port" >"$base/origin.log" 2>&1 &
+fi
+
+cat >"$base/sshd.conf" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $base/host
+PidFile $base/sshd.pid
+AuthorizedKeysFile $base/authorized_keys
+PubkeyAuthentication yes
+PasswordAuthentication no
+PermitRootLogin no
+KbdInteractiveAuthentication no
+UsePAM yes
+AllowUsers orbit@10.45.0.1
+DisableForwarding yes
+LogLevel ERROR
+CONFIG
+/usr/sbin/sshd -t -f "$base/sshd.conf"
+exec /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"

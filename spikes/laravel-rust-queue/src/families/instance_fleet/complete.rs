@@ -1,10 +1,106 @@
-//! R5 worker for a public completion whose admitted clone has no remaining Node work.
+//! Complete the admitted clone through R5 or the bounded signed service graph.
 use serde_json::{Value, json};
 
 use super::{claim, end, gateway_db, incompatible, load};
+use crate::{
+    engine::{self, StepRow},
+    families::receipt_plan,
+};
+
+#[path = "instance_complete_runtime.rs"]
+mod runtime;
 
 pub(super) const KIND: &str = "instance.complete";
 pub(crate) const PLAN: &str = "instance.complete.r5";
+pub(crate) const SERVICES_PLAN: &str = "instance.complete.r1";
+
+fn revision(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.len() == 4)
+        && value["device"].as_u64().is_some()
+        && value["inode"].as_u64().is_some()
+        && value["ctime_unix_seconds"].as_i64().is_some()
+        && value["ctime_nanoseconds"]
+            .as_u64()
+            .is_some_and(|ns| ns < 1_000_000_000)
+}
+
+fn version(value: &Value) -> bool {
+    value.as_str().is_some_and(|value| {
+        let parts: Vec<_> = value.split('.').collect();
+        parts.len() == 3
+            && parts.iter().all(|part| {
+                (1..=6).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
+}
+
+pub(in crate::families) fn captured(spec: &Value, stdout: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(stdout).ok()?;
+    let captured = match (spec["capture"].as_str()?, spec["action"].as_str()?) {
+        ("directory_revision", "file.stat")
+            if value["status"] == "revision"
+                && value["kind"] == "directory"
+                && revision(&value["metadata"]["revision"]) =>
+        {
+            &value["metadata"]["revision"]
+        }
+        ("node_version", "vite.node.select") if version(&value["version"]) => &value["version"],
+        _ => return None,
+    };
+    Some(captured.to_string())
+}
+
+pub(in crate::families) fn bind_capture(
+    spec: &mut Value,
+    steps: &[StepRow],
+) -> laravel::Result<()> {
+    let Some(source) = spec["from_step"].as_str() else {
+        return Ok(());
+    };
+    let output = steps
+        .iter()
+        .find(|step| step.name == source && step.status == "done")
+        .and_then(|step| step.output.as_deref())
+        .and_then(|output| serde_json::from_str::<Value>(output).ok())
+        .ok_or_else(incompatible)?;
+    match (spec["action"].as_str(), spec["input"]["state"].as_str()) {
+        (Some("file.ensure"), Some("publish_directory")) if revision(&output) => {
+            spec["input"]["publication"]["from_revision"] = output;
+        }
+        (Some("vite.node.install"), None) if version(&output) => {
+            spec["input"]["version"] = output;
+        }
+        _ => return Err(incompatible()),
+    }
+    Ok(())
+}
+
+async fn services_plan(id: i64) -> laravel::Result<bool> {
+    let rows = gateway_db()?
+        .query(
+            "select count(*) from operations where id=? and kind=? and target_type='instance'
+            and operation_version=1 and json_extract(state,'$.engine.receipt_plan.kind')=?",
+        )
+        .bind(id)
+        .bind(KIND)
+        .bind(KIND)
+        .scalar::<i64>()
+        .await?;
+    Ok(rows == Some(1))
+}
+
+pub(super) async fn receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, name)) = engine::receipt_step(&line)? else {
+        return Ok(());
+    };
+    if runtime::bound(id).await? {
+        return runtime::on_receipt(id, node, line, &name).await;
+    }
+    if services_plan(id).await? {
+        receipt_plan::on_receipt(node, line).await?;
+    }
+    Ok(())
+}
 
 fn create_id(input: &Value, target: i64) -> Option<i64> {
     let plan = &input["direct_provisioning"];
@@ -22,6 +118,12 @@ fn create_id(input: &Value, target: i64) -> Option<i64> {
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+    if runtime::bound(id).await? {
+        return runtime::advance(id, deadline).await;
+    }
+    if services_plan(id).await? {
+        return receipt_plan::advance(id, deadline).await;
+    }
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     let Some((row, input, mut state)) = load(&mut tx, id, KIND, PLAN).await? else {
@@ -87,6 +189,28 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_receipts_capture_only_a_directory_revision_or_exact_node_version() {
+        let revision = json!({"device":1,"inode":2,"ctime_unix_seconds":3,"ctime_nanoseconds":4});
+        let stat = json!({"action":"file.stat","capture":"directory_revision"});
+        let reply =
+            json!({"status":"revision","kind":"directory","metadata":{"revision":revision}});
+        assert_eq!(
+            captured(&stat, &reply.to_string()),
+            Some(revision.to_string())
+        );
+        let mut bad = reply;
+        bad["kind"] = json!("symlink");
+        assert!(captured(&stat, &bad.to_string()).is_none());
+        let vite = json!({"action":"vite.node.select","capture":"node_version"});
+        assert_eq!(
+            captured(&vite, r#"{"version":"24.22.1","source_path":"/tmp/path"}"#),
+            Some(r#""24.22.1""#.into())
+        );
+        assert!(captured(&vite, r#"{"version":"--help"}"#).is_none());
+        assert!(captured(&stat, r#"{"version":"24.22.1"}"#).is_none());
+    }
 
     #[test]
     fn rejects_even_an_already_published_route_and_any_work() {

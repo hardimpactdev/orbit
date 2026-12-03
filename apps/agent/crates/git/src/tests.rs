@@ -2252,6 +2252,25 @@ fn at() -> serde_json::Value {
 }
 
 #[test]
+fn global_identity_read_reports_one_key_without_exposing_its_value() {
+    let order = json!({"at": at(), "key": "user.name"});
+    for (status, value, present) in [(0, "One Identity\n", true), (0, " \n", false), (1, "", false)] {
+        let system = recording(&[
+            ("/state?project=orbit-instances", Some(0), r#"{"status":"Running"}"#, ""),
+            ("getent passwd -- agent", Some(0), "agent:x:2750:2750::/home/agent:/bin/bash\n", ""),
+            ("config --global --get -- user.name", Some(status), value, ""),
+        ]);
+        let result = crate::config::config_read(&system, &order).unwrap();
+        assert_eq!(json!(result), json!({"present": present}));
+    }
+
+    let system = recording(&[]);
+    let unsupported = json!({"at": at(), "key": "credential.helper"});
+    assert_eq!(code(crate::config::config_read(&system, &unsupported)), "git.input_invalid");
+    assert!(system.script.unwrap().calls.lock().unwrap().is_empty());
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one recorded read, its every call checked"
@@ -5882,6 +5901,27 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
         input["renames"] = json!(renames);
     }
     serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+}
+
+#[test]
+fn counts_only_reports_hidden_index_flags_when_asked() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
+    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
+
+    assert_eq!(read()["hidden_index_flags"], false);
+    for (set, clear) in [
+        ("--skip-worktree", "--no-skip-worktree"),
+        ("--assume-unchanged", "--no-assume-unchanged"),
+    ] {
+        git(&tree, &["update-index", set, "--", "a.txt"]);
+        assert_eq!(read()["hidden_index_flags"], true, "{set}");
+        git(&tree, &["update-index", clear, "--", "a.txt"]);
+    }
+    assert_eq!(read()["hidden_index_flags"], false);
+    assert!(counted_json(&s, &tree, None).get("hidden_index_flags").is_none());
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
 }
 
 /// What main's `tasks.sync` reads of a copy (`kept` and `work` in `instance/src/sync.rs`), with its own Git commands: the

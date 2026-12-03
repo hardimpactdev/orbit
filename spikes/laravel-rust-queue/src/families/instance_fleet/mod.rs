@@ -1,5 +1,12 @@
 pub(crate) mod complete;
 mod env_import;
+pub(crate) mod instance_destroy;
+pub(crate) mod instance_finalize;
+pub(crate) mod instance_fleet_worker;
+pub(crate) mod instance_php_index;
+mod instance_php_index_policy;
+mod instance_readiness;
+pub(crate) mod instance_sync_environment;
 mod node_steps;
 pub(crate) mod peer_dns;
 mod power;
@@ -30,6 +37,11 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     run_steps::HANDLER,
     register::HANDLER,
     env_import::HANDLER,
+    instance_destroy::HANDLER,
+    instance_finalize::HANDLER,
+    instance_fleet_worker::HANDLER,
+    instance_php_index::HANDLER,
+    instance_sync_environment::HANDLER,
     super::EngineHandler {
         supports: |kind| kind == unregister::KIND,
         advance: |id, deadline| Box::pin(unregister::advance(id, deadline)),
@@ -38,7 +50,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     super::EngineHandler {
         supports: |kind| kind == complete::KIND,
         advance: |id, deadline| Box::pin(complete::advance(id, deadline)),
-        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+        on_receipt: |node, line| Box::pin(complete::receipt(node, line)),
     },
 ];
 

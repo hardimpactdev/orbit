@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fixture=$1
+[[ $fixture =~ ^[a-f0-9]{24}$ ]]
+base="/home/orbit/mig-complete-worker-$fixture"
+mkdir "$base/native-request"
+for _ in {1..120}; do
+    if [[ -f $base/native-exit ]] && [[ $(< "$base/native-exit") != 0 ]]; then
+        printf '%s\n' 'Finalization failed before observation.' >&2
+        exit 1
+    fi
+    if [[ -f $base/finalize-observed.json ]]; then
+        cat -- "$base/finalize-observed.json"
+        exit
+    fi
+    sleep 1
+done
+exit 1

@@ -11,6 +11,8 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\PhpSymbolIndex;
 use App\Domain\Instances\PhpSymbolIndexRefresh;
+use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Instances\RustPhpIndex;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Projects\ProjectType;
@@ -253,4 +255,54 @@ it('indexes an ordinary default of the proof Project, which runs no nested fleet
     $operation = app(PhpSymbolIndexRefresh::class)->start($default, null, null);
     expect($operation->kind)->toBe(PhpSymbolIndexRefresh::Kind)
         ->and($operation->input['container']['php_index'])->toBe($index);
+});
+
+it('settles the Rust receipt-bound index through the stock seed projection', function (): void {
+    $default = phpIndexDefault(containerDefaultNode());
+    $operation = app(PhpSymbolIndexRefresh::class)->start($default, null, null);
+    $runtime = $default->runtime()->firstOrFail();
+    $runtime->update(['seed_taken_at' => now()->subMinutes(5)]);
+    $seed = $runtime->seed_commit;
+    $agent = str_repeat('d', 64);
+    $result = ['commit' => $seed, 'phases_passed' => ['php_index', 'seed'], 'seed_promoted' => true, 'seed_agent_digest' => $agent];
+    $started = now();
+    $operation->forceFill(['status' => 'running', 'started_at' => $started, 'input' => [
+        ...$operation->input, 'instance_id' => $default->id, 'node_id' => $default->node_id,
+    ], 'state' => [...($operation->state ?? []), 'swamp_run_id' => 'engine-'.$operation->id, 'engine' => [
+        'owner' => 'rust', 'instance_plan' => RustPhpIndex::Plan,
+        'started_ms' => $started->getTimestampMs(), 'finished_ms' => $started->getTimestampMs(),
+        'instance_outcome' => ['status' => 'succeeded', 'result' => $result],
+    ]]])->save();
+
+    app(RustInstanceSettlement::class)->apply($operation->id, 'instance.php_index');
+    app(RustInstanceSettlement::class)->apply($operation->id, 'instance.php_index');
+
+    expect($operation->refresh()->status->value)->toBe('succeeded')
+        ->and($operation->result)->toBe($result)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($runtime->refresh()->seed_commit)->toBe($seed)
+        ->and($runtime->seed_agent_digest)->toBe($agent)
+        ->and($runtime->seed_taken_at?->getTimestamp())->toBeGreaterThanOrEqual($started->getTimestamp());
+});
+
+it('admits a qualified seed after a fresh bridge timestamp is rendered', function (): void {
+    $default = phpIndexDefault(containerDefaultNode());
+    $runtime = $default->runtime()->firstOrFail();
+    $runtime->update(['seed_taken_at' => now()->subMinutes(5)]);
+    $container = InstanceDeploymentIntent::container($default, $runtime);
+    $prepared = ['runtime_id' => $runtime->id, 'seed_taken_at' => $runtime->seed_taken_at->getTimestampMs(),
+        'container' => $container, 'target' => ['seed_commit' => $runtime->seed_commit]];
+    $input = ['seed_commit' => $runtime->seed_commit, 'container' => [
+        ...$container, 'bridge_admitted_at' => 'different-render',
+    ]];
+    config()->set('orbit.rust_engine_socket', '/fixture/engine.sock');
+    $bridge = app(RustPhpIndex::class);
+
+    expect($bridge->admit($default, $runtime, [...$input, 'container' => [
+        ...$input['container'], 'services_digest' => 'another seed',
+    ]], $prepared, null, null))->toBeNull();
+
+    $operation = $bridge->admit($default, $runtime, $input, $prepared, null, null);
+    expect($operation)->not->toBeNull()
+        ->and(RustPhpIndex::owns($operation))->toBeTrue();
 });

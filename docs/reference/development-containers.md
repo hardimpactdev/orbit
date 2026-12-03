@@ -123,6 +123,8 @@ A legacy host checkout, such as a default that `instance:migrate` has not moved 
 
 A deployment is not the way to add the index to a default that already runs. Its `checkout` phase removes every untracked file that Git does not ignore from the default's tree (`instance_default_clean.py`), also at the same commit. `instance.php_index` instead runs only the container's `php_index` and `seed` phases in one play (`PhpSymbolIndexRefresh`, workflow `operation-instance-php-index`). It runs no fetch, checkout, clean, reset or deploy step, so the working tree, its untracked files included, stays as it is. The seed it may retake holds the clones' [agent folder](#agent-instructions), so admission reads the Project's agent instructions before its transaction, which cannot read document bodies.
 
+An eligible Rust-owned refresh checks the retained seed files before admission. The worker records fingerprint progress and uses signed guest orders for a build and retake. See [the Rust development worker](/reference/gateway-engine#rust-development-worker).
+
 The intent carries the seed that the Gateway records for clones, `seed_commit`. The `php_index` phase first requires that the container's HEAD is that commit. A default whose HEAD moved past it, as after a deployment that failed after its checkout, is refused with `instance.php_index_seed_moved` before any build or snapshot. Its seed phase would otherwise take `seed-<HEAD>` and delete the seed that clones copy. The next passed deployment moves the HEAD and the seed together.
 
 A commit can also land in the running default during the build. So the seed phase checks again, right before it creates or deletes any snapshot, that the commit it names the seed after is `seed_commit`. Otherwise it fails with `instance.php_index_seed_moved` and changes no snapshot.
@@ -466,6 +468,8 @@ Each clone attached to a Valkey Database server receives its own scoped ACL user
 ### Complete a clone
 
 `instance.complete` finishes database fills and Route publication (if deferred), then transitions the clone from `source_resolved` to `active`.
+
+For eligible receipt-bound handovers, Create keeps the Instance hold while the Gateway observes the checkout and store. The handover transaction rechecks the captured runtime and Process definition before binding Complete. See [the Rust development worker](/reference/gateway-engine#rust-development-worker).
 
 ### A clone starts its fleet
 

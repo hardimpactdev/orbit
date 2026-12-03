@@ -802,7 +802,7 @@ pub(crate) fn write_xattr(fd: BorrowedFd<'_>, name: &str, value: Option<&[u8]>) 
 }
 
 /// Sets a descriptor's permission bits, also of an `O_PATH` descriptor.
-fn chmod(fd: BorrowedFd<'_>, mode: u32) -> std::io::Result<()> {
+pub(crate) fn chmod(fd: BorrowedFd<'_>, mode: u32) -> std::io::Result<()> {
     match proc_path(fd)? {
         Some(path) => rustix::fs::chmod(path.as_str(), Mode::from_raw_mode(mode)),
         None => rustix::fs::fchmod(fd, Mode::from_raw_mode(mode)),

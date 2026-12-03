@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Routes\RouteStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\NativeStepFailure;
@@ -20,13 +22,65 @@ use Illuminate\Support\Facades\DB;
  * Projects the terminal receipt of `instance.complete` once (docs/reference/development-containers.md#complete-a-clone). Success makes a
  * Route this run published and then the clone `active`. A failed or cancelled run keeps the clone `source_resolved`, its runtime and its T3 registration.
  */
-final readonly class InstanceCompleteProjection implements DirectOperationProjection
+final readonly class InstanceCompleteProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct) {}
 
     public function input(Operation $operation): array
     {
         return app(NativeInstanceCompleteInput::class)->input($operation);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal()) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::string($outcome['status'] ?? null);
+            $started = ValidatedData::integer($engine['started_ms'] ?? null);
+            $finished = ValidatedData::integer($engine['finished_ms'] ?? null);
+            if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true) || $started > $finished) {
+                throw new ResourceOperationException('instance.result_invalid', 'The completion did not prove its complete terminal result.');
+            }
+            $failed = ValidatedData::nullableString($outcome['failed_step'] ?? null);
+            $phase = $failed !== null && str_starts_with($failed, 'check-') ? 'check' : 'workspace';
+            $processFailure = $status === 'failed' && $failed === 'check-unit'
+                ? $this->receiptProcessFailure($operation, $outcome['process_failure'] ?? null)
+                : null;
+            $error = match (true) {
+                $status === 'cancelled' => 'operation.cancelled',
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $processFailure !== null => 'instance.container_process_inactive',
+                $status === 'failed' && $phase === 'check' => 'instance.complete_check_failed',
+                $status === 'failed' => 'instance.create_workspace_failed',
+                default => null,
+            };
+            $result = ['instance_id' => $operation->target_id, 'ready' => $status === 'succeeded',
+                'readiness' => ['route_ready_at' => null],
+                ...($status === 'failed' ? ['failed_step' => $phase, 'error_code' => $error] : []),
+                ...($processFailure === null || $error !== 'instance.container_process_inactive' ? [] : ['process_failure' => $processFailure])];
+            $this->apply($operation, [...(new EngineRun($operation->id, [], $started, $finished))->times(),
+                'status' => $status, 'error_code' => $error, 'result' => $result]);
+        });
+    }
+
+    /** @return array<string, mixed>|null */
+    private function receiptProcessFailure(Operation $operation, mixed $failure): ?array
+    {
+        $members = data_get($operation->input, 'direct_provisioning.container.processes');
+        if (! is_array($failure) || ! is_array($members) || count($members) !== 1) {
+            return null;
+        }
+        $member = $members[0] ?? null;
+
+        return is_array($member) && is_int($failure['process_id'] ?? null) && is_string($failure['unit'] ?? null)
+            && ($member['id'] ?? null) === $failure['process_id'] && ($member['name'] ?? null) === $failure['unit']
+            ? $failure
+            : null;
     }
 
     public function apply(Operation $operation, array $data): Operation

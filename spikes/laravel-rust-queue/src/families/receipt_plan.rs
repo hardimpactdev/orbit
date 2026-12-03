@@ -13,6 +13,8 @@ use crate::{
     families::node_tool::{agent_rekey, remove},
 };
 
+use super::instance_fleet::instance_finalize as finalize;
+
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
     let run_matches = if let Some(run) = plan["native_run"].as_str() {
@@ -416,7 +418,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 || row.cancel_requested_at.is_some()
                 || (!conn_rollout && steps.iter().any(|step| step.status == "failed" && step.optional == 0));
             let conn_restart = row.kind == restart::KIND;
-            let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
+            let instance_finalize = row.kind == finalize::KIND;
+            if instance_finalize {
+                if let Some(index) = steps.iter().position(|step| finalize::skip_probe(&steps, step)) {
+                    engine::step_update(&mut tx, steps[index].id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    steps[index].status = "skipped".into();
+                }
+            }
+            let settled = if instance_finalize {
+                finalize::result(&steps)
+            } else {
+                conn_restart.then(|| restart::settled(&steps)).flatten()
+            };
             let fleet_rollout = row.kind == rollout::KIND;
             let fleet_cli = row.kind == cli_converge::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
@@ -660,12 +673,16 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         stop,
                         state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
                     ));
+                    let finalize_probe = instance_finalize
+                        .then(|| finalize::probe_deadline(&steps, &step))
+                        .flatten();
                     Some((
                         step,
                         spec,
                         conn_restart,
                         schedule_probe,
                         row.kind == release::KIND,
+                        finalize_probe,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                         local.then_some((row, steps)),
                     ))
@@ -678,14 +695,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
                     let failed = steps.iter().find(|step| {
-                        step.status == "failed" && spec(step)["ignore_failure"] != true && (!fleet_rollout || step.optional == 0)
+                        step.status == "failed" && spec(step)["ignore_failure"] != true && (!(fleet_rollout || instance_finalize) || step.optional == 0)
                     });
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
                     state["engine"]["finished_ms"] = json!(now);
                     if let Some(result) = &settled {
-                        state["engine"]["restart_result"] = result.clone();
+                        if instance_finalize {
+                            state["engine"]["finalize_result"] = result.clone();
+                        } else {
+                            state["engine"]["restart_result"] = result.clone();
+                        }
                         for step in steps.iter().filter(|step| step.status == "pending") {
                             engine::step_update(
                                 &mut tx,
@@ -720,7 +741,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, schedule_probe, retained_release, fence, local)) = work else {
+        let Some((step, spec, conn_restart, schedule_probe, retained_release, finalize_probe, fence, local)) = work else {
             return Ok(());
         };
         if let Some((row, steps)) = local {
@@ -739,16 +760,27 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart, schedule_probe, retained_release).await? {
+            if !read(id, &step, &spec, conn_restart, schedule_probe, retained_release, finalize_probe).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedule_probe: Option<(bool, bool)>, retained_release: bool) -> laravel::Result<bool> {
-    let schedule = if conn_restart && step.name == "label" {
-        "label-watchdog"
+async fn read(
+    id: i64,
+    step: &StepRow,
+    spec: &Value,
+    conn_restart: bool,
+    schedule_probe: Option<(bool, bool)>,
+    retained_release: bool,
+    finalize_probe: Option<i64>,
+) -> laravel::Result<bool> {
+    let repeated = conn_restart && step.name == "label" || finalize_probe.is_some();
+    let watchdog;
+    let schedule = if repeated {
+        watchdog = format!("{}-watchdog", step.name);
+        &watchdog
     } else {
         &step.name
     };
@@ -761,6 +793,8 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
     .await?;
     let result = if conn_restart {
         restart::read(id, step, spec).await
+    } else if let Some(deadline) = finalize_probe {
+        finalize::read(id, step, spec, deadline).await
     } else {
         let result = engine::request_read_at(
             id,
@@ -811,7 +845,7 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
         }
     };
     let result_recorded = result.is_some();
-    let poll = conn_restart && step.name == "label" && result.is_none();
+    let poll = repeated && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
     record_read(id, step, result, poll.then_some(poll_at)).await?;
     if poll {

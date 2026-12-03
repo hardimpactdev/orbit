@@ -48,6 +48,7 @@
 
 mod account;
 mod account_ensure;
+mod account_file;
 mod acl;
 mod archive;
 mod bridge;
@@ -57,6 +58,7 @@ mod guest_conn;
 mod guest_conn_message;
 mod guest_conn_project;
 mod guest_conn_transport;
+mod guest_file_move;
 mod guest_task;
 mod busy;
 mod tcp_connect;
@@ -70,12 +72,20 @@ mod conditional;
 mod directory;
 mod observe;
 mod private_file;
+mod phpactor_index;
+pub use phpactor_index::{phpactor_index_ensure, PhpactorIndex};
+mod php_version;
+pub use php_version::{php_version_read, PhpVersion};
+mod vite_node;
+pub use vite_node::{vite_node_install, vite_node_select, ViteNodeSelection};
 mod wireguard;
 mod download;
 mod file_version;
 mod executable;
 mod file;
 mod file_stat;
+mod guest_metadata;
+mod guest_directory;
 mod fs;
 mod package;
 mod hostname;
@@ -182,7 +192,7 @@ pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
 pub use file_version::file_version_check;
 pub use file::file_ensure;
-pub use file_stat::{file_stat, FileStat};
+pub use file_stat::{file_stat, FileStat, GuestMetadata, GuestPermissions, GuestRevision};
 pub use apt::{apt_apply, apt_candidates_install, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
 pub use directory::publish_directory;
@@ -371,6 +381,19 @@ pub trait System {
         Ok(answer)
     }
 
+    /// Captures a fixed command with an independent byte limit on each output stream.
+    ///
+    /// # Errors
+    ///
+    /// The command could not be captured within either limit.
+    fn exec_bounded_diagnostics(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        let answer = self.exec(seconds, argv, None)?;
+        if answer.stdout.len() > limit || answer.stderr.len() > limit {
+            return Err("command output limit exceeded".to_owned());
+        }
+        Ok(answer)
+    }
+
     /// The owner a Conn Server binary and every folder above it must have: root on a Node.
     fn binary_owner(&self) -> u32 {
         0
@@ -465,6 +488,13 @@ pub trait System {
     ///
     /// A message when the blob is not in the local cache.
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String>;
+
+    /// Reads an order-local blob. Test systems may supply it directly.
+    /// # Errors
+    /// The order has no private in-memory content with this digest.
+    fn private_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        self.blob(sha256)
+    }
 
     /// The kernel's host name (`uname`).
     ///
@@ -565,6 +595,27 @@ impl NodeSystem {
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
         Self { blobs: blobs.into() }
     }
+
+    /// Make one private blob available to this blocking order without writing it to the content cache.
+    pub fn with_private_blob<T>(digest: String, bytes: Vec<u8>, run: impl FnOnce() -> T) -> T {
+        struct Clear;
+
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                PRIVATE_BLOB.with(|slot| {
+                    slot.take();
+                });
+            }
+        }
+
+        PRIVATE_BLOB.with(|slot| slot.replace(Some((digest, zeroize::Zeroizing::new(bytes)))));
+        let _clear = Clear;
+        run()
+    }
+}
+
+thread_local! {
+    static PRIVATE_BLOB: std::cell::RefCell<Option<(String, zeroize::Zeroizing<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
 }
 
 impl System for NodeSystem {
@@ -635,8 +686,48 @@ impl System for NodeSystem {
         Ok(Exit { code: status.code(), stdout: bytes, stderr: Vec::new() })
     }
 
+    fn exec_bounded_diagnostics(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+
+        let mut child = Command::new(TIMEOUT)
+            .args(["--kill-after=1", &seconds.to_string()])
+            .args(argv)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let read = |pipe: &mut dyn std::io::Read| -> Result<Vec<u8>, String> {
+            let mut bytes = Vec::new();
+            pipe.take((limit as u64).saturating_add(1))
+                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            if bytes.len() > limit {
+                return Err("command output limit exceeded".to_owned());
+            }
+            Ok(bytes)
+        };
+        let mut stdout = child.stdout.take().ok_or("stdout unavailable")?;
+        let mut stderr = child.stderr.take().ok_or("stderr unavailable")?;
+        let (stdout, stderr) = std::thread::scope(|scope| {
+            let stderr = scope.spawn(move || read(&mut stderr));
+            let captured = read(&mut stdout);
+            drop(stdout);
+            (captured, stderr.join())
+        });
+        let status = child.wait().map_err(|error| error.to_string())?;
+        Ok(Exit { code: status.code(), stdout: stdout?, stderr: stderr.map_err(|_| "stderr capture failed")?? })
+    }
+
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
+    }
+
+    fn private_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        PRIVATE_BLOB.with(|slot| {
+            slot.borrow().as_ref().filter(|(digest, _)| digest == sha256).map(|(_, bytes)| bytes.to_vec())
+        }).ok_or_else(|| "the order has no matching private blob".to_owned())
     }
 }
 
@@ -667,10 +758,18 @@ pub(crate) struct BlobDigest {
 impl BlobRef {
     /// The blob's bytes, only when the reference is a SHA-256 and the bytes read hash to it.
     pub(crate) fn bytes(&self, system: &impl System) -> Result<Vec<u8>, Failure> {
+        self.checked_bytes(|digest| system.blob(digest))
+    }
+
+    pub(crate) fn private_bytes(&self, system: &impl System) -> Result<Vec<u8>, Failure> {
+        self.checked_bytes(|digest| system.private_blob(digest))
+    }
+
+    fn checked_bytes(&self, read: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, Failure> {
         if !DIGEST.is_match(&self.blob.sha256) {
             return Err(invalid("blob reference"));
         }
-        let bytes = system.blob(&self.blob.sha256).map_err(|detail| Failure::new("host.content_missing", detail))?;
+        let bytes = read(&self.blob.sha256).map_err(|detail| Failure::new("host.content_missing", detail))?;
         if sha256(&bytes) != self.blob.sha256 {
             return Err(Failure::new("host.content_missing", "the blob does not hash to its reference"));
         }
@@ -790,6 +889,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
         // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
         (5, "account.ensure", &["account.ensure_assigned"]),
+        (5, "account.read", &["account.read_group"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
@@ -809,12 +909,14 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes", "systemd.unit.read_template"]),
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
         (5, "tcp.connect.read", &["tcp.connect.read_at", "tcp.connect.read_namespace"]),
+        (5, "http.probe", &["http.probe.guest_exec"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
@@ -835,6 +937,11 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "postgres.database.create", &["postgres.database.create_attempt"]),
         (5, "postgres.database.guard", &["postgres.database.guard_create_binding"]),
         (5, "postgres.role.drop", &["postgres.role.drop_create_binding"]),
+        (5, "file.ensure", &["file.ensure.guest_move"]),
+        (5, "file.ensure", &["file.ensure.guest_metadata"]),
+        (5, "file.ensure", &["file.ensure.guest_directory_publish_account"]),
+        (5, "file.ensure", &["file.ensure.guest_directory_copy"]),
+        (5, "file.ensure", &["file.ensure.account"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
         // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.
@@ -852,6 +959,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_activity_at"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
@@ -869,6 +977,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.executable.version", &["file.executable.version_typed_probe"]),
         (5, "archive.unpack", &["archive.unpack_owner"]),
         (5, "file.ensure", &["file.ensure_expected_link"]),
+        (5, "file.read", &["file.read.guest_entries"]),
+        (5, "file.read", &["file.read.guest_line_prefix"]),
+        (5, "vite.node.install", &["vite.node.guest_proxy"]),
+        (5, "file.stat", &["file.stat.guest_revision"]),
+        (5, "file.stat", &["file.stat.guest_permissions"]),
+        (5, "file.stat", &["file.stat.guest_metadata"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages", "apt.index_refresh_all_sources"]),
         (5, "apt.apply", &["apt.apply_local_archive"]),
@@ -884,5 +998,6 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force"]),
+        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force_at"]),
     ]
 }

@@ -18,4 +18,7 @@ printf 'host\n' >/etc/orbit/executor/enabled
 printf '2\n' >/etc/orbit/executor/node
 printf '16\n' >/etc/orbit/executor/restore-threads
 printf '{"url":"nats://127.0.0.1:4222"}\n' >/etc/orbit/executor/nats.json
+if [[ $(head -n 1 "$base/case") == sync_environment ]]; then
+    exec "$base/executor" execute serve
+fi
 exec "$base/executor" serve

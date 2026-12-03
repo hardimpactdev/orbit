@@ -124,6 +124,14 @@ The `wireguard.link.read` action reports the administrative link state, installe
 
 The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
 
+Check for `phpactor.index.ensure` to build an index under a non-root account in a local guest. The `file.read.guest_entries` feature lists a single guest directory or returns a symlink target for the named path. See [executor action contracts](/reference/executor#primitives).
+
+Check for `file.stat.guest_permissions` to observe ownership, mode and ACL presence for a guest path. The Git executor advertises `git.worktree.index_flags` so the Gateway can check whether index flags hide tracked changes before recording a seed as clean. See [bounded host reads](/reference/executor#bounded-host-reads) and [Git worktree counts](/reference/executor#the-git-family).
+
+The `systemd.manager.ensure_force_at` capability enables an explicit reload of the manager in a running local guest. See [the systemd manager](/reference/executor#the-systemd-manager).
+
+Check for `git.checkout.guarded_rename` to move a guest branch under Git's native locks. The executor verifies the guest identity and its helper binary before running the helper as the workspace account. See [the Git family](/reference/executor#the-git-family).
+
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs

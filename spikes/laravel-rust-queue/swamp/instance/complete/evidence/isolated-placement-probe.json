@@ -1,0 +1,37 @@
+{
+  "case_ids": [
+    "instance-complete-no-work-stock",
+    "instance-complete-composed-stock"
+  ],
+  "checked_at": "2026-12-03T00:06:48Z",
+  "probe_commit": "1878415556512ba8c5fd35c74211a72c5fe54c6d",
+  "node": "nested-app-dev",
+  "incus_version": "7.0.2",
+  "probe": "probe-app-dev image",
+  "status": "blocked_before_dispatch",
+  "exit_status": 1,
+  "observed": {
+    "independent_daemon_ready": true,
+    "btrfs_pool_ready": true,
+    "bridge_ready": true,
+    "instance_project_created": true,
+    "stock_image_imported": true,
+    "guest_initialized": true,
+    "guest_booted": false,
+    "apparmor_stacking_unavailable": true,
+    "apparmor_refused_child_label": true,
+    "cgroup_bpf_load_refused": true,
+    "stock_create_dispatched": false
+  },
+  "cleanup": {
+    "private_incus_resources_retired": true,
+    "probe_unit_present": false,
+    "fixture_directory_present": false,
+    "shared_instance_remained_running": true,
+    "root_usage_percent": 29,
+    "inner_pool_usage_percent": 62,
+    "leftovers": 0
+  },
+  "live_run_ids": [],
+  "php_vs_rust_parity": false
+}

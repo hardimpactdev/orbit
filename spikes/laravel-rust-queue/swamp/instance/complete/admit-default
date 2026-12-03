@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Use ordinary Gateway ingress to admit the non-web Project and default fixture."""
+
+import argparse
+import http.client
+import json
+import re
+import sys
+from pathlib import Path
+
+
+def post(port, endpoint, payload, expected_status, key):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+    try:
+        connection.request("POST", "/api/v1/" + endpoint, json.dumps(payload), {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Idempotency-Key": key,
+        })
+        response = connection.getresponse()
+        limit = 65536
+        body = response.read(limit + 1)
+        if response.status not in expected_status or len(body) > limit:
+            raise ValueError(f"{endpoint} returned HTTP {response.status}")
+        return json.loads(body)["data"]
+    finally:
+        connection.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("gateway_port", type=int)
+    parser.add_argument("serving_node_id", type=int)
+    arguments = parser.parse_args()
+    fixture = arguments.fixture.resolve(strict=True)
+    slug = fixture.name
+    if not re.fullmatch(r"mig-[a-f0-9]{24}", slug):
+        raise ValueError("invalid fixture identity")
+    port = arguments.gateway_port
+    node = arguments.serving_node_id
+    if not 1024 <= port <= 65535 or node < 1:
+        raise ValueError("invalid fixture placement")
+    origin = (fixture / "origin/url").read_text().strip()
+    if not re.fullmatch(r"https://127\.0\.0\.1:[1-9][0-9]{0,4}/workspace\.git", origin):
+        raise ValueError("invalid fixture origin")
+
+    project = post(port, "projects", {
+        "slug": slug,
+        "type": "node-package",
+        "repository_url": origin,
+        "default_branch": "main",
+        "root": ".",
+    }, {200, 201}, f"{slug}-project")
+    if type(project["id"]) is not int or project["id"] < 1 or project["slug"] != slug:
+        raise ValueError("unexpected Project identity")
+
+    create = post(port, "instances", {
+        "project_id": project["id"],
+        "node_id": node,
+        "name": "default",
+    }, {202}, f"{slug}-default")
+    if create["kind"] != "instance.create" or any(
+        type(create[field]) is not int or create[field] < 1 for field in ("id", "target_id")
+    ):
+        raise ValueError("unexpected default Create operation")
+    print(json.dumps({
+        "project_id": project["id"],
+        "create_operation_id": create["id"],
+        "default_instance_id": create["target_id"],
+    }))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValueError as error:
+        message = str(error)
+        if re.fullmatch(r"(projects|instances) returned HTTP [1-5][0-9]{2}", message):
+            print(message, file=sys.stderr)
+        else:
+            print("Unable to validate the disposable Complete fixture admission.", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, KeyError, TypeError, http.client.HTTPException):
+        print("Unable to admit the disposable Complete default fixture.", file=sys.stderr)
+        sys.exit(1)
