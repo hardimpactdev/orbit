@@ -30,9 +30,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/allow/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "6981e585-c4c9-43da-8fce-4fae6b38b305",
+          "run_id": "4d4a9e4a-071d-4510-807e-ff641e30fdbb",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:37:51Z",
+          "verified_at": "2026-12-03T02:12:36.177Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/allow/proof.yaml"
         }
       ]
@@ -65,9 +65,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/deny/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "f9aca989-08ab-43cb-a096-0cb874506a4d",
+          "run_id": "d22ef428-8393-4820-81bb-9a2b480c46ca",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:37:51Z",
+          "verified_at": "2026-12-03T02:12:52.427Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/deny/proof.yaml"
         }
       ]
@@ -100,9 +100,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/remove/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "b232810f-4b4a-4606-b5e7-b89f11ded031",
+          "run_id": "5a373cc0-9178-4681-b535-f0e215bfadef",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:37:51Z",
+          "verified_at": "2026-12-03T02:13:13.546Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/remove/proof.yaml"
         }
       ]
@@ -110,5 +110,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:37:51Z"
+  "updated_at": "2026-12-03T02:13:13.546Z"
 }
