@@ -1,5 +1,5 @@
 {
-  "scenario_id": "empty-project-setup",
+  "scenario_id": "nonempty-project-setup",
   "run_id": "11d88935-a739-49b9-aa56-1ddff3acf2be",
   "php_build": "9e5789bbab7728b5e884551da9e485aeb9518ac6",
   "owner": "rust",

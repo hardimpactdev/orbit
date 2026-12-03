@@ -1,5 +1,5 @@
 {
-  "scenario_id": "host-env-import-adopts-owned-file",
+  "scenario_id": "host-env-import-replaces-conflicting-key",
   "run_id": "2d27a956-03ba-4663-8e74-f8d861917a7d",
   "php_build": "9e5789bbab7728b5e884551da9e485aeb9518ac6",
   "owner": "rust",

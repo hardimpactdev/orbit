@@ -1,8 +1,8 @@
 {
-  "scenario_id": "empty-project-setup-reverb",
+  "scenario_id": "nonempty-project-setup-reverb",
   "php_vs_rust_parity": true,
   "php": {
-    "scenario_id": "empty-project-setup",
+    "scenario_id": "nonempty-project-setup",
     "run_id": "9ffc112f-e420-43b0-8000-d9e0d54dfb94",
     "php_build": "9ab211bb020142c2bf53b10d9d5bf0a93af16682",
     "owner": "php",
@@ -92,7 +92,7 @@
     "leftovers": 0
   },
   "rust": {
-    "scenario_id": "empty-project-setup",
+    "scenario_id": "nonempty-project-setup",
     "run_id": "4fec55ac-cd0a-455b-84fc-c853e83a791c",
     "php_build": "9ab211bb020142c2bf53b10d9d5bf0a93af16682",
     "owner": "rust",

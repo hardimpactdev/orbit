@@ -149,10 +149,11 @@ else:
     assert Path("cleaned").is_file()
     observed = json.loads(read("observe.out"))
     assert all(value is True for value in observed["checks"].values())
+    native = Path("native-plan").is_file()
     print(json.dumps({
         "scenario_id": {
-            "env_import": "host-env-import-adopts-owned-file",
-            "run_steps": "empty-project-setup",
+            "env_import": "host-env-import-replaces-conflicting-key" if native else "host-env-import-adopts-owned-file",
+            "run_steps": "nonempty-project-setup" if native else "empty-project-setup",
             "sync_environment": "development-host-sync-publishes-exact-env",
             "php_index": "php-index-retakes-same-commit-seed",
         }[case],
