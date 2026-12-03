@@ -37,7 +37,94 @@ pub(super) async fn placed(
     route: i64,
     instance: i64,
 ) -> laravel::Result<Option<RouteSite>> {
-    checkout(tx, route, instance, false).await
+    let role = tx
+        .query(
+            "select role from node_roles where node_id=(select node_id from instances where id=?)
+          and role in ('app-dev','app-prod') order by id",
+        )
+        .bind(instance)
+        .select_as::<AppRole>()
+        .await?;
+    match role.as_slice() {
+        [role] if role.role == "app-prod" => production(tx, route, instance).await,
+        [role] if role.role == "app-dev" => checkout(tx, route, instance, false).await,
+        _ => Ok(None),
+    }
+}
+
+#[derive(laravel::db::FromRow)]
+struct AppRole {
+    role: String,
+}
+
+#[derive(laravel::db::FromRow)]
+struct ProductionCheckout {
+    route: i64,
+    instance: i64,
+    node: i64,
+    domain: String,
+    path: String,
+    root: Option<String>,
+    web_root: Option<String>,
+    php_version: Option<String>,
+    php_socket: Option<String>,
+    has_unselected_clone: bool,
+    vite_port: Option<i64>,
+    websocket_key: Option<String>,
+    websocket_id: Option<String>,
+}
+
+async fn production(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    instance: i64,
+) -> laravel::Result<Option<RouteSite>> {
+    let row = tx.query(
+        "select r.id as route,i.id as instance,i.node_id as node,r.domain,
+            i.production_home||'/current' as path,coalesce(i.root,p.root) as root,r.web_root,
+            i.selected_php_version as php_version,i.production_php_socket as php_socket,
+            i.clone_candidate_id is not null and i.production_release is null as has_unselected_clone,
+            i.vite_port,app.key as websocket_key,app.app_id as websocket_id
+         from routes r join route_targets t on t.route_id=r.id
+         join instances i on i.id=t.instance_id join projects p on p.id=i.project_id
+         left join websocket_app_targets wa on wa.route_id=r.id left join websocket_apps app on app.id=wa.websocket_app_id
+         where r.id=? and i.id=? and r.kind='app' and i.production_home is not null
+           and not exists(select 1 from instance_runtimes runtime where runtime.instance_id=i.id)
+         order by wa.id limit 1",
+    ).bind(route).bind(instance).select_one_as::<ProductionCheckout>().await?;
+    row.map(|row| {
+        if row.has_unselected_clone {
+            return Err(invalid("caddy.route_catalog_unavailable"));
+        }
+        let mut site = material(Checkout {
+            route: row.route,
+            instance: row.instance,
+            node: row.node,
+            domain: row.domain,
+            path: row.path,
+            root: row.root,
+            web_root: row.web_root,
+            php_version: row.php_version,
+            release_layout: false,
+            vite_port: row.vite_port,
+            websocket_key: row.websocket_key,
+            websocket_id: row.websocket_id,
+        })?;
+        site.production = true;
+        site.production_instance_id = Some(row.instance);
+        if let Some(socket) = row.php_socket.filter(|_| site.php_socket.is_some()) {
+            if !socket.starts_with('/')
+                || socket
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || b"\"\\{}#".contains(&byte))
+            {
+                return Err(invalid("caddy.input_invalid"));
+            }
+            site.php_socket = Some(socket);
+        }
+        Ok(site)
+    })
+    .transpose()
 }
 
 async fn checkout(
@@ -231,6 +318,19 @@ mod tests {
             assert_eq!(router[0].scope, "route-6-router");
             assert_eq!(router[0].upstreams, ["192.0.2.2"]);
 
+            for sql in [
+                "alter table instances add column production_home text",
+                "alter table instances add column production_php_socket text",
+                "alter table instances add column production_release text",
+                "update instances set production_home='/srv/production/app',production_php_socket='/run/php/production.sock' where id=4",
+                "update node_roles set role='app-prod' where node_id=2",
+            ] {
+                tx.query(sql).statement().await?;
+            }
+            let prod = crate::route_publication::catalog_routes::capture(&mut tx, 2).await?;
+            assert_eq!(prod[0].production_instance_id, Some(4));
+            assert_eq!(prod[0].checkout_path, "/srv/production/app/current");
+            assert_eq!(prod[0].php_socket.as_deref(), Some("/run/php/production.sock"));
             tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
             assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())
