@@ -1,8 +1,8 @@
 {
-  "run_id": "d415fddb-0f13-47bc-a1eb-5cf3055f67fe",
+  "run_id": "9c28cad1-7744-4a54-aed6-db04609c8ca0",
   "case_id": "schedule-container-controls",
-  "fixture": "ifp-container-schedule-b5f2d5dcca1b",
-  "gateway_commit": "3e9745dc1b94ccb421ef976cdd5d7623b190c03f",
+  "fixture": "ifp-container-schedule-d69ad51e9801",
+  "gateway_commit": "2d775a92f0727aba58b62a98327bad5f22c30687",
   "owner": "rust",
   "executor_sha256": "3912cd717ede3f77f656f945321b6515e1fef365c6ccf4a5911149d75e633b16",
   "stock_agent_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
@@ -15,15 +15,15 @@
         {
           "name": "stage-guest",
           "status": "succeeded",
-          "duration_ms": 11307,
+          "duration_ms": 9039,
           "artifacts": [
             {
-              "id": "034babe4-d948-4307-8377-5ff00893ed66",
+              "id": "e9d12cff-ae2d-4928-83c1-fe5dda06f943",
               "name": "result",
               "version": 1
             },
             {
-              "id": "243fe8a6-e6ee-47d4-979c-675ad48fc4e5",
+              "id": "5e61485b-6272-48bd-8564-4b3eacb9111d",
               "name": "log",
               "version": 1
             }
@@ -32,15 +32,15 @@
         {
           "name": "verify-controls",
           "status": "succeeded",
-          "duration_ms": 94322,
+          "duration_ms": 101819,
           "artifacts": [
             {
-              "id": "f85e5009-6147-4f41-9ae8-d4980f331e53",
+              "id": "570f1317-cd27-4945-959b-efda4cc32689",
               "name": "result",
               "version": 1
             },
             {
-              "id": "a328d478-e4bb-46b0-afc2-6dee2407aedd",
+              "id": "7cf12d94-2acc-4746-867d-7d6bbd73ffee",
               "name": "log",
               "version": 1
             }
@@ -61,15 +61,15 @@
         {
           "name": "remove-guest",
           "status": "succeeded",
-          "duration_ms": 1019,
+          "duration_ms": 1057,
           "artifacts": [
             {
-              "id": "500e040d-7a09-4f6c-90ac-6cc4ca65b60b",
+              "id": "da1da850-cf0f-4a6a-9661-d66d870fd8ab",
               "name": "result",
               "version": 1
             },
             {
-              "id": "5f16de10-512f-45c1-931c-4b5ad3945149",
+              "id": "de981b25-adee-46c8-aa4a-880637b0793b",
               "name": "log",
               "version": 1
             }
@@ -78,7 +78,7 @@
         {
           "name": "no-resources",
           "status": "succeeded",
-          "duration_ms": 2,
+          "duration_ms": 1,
           "artifacts": []
         }
       ]
@@ -127,7 +127,7 @@
     ],
     "wake_steps": [
       "power-transition",
-      "timer-1"
+      "timer-0"
     ],
     "no_catchup": true,
     "frozen_run_refused": true,
