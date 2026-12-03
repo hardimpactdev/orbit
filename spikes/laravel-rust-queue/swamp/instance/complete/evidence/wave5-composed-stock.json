@@ -7,6 +7,11 @@
   "shared_instance_present": true,
   "first_unused_fixture_id": 1217452818,
   "leftovers": 0,
+  "post_run_cleanup": {
+    "transient_node_worker_required_manual_stop": true,
+    "node_worker_load_state": "not-found",
+    "shared_instance_state": "RUNNING"
+  },
   "default_create": {
     "status": "succeeded",
     "error_code": null,

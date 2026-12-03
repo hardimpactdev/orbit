@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:41:07Z",
+  "updated_at": "2026-12-03T02:51:24Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,25 +8,25 @@
     "implemented_operations": 120,
     "proven_operations": 118,
     "passed_swamp_baselines": 121,
-    "active_instances": 8,
-    "running_subagents": 7,
-    "in_progress_families_count": 6,
+    "active_instances": 6,
+    "running_subagents": 4,
+    "in_progress_families_count": 5,
     "in_progress_operations_count": 5,
-    "reviewed_families_approved": 14
+    "reviewed_families_approved": 17
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "f9ed29c809",
+      "head_sha": "33c517d68e",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "18%",
-      "inner_pool_pct": "65%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "firewall",
         "route",
@@ -37,8 +37,7 @@
         "ai_router"
       ],
       "active_families": [
-        "analytics",
-        "route"
+        "analytics"
       ],
       "active_operations": [],
       "running_subagents": [
@@ -50,31 +49,22 @@
             "analytics"
           ],
           "operations": []
-        },
-        {
-          "id": "node:delegated-task:command:mcp:82115c5f-35e7-479e-9e00-c3e643cf6a8d:delegate-task:0e781c6a-8371-417d-80c6-e55f482c62db",
-          "title": "Route replay remediation re-review",
-          "status": "running",
-          "families": [
-            "route"
-          ],
-          "operations": []
         }
       ],
-      "completed_subagents_count": 2,
-      "summary": "uard: the witness Node needs to observe a single TCP connection from its admitted source address. I\u2019ll implement and unit-test that host read while Vault runs. The remaining work includes receipt recovery on the witness Node and a credential-backed HTTP probe."
+      "completed_subagents_count": 3,
+      "summary": "h candidate Operation. I committed a rate-budget change scoped to the disposable Vaultwarden fixture. The fresh worker build will let the next pair use the exact current source. Route\u2019s Claude approval and the tested AI Router TCP primitive are also committed."
     },
     {
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "68a0e5894e",
+      "head_sha": "3dde52445f",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "28%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "27%",
       "inner_pool_pct": "58%",
       "owned_families": [
         "tasks",
@@ -83,26 +73,23 @@
         "database_server",
         "database_user"
       ],
-      "active_families": [],
+      "active_families": [
+        "tasks"
+      ],
       "active_operations": [],
       "running_subagents": [
         {
-          "id": "node:provider:codex:native-item:call_7f60d462d49e4a5e803c7e7183a7a581%3A01a239b9-60b1-71a2-869e-20537e573c21",
-          "title": "/root/publish_review_fixes",
+          "id": "node:delegated-task:command:mcp:30f03ac9-0353-475e-9b13-aede498853d0:delegate-task:7a1ecbd4-4ecb-418a-8dd2-7bfff7939c6c",
+          "title": "Read-only Tasks remediation re-review",
           "status": "running",
-          "families": [],
-          "operations": []
-        },
-        {
-          "id": "node:provider:codex:native-item:call_8e95335a920f4496bd0a1e8167b5b0b8%3A01a239b9-7058-7b51-b3ee-04b2008bafeb",
-          "title": "/root/copy_cancel_review_fixes",
-          "status": "running",
-          "families": [],
+          "families": [
+            "tasks"
+          ],
           "operations": []
         }
       ],
-      "completed_subagents_count": 12,
-      "summary": "The publish success pair passed after the three fixes and cleaned up its fixtures. The workflow-refusal pair is staged now. The copy-turn fixes compiled and passed focused tests, with the live fleet still reserved for publish."
+      "completed_subagents_count": 14,
+      "summary": "review](conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/thread:delegated-task:command:mcp:30f03ac9-0353-475e-9b13-aede498853d0:delegate-task:7a1ecbd4-4ecb-418a-8dd2-7bfff7939c6c) is running. The review record remains `changes_requested` pending its verdict."
     },
     {
       "name": "mig-process-schedule",
@@ -142,30 +129,28 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "73d59540c5",
+      "head_sha": "102d255a97",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "30%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "enabled and active, and preserved the original T3 identity. Rust composed execution still needs the workspace ownership and runtime checks. Finalize\u2019s draft passed disposable-repository lock recovery tests; it still needs guest delivery and full rename parity."
+      "summary": "ound one lingering composed proof worker. It was stopped, teardown was hardened and smoke-tested, and the final check found zero disposable resources. The shared `instance-2` remained running. Disk usage finished at **30% on `/` and 60% on `/srv/inner-pool`**."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "7a7700cdf8",
+      "head_sha": "ee6d24114d",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
@@ -181,8 +166,8 @@
       ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 1,
-      "summary": "I\u2019ll use the migrate-gateway-operation skill to trace Start\u2019s admission and postboot flow, then build and prove the ordinary stopped-boot path. The kept-fleet gate stays in place."
+      "completed_subagents_count": 2,
+      "summary": "overs. It verified that the changed PHP settings replaced the enabled worker invocation, the disabled worker stayed stopped, and the private-name write preserved an unmanaged hosts line. Gateway/NATS settlement and old-image account reconciliation remain open."
     },
     {
       "name": "mig-instance-provision",
@@ -194,7 +179,7 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "25%",
+      "root_disk_pct": "24%",
       "inner_pool_pct": "61%",
       "owned_families": [
         "instance"
@@ -205,7 +190,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "I isolated the copied Gateway\u2019s queue runtime. It then failed when its Process workflow disabled the source unit at boot but left it running. The paired success case now uses a checkout with no Processes, and the fixture documents the stock failure separately."
+      "summary": "s observer then checked the wrong `.env` path, which I corrected before queuing the next run. The Rust operation has reached Caddy validation, and the next attempt will capture the validator\u2019s refusal. Migrate\u2019s stock fixture passed its HTTPS Git branch check."
     },
     {
       "name": "mig-conn-shark",
@@ -240,8 +225,8 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "46%",
-      "inner_pool_pct": "57%",
+      "root_disk_pct": "47%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "cluster",
         "tool",
@@ -269,35 +254,23 @@
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "443979dd28",
+      "head_sha": "999439cdb7",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "59%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "fleet",
         "gateway"
       ],
-      "active_families": [
-        "fleet"
-      ],
+      "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:0f8fe269-7751-44c2-91ab-1a88013084c3:delegate-task:ed1826f8-eead-458c-84d0-43505ee82817",
-          "title": "Opus recheck of Fleet review blockers",
-          "status": "running",
-          "families": [
-            "fleet"
-          ],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 36,
-      "summary": "[Opus recheck of Fleet review blockers](conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/thread:delegated-task:command:mcp:0f8fe269-7751-44c2-91ab-1a88013084c3:delegate-task:ed1826f8-eead-458c-84d0-43505ee82817) is reviewing the fixes and refreshed evidence."
+      "running_subagents": [],
+      "completed_subagents_count": 38,
+      "summary": "proof](/srv/workspace/spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/held-boot-assessment-recheck.json)  The final scoped task check passed. `migration/instance-fleet` is clean at `999439cdb7`, with disk usage at 59% on `/` and 57% on `/srv/inner-pool`."
     }
   ],
   "in_progress_families": {
@@ -307,31 +280,15 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/analytics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
-    },
-    "fleet": {
-      "instance": "mig-instance-fleet",
-      "branch": "migration/instance-fleet",
-      "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "activity": "Opus recheck of Fleet review blockers",
-      "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
+      "updated_at": "2026-12-03T02:51:24Z"
     },
     "instance": {
-      "instance": "mig-instance-shark",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
+      "instance": "mig-instance-deploy",
+      "branch": "migration/instance-deploy",
+      "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
+      "activity": "Coordinator active on migration/instance-deploy",
       "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
-    },
-    "route": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Route replay remediation re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
+      "updated_at": "2026-12-03T02:51:24Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
@@ -339,7 +296,15 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "Prove Container Schedules native wake and deploy",
       "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
+      "updated_at": "2026-12-03T02:51:24Z"
+    },
+    "tasks": {
+      "instance": "mig-tasks-sabre",
+      "branch": "migration/tasks",
+      "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
+      "activity": "Read-only Tasks remediation re-review",
+      "status": "running",
+      "updated_at": "2026-12-03T02:51:24Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -347,7 +312,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T02:41:07Z"
+      "updated_at": "2026-12-03T02:51:24Z"
     }
   },
   "in_progress_operations": {
@@ -485,6 +450,17 @@
       ],
       "branch": "migration/core-ops"
     },
+    "fleet": {
+      "schema_version": 1,
+      "family": "fleet",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T02:46:14Z",
+      "commit": "2eb3a283dbdf3fe8d77fdcb5212710311e9e8984",
+      "blocking_findings": [],
+      "notes": "Opus approved all five proven Fleet operations after rechecking Conn Server failure parity, Peer DNS fencing and hook insertion, and the three held Reboot failure outcomes.",
+      "branch": "migration/instance-fleet"
+    },
     "gateway": {
       "schema_version": 1,
       "family": "gateway",
@@ -498,6 +474,13 @@
     },
     "instance-deploy": {
       "schema_version": 1,
+      "family": "instance-deploy",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T02:18:08.566Z",
+      "commit": "40e91ae841c261e06b8506553705e827a286724e",
+      "blocking_findings": [],
+      "notes": "The original slice review approved the agreed scopes after the recorded Deploy proof refresh, with the Start kept-fleet gate accepted. This verdict covers the pinned review snapshot.",
       "slice": "instance-deploy",
       "provider_instance_id": "claudeAgent",
       "model": "claude-opus-5-5",
@@ -623,32 +606,20 @@
     "route": {
       "schema_version": 1,
       "family": "route",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-02T22:47:54Z",
-      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
-      "blocking_findings": [
-        {
-          "operations": [
-            "route.update",
-            "route.destroy",
-            "route.create"
-          ],
-          "file": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
-          "symbol": "RouteRustFamily::handle / forward (route family)",
-          "defect": "RouteRustFamily runs before HandleOperationIdempotency (bootstrap/app.php:134), and only route:target:set is wrapped for PHP replay. Keyed retries of create/update/destroy run the PHP plan capture first, which rejects them before Rust's replay check: update returns 409 route.update_engine_chain while running (reserve sets replaced_by_route_id) and 404 after cutover; destroy returns 404 after withdrawal (route row deleted) or 422 route.rust_scope_unsupported. Stock PHP replays the original 202 Operation, and the CLI documents --idempotency-key as the retry contract. No create/update/destroy proof exercises a replay.",
-          "required_fix": "Wrap route:create, route:update and route:destroy in HandleOperationIdempotency::handle(...) as route:target:set already is, and add a same-key replay assertion (running and after terminal) to the create/update/destroy paired Swamp proofs, then re-run them."
-        }
-      ],
+      "reviewed_at": "2026-12-03T02:45:14Z",
+      "commit": "669b3b2e708ac26b8bdbc14b10d7e74e73dc6eab",
+      "blocking_findings": [],
       "notes": [
-        "Locking/holds, signed receipts, and caddy_converge guarded replacement look correct; PHP caddy_converge also takes no publication hold.",
-        "No credential exposure: execution_secrets must be empty, fixture NATS seeds are generated at runtime and not committed, only the public root certificate is forwarded.",
-        "Same-instance target set differs: Rust returns 409 reconciliation_required (active Route) or 422 engine_plan_unavailable (non-effectful plan). The PHP response for the same request was not confirmed; verify.",
-        "With the route socket set, out-of-scope mutations return 422 instead of falling back to PHP (documented dev behavior); the RustRouteUpdatePlan docblock 'Null leaves selection with PHP' is misleading.",
-        "Wave-4 evidence (wave4cc03, wave4ts11) lacks binary/commit/workflow hash pins, though each was committed with its code.",
-        "create/update/destroy evidence predates the commit (base 89ae3aac), but later Rust changes on those paths are a refactor and the workflow hashes match the current proof.yaml files."
+        "All four Route mutations served by Rust pass through HandleOperationIdempotency before plan capture. PHP forwards its request fingerprint unchanged to the Rust admission transaction.",
+        "Create, update and destroy replayed HTTP 202 and the original Operation ID while running and after success on both owners. Each paired run passed live parity and cleanup, and the ledger run IDs, verification times and workflow hashes match.",
+        "Target set already replayed before plan capture and kept its existing proof.",
+        "The disposable Swamp records were removed. The committed evidence retains the observed results, cleanup status and binary hashes.",
+        "The reviewer suggested a PHP socket-spy regression test as a follow-up. The three persistent Swamp proofs directly exercise the Gateway replay path.",
+        "The initial staged bundle used the pre-f98295bbee publish-prior script for create and destroy. Only the update rerun used the revised Caddy certificate root setup."
       ],
-      "branch": "feat/gateway-rust-migration"
+      "branch": "migration/core-ops"
     },
     "schedule": {
       "schema_version": 1,

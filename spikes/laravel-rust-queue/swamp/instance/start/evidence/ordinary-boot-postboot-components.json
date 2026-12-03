@@ -1,0 +1,26 @@
+{
+  "scenario_id": "ordinary-stopped-boot",
+  "scope": "stock Ansible start phase versus signed executor boot components",
+  "run_id": "0a41e382-645c-4ee4-bfb7-0dabe28474e4",
+  "stock_source": "48428ed0f0b768f91fd18d4c1915668818b5d3ea",
+  "binary_source": "48428ed0f0b768f91fd18d4c1915668818b5d3ea",
+  "executor_sha256": "11fe5a5995e4a00ecec25a2e26425161c0e39fef23a90b9f3d1ee8aafcc2d287",
+  "assert_step": "assert-ordinary-boot",
+  "cleanup_assert_step": "assert-cleanup",
+  "correlated_receipts": 23,
+  "checked": [
+    "stopped file guard",
+    "server drop-in bytes and mode",
+    "autostart convergence",
+    "Btrfs root observation",
+    "bridge egress check",
+    "enabled boot-unit links",
+    "active units with empty Job",
+    "PHP link and settings",
+    "active PHP worker invocation replaced",
+    "guarded private names",
+    "marker removal"
+  ],
+  "leftovers": 0,
+  "component_limit": "The stock Ansible start phase and the signed local executor relay ran on separate ordinary guests. The PHP link used a fixture executable. Gateway NATS admission and Rust worker settlement, old-image account convergence, and kept-fleet proxy and Doctor remain outside this run."
+}

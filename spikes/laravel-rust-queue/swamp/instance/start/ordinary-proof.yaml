@@ -35,7 +35,7 @@ jobs:
     dependsOn: [{step: signed, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps.stock.outputs.stdout.trim() == "booted drop-in active-idle enabled-only marker-removed" && steps.signed.outputs.stdout.contains("signed-boot-receipts=14") && steps.signed.outputs.stdout.contains(steps.stock.outputs.stdout.trim())'
+      expr: 'steps.stock.outputs.stdout.trim() == "booted drop-in active-idle enabled-only php-config restarted private-name marker-removed" && steps.signed.outputs.stdout.contains("signed-boot-receipts=23") && steps.signed.outputs.stdout.contains(steps.stock.outputs.stdout.trim())'
       message: Check stopped boot effects and correlated executor replies in both guests.
       severity: high
 - name: cleanup
