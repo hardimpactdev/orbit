@@ -291,19 +291,13 @@ mod tests {
         assert_eq!(env, "# Orbit Process 8\nDATA=\"a\\\"b\\\\c\"\n");
         assert_eq!(files.service, "orbit-process-8-test-worker.service");
         assert_eq!(
-            files.content,
-            format!(
-                concat!(
-                    "[Unit]\nDescription=Orbit process test-worker\nX-Orbit-Process-ID=8\n",
-                    "After=network-online.target\nWants=network-online.target\nRequiresMountsFor=/srv/work\\x20directory\n",
-                    "\n[Service]\nType=simple\nUser=orbit\nWorkingDirectory=/srv/work\\x20directory\n",
-                    "Environment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\n",
-                    "Environment=NODE_USE_SYSTEM_CA=1\nEnvironmentFile={}\n",
-                    "ExecStart=\"/bin/echo\" \"$$literal%%\"\nRestart=always\nRestartSec=2\n",
-                    "\n[Install]\nWantedBy=multi-user.target\n"
-                ),
-                path
-            )
+            path,
+            "/etc/orbit/processes/8/4a3f5cc337888e7210d1b52a61e861127076c1a4ac465163f707f7eadf2a899e.env"
+        );
+        // SystemdProcessRenderer output from the corresponding PHP Process and Node fixture.
+        assert_eq!(
+            hex::encode(Sha256::digest(files.content.as_bytes())),
+            "1889195728046d494ac5e6d9262ccd37f220b7e06346da68e0be1c2dd446b5f1"
         );
         let malformed = ["/bin/echo\nUser=root".into()];
         unit.command = &malformed;
