@@ -39,7 +39,7 @@ LD_LIBRARY_PATH="$base/sshd-libs" "$base/sshd" -D -e -f /dev/null -h "$base/host
     -o AllowTcpForwarding=no -o PermitTunnel=no -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no >"$base/sshd.log" 2>&1 &
 if [[ $owner == rust ]]; then
     timeout 110 bash -c 'until [[ -e $1/executor-ready ]]; do sleep .2; done' _ "$base"
-    "$base/orbit-executor" execute serve >"$base/executor.log" 2>&1 &
+    "$base/orbit-executor" serve >"$base/executor.log" 2>&1 &
 fi
 # A lifecycle failure kills the unit and causes the launcher to fail.
 wait -n

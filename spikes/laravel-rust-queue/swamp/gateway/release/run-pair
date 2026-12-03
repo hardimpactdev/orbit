@@ -58,6 +58,7 @@ run_owner() (
         if (( status != 0 )); then
             printf 'Gateway Release proof failed for %s (%s)\n' "$owner" "$fixture" >&2
             sudo -n grep -Eio 'privilege separation user|missing privilege separation directory|address already in use|cannot bind|no hostkeys available|permission denied|no such file or directory|error while loading shared libraries' "$base/sshd.log" >&2 2>/dev/null || true
+            sudo -n grep -Eio 'address already in use|connection refused|permission denied|no such file or directory|invalid [a-z]+|nats bus joined|serving /run/orbit-executor.sock|error while loading shared libraries' "$base/executor.log" >&2 2>/dev/null || true
             if (( owns_guest )); then
                 orbit grep -hEio 'permission denied|no such file or directory|command not found|not authenticated|authentication required|access denied|invalid argument|repository already initialized|connection refused|connection timed out|failed to fetch|not permitted|network is unreachable|not a git repository|file name too long|failed to resolve' \
                     "$guest/driver-init.log" "$guest/init.log" "$guest/launch.log" "$guest/stage-error" >&2 2>/dev/null || true
@@ -200,7 +201,7 @@ JQ
         orbit test -e "$guest/bus-ready"
         orbit cat "$guest/keys/gateway.pub" >"$base/executor/gateway.pub"
         printf '1\n' >"$base/executor/node"
-        printf '2\n' >"$base/executor/restore-threads"
+        printf '16\n' >"$base/executor/restore-threads"
         printf 'host\nincus\ngit\n' >"$base/executor/enabled"
         printf '{"url":"nats://192.0.2.1:14222"}\n' >"$base/executor/nats.json"
         touch "$base/executor-ready"
