@@ -92,8 +92,11 @@ enable_rust_reverb() {
     export APP_CONFIG_CACHE="$state/data/rust-config.php" ORBIT_RUST_DIRECT_BROADCAST=1
     export ORBIT_TRACE_RECORD_BROADCAST=1
     as_orbit php artisan config:cache >"$state/config-cache.log" 2>&1
+    # Resolve the fixture's fixed Reverb tenant once with the production projector.
+    install -o orbit -g orbit -m 0600 /dev/null "$state/data/broadcast-projection.json"
+    as_orbit sh -ec 'php "$1" broadcast-config >"$2"' _ "$base/broadcast-config.php" "$state/data/broadcast-projection.json"
     rust_broadcast_environment=(
-        ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-config.php"
+        ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projection.php"
         ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
     )
     install -o orbit -g orbit -m 0600 /dev/null "$state/rust-worker.log"

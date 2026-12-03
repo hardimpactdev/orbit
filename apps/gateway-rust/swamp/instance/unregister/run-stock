@@ -108,6 +108,7 @@ if [[ $scenario == register || $scenario == register-rust || $scenario == unregi
     stage reverb.php "$here/../../instance-sleep/reverb.php"
     stage subscriber.php "$here/../../broadcast-parity/subscriber.php"
     stage broadcast-config.php swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php
+    stage broadcast-projection.php "$here/../register/broadcast-projection.php"
 fi
 swamp() { orbit env SWAMP_CONFIG_DIR="$base/config" swamp "$@" --repo-dir "$base/repo"; }
 orbit bash -ec 'cd "$1"; export SWAMP_CONFIG_DIR="$1/config"; swamp repo init repo --tool none --no-vault --json >init.json 2>init.stderr' _ "$base"
