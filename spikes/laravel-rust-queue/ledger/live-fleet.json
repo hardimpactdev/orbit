@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:11:35Z",
+  "updated_at": "2026-12-03T03:15:46Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -11,7 +11,7 @@
     "active_instances": 5,
     "running_subagents": 2,
     "in_progress_families_count": 3,
-    "in_progress_operations_count": 7,
+    "in_progress_operations_count": 6,
     "reviewed_families_approved": 18
   },
   "instances": [
@@ -24,8 +24,8 @@
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "19%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "21%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "firewall",
@@ -44,7 +44,7 @@
       ],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:82115c5f-35e7-479e-9e00-c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f",
+          "id": "node:delegated-task:provider-continuation:message:provider-continuation:18ed9fd4dbf24697-0",
           "title": "Vault settlement and sync remediation re-review",
           "status": "running",
           "families": [
@@ -55,8 +55,8 @@
           ]
         }
       ],
-      "completed_subagents_count": 4,
-      "summary": " and sync remediation re-review](conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/thread:delegated-task:command:mcp:82115c5f-35e7-479e-9e00-c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f) is underway, and the final scoped checks are running."
+      "completed_subagents_count": 5,
+      "summary": "c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f) produced no verdict. When I opened the thread, Conn showed a subsequent run in progress. I left the approval ledger untouched. Vault\u2019s 3/3 paired proof evidence remains committed at `ffa5e28948`."
     },
     {
       "name": "mig-tasks-sabre",
@@ -91,10 +91,10 @@
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "24%",
-      "inner_pool_pct": "57%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "process",
         "schedule"
@@ -102,14 +102,14 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 11,
-      "summary": " recorded zero catch-up invocations. [Live proof evidence](/srv/workspace/spikes/laravel-rust-queue/swamp/schedule/container-schedule/evidence/nested-gateway-native-continuations.json)  The working tree is clean. Process and host Schedule approvals are intact."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "b6ae5705b5",
+      "head_sha": "fb0365a0bb",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -132,14 +132,14 @@
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "6e755e00fb",
+      "head_sha": "662cbc45d0",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "63%",
+      "inner_pool_pct": "65%",
       "owned_families": [
         "instance"
       ],
@@ -149,7 +149,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "I\u2019ll use the migrate-gateway-operation skill to prove the Start planner through a disposable Gateway and NATS worker. The fixture will keep production admission disabled and record exactly where real guest execution ends."
+      "summary": "ream, dispatched Start to the Rust worker, and completed the stopped-guest checks and boot. It then hit a fixture issue at the firewall read: the minimal guest lacked a usable nftables runtime. I\u2019ve staged it and added a pre-admission check for the executable."
     },
     {
       "name": "mig-instance-provision",
@@ -169,13 +169,10 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [
-        "instance.complete",
-        "instance.migrate"
-      ],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "teway recorded the migrated Instance, first seed, retained checkout, and Route. The outer observer then hit a missing `jq` dependency. The agent switched it to installed Python and queued a rerun. Rust Migrate still needs its full runtime and settlement graph."
+      "summary": "letion Operation, and zero leftovers. The revised Rust replay is queued. Migrate\u2019s Gateway settlement now has tests for both cutover and recovery, each requiring the corresponding signed receipts before it updates placement or releases the runtime reservation."
     },
     {
       "name": "mig-conn-shark",
@@ -265,7 +262,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:11:35Z"
+      "updated_at": "2026-12-03T03:15:46Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -273,7 +270,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:11:35Z"
+      "updated_at": "2026-12-03T03:15:46Z"
     },
     "vault": {
       "instance": "mig-core-ops-sabre",
@@ -281,7 +278,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Vault settlement and sync remediation re-review",
       "status": "running",
-      "updated_at": "2026-12-03T03:11:35Z"
+      "updated_at": "2026-12-03T03:15:46Z"
     }
   },
   "in_progress_operations": {
@@ -313,15 +310,6 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
-    "instance.migrate": {
-      "instance": "mig-instance-provision",
-      "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Coordinator active on migration/instance-provision",
-      "status": "running",
-      "updated_at": "2026-12-03T03:11:35Z"
-    },
     "instance.start": {
       "instance": "mig-instance-deploy",
       "family": "instance",
@@ -336,7 +324,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Vault settlement and sync remediation re-review",
       "status": "running",
-      "updated_at": "2026-12-03T03:11:35Z"
+      "updated_at": "2026-12-03T03:15:46Z"
     }
   },
   "family_reviews": {
