@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:25:23Z",
+  "updated_at": "2026-12-03T06:31:24Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,10 +8,10 @@
     "implemented_operations": 129,
     "proven_operations": 124,
     "passed_swamp_baselines": 127,
-    "active_instances": 1,
+    "active_instances": 0,
     "running_subagents": 0,
-    "in_progress_families_count": 1,
-    "in_progress_operations_count": 2,
+    "in_progress_families_count": 0,
+    "in_progress_operations_count": 1,
     "reviewed_families_approved": 26
   },
   "instances": [
@@ -93,27 +93,22 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "0795f0d85e",
+      "head_sha": "d3596d566f",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
-      "active_operations": [
-        "instance.fleet",
-        "instance.wake"
-      ],
+      "active_families": [],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 4,
-      "summary": ".json)  The approved scope is **10 proven, 1 in progress, and 1 blocked**. Wake still needs a paired live stopped-guest boot proof. Fleet remains fail-closed by default and blocked on Shark\u2019s nested-ZFS hardware. Release readiness was outside the review scope."
+      "summary": "t still need to be wired into the same-row PHP/Rust proof. `instance.wake` remains `in_progress`, and the fresh Opus review is pending that proof.  The worktree is clean, `instance-2` is still running, and disk usage is 34% on `/` and 60% on `/srv/inner-pool`."
     },
     {
       "name": "mig-instance-deploy",
@@ -226,26 +221,8 @@
       "summary": ""
     }
   ],
-  "in_progress_families": {
-    "instance": {
-      "instance": "mig-instance-shark",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T06:25:23Z"
-    }
-  },
+  "in_progress_families": {},
   "in_progress_operations": {
-    "instance.fleet": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T06:25:23Z"
-    },
     "instance.wake": {
       "instance": "mig-instance-shark",
       "family": "instance",
