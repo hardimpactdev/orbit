@@ -140,6 +140,8 @@ The `database` family routes the full SQL query endpoint through Rust. The `data
 
 The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
 
+The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
+
 ## Task pull request plans
 
 PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
