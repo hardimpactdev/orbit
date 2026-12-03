@@ -208,7 +208,7 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 
 - `software` reads all package holds in one `dpkg --get-selections` call.
 - `software` reads the Ubuntu snapshot directly over HTTPS, through no package cache.
-- Each apt call of `software` runs as an async job of 200 s, which the Node kills with its apt children. A hung fetch fails the call and never holds the dpkg lock past the phase's 900 s bound.
+- Each apt call of `software` is an async job of 200 s that the Node kills with its apt children, so a hung fetch cannot hold the dpkg lock past the phase's bound.
 - A failed package install waits 30 s and tries up to 3 times.
 - `network` uses `tasks/managed-files-check.yml` to compare file types, modes, ownership, and SHA-256 digests in one read per file group.
 - `check` uses `tasks/check-read.yml` to batch file stats, `systemctl is-active` checks, and version commands (`dpkg-query`, JS, browser, Deno) into one call per section.
