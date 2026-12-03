@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Fail when a CI Rust pin differs from the Rust pin of the shared runtime folder.
+"""Fail unless CI builds Rust with the version that the shared runtime folder pins.
 
 The recipe pins the Rust toolchain and cargo-nextest of every development container (`instances.runtime.rust` and
-`instances.runtime.cargo-nextest` in apps/gateway/resources/machine-software/core.yaml). CI compiles with its own pin. A container
-that builds with another compiler than CI proves nothing, so both name one version. The check reads the exact versions that the
-Rust CI files name, and ignores a channel such as `stable`, which pins nothing. A CI file that does not exist yet is not read.
+`instances.runtime.cargo-nextest` in apps/gateway/resources/machine-software/core.yaml). A container that builds with another
+compiler than CI proves nothing, so both name one version, and the check is not satisfied by finding nothing:
+
+- Rust. At least one CI file selects a toolchain, and every selection is an exact version equal to the recipe's, or is read from the
+  recipe itself with `bin/rust-pin rust`, the one shared pin. A channel such as `stable`, a loose version and a value the check
+  cannot trace fail it.
+- cargo-nextest. Where CI runs `cargo nextest`, the same holds for the release it installs (`bin/rust-pin cargo-nextest`, or an exact
+  `get.nexte.st/<version>/linux`). A CI that runs no nextest has nothing to tie, and the check says so.
 
     python3 tools/check_rust_pins.py [ROOT]
 """
@@ -15,48 +20,96 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = 'apps/gateway/resources/machine-software/core.yaml'
-# The CI files that choose a Rust toolchain, and the one that installs nextest.
-TOOLCHAIN_FILES = ('.github/actions/rust-gateway-cargo/action.yml', '.github/workflows/rust-gateway.yml',
-                   '.github/actions/agent-cargo-cache/action.yml')
-NEXTEST_FILES = ('.github/actions/nextest/action.yml',)
-# `rustup toolchain install 1.100.1 ...`, `rustup default 1.100.1`, `RUSTUP_TOOLCHAIN: 1.100.1`, `toolchain=1.100.1`.
-TOOLCHAIN = re.compile(r'(?:rustup (?:toolchain install|default)\s+|RUSTUP_TOOLCHAIN:\s*|toolchain=)["\']?([A-Za-z0-9._-]+)')
+# The CI files that choose a Rust toolchain.
+TOOLCHAIN_FILES = ('.github/actions/agent-cargo-cache/action.yml', '.github/actions/rust-gateway-cargo/action.yml',
+                   '.github/workflows/rust-gateway.yml')
+# `rustup toolchain install X ...`, `rustup default X`, `RUSTUP_TOOLCHAIN: X`; X may be quoted or a shell variable.
+TOOLCHAIN = re.compile(r'(?:rustup (?:toolchain install|default)\s+|RUSTUP_TOOLCHAIN:\s*)(\S+)')
 # `https://get.nexte.st/0.9.105/linux`.
-NEXTEST = re.compile(r'get\.nexte\.st/([A-Za-z0-9._-]+)/linux')
-EXACT = re.compile(r'\d+\.\d+(?:\.\d+)?')
+NEXTEST = re.compile(r'get\.nexte\.st/([^/\s]+)/linux')
+NEXTEST_USE = re.compile(r'cargo nextest|get\.nexte\.st')
+EXACT = re.compile(r'\d+\.\d+\.\d+')
+VARIABLE = re.compile(r'\$\{?(\w+)\}?')
+SHARED = {'rust': re.compile(r'\$\(\s*bin/rust-pin rust\s*\)'), 'cargo-nextest': re.compile(r'\$\(\s*bin/rust-pin cargo-nextest\s*\)')}
 
 
 def recipe_pins(root):
     """The versions that the recipe's runtime folder pins: {'rust': ..., 'cargo-nextest': ...}."""
     runtime = json.loads((root / RECIPE).read_text())['instances']['runtime']
-    return {name: runtime[name]['version'] for name in ('rust', 'cargo-nextest')}
+    pins = {name: runtime[name]['version'] for name in ('rust', 'cargo-nextest')}
+    for name, version in pins.items():
+        if not EXACT.fullmatch(version):
+            raise ValueError(f'{RECIPE}: {name} pins {version}, not an exact version')
+    return pins
 
 
-def ci_pins(root):
-    """Each exact version a CI file names: [(file, tool, version)], tool being 'rust' or 'cargo-nextest'."""
+def resolve(value, text, tool):
+    """What a CI value names: ('shared', None), ('exact', version) or ('other', the value as written)."""
+    value = value.strip('"\'')
+    variable = VARIABLE.fullmatch(value)
+    if variable:
+        assigned = re.search(rf'^\s*{variable.group(1)}=(.+)$', text, re.M)
+        if not assigned:
+            return 'other', value
+        value = assigned.group(1).strip().strip('"\'')
+        if SHARED[tool].fullmatch(value):
+            return 'shared', None
+    return ('exact', value) if EXACT.fullmatch(value) else ('other', value)
+
+
+def selections(root):
+    """Each Rust or nextest selection in CI: [(file, tool, kind, value)]."""
     found = []
-    for tool, pattern, files in (('rust', TOOLCHAIN, TOOLCHAIN_FILES), ('cargo-nextest', NEXTEST, NEXTEST_FILES)):
-        for name in files:
-            path = root / name
-            if path.is_file():
-                found += [(name, tool, version) for version in pattern.findall(path.read_text()) if EXACT.fullmatch(version)]
+    for name in TOOLCHAIN_FILES:
+        path = root / name
+        if path.is_file():
+            text = path.read_text()
+            found += [(name, 'rust', *resolve(value, text, 'rust')) for value in TOOLCHAIN.findall(text)]
+    for path in sorted((root / '.github').rglob('*.y*ml')) if (root / '.github').is_dir() else []:
+        text = path.read_text()
+        name = str(path.relative_to(root))
+        found += [(name, 'cargo-nextest', *resolve(value, text, 'cargo-nextest')) for value in NEXTEST.findall(text)]
+        found += [(name, 'cargo-nextest', 'shared', None) for _ in SHARED['cargo-nextest'].findall(text)]
     return found
 
 
-def mismatches(root):
-    """One message for each CI pin that differs from the recipe's."""
+def nextest_users(root):
+    """The CI files that run cargo nextest."""
+    folder = root / '.github'
+    return [str(path.relative_to(root)) for path in sorted(folder.rglob('*.y*ml')) if NEXTEST_USE.search(path.read_text())] if folder.is_dir() else []
+
+
+def check(root):
+    """(problems, notes): what fails the check, and what it could not tie."""
     recipe = recipe_pins(root)
-    return [f'{name} pins {tool} {version}, the recipe pins {recipe[tool]} ({RECIPE})'
-            for name, tool, version in ci_pins(root) if version != recipe[tool]]
+    found = selections(root)
+    problems, notes = [], []
+    for name, tool, kind, value in found:
+        if kind == 'other':
+            problems.append(f'{name} selects {tool} {value!r}, which is not an exact version or `bin/rust-pin {tool}`; the recipe pins {recipe[tool]}')
+        elif kind == 'exact' and value != recipe[tool]:
+            problems.append(f'{name} pins {tool} {value}, the recipe pins {recipe[tool]} ({RECIPE})')
+    if not any(tool == 'rust' for _, tool, _, _ in found):
+        problems.append('no CI file selects a Rust toolchain: expected `rustup toolchain install` of `bin/rust-pin rust` or of the recipe version '
+                        f'{recipe["rust"]} in {", ".join(TOOLCHAIN_FILES)}')
+    users = nextest_users(root)
+    if users and not any(tool == 'cargo-nextest' for _, tool, _, _ in found):
+        problems.append(f'{", ".join(users)} runs cargo nextest, but no CI file installs it from `bin/rust-pin cargo-nextest` or `get.nexte.st/{recipe["cargo-nextest"]}/linux`')
+    if not users:
+        notes.append(f'no CI file runs cargo nextest, so the recipe pin {recipe["cargo-nextest"]} has no CI pin to tie yet')
+
+    return problems, notes
 
 
 def main(argv):
     root = Path(argv[1]) if len(argv) > 1 else ROOT
-    problems = mismatches(root)
+    problems, notes = check(root)
     for problem in problems:
         print(problem, file=sys.stderr)
-    pins = ci_pins(root)
-    print(f'{len(pins)} CI pin(s) checked against the recipe' + (f', {len(problems)} differ' if problems else ''))
+    for note in notes:
+        print(f'note: {note}')
+    found = selections(root)
+    print(f'{len(found)} CI pin(s) read against the recipe' + (f', {len(problems)} problem(s)' if problems else ''))
     return 1 if problems else 0
 
 
