@@ -622,7 +622,10 @@ async fn drain_one(transport: &VaultTransport) -> laravel::Result<()> {
         transport
             .put(VAULT, &pending.key, &secret)
             .await
-            .map_err(|_| std::io::Error::other("Swamp execution copy unavailable"))?;
+            .map_err(|stage| {
+                tracing::debug!(?stage, "Swamp Vault execution copy was not confirmed");
+                std::io::Error::other("Swamp execution copy unavailable")
+            })?;
     }
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;

@@ -50,17 +50,17 @@ cat >"$base/Caddyfile" <<CADDY
 }
 https://swamp.orbit {
     bind 127.0.0.1
-    tls $base/root.pem $base/tls.key
+    tls $base/tls.pem $base/tls.key
     reverse_proxy 127.0.0.1:9418
 }
 https://reverb.orbit {
     bind 127.0.0.1
-    tls $base/root.pem $base/tls.key
+    tls $base/tls.pem $base/tls.key
     reverse_proxy 127.0.0.1:18080
 }
 https://vault-proof.orbit {
     bind 127.0.0.1
-    tls $base/root.pem $base/tls.key
+    tls $base/tls.pem $base/tls.key
     @outside not path /identity/connect/token /api/sync
     @login path /identity/connect/token
     @sync path /api/sync
@@ -84,7 +84,7 @@ https://vault-proof.orbit {
 }
 CADDY
 XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
-php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/root.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
+php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/tls.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
 
 cd "$base/source/apps/gateway"
 mkdir -p "$base/orbit/ca"
