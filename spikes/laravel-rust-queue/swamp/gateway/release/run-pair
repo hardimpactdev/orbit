@@ -70,6 +70,11 @@ run_owner() (
                 orbit cat "$guest/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
                     {run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
+                orbit sh -c 'for name in create before request terminal observe cleanup audit.json; do
+                    path="$1/$name"
+                    test -f "$path" || path="$path.log"
+                    if test -f "$path"; then printf "%s bytes=%s\n" "$name" "$(wc -c <"$path")"; fi
+                done' _ "$guest" >&2 2>/dev/null || true
                 orbit grep -hE '^(Gateway Release (launch|runtime|fixture) failed at line [0-9]+|stage=(create|before|request|terminal|observe|cleanup))$' \
                     "$guest/launch.log" "$guest/stage" "$guest/stage-error" >&2 2>/dev/null
             fi
@@ -220,7 +225,9 @@ JQ
         sleep 1
     done
     summary=$(orbit cat "$guest/history.json")
-    jq -e --arg owner "$owner" '.owner == $owner and .status == "succeeded"' <<<"$summary" >/dev/null
+    jq -e --arg owner "$owner" '.owner == $owner and .status == "succeeded" and
+        ([.jobs[].steps[] | select(.status == "succeeded") | .name] |
+          index("assert-terminal") != null and index("assert-observe") != null and index("assert-empty") != null)' <<<"$summary" >/dev/null
     audit=$(orbit cat "$guest/audit.json" | jq -ce 'select(type == "object" and has("operation_id") and has("release_record_id") and has("product_run_id"))')
     test -n "$audit"
     summary=$(jq -ce --arg code_revision "$revision" --argjson audit "$audit" '. + $audit + {code_revision:$code_revision}' <<<"$summary")

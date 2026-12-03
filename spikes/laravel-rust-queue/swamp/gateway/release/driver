@@ -101,6 +101,7 @@ case "$phase" in
             .phases.prepare.outcome == "failed" and .phases.prepare.error_code == "gateway.release_recovery_incompatible" and
             .error_code == "gateway.release_recovery_incompatible" and .phases.serving.sha == $live' "$base/record.json" >/dev/null
         audit inspect
+        test -s "$base/audit.json"
         printf '%s\n' failed_build_the_release phase=prepare code=gateway.release_recovery_incompatible >&3
         ;;
     observe)

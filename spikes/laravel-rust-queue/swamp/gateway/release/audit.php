@@ -97,7 +97,7 @@ switch ($action) {
             ];
             $require($steps->pluck('name')->sort()->values()->all() === collect($expected)->sort()->values()->all(), 'receipt plan steps');
             $require($steps->every(static fn ($step): bool => (int) $step->node_id === 1 && $step->status === 'done'
-                && $step->first_order_expires_ms !== null && in_array($step->action, ['file.read', 'incus.instance.read', 'git.blob.read', 'http.probe'], true)), 'retained read receipts');
+                && $step->first_sent_ms !== null && $step->sends > 0 && in_array($step->action, ['file.read', 'incus.instance.read', 'git.blob.read', 'http.probe'], true)), 'retained read receipts');
         } else {
             $require(app(GatewayReleaseRunProjection::class)->workflowInput($operation)['execution_secrets'] === [], 'stock has no GitHub token input');
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
