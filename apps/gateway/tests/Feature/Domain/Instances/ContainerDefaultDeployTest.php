@@ -34,6 +34,7 @@ use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Projects\ProjectSourceReader;
 use App\Domain\Projects\ProjectType;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitRepositoryIdentity;
@@ -474,6 +475,8 @@ it('re-arms enabled container timers when deployment starts a quiesced guest', f
         'result' => ['steps' => ['Read the container result' => ['stdout' => json_encode(['commit' => str_repeat('c', 40)], JSON_THROW_ON_ERROR)]],
             'summary' => ['failed_steps' => []]],
     ]);
+    expect(fn () => app(InstanceDeployProjection::class)->apply($deploy, ['run_id' => 'different-run']))
+        ->toThrow(ResourceOperationException::class, 'This status belongs to another Swamp run.');
     $state = $result->state;
     expect($result->status)->toBe(OperationStatus::Running)
         ->and(array_keys($state['engine']['receipt_plan']['steps']))->toBe(['check-running', 'timer-0']);
@@ -485,6 +488,11 @@ it('re-arms enabled container timers when deployment starts a quiesced guest', f
         ->and($result->error_code)->toBe($error)
         ->and($result->lock_key)->toBeNull()
         ->and($instance->deployments()->latest('id')->firstOrFail()->status)->toBe($status);
+    if ($status === 'succeeded') {
+        $wake = Operation::query()->create(['kind' => 'instance.wake', 'target_type' => 'instance', 'target_id' => $instance->id,
+            'node_id' => $instance->node_id, 'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id, 'input' => []]);
+        expect(app(ContainerSchedulePower::class)->continueBoot($wake, []))->toBeFalse();
+    }
 })->with([
     'success' => ['succeeded', null],
     'executor refusal' => ['failed', 'schedule.activation_failed'],

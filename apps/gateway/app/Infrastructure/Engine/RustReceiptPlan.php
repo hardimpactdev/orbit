@@ -77,7 +77,8 @@ final readonly class RustReceiptPlan
      */
     public function bindContainerRearm(Operation $operation, array $steps, array $result): void
     {
-        $operation->state = [...($operation->state ?? []), 'container_schedule_rearm' => $result];
+        $operation->state = [...($operation->state ?? []), 'container_schedule_rearm' => $result,
+            'container_schedule_native_run' => $operation->state['swamp_run_id'] ?? null];
         $this->bindSteps($operation, $steps, null);
     }
 

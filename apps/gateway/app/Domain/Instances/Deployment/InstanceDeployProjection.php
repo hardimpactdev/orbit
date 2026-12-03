@@ -88,6 +88,8 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
         return DB::transaction(function () use ($operation, $data): Operation {
             $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             if (isset($locked->state['container_schedule_rearm'])) {
+                app(ContainerSchedulePower::class)->assertNativeRun($locked, ValidatedData::string($data['run_id']));
+
                 return $locked;
             }
             $this->direct->assertRun($locked, ValidatedData::string($data['run_id']));

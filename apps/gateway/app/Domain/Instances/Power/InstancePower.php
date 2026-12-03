@@ -253,6 +253,8 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $endedBefore = $operation->status->terminal();
             if (isset($operation->state['container_schedule_rearm'])) {
+                app(ContainerSchedulePower::class)->assertNativeRun($operation, ValidatedData::string($data['run_id']));
+
                 return [$operation, true];
             }
             app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));

@@ -111,6 +111,8 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
         return DB::transaction(function () use ($operation, $data, $errorCode, $result, $succeeded): Operation {
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             if (isset($operation->state['container_schedule_rearm'])) {
+                app(ContainerSchedulePower::class)->assertNativeRun($operation, ValidatedData::string($data['run_id']));
+
                 return $operation;
             }
             app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));

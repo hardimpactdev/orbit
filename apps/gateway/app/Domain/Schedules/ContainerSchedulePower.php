@@ -72,6 +72,13 @@ final readonly class ContainerSchedulePower
         return true;
     }
 
+    public function assertNativeRun(Operation $operation, string $run): void
+    {
+        if (($operation->state['container_schedule_native_run'] ?? null) !== $run) {
+            throw new ResourceOperationException('operation.run_mismatch', 'This status belongs to another Swamp run.', 409);
+        }
+    }
+
     public function settleBoot(Operation $operation): ?Operation
     {
         return DB::transaction(function () use ($operation): ?Operation {
