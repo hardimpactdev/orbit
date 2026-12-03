@@ -177,7 +177,8 @@ seed() {
         cd /srv/workspace/current
         printf "<?php header(\"Content-Type: text/plain\"); echo \"%s\";\n" "$1" >public/index.php
         git add public/index.php
-        git -c user.name="Orbit proof" -c user.email=fixture@example.invalid commit --quiet -m "$1"
+        GIT_AUTHOR_DATE=2020-01-02T03:04:05Z GIT_COMMITTER_DATE=2020-01-02T03:04:05Z \
+            git -c user.name="Orbit proof" -c user.email=fixture@example.invalid commit --quiet -m "$1"
     ' _ "$marker"
     commit=$(guest "$preparer" -- runuser -u orbit -- git -C /srv/workspace/current rev-parse HEAD)
     [[ $commit =~ ^[a-f0-9]{40}$ ]]

@@ -3,6 +3,10 @@
 declare(strict_types=1);
 
 use App\Infrastructure\Swamp\SwampScheduleWorkflows;
+use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\NatsCredentials;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Domain\Instances\Deployment\RustRetainedRollback;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Instance;
 use App\Models\InstanceDeployment;
@@ -36,6 +40,7 @@ function fact(bool $ok, string $check): void
 
 fact(DB::connection()->getDatabaseName() === $base.'/gateway.sqlite', 'private_database');
 $guest = json_decode(file_get_contents($base.'/guest.json'), true, flags: JSON_THROW_ON_ERROR);
+$owner = trim(file_get_contents($base.'/owner'));
 if ($phase === 'seed') {
     [$type, $key] = explode(' ', trim(file_get_contents($base.'/keys/node-host.pub')));
     $fingerprint = 'SHA256:'.rtrim(base64_encode(hash('sha256', base64_decode($key, true), true)), '=');
@@ -93,9 +98,32 @@ if ($phase === 'settle') {
     return;
 }
 
+if ($phase === 'keys') {
+    $signing = sodium_crypto_sign_keypair();
+    file_put_contents($base.'/keys/nats', NatsCredentials::newSeed());
+    file_put_contents($base.'/keys/signing', base64_encode(sodium_crypto_sign_secretkey($signing)));
+    file_put_contents($base.'/keys/executor.pub', base64_encode(sodium_crypto_sign_publickey($signing))."\n");
+
+    return;
+}
+
+if ($phase === 'nats') {
+    $config = GatewayBus::config() ?? throw new RuntimeException('fixture_nats');
+    file_put_contents($base.'/nats.conf', str_replace('/var/lib/nats', $base.'/jetstream', $config));
+    file_put_contents($base.'/keys/worker', GatewayBus::gatewaySeed());
+
+    return;
+}
+
+if ($phase === 'capabilities') {
+    fact(app(RustRetainedRollback::class)->available($guest['node_id']), 'rollback_capabilities');
+
+    return;
+}
+
 if ($phase === 'cleanup') {
     $operation = Operation::query()->first();
-    if ($operation !== null) {
+    if ($owner === 'php' && $operation !== null) {
         app(SwampScheduleWorkflows::class)->deleteSecret('orbit-control-inputs', 'production-release-operation-'.$operation->id);
     }
 
@@ -106,7 +134,8 @@ fact($phase === 'observe', 'phase');
 $operation = Operation::query()->sole();
 $data = json_decode(file_get_contents($base.'/terminal.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
 $run = $operation->state['swamp_run_id'] ?? '';
-fact(preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'stock_owner');
+fact($owner === 'rust' ? RustReceiptPlan::owns($operation) && $run === 'engine-'.$operation->id
+    : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'worker_owner');
 $result = $data['result'];
 fact($data['kind'] === 'instance.rollback' && $data['status'] === 'succeeded' && $data['id'] === $operation->id, 'operation_terminal');
 fact($result['commit'] === $guest['old'] && $result['selected_release'] === substr($guest['old'], 0, 12), 'public_result');
@@ -115,8 +144,15 @@ $history = InstanceDeployment::query()->findOrFail($result['deployment_id']);
 fact($history->instance_id === $guest['id'] && $history->commit === $guest['old'] && $history->status === 'succeeded', 'rollback_history');
 $instance = Instance::query()->findOrFail($guest['id']);
 fact($instance->production_release['live'] === $guest['old'] && $instance->production_release['old'] === $guest['live'], 'release_projection');
-echo json_encode([
+$evidence = [
     'operation_id' => $operation->id, 'product_run_id' => $run, 'http_status' => 202,
     'result' => ['commit' => $result['commit'], 'selected_release' => $result['selected_release']],
     'checks' => ['owner_verified' => true, 'terminal_projection' => true, 'rollback_history' => true, 'fence_released' => true],
-], JSON_THROW_ON_ERROR);
+];
+if ($owner === 'rust') {
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $operation->id)->get();
+    $orders = $steps->whereNotNull('first_order_expires_ms');
+    fact($orders->isNotEmpty() && $orders->every(fn ($step) => $step->status === 'done' && $step->node_id === $guest['node_id']), 'signed_orders');
+    $evidence['orders'] = $orders->count();
+}
+echo json_encode($evidence, JSON_THROW_ON_ERROR);

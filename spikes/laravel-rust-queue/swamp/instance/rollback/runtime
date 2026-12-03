@@ -39,6 +39,16 @@ if [[ -f keys/api ]]; then
     export ORBIT_SWAMP_RUN_TOKEN="$(cat keys/api)" ORBIT_SWAMP_READ_TOKEN="$(cat keys/api)"
 fi
 
+if [[ $owner == rust ]]; then
+    export ORBIT_NATS_PORT=$(cat nats-port)
+    export ORBIT_RUST_RECEIPT_PLANS=instance.rollback ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    export RUST_LOG=error
+    export SPIKE_NATS_SEED_FILE="$base/keys/worker" SPIKE_NATS_URL="nats://10.45.0.1:$ORBIT_NATS_PORT"
+    if [[ -f keys/nats ]]; then
+        export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
+    fi
+fi
+
 node() {
     ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
         -o "UserKnownHostsFile=$base/keys/known_hosts" -i "$base/keys/client" orbit@10.45.0.3 sudo -n "$@"
@@ -62,6 +72,11 @@ case "$phase" in
             php artisan migrate --force --no-interaction
         ) >migrate.log 2>&1
         php_fixture seed
+        if [[ $owner == rust ]]; then
+            php_fixture keys
+            export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
+            php_fixture nats
+        fi
         stage swamp-credentials
         cd "$product"
         sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
@@ -92,9 +107,24 @@ case "$phase" in
             --token-file "$base/keys/swamp-worker" --server-token-file "$base/keys/api" \
             --cache-dir "$base/worker-cache" >"$base/swamp-worker.log" 2>&1 &
         wait_for grep -q Enrolled "$base/swamp-worker.log"
-        cd "$base/source/apps/gateway"
-        php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations,default --sleep=1 --tries=1 \
-            --timeout=150 >"$base/queue.log" 2>&1 &
+        if [[ $owner == php ]]; then
+            cd "$base/source/apps/gateway"
+            php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations,default --sleep=1 --tries=1 \
+                --timeout=150 >"$base/queue.log" 2>&1 &
+        else
+            stage nats
+            "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+            wait_for grep -Fq 'Server is ready' "$base/nats.log"
+            stage rust
+            "$base/rust-gateway" engine:worker >"$base/rust.log" 2>&1 &
+            wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+            stage consumer
+            cd "$base/source/apps/gateway"
+            php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+            wait_for grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+            stage executor
+            wait_for php_fixture capabilities
+        fi
         stage api
         php -S 10.45.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
         wait_for api --fail http://10.45.0.1:18431/up
