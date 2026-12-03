@@ -10,7 +10,7 @@ use std::{
 };
 
 use laravel::axum::http::StatusCode;
-use serde_json::Value;
+use serde_json::json;
 
 use crate::activity_http::{Answer, error};
 
@@ -25,7 +25,7 @@ pub(super) fn acquire(home: &Path) -> Result<File, Answer> {
                 "The Gateway release lock [{}] cannot be opened.",
                 path.display()
             ),
-            Value::Null,
+            json!({}),
         )
     };
     let admission = private_file(&path).map_err(unavailable)?;
@@ -81,7 +81,7 @@ fn busy(message: &str) -> Answer {
         StatusCode::CONFLICT,
         "gateway.release_in_progress",
         message,
-        Value::Null,
+        json!({}),
     )
 }
 

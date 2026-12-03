@@ -52,7 +52,7 @@ fn conflict(message: &str) -> Answer {
         StatusCode::CONFLICT,
         "gateway.release_in_progress",
         message,
-        Value::Null,
+        json!({}),
     )
 }
 

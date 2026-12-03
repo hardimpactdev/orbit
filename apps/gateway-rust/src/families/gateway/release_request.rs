@@ -100,12 +100,7 @@ impl<'a> ReleaseRequest<'a> {
                     },
                 ),
             };
-            error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code,
-                &message,
-                Value::Null,
-            )
+            error(StatusCode::UNPROCESSABLE_ENTITY, code, &message, json!({}))
         })
     }
     /// Select the serving release before fetching any external artifacts.
@@ -125,14 +120,14 @@ impl<'a> ReleaseRequest<'a> {
         let candidate = commit.get(..12).unwrap_or_default();
         let same_revision = inventory.current.as_deref() == Some(candidate);
         let retained = inventory.commits.values().any(|sha| sha == commit);
-        let conflict = |code, message| error(StatusCode::CONFLICT, code, message, Value::Null);
+        let conflict = |code, message| error(StatusCode::CONFLICT, code, message, json!({}));
 
         if inventory.containers && rollback && (same_revision || !retained) {
             return Err(error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "gateway.release_not_prepared",
                 "Only the stopped old release of this Gateway can be restored.",
-                Value::Null,
+                json!({}),
             ));
         }
         if inventory.containers && !rollback && !reconcile && retained && !same_revision {
