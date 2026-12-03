@@ -160,6 +160,7 @@ final readonly class ExecutorOrderSigner
         'postgres.database.drop',
         'postgres.database.ensure',
         'postgres.database.guard',
+        'postgres.database.journal.clear',
         'postgres.database.read',
         'postgres.dump',
         'postgres.grant.ensure',
