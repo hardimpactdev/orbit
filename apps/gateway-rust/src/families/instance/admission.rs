@@ -187,8 +187,9 @@ pub(crate) enum PreparedPlan<'a> {
 }
 
 /// Bind a prepared plan to an existing queued, fenced Instance Operation in the writer
-/// transaction. The caller owns request validation, placement, idempotency, and the post-commit
-/// start notification. The selected worker's narrower plan requirements still apply.
+/// transaction. The caller owns request validation, placement, idempotency and publication holds.
+/// Publish the engine start after commit when the Operation has an engine owner. A completion
+/// that needs the native workflow records its start in the durable Gateway queue here.
 #[allow(
     dead_code,
     reason = "Conn and Tasks use this interface from their dependent branches"
@@ -310,10 +311,14 @@ pub(crate) async fn bind_prepared(
             worker["plan"] = json!(token);
         }
         PreparedPlan::Complete => {
-            if input["instance_id"] != row.target_id
+            if metadata.contains_key("swamp_start")
+                || input["instance_id"] != row.target_id
                 || input["node_id"] != row.node_id
-                || row.triggered_by.as_deref() != Some(&format!("node:{}", row.node_id))
-                || !instance_fleet::complete::matches_prepared(
+            {
+                return Err(invalid());
+            }
+            if row.triggered_by.as_deref() == Some(&format!("node:{}", row.node_id))
+                && instance_fleet::complete::matches_prepared(
                     tx,
                     &input,
                     row.target_id,
@@ -322,9 +327,34 @@ pub(crate) async fn bind_prepared(
                 )
                 .await?
             {
-                return Err(invalid());
+                worker["instance_plan"] = json!(instance_fleet::complete::PLAN);
+            } else {
+                let caller = row
+                    .triggered_by
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("node:"))
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(invalid)?;
+                super::completion::check_native_retry(
+                    tx,
+                    operation,
+                    row.target_id,
+                    row.node_id,
+                    caller,
+                    &input,
+                )
+                .await?;
+                metadata.insert("swamp_start".into(), json!({
+                    "key":format!("operation:{operation}"),"workflow":"operation-instance-complete"
+                }));
+                tx.query("update operations set state=?, updated_at=datetime('now') where id=?")
+                    .bind(state.to_string())
+                    .bind(operation)
+                    .statement()
+                    .await?;
+                return crate::firewall_swamp::enqueue_start(tx, operation).await;
             }
-            worker["instance_plan"] = json!(instance_fleet::complete::PLAN);
         }
         PreparedPlan::Sleep | PreparedPlan::Wake => {
             let wake = matches!(plan, PreparedPlan::Wake);
@@ -425,6 +455,94 @@ mod tests {
                 .scalar::<String>().await?.as_deref(), Some("engine-2"));
             tx.rollback().await?;
             assert_eq!(db.query("select count(*) from operation_engine_steps").scalar::<i64>().await?, Some(0));
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn queues_the_directed_access_retry_with_its_database_process_and_route_plans()
+    -> laravel::Result<()> {
+        use crate::activity_http::gateway_db;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let application = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        application.scope(async || {
+            let db = gateway_db()?;
+            for sql in [
+                "create table nodes(id integer,name text,status text)",
+                "create table node_roles(node_id integer,role text,status text)",
+                "create table node_access(consumer_node_id integer,serving_node_id integer)",
+                "create table settings(scope_type text,scope_id integer,key text,is_secret integer,value text)",
+                "create table instances(id integer,project_id integer,node_id integer,name text,status text,starting_commit text)",
+                "create table instance_runtimes(instance_id integer,clone_source_instance_id integer)",
+                "create table operations (id integer primary key, kind text, operation_version integer,
+                    target_type text, target_id integer, node_id integer, parent_operation_id integer,
+                    status text, started_at text, cancel_requested_at text, lock_key text, input text,
+                    triggered_by text, state text, sequence integer, updated_at text)",
+                "create table operation_engine_steps(operation_id integer)",
+                "create table routes(id integer,sites_published boolean)",
+                "create table route_targets(route_id integer,instance_id integer)",
+                "create table route_publication_holds(operation_id integer,node_id integer)",
+                "create table rust_firewall_starts(operation_id integer primary key)",
+                "insert into nodes values(2,'owner','active'),(3,'caller','active')",
+                "insert into node_access values(2,3)",
+                "insert into instances values(4,5,2,'retry','source_resolved','commit')",
+                "insert into instance_runtimes values(4,6)",
+                "insert into routes values(7,0)",
+                "insert into route_targets values(7,4)",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let ssh = json!({"target":{"user":"orbit"}});
+            let database = json!({"connection_id":15});
+            let server_database = json!({"server_id":8});
+            let create = json!({"route_id":7,"ssh_execution":ssh,"direct_provisioning":{
+                "container":{"project":"orbit-instances","name":"instance-4","processes":[]},
+                "database":database,"server_database":server_database,"server_valkey":null
+            }});
+            db.query("insert into operations(id,kind,operation_version,target_type,target_id,node_id,status,input)
+                values(10,'instance.create',1,'instance',4,2,'failed',?)")
+                .bind(create.to_string()).statement().await?;
+            let retry = json!({"instance_id":4,"project_id":5,"node_id":2,"name":"retry",
+                "create_operation_id":10,"route_id":7,"ssh_execution":ssh,
+                "route_create":{"route_id":7,"publications":[{"serves_routes":true,"node_id":2}]},
+                "direct_provisioning":{"instance_id":4,"container":{"project":"orbit-instances","name":"instance-4",
+                    "processes":[{"id":11,"name":"orbit-process-11-worker.service"}]},
+                    "database":database,"server_database":server_database,"server_valkey":null}
+            });
+            db.query("insert into operations values(12,'instance.complete',1,'instance',4,2,null,'queued',
+                null,null,'instance:4',?,'node:3','{}',1,null)")
+                .bind(retry.to_string()).statement().await?;
+
+            let mut denied = db.begin().await?;
+            assert!(bind_prepared(&mut denied, 12, PreparedPlan::Complete, 120).await.is_err());
+            denied.rollback().await?;
+            db.query("insert into node_access values(3,2)").statement().await?;
+            let mut tx = db.begin().await?;
+            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            tx.query("insert into route_publication_holds values(12,2)").statement().await?;
+            let mut changed = retry.clone();
+            changed["direct_provisioning"]["server_database"]["server_id"] = json!(999);
+            tx.query("update operations set input=? where id=12").bind(changed.to_string()).statement().await?;
+            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            tx.query("update operations set input=? where id=12").bind(retry.to_string()).statement().await?;
+            bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await?;
+            assert_eq!(tx.query("select operation_id from rust_firewall_starts").scalar::<i64>().await?, Some(12));
+            assert_eq!(tx.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=12")
+                .scalar::<String>().await?.as_deref(), Some("operation-instance-complete"));
+            assert!(tx.query("select json_extract(state,'$.engine.owner') from operations where id=12")
+                .scalar::<Option<String>>().await?.flatten().is_none());
+            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            tx.rollback().await?;
+            assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
             Ok(())
         }).await
     }

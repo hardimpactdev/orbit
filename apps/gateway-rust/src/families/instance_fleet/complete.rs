@@ -124,7 +124,9 @@ pub(crate) async fn matches_prepared(
     node: i64,
     operation: i64,
 ) -> laravel::Result<bool> {
-    let create = create_id(input, instance).ok_or_else(incompatible)?;
+    let Some(create) = create_id(input, instance) else {
+        return Ok(false);
+    };
     let checked = tx.query("select count(*) from operations c where c.id = ?
         and c.kind = 'instance.create' and c.target_type = 'instance' and c.target_id = ?
         and c.node_id = ? and c.status in ('succeeded','failed','cancelled','interrupted')
