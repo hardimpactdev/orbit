@@ -767,6 +767,8 @@ mod tests {
             "file.line.ensure_at",
             "file.line.ensure_existing",
             "file.line.ensure_first_key",
+            "file.line.ensure_section_insert",
+            "wireguard.dns_hook.insert",
             "json.ensure_at",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_reset_failed",
