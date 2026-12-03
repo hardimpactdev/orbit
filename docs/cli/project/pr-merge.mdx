@@ -47,6 +47,7 @@ If the merge request times out, Orbit checks the pull request after token cleanu
 | `tasks_pr.from_fork` | 409 | The PR comes from a fork. |
 | `tasks_pr.head_moved` | 409 | The PR head is not `head_sha` at admission. A head that moves after admission ends the run with `tasks_pr.merge_refused`. |
 | `tasks_pr.checks_not_passed` | 409 | The Project's merge check is not configured, or it did not pass on the head. |
+| `project.gateway_unavailable` | 503 | The Rust handler was unavailable or its admission deadline expired. Late GitHub evidence cannot start a merge. |
 | `tasks_pr.github_unreadable` | 502 | The Gateway could not read the PR or its checks. |
 | `github.not_configured` | 409 | The GitHub App is not configured. |
 | `tasks_pr.merge_refused` | run | GitHub refused the merge, for example a conflict with the base branch. |
