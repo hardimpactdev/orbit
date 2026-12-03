@@ -30,7 +30,7 @@ if ($update) {
     $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps'], 'instance_host' => true]])->saveQuietly();
 }
 $proof = trim(file_get_contents($argv[2].'/proof'));
-$pin = explode(' ', trim(file_get_contents($argv[2].($update || in_array($proof, ['ssh_access_converge', 'agent_rekey', 'converge'], true) ? '/host.pub' : '/worker-host.pub'))));
+$pin = explode(' ', trim(file_get_contents($argv[2].($update || in_array($proof, ['remove', 'ssh_access_converge', 'agent_rekey', 'converge'], true) ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([
     'ssh_host_key_type' => $pin[0],
     'ssh_host_key' => $pin[1],

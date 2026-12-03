@@ -5,6 +5,7 @@ touch "$base/overlay/dnsmasq.conf"
 mount --bind "$base/overlay/dnsmasq.conf" /etc/dnsmasq.conf
 install -d -m 0700 /etc/wireguard/orbit-peers.d
 install -d -m 0755 /var/lib/orbit/private-dns
+ip addr add 127.0.0.2/32 dev lo
 ip addr add 127.0.0.55/32 dev lo
 wg genkey >/etc/wireguard/orbit.key
 wg pubkey </etc/wireguard/orbit.key >"$base/hub.pub"
