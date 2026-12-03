@@ -6,6 +6,7 @@ use App\Models\Node;
 use Orbit\Extensions\AiRouter\Domain\AiRouterModelForwarder;
 use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
 use Orbit\Extensions\AiRouter\Domain\RustAiRouterModelForwarderAdmission;
+use Orbit\Extensions\AiRouter\Domain\RustAiRouterModelForwarderApply;
 
 /** @return array{Node, Node, array<string,mixed>, array<string,mixed>} */
 function forwarderWithdrawalFacts(): array
@@ -78,4 +79,49 @@ it('checks previously absent files without issuing a removal for them', function
     expect(array_filter(array_keys($plan), fn (string $name): bool => str_starts_with($name, 'remove-')))->toBe([])
         ->and($plan['verify-forwarder-account']['expect'])->toBe(['state' => 'absent'])
         ->and($plan['verify-forwarder-unit']['expect'])->toBe(['state' => 'absent']);
+});
+
+it('protects the first forwarder before admitting its source and verifies its private witness path', function (): void {
+    [$router, $agent] = forwarderWithdrawalFacts();
+    $witness = (new Node)->forceFill(['id' => 33, 'wireguard_ip' => '192.0.2.33']);
+    $forwarder = app(AiRouterModelForwarder::class);
+    $bridge = 'incusbr0';
+    $address = '198.51.100.1';
+    $guardSha = str_repeat('a', 64);
+    $intent = ['state' => 'present', 'caddyfile' => 'prepared guard configuration', 'forwarder' => [
+        'state' => 'present', 'bridge' => $bridge, 'address' => $address,
+        'caddyfile' => $forwarder->caddyfile($address, 'http://192.0.2.11:8318', '192.0.2.44'),
+        'ruleset' => $forwarder->ruleset('192.0.2.11', $bridge, $address),
+    ]];
+    $credentials = [
+        'task-key' => ['path' => AiRouterTaskGuard::Directory.'/task.key', 'sha256' => str_repeat('b', 64)],
+        'anchor-key' => ['path' => AiRouterTaskGuard::Directory.'/anchor.key', 'sha256' => str_repeat('c', 64)],
+    ];
+    $plan = app(RustAiRouterModelForwarderApply::class)->steps($router, $agent, $witness, $intent, $guardSha, 42, $credentials);
+    $positions = array_flip(array_keys($plan));
+    expect($positions['load-forwarder-protection'])->toBeLessThan($positions['start-forwarder'])
+        ->and($positions['verify-forwarder-listener'])->toBeLessThan($positions['allow-forwarder-at-guard'])
+        ->and($plan['apply-guard-sources']['input']['files'][0]['from_sha256'])->toBe($guardSha)
+        ->and($plan['guard-current']['input']['credential_path'])->toBe(AiRouterTaskGuard::Directory.'/task.key')
+        ->and($plan['verify-guard-anchor-slot']['input'])->toBe($credentials['anchor-key'])
+        ->and($plan['load-forwarder-protection']['target'])->toBe('22:ai-router-forwarder')
+        ->and(array_column($plan['load-forwarder-protection']['input']['chains'], 'hook'))->toBe(['input', 'forward', 'output'])
+        ->and($plan['allow-forwarder-at-guard']['input'])->toMatchArray(['source' => '192.0.2.22', 'position' => 1])
+        ->and($plan['witness-guard-after']['node'])->toBe(33)
+        ->and($plan['probe-relayed-http']['input']['status'])->toBe(401)
+        ->and($plan['probe-relayed-http']['namespace_from'])->toBe('create-probe-namespace');
+
+    foreach (['forward' => 'drop', 'output' => 'reset', 'input' => 'reset'] as $chain => $effect) {
+        expect($plan["verify-{$chain}-{$effect}"]['counter_from'])->toBe([
+            'step' => "read-{$chain}-{$effect}-counter", 'chain' => $chain, 'rule' => 0,
+        ]);
+    }
+
+    expect($plan['remove-probe-return-route']['cleanup_if_published'])->toBe('route-probe-return')
+        ->and($plan['remove-probe-namespace']['cleanup_if_published'])->toBe('create-probe-namespace')
+        ->and($positions['remove-probe-return-route'])->toBeLessThan($positions['remove-probe-pair'])
+        ->and($positions['remove-probe-pair'])->toBeLessThan($positions['remove-probe-namespace'])
+        ->and($plan['remove-probe-pair']['pair_from'])->toBe('create-probe-pair')
+        ->and($plan['remove-probe-return-route']['input']['owner'])->toBe($plan['route-probe-return']['input']['owner'])
+        ->and($plan['remove-probe-namespace']['input']['path'])->toBe($plan['create-probe-namespace']['input']['path']);
 });

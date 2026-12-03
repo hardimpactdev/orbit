@@ -1,0 +1,36 @@
+[Unit]
+Description=Orbit ai-router container model forwarder
+After=network-online.target wg-quick@orbit.service incus.service @TABLE_UNIT@
+Wants=network-online.target
+BindsTo=@TABLE_UNIT@
+
+[Service]
+User=@USER@
+Group=@USER@
+ExecStartPre=+/usr/sbin/nft list table inet @TABLE@
+ExecStart=/usr/bin/caddy run --adapter caddyfile --config @DIRECTORY@/Caddyfile
+Restart=always
+RestartSec=2
+StateDirectory=orbit-ai-router-forwarder
+Environment=XDG_DATA_HOME=/var/lib/orbit-ai-router-forwarder XDG_CONFIG_HOME=/var/lib/orbit-ai-router-forwarder
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

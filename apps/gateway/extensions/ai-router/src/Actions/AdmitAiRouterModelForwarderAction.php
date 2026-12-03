@@ -18,6 +18,7 @@ use Orbit\Extensions\AiRouter\Domain\AiRouterModelForwarder;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
 use Orbit\Extensions\AiRouter\Domain\RustAiRouterModelForwarderAdmission;
+use Orbit\Extensions\AiRouter\Domain\RustAiRouterModelForwarderApply;
 
 /**
  * Records the intent of a container model forwarder on an agent Node (docs/cli/ai-router/model-forwarder.mmd): the guard with the Node's
@@ -88,8 +89,12 @@ final readonly class AdmitAiRouterModelForwarderAction
             ],
         ];
         $digest = $this->guard->digest($applied);
-        if ($remove && ! $guard && in_array(AiRouterModelForwarder::Kind, config()->array('orbit.rust_receipt_plans'), true)) {
-            $candidate = $this->retire($router, $node, $intent, $digest, $triggeredBy, $requestId);
+        if (in_array(AiRouterModelForwarder::Kind, config()->array('orbit.rust_receipt_plans'), true)) {
+            $candidate = match (true) {
+                ! $remove => $this->apply($router, $node, $intent, $digest, $triggeredBy, $requestId),
+                ! $guard => $this->retire($router, $node, $intent, $digest, $triggeredBy, $requestId),
+                default => null,
+            };
             if ($candidate !== null) {
                 return $candidate;
             }
@@ -100,6 +105,27 @@ final readonly class AdmitAiRouterModelForwarderAction
             'execution_secrets' => $this->guard->executionSecrets($router),
             'guard_digest' => $digest,
         ], $triggeredBy, $requestId, lockKey: $this->guard->lock($router));
+    }
+
+    /** @param array<string,mixed> $intent */
+    private function apply(Node $router, Node $node, array $intent, string $digest, ?string $triggeredBy, ?string $requestId): ?Operation
+    {
+        return DB::transaction(function () use ($router, $node, $intent, $digest, $triggeredBy, $requestId): ?Operation {
+            if ($this->guard->node()?->id !== $router->id || ! $this->guard->applied($router)
+                || $this->guard->forwarders($router) !== []) {
+                return null;
+            }
+            $plan = app(RustAiRouterModelForwarderApply::class)->plan($router, $node, $intent);
+            if ($plan === null) {
+                return null;
+            }
+            $operation = $this->start->execute(AiRouterModelForwarder::Kind, 'node', $node->id, $router->id, [
+                'intent' => $intent, 'guard_digest' => $digest, 'guard_from_digest' => $this->guard->appliedDigest($router),
+            ], $triggeredBy, $requestId, lockKey: $this->guard->lock($router), start: false);
+            app(RustReceiptPlan::class)->bindAcrossNodes($operation, $plan['steps'], [$node->id, $plan['witness']]);
+
+            return $operation;
+        });
     }
 
     /** @param array<string,mixed> $intent */
