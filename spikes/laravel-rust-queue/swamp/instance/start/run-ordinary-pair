@@ -8,6 +8,16 @@ harness_revision=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" diff --quiet "$harness_revision" -- "$here"
 agent=$(realpath "${MIG_START_AGENT:?Pass the rebuilt orbit-agent}")
 binary_revision=$(git -C "$repo" rev-parse --verify "${MIG_START_BINARY_REVISION:?Pass the exact Agent source revision}^{commit}")
+mode=${1:-components}
+workflow=instance-start-ordinary-boot-components
+if [[ $mode == worker ]]; then
+    [[ $revision == "$harness_revision" && $binary_revision == "$harness_revision" ]]
+    worker=$(realpath "${MIG_START_WORKER:?Pass the rebuilt worker}")
+    nats=$(realpath "${MIG_START_NATS:?Pass the verified nats-server}")
+    workflow=instance-start-rust-worker-boundary
+else
+    [[ $mode == components ]]
+fi
 proxy=${HTTPS_PROXY:-${https_proxy:-}}
 [[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
 proxy_target=${BASH_REMATCH[1]}
@@ -51,6 +61,9 @@ cleanup() {
         if ((status != 0)); then
             node sh -c 'if test -f "$1/phase"; then cat "$1/phase"; fi' _ "$remote" >&2
         fi
+        if node test -x "$remote/worker-node"; then
+            node "$remote/worker-node" stop >/dev/null || status=1
+        fi
         if node test -x "$remote/ordinary-node"; then
             node "$remote/ordinary-node" cleanup >/dev/null || status=1
         fi
@@ -70,8 +83,14 @@ cleanup() {
         sudo -n incus config device remove nested-gateway "$relay" >/dev/null || status=1
     fi
     if ((status == 0)); then
+        if [[ $mode == worker ]]; then
+            jq -ce --arg run "$run_id" --arg revision "$revision" --arg agent "$agent_sha" --arg worker "$worker_sha" \
+                '. + {run_id:$run, source:$revision, executor_sha256:$agent, worker_sha256:$worker, assert_step:"assert-ordinary-boot", cleanup_assert_step:"assert-cleanup", leftovers:0}' \
+                <<<"$worker_evidence"
+        else
         jq -cen --arg run "$run_id" --arg revision "$revision" --arg harness "$harness_revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
             '{scenario_id:"ordinary-stopped-boot",scope:"stock Ansible start phase versus signed executor boot components",run_id:$run,stock_source:$revision,harness_source:$harness,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",correlated_receipts:25,checked:["stopped file guard","server drop-in bytes and mode","autostart convergence","Btrfs root observation","bridge egress check","enabled boot-unit links","active units with empty Job","guest app-group membership and idempotent retry","PHP link and settings","active PHP worker invocation replaced","guarded private names","marker removal"],leftovers:0}'
+        fi
     fi
     exit "$status"
 }
@@ -121,14 +140,34 @@ ssh_started=true
 git -C "$repo" archive "$revision" swamp/ansible | managed tar -xf - -C "$gateway"
 managed sh -ec 'umask 077; cat >"$1/ordinary-gateway"; chmod 700 "$1/ordinary-gateway"' _ "$gateway" <"$here/ordinary-gateway"
 managed sh -ec 'umask 077; cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/ordinary-proof.yaml"
+if [[ $mode == worker ]]; then
+    managed mkdir -p "$gateway/source"
+    git -C "$repo" archive "$revision" apps/gateway packages/php-sdk | managed tar -xf - -C "$gateway/source"
+    managed sh -ec '
+        base=$1; cd /home/orbit/orbit
+        cp apps/agent/delivery/manifest.json "$base/delivery.json"
+        for package in apps/gateway packages/php-sdk; do
+            cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+            cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+        done
+    ' _ "$gateway"
+    for filename in worker-gateway worker-fixture.php; do
+        managed sh -ec 'cat >"$1/$2"; chmod 700 "$1/$2"' _ "$gateway" "$filename" <"$here/$filename"
+    done
+    managed sh -ec 'cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/worker-proof.yaml"
+    managed sh -ec 'cat >"$1/rust-gateway"; chmod 700 "$1/rust-gateway"' _ "$gateway" <"$worker"
+    managed sh -ec 'cat >"$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway" <"$nats"
+    node sh -ec 'cat >"$1/worker-node"; chmod 700 "$1/worker-node"' _ "$remote" <"$here/worker-node"
+    worker_sha=$(managed sha256sum "$gateway/rust-gateway" | cut -d ' ' -f1)
+fi
 run_id=$(managed env HOME=/home/orbit SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
     SWAMP_HOME="$gateway/swamp-home" SWAMP_CONFIG_DIR="$gateway/swamp-config" \
     SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
     bash -euo pipefail -c '
         cd "$1"; swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
         cp ordinary-proof.yaml repo/workflows/workflow-start.yaml
-        cd repo; swamp workflow validate instance-start-ordinary-boot-components --json >../validate.out 2>../validate.err
-        swamp workflow run instance-start-ordinary-boot-components --input "fixture=$2" --skip-reports --timeout 7m --json >../run.json 2>../run.err || test -s ../run.json
+        cd repo; swamp workflow validate "$3" --json >../validate.out 2>../validate.err
+        swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout 7m --json >../run.json 2>../run.err || test -s ../run.json
         id=$(python3 -c "import json; row=json.load(open(\"../run.json\")); print(row.get(\"id\") or row[\"runId\"])")
         swamp workflow history get "$id" --json >../history
         python3 -c "
@@ -139,5 +178,9 @@ jobs = {job[\"name\"]:{step[\"name\"]:step[\"status\"] for step in job[\"steps\"
 assert jobs[\"paired\"][\"assert-ordinary-boot\"] == jobs[\"cleanup\"][\"assert-cleanup\"] == \"succeeded\"
 "
         printf "%s\n" "$id"
-    ' _ "$gateway" "$tag")
+    ' _ "$gateway" "$tag" "$workflow")
 [[ $run_id =~ ^[0-9a-f-]{36}$ ]]
+
+if [[ $mode == worker ]]; then
+    worker_evidence=$(managed cat "$gateway/worker-evidence.json")
+fi

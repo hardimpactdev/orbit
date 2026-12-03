@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+tag=${here##*/}
+[[ $EUID == 0 && $tag =~ ^ifp-start-[a-f0-9]{12}$ && $here == "/var/lib/orbit-start-proof/$tag" ]]
+inc() { incus --force-local --project orbit-instances "$@"; }
+case "${1:?}" in
+prepare)
+    guest=$("$here/ordinary-node" prepare signed)
+    printf '%s\n' "$guest" >"$here/worker-guest"
+    inc file push --create-dirs --uid 0 --gid 0 --mode 0644 - "$guest/etc/nftables.conf" <<'NFT'
+destroy table inet orbit_agent_guard
+table inet orbit_agent_guard {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        ip daddr { 10.45.0.0/24, 10.232.2.0/24 } meta skuid { 33, 1000 } drop
+    }
+}
+NFT
+    inc start "$guest"
+    inc exec "$guest" -- groupadd -g 2760 work
+    inc exec "$guest" -- systemctl enable nftables.service
+    inc exec "$guest" -- test -x /usr/sbin/nft
+    inc exec "$guest" -- rm -f /var/lib/orbit-proof-php-restarts
+    inc stop "$guest" --timeout 20
+    rm -f "$here/guest.json"
+    incus --force-local query "/1.0/instances/$guest?project=orbit-instances" >"$here/guest.json"
+    python3 -c 'import json,sys; v=json.load(sys.stdin); print(json.dumps({k:v[k] for k in ("name","status","expanded_config","expanded_devices")}))' <"$here/guest.json"
+    ;;
+serve)
+    systemd-run --quiet --unit="$tag-executor" --property=RuntimeMaxSec=8min \
+        --property="StandardOutput=append:$here/executor.log" --property="StandardError=append:$here/executor.log" \
+        unshare --mount "$here/worker-node" executor
+    ;;
+stop)
+    if [[ $(systemctl show -p LoadState --value "$tag-executor") != not-found ]]; then
+        systemctl stop "$tag-executor"
+        systemctl reset-failed "$tag-executor" 2>/dev/null || :
+    fi
+    [[ $(systemctl show -p LoadState --value "$tag-executor") == not-found ]]
+    ;;
+executor)
+    mkdir -p "$here"/{etc/executor,data/executor,run}
+    mount --make-rprivate /
+    mount --bind "$here/etc" /etc/orbit
+    mount --bind "$here/data" /var/lib/orbit
+    mount --bind "$here/run" /run
+    exec "$here/agent" execute serve
+    ;;
+observe)
+    guest=$(cat "$here/worker-guest")
+    "$here/ordinary-node" observe signed
+    inc exec "$guest" -- id -nG www-data | tr ' ' '\n' | grep -Fxq work
+    inc exec "$guest" -- grep -Fxq 'extension=/usr/lib/os-release' /etc/orbit/php/php-cli.ini
+    inc exec "$guest" -- systemctl show-environment | grep -Fxq 'NO_PROXY=localhost,127.0.0.1,start-private.orbit'
+    printf 'worker-guest-effects=verified\n'
+    ;;
+*) exit 2 ;;
+esac
