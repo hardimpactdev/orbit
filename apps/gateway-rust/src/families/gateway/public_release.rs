@@ -254,6 +254,7 @@ async fn admit(
             },
             force: rollback,
             swamp,
+            gateway,
             input: &input,
             receipt_node,
             workflow: if reconcile {

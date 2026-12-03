@@ -57,6 +57,7 @@ pub(super) struct NativeRelease<'a> {
     pub(super) trigger: &'static str,
     pub(super) force: bool,
     pub(super) swamp: i64,
+    pub(super) gateway: i64,
     pub(super) input: &'a Value,
     pub(super) workflow: &'static str,
     pub(super) receipt_node: Option<i64>,
@@ -86,6 +87,7 @@ pub(super) async fn admit(
         .bind(&at)
         .insert_returning_id().await?
         .ok_or_else(|| engine::fail("Gateway release record was not returned"))?;
+    node_updating(tx, release.gateway, id, &at).await?;
     let operation = tx
         .query("insert into operations
             (operation_version, child_versions, kind, target_type, target_id, node_id, lock_key, input, state,
@@ -128,4 +130,30 @@ pub(super) async fn admit(
             "alert": null, "created_at": at, "updated_at": at,
         }),
     ))
+}
+
+async fn node_updating(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+    record: i64,
+    at: &str,
+) -> laravel::Result<()> {
+    let at = format!("{}+00:00", at.replace(' ', "T"));
+    let snapshot = tx.query("select json_object('id', nodes.id, 'primary_agent', primary_agent,
+        'assignments', json((select json_group_array(json_object(
+            'id', id, 'role', role, 'status', status, 'failed_step', failed_step, 'error_code', error_code))
+            from node_roles where node_id = nodes.id)),
+        'gateway_release', ?, 'gateway_release_since', ?)
+        from nodes where id = ?")
+        .bind(record).bind(at).bind(node).scalar::<String>().await?;
+    if let Some(snapshot) = snapshot {
+        if crate::broadcast_stage::enabled() {
+            tx.query("insert into rust_broadcast_outbox (event, channel, snapshot) values ('node.updated', 'orbit', ?)")
+                .bind(snapshot).statement().await?;
+        } else {
+            tx.query("insert into rust_firewall_notices (type, fleet, notice) values ('node.updated', 1, ?)")
+                .bind(snapshot).statement().await?;
+        }
+    }
+    Ok(())
 }

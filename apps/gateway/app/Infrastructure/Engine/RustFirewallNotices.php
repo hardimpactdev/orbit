@@ -6,9 +6,11 @@ namespace App\Infrastructure\Engine;
 
 use App\Data\DatabaseConnections\DatabaseConnectionData;
 use App\Data\Nodes\NodeData;
+use App\Data\Nodes\NodeUpdatingData;
 use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Nodes\NodeUpdateKind;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Models\DatabaseConnection;
 use App\Models\Node;
@@ -89,6 +91,14 @@ final readonly class RustFirewallNotices
         }
         $node->setRelation('roles', new Collection($roles));
 
-        return NodeData::fromModel($node)->toArray();
+        $updates = isset($notice['gateway_release'], $notice['gateway_release_since'])
+            ? [$id => new NodeUpdatingData(
+                NodeUpdateKind::GatewayRelease,
+                ValidatedData::string($notice['gateway_release_since']),
+                ValidatedData::integer($notice['gateway_release']),
+            )]
+            : null;
+
+        return NodeData::fromModel($node, $updates)->toArray();
     }
 }
