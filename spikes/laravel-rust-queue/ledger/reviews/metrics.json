@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "family": "metrics",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:29:32Z",
+  "commit": "32a57bea8c2774000abb3c9ac89c0eb23f3017af",
+  "blocking_findings": [],
+  "notes": [
+    "Read-only review at the pinned commit. No tests, builds or live fixtures were run, and uncommitted AI Router edits were ignored.",
+    "All five operations have a passing paired Swamp proof with php_vs_rust_parity true and zero leftovers: role 20705ecc-d068-47e7-99e8-d99a8f6b57f3 (enable and retain-data disable, candidate a817512445), credentials 967fac11-d74e-40f0-b261-3f38d755ce3d (candidate f5badbd4a5), exporter enable 26224869-36c6-44c0-9531-afc59b04ad87 and disable c961d153-8b1f-43c9-98d6-2375ec9928cb (code at 0d9d08601f). The Rust Metrics modules are unchanged since each proof, and 03f1536d55 touches no Metrics code.",
+    "metrics.enable: the Rust worker reads state, releases the writer for network work, then rechecks with state != before. The PHP projection holds a succeeded result until metrics_enable_phase is settled, so publication cannot be skipped. The Grafana password is sealed to the executor recipient and the executor step stores the ciphertext and verification digest, with no plaintext in operation state.",
+    "metrics.disable reuses the shared receipt plan. The PHP plan proceeds only when live readings match, deletes files only on matching digests, removes containers only by recorded ID, refuses purge_data and checks that both data volumes are kept.",
+    "metrics.credentials_reset writes to Grafana only after a definite 401, confirms with a second login and never repeats the password change. Promotion is one transaction that changes the setting only if the stored ciphertext is unchanged. A rerun after a crash settles as Verified. An unconfirmed change keeps the pending password, which matches stock.",
+    "Exporter operations only record the preference. Rust handles them only when no Metrics role exists and no role operation is open, checked under the first-Node lock that role admission also takes. Settlement checks the sequence number and start_pending.",
+    "The metrics:role lock covers enable, disable, credential reset and generic node.role_* Metrics mutations. Rust settlement releases it.",
+    "Follow-up, not blocking: the exporter proofs predate later shared engine.rs and dispatch changes. The exporter module and its admission are unchanged. Rerun the exporter pair on the routed commit before the family switches.",
+    "Follow-up, not blocking: the enable site_answers check accepts any HTTPS response under the pinned root for metrics.orbit. It proves TLS publication but checks no status or body.",
+    "Follow-up, not blocking: if finish_phase sees state change between its passes, it returns without settling and waits for the next advance or deadline event.",
+    "Limit accepted by the chart scope: Rust handles only clean singleton Linux x86_64 cases. Every other case returns a null plan and runs on the native PHP path."
+  ]
+}
