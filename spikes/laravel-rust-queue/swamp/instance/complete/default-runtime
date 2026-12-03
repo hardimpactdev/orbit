@@ -29,6 +29,18 @@ if [[ $phase == hold ]]; then
 fi
 
 [[ $(id -un) == orbit ]]
+if [[ $phase == await-native ]]; then
+    for _ in {1..100}; do
+        [[ ! -d $base/native-request ]] || break
+        sleep 1
+    done
+    [[ -d $base/native-request ]]
+    status=0
+    timeout -k 5 90 "$base/default-runtime" "$base" retry >"$base/native-retry.json" 2>"$base/native-retry.err" || status=$?
+    printf '%s\n' "$status" >"$base/native-exit.pending"
+    mv "$base/native-exit.pending" "$base/native-exit"
+    exit "$status"
+fi
 export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -141,6 +153,7 @@ field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
 if [[ $phase == retry ]]; then
+    echo retry-request >"$base/stage"
     [[ -f $base/first-completion.json ]]
     iid=$(field clone_id <"$base/first-completion.json")
     original=$(field clone_operation_id <"$base/clone-admitted.json")
@@ -154,6 +167,7 @@ if [[ $phase == retry ]]; then
         -H 'Content-Type: application/json' -H "Idempotency-Key: mig-$fixture-r5" -d '{}' \
         "http://127.0.0.1:18431/api/v1/instances/$iid/complete")
     [[ $accepted == 202 ]]
+    echo retry-admitted >"$base/stage"
     retry=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.complete" and d["target_id"]==int(sys.argv[1]); print(d["id"])' "$iid" <"$base/retry-response.json")
     [[ $retry =~ ^[1-9][0-9]*$ ]]
     php artisan queue:work gateway --queue=operation-starts --stop-when-empty --tries=1 --timeout=150 >"$base/retry-dispatch.log" 2>&1
@@ -165,6 +179,7 @@ if [[ $phase == retry ]]; then
         sleep 1
     done
     fixture_php retry-outcome "$retry" "$original" >"$base/retry-checks.json"
+    echo retry-observed >"$base/stage"
     counter >"$base/bus-after.json"
     python3 - "$base" "$retry" <<'PY'
 import json

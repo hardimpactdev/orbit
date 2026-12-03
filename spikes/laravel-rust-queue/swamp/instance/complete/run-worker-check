@@ -26,6 +26,7 @@ unit="mig-complete-worker-$fixture.service"
 gateway_unit="mig-complete-gateway-$fixture.service"
 ssh_relay_unit="mig-complete-relay-$fixture.service"
 bus_unit="mig-complete-bus-$fixture.service"
+retry_unit="mig-complete-retry-$fixture.service"
 node_owned= gateway_owned= egress= placement_owned=
 retire() {
     local runner=$1 stop_unit=$2
@@ -37,6 +38,7 @@ cleanup() {
     local status=$?
     trap - EXIT
     if [[ -n $gateway_owned && $mode != check ]]; then
+        retire gateway "$retry_unit"
         retire gateway "$gateway_unit"
         retire gateway "$ssh_relay_unit"
         retire gateway "$bus_unit"
@@ -83,7 +85,8 @@ cleanup() {
         if (( status != 0 )) && [[ $mode != check ]]; then
             orbit sh -ec '
                 cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
-                for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log; do
+                if [ -f native-exit ]; then printf "Native retry exit: "; cat native-exit; fi
+                for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log native-retry.err; do
                   if [ -r "$log" ]; then
                     grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
                   fi
@@ -281,6 +284,9 @@ if [[ $mode == clone || $mode == r5-* ]]; then
         }
         before=$(node_facts)
         expected_owner=${mode#r5-}
+        gateway systemd-run --quiet --unit="$retry_unit" --property=RuntimeMaxSec=3min \
+            /usr/bin/nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+            "$gateway_base/default-runtime" "$gateway_base" await-native
         native_run=$(orbit bash -euo pipefail -c '
             base=$1; fixture=$2; owner=$3
             export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
