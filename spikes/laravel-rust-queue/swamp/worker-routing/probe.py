@@ -55,7 +55,12 @@ def run_read(which):
 def owner(which):
     return db.execute("select json_extract(state,'$.engine.owner') from operations where id=?", (state[which],)).fetchone()[0]
 def admit(which, replay=False):
-    path,body=('/nodes/2/firewall-rules/allow',{'port':'8443','source':'any','protocol':'tcp'}) if which=='firewall' else ('/processes/1/start',{})
+    if which in ('process', 'rust_process', 'php_process'):
+        verb = 'stop' if which == 'rust_process' else 'start'
+        path,body=f'/processes/1/{verb}',{}
+    else:
+        port = '8444' if which == 'lost_start' else '8443'
+        path,body='/nodes/2/firewall-rules/allow',{'port':port,'source':'any','protocol':'tcp'}
     code,res=request(path,body,'wr-'+d.name+'-'+which)
     require(code in ([200,202] if replay else [202]),(code,res))
     id_=res['data']['id']
@@ -144,5 +149,74 @@ elif action=='remove':
     require(count==3,count)
     require(not db.execute("select id from firewall_rules where node_id=2 and port='8443'").fetchall(),'stale rule')
     print(json.dumps({'operation':compact(op),'owner':owner('remove'),'orders':orders,'receipts':receipts,'after_remove_http':after,'operations':count,'rust_ingress':trace}))
+elif action=='php-queued':
+    admission=admit('php_firewall')
+    op=operation('php_firewall')
+    require(owner('php_firewall') is None and op['status']=='queued',compact(op))
+    require(not tap('php_firewall','order'),admission)
+    print(json.dumps({'php_queued':compact(op),'owner':owner('php_firewall')}))
+elif action=='php-running':
+    orders=retry(lambda:tap('php_firewall','order'),bool,'PHP firewall order')
+    op=operation('php_firewall')
+    require(owner('php_firewall') is None and op['status']=='running',compact(op))
+    require(len(orders)==1 and not tap('php_firewall','receipt'),orders)
+    print(json.dumps({'php_running':compact(op),'orders':orders}))
+elif action=='php-drained':
+    op=run_read('php_firewall')
+    require(owner('php_firewall') is None and op['status']=='succeeded',compact(op))
+    replay=admit('php_firewall',True)
+    orders=tap('php_firewall','order')
+    receipts=tap('php_firewall','receipt')
+    require(len(orders)==len(receipts)==1 and receipts[0]['status']=='applied',(orders,receipts))
+    after=traffic()
+    require(after==['200',0],after)
+    pending=retry(snapshot,lambda snap:all(c['num_ack_pending']==0 for c in snap.values()),'ack floor')
+    print(json.dumps({'php_drained':compact(op),'replay':replay,'orders':orders,'receipts':receipts,'after_http':after,'durables':pending}))
+elif action in ('rust-process-queued', 'php-process-queued'):
+    which = 'rust_process' if action.startswith('rust') else 'php_process'
+    expected_owner = 'rust' if which == 'rust_process' else None
+    admission=admit(which)
+    op=operation(which)
+    require(owner(which)==expected_owner and op['status']=='queued',(compact(op),owner(which)))
+    require(not tap(which,'order'),admission)
+    if expected_owner=='rust':
+        graph=db.execute("""select lock_key, json_extract(state,'$.swamp_run_id'),
+            (select count(*) from operation_engine_steps where operation_id=operations.id)
+            from operations where id=?""",(state[which],)).fetchone()
+        require(graph==('process:1',f'engine-{state[which]}',1),graph)
+    print(json.dumps({which+'_queued':compact(op),'owner':owner(which)}))
+elif action in ('rust-process-drained', 'php-process-drained'):
+    which = 'rust_process' if action.startswith('rust') else 'php_process'
+    expected_owner = 'rust' if which == 'rust_process' else None
+    op=run_read(which)
+    require(owner(which)==expected_owner and op['status']=='succeeded',compact(op))
+    replay=admit(which,True)
+    orders=tap(which,'order')
+    receipts=tap(which,'receipt')
+    require(len(orders)==len(receipts)==1 and receipts[0]['status']=='applied',(orders,receipts))
+    pending=retry(snapshot,lambda snap:all(c['num_ack_pending']==0 for c in snap.values()),'ack floor')
+    print(json.dumps({which+'_drained':compact(op),'replay':replay,'orders':orders,'receipts':receipts,'durables':pending}))
+elif action=='lost-start':
+    admit('lost_start')
+    op=operation('lost_start')
+    require(owner('lost_start')=='rust' and op['status']=='queued',compact(op))
+    for line in (d/'tap.log').read_text().splitlines():
+        if line.startswith('{'):
+            event = json.loads(line)
+            require(not (event.get('subject')=='orbit.engine.start'
+                        and event.get('body')=={'operation':state['lost_start']}),'initial start delivery was recorded')
+    print(json.dumps({'start_missing':compact(op),'owner':owner('lost_start')}))
+elif action=='recovered-start':
+    op=run_read('lost_start')
+    require(owner('lost_start')=='rust' and op['status']=='succeeded',compact(op))
+    replay=admit('lost_start',True)
+    orders=tap('lost_start','order')
+    receipts=tap('lost_start','receipt')
+    require(len(orders)==len(receipts)==1 and receipts[0]['status']=='applied',(orders,receipts))
+    pending=retry(snapshot,lambda snap:all(c['num_ack_pending']==0 for c in snap.values()),'ack floor')
+    rows=db.execute("select id, status, lock_key from operations where node_id=2").fetchall()
+    require({row[0] for row in rows}==set(state.values()),rows)
+    require(all(status=='succeeded' and lock is None for _,status,lock in rows),rows)
+    print(json.dumps({'start_recovered':compact(op),'replay':replay,'orders':orders,'receipts':receipts,'durables':pending,'settled_ids':[row[0] for row in rows]}))
 else: raise ValueError(action)
 state_file.write_text(json.dumps(state))

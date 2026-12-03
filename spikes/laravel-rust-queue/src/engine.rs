@@ -1124,14 +1124,27 @@ pub async fn consume() -> laravel::Result<()> {
     }
 }
 
-/// The reconciler (PHP: Engine::nudgeIfStalled), from the persisted intent alone. A run that is stalled longer than
+/// The shared worker publishes wakeups through the PHP subscriber. Its socket lock and
+/// the recorded Operation owner keep recovery independent of the family admission switch.
+pub(crate) async fn recover_worker_runs() {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Err(error) = reconcile_runs().await {
+            tracing::error!(%error, "Rust engine recovery failed");
+        }
+    }
+}
+
+/// The reconciler, from the persisted intent alone. A run that is stalled longer than
 /// SPIKE_STALL_MS (default 3 s) gets the event that moves it on: a queued run whose start event was lost or never sent gets
 /// its start event again (`start-<id>`); a running run gets a deadline (`nudge-<id>-<step state>-<sends>`), which resends an
 /// overdue or pending step, or projects an ended run. Message ids make concurrent reconcilers publish each event once within
 /// the duplicate window; past it, the transition's compare-and-set makes a second event change nothing.
 pub async fn reconcile_runs() -> laravel::Result<()> {
     route_target_set::promote_waiters().await?;
-    reconcile_caddy_runs().await?;
+    reconcile_graph_runs().await?;
     #[derive(laravel::db::FromRow)]
     struct Open {
         id: i64,
@@ -1173,7 +1186,7 @@ pub async fn reconcile_runs() -> laravel::Result<()> {
 }
 
 /// Nudge these multi-step graphs through the same durable event consumer after an interrupted send.
-async fn reconcile_caddy_runs() -> laravel::Result<()> {
+async fn reconcile_graph_runs() -> laravel::Result<()> {
     #[derive(laravel::db::FromRow)]
     struct Run {
         id: i64,
@@ -1182,8 +1195,10 @@ async fn reconcile_caddy_runs() -> laravel::Result<()> {
     }
 
     let runs = gateway_db()?.query(
-        "select id,status,updated_at from operations where kind in (?,?) and status in ('queued','running')
+        "select id,status,updated_at from operations where status in ('queued','running')
          and json_extract(state,'$.engine.owner')='rust' and json_extract(state,'$.swamp_run_id')='engine-'||id
+         and (kind in ('route.create','route.update','route.destroy',?,?)
+              or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable'))
          and updated_at <= datetime('now','-5 seconds')",
     ).bind(route_caddy::KIND).bind(route_target_set::KIND).select_as::<Run>().await?;
     for run in runs {
@@ -1192,8 +1207,15 @@ async fn reconcile_caddy_runs() -> laravel::Result<()> {
         } else {
             let id = run.id;
             let tick = now_ms().div_euclid(5_000);
-            publish(subjects::ENGINE_DEADLINE.into(), headers(&[("Nats-Msg-Id", format!("nudge-caddy-{id}-{}-{tick}",run.updated_at))]),
-                json!({"operation":id}).to_string().into_bytes()).await?;
+            publish(
+                subjects::ENGINE_DEADLINE.into(),
+                headers(&[(
+                    "Nats-Msg-Id",
+                    format!("nudge-graph-{id}-{}-{tick}", run.updated_at),
+                )]),
+                json!({"operation":id}).to_string().into_bytes(),
+            )
+            .await?;
         }
     }
     Ok(())

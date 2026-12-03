@@ -72,9 +72,8 @@ final readonly class Engine
         }
         $rustPlan = match (true) {
             $rustSync => TaskSyncEngineFlow::RustPlan,
-            $bind === null => null,
-            RustInstanceDestroy::binds($operation) => RustInstanceDestroy::Plan,
-            default => RustHostControl::selects($operation, $this->rustWorker),
+            $bind !== null && RustInstanceDestroy::binds($operation) => RustInstanceDestroy::Plan,
+            default => RustHostControl::admittedPlan($operation),
         };
         DB::transaction(function () use ($operation, $specs, $bind, $rustPlan): void {
             $bind?->__invoke();
@@ -90,14 +89,22 @@ final readonly class Engine
                 ...($rustPlan !== null ? ['owner' => 'rust', 'plan' => $rustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
-        try {
-            $this->bus->publishStart($operation->id);
-        } catch (Throwable $exception) {
-            if (! self::requiresReceipt($operation)) {
-                throw $exception;
+        $publish = function () use ($operation): void {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                if (! self::requiresReceipt($operation)) {
+                    throw $exception;
+                }
+                report($exception);
             }
-            report($exception);
+        };
+        if (RustHostControl::owns($operation)) {
+            DB::afterCommit($publish);
+
+            return;
         }
+        $publish();
     }
 
     /**
@@ -269,6 +276,10 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
+        if (RustEngineWorker::recovers($operation)) {
+            return;
+        }
+
         $engine = ValidatedData::object($operation->state['engine'] ?? null);
         if (RustNodeSshPlan::owns($operation) && isset($engine['finished_ms']) && ! $operation->status->terminal()) {
             $this->finishRustProjection($operation->id);

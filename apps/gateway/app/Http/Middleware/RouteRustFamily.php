@@ -51,7 +51,7 @@ final readonly class RouteRustFamily
     /** @param Closure(Request): Response $next */
     public function handle(Request $request, Closure $next, string $family): Response
     {
-        $socket = config()->string("orbit.rust_family_sockets.{$family}");
+        $socket = self::socket($family);
         if ($socket === '') {
             return $next($request);
         }
@@ -59,6 +59,9 @@ final readonly class RouteRustFamily
         $route = $request->route();
         if (! $route instanceof Route) {
             throw new LogicException('Family routing requires a matched API route.');
+        }
+        if ($route->named('node:add')) {
+            return $next($request);
         }
         if ($family === 'instance') {
             RustInstanceAdmission::select($request, $route);
@@ -163,6 +166,11 @@ final readonly class RouteRustFamily
         }
 
         return $this->forward($request, $family, $socket);
+    }
+
+    private static function socket(string $family): string
+    {
+        return config()->string("orbit.rust_family_sockets.{$family}");
     }
 
     private function freshValkey(Request $request): bool

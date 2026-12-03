@@ -13,7 +13,7 @@ if [[ $action == init ]]; then
     php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
     cat >"$D/worker-env" <<ENV
 export ORBIT_NATS_SEED=\$(cat "$D/keys/account") ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
-export ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove,process.start
+export ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove,process.start,process.stop
 export ORBIT_RUST_ENGINE_SOCKET="$short/worker.sock" ORBIT_SWAMP_SSH_PUBLIC_KEY=\$(cat "$D/keys/fixture-ssh.pub")
 ENV
     python3 - "$D" <<'PY'
@@ -33,7 +33,26 @@ export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE=
 export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
 export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://127.0.0.1:18443
 launch() { local name=$1; shift; setsid "$@" </dev/null >>"$D/$name.log" 2>&1 & echo $! >"$D/$name.pid"; }
-worker() { launch worker "$B/rust-gateway" engine:worker; for _ in {1..100}; do test -S "$ORBIT_RUST_ENGINE_SOCKET" && kill -0 "$(cat "$D/worker.pid")" && return; sleep .1; done; return 1; }
+worker() {
+    launch worker "$B/rust-gateway" engine:worker
+    for _ in {1..100}; do
+        if curl -fsS --noproxy '*' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >/dev/null 2>&1; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
+}
+stop() {
+    local pid
+    pid=$(cat "$D/$1.pid")
+    kill -KILL "$pid"
+    for _ in {1..100}; do
+        [[ ! -e /proc/$pid/stat || $(awk '{print $3}' "/proc/$pid/stat") == Z ]] && return
+        sleep .05
+    done
+    return 1
+}
 case $action in
     init)
         php artisan migrate --force --path=database/migrations/2027_04_02_000000_create_rust_firewall_notices.php
@@ -50,15 +69,24 @@ case $action in
         grep -q 'consuming receipts' "$D/consumer.log"; grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log"
         ;;
     stop)
-        pid=$(cat "$D/worker.pid")
-        kill -TERM "$pid"
-        for _ in {1..100}; do
-            [[ ! -e /proc/$pid/stat || $(awk '{print $3}' "/proc/$pid/stat") == Z ]] && break
-            sleep .05
-        done
+        stop worker
         ! curl -sS --max-time 1 --noproxy '*' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://localhost/ >/dev/null 2>&1
         ;;
     restart) worker;;
-    php) "$B/routing/start" "$D" "$B" php;;
+    stop-consumer) stop consumer;;
+    start-consumer) launch consumer php artisan orbit:engine-consume;;
+    pause-queue) kill -STOP "$(cat "$D/queue.pid")";;
+    resume-queue) kill -CONT "$(cat "$D/queue.pid")";;
+    stop-queue) stop queue;;
+    start-queue) launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120;;
+    rust-process) ORBIT_RUST_HOST_CONTROL=true "$B/routing/start" "$D" "$B" php;;
+    fault-ingress)
+        fault_socket="$R/lost-start.sock"
+        launch fault-ingress env SPIKE_FAULT=start-publish-lost SPIKE_FIREWALL_SOCKET="$fault_socket" "$B/rust-gateway" serve
+        for _ in {1..100}; do test -S "$fault_socket" && break; sleep .1; done
+        test -S "$fault_socket"
+        WORKER_PROOF_FIREWALL_SOCKET="$fault_socket" "$B/routing/start" "$D" "$B" rust
+        ;;
+    php|rust) "$B/routing/start" "$D" "$B" "$action";;
     *) exit 2;;
 esac
