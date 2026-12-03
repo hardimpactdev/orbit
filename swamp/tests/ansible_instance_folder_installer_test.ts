@@ -94,12 +94,13 @@ env | cut -d= -f1 | sort > ${where}-env`),
 
 Deno.test({
     name:
-        "two builds of one installer pin give identical trees, and an installer record that stays or is missing is refused",
+        "two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused",
     ignore: !hasAnsible,
     async fn() {
         const { f, archive, install } = await installerFixture();
         try {
-            const sha = await archive("fake-pin.tar.gz", installer(""));
+            // A link with a relative target is fine, and the same in every build.
+            const sha = await archive("fake-pin.tar.gz", installer(`ln -s fake-tool "$prefix/bin/alias"`));
             // The same pin at two folder versions is built at two staging paths, which the installer records.
             let result = await install("666666666661", "fake-pin.tar.gz", sha);
             assert(result.ok, result.output);
@@ -117,12 +118,21 @@ Deno.test({
             assertEquals(JSON.parse(new TextDecoder().decode(same.stdout)), { same: true, differs: [] });
             const diff = new Deno.Command("diff", { args: ["-r", first, second] }).outputSync();
             assert(diff.success, new TextDecoder().decode(diff.stdout));
+            assertEquals(Deno.readLinkSync(`${second}/out/bin/alias`), "fake-tool");
 
             // A record that the recipe does not list stays, holds the staging path, and fails the build.
             result = await install("666666666663", "fake-pin.tar.gz", sha, ["out/install.log"]);
             assert(!result.ok);
             assertStringIncludes(result.output, "left the staging path");
             assert(!f.has("opt/orbit-runtime/666666666663"));
+
+            // A link whose target is the staging path is no file that grep reads, so it is looked for on its own.
+            const linked = await archive("fake-link.tar.gz", installer(`ln -s "$prefix/bin/fake-tool" "$prefix/bin/alias"`));
+            result = await install("666666666665", "fake-link.tar.gz", linked);
+            assert(!result.ok);
+            assertStringIncludes(result.output, "left the staging path in the link");
+            assertStringIncludes(result.output, "out/bin/alias");
+            assert(!f.has("opt/orbit-runtime/666666666665"));
 
             // A listed record that the installer did not write is a recipe that no longer matches its pin.
             result = await install("666666666664", "fake-pin.tar.gz", sha, ["out/install.log", "out/manifest-*", "out/uninstall.sh"]);

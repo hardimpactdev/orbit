@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Rust version for a release commit from before bin/rust-pin existed, which cannot say its own. The recipe pins it for the
+  # development containers and CI, and tools/check_rust_pins.py fails when this constant differs.
+  ORBIT_RUST_FALLBACK: 1.100.1
+
 concurrency:
   group: orbit-cli-release-${{ inputs.commit }}
   cancel-in-progress: false
@@ -160,9 +165,25 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
+      # The agent is built with the Rust version that the release commit's recipe pins, as CI and the development containers do. A
+      # commit from before bin/rust-pin existed gets the workflow's own pin. A failed or inexact read fails the step.
+      # tools/check_rust_pins.py holds this workflow to the recipe.
+      - name: Read the pinned Rust version
+        id: pin
+        run: |
+          set -euo pipefail
+          if [ -x bin/rust-pin ]; then
+            rust=$(bin/rust-pin rust)
+          else
+            rust="$ORBIT_RUST_FALLBACK"
+          fi
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "No exact Rust version: '$rust'" >&2; exit 1; }
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.pin.outputs.rust }}
           targets: x86_64-unknown-linux-musl
 
       - name: Install the musl compiler
@@ -214,9 +235,25 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
+      # The agent is built with the Rust version that the release commit's recipe pins, as CI and the development containers do. A
+      # commit from before bin/rust-pin existed gets the workflow's own pin. A failed or inexact read fails the step.
+      # tools/check_rust_pins.py holds this workflow to the recipe.
+      - name: Read the pinned Rust version
+        id: pin
+        run: |
+          set -euo pipefail
+          if [ -x bin/rust-pin ]; then
+            rust=$(bin/rust-pin rust)
+          else
+            rust="$ORBIT_RUST_FALLBACK"
+          fi
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "No exact Rust version: '$rust'" >&2; exit 1; }
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.pin.outputs.rust }}
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Read the Rust compiler identity

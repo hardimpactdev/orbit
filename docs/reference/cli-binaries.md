@@ -54,7 +54,7 @@ Each CLI binary bundles a static PHP 8.5 runtime with `orbit.phar` using PHPacke
 
 ### Agent build cache
 
-Agent jobs cache Cargo downloads and `apps/agent/target` keyed by runner OS, architecture, Rust version, target triples, Cargo manifests/lockfile, and agent source commit, always building with `cargo build --locked --release`. `build-delivery --commit` records the agent commit in `manifest.json` without changing the pin or provenance.
+Agent jobs cache Cargo downloads and `apps/agent/target` keyed by runner OS, architecture, Rust version, target triples, Cargo manifests/lockfile, and agent source commit, always building with `cargo build --locked --release`. Both agent jobs install the Rust version that the release commit's recipe pins, read with `bin/rust-pin rust` and passed to `dtolnay/rust-toolchain`, so a release never builds with a floating `stable`. A commit from before `bin/rust-pin` existed gets the workflow's own `ORBIT_RUST_FALLBACK`, which the CI policy tests tie to the recipe, and a failed or inexact read fails the step. `build-delivery --commit` records the agent commit in `manifest.json` without changing the pin or provenance.
 
 ### Provenance
 

@@ -68,7 +68,7 @@
       ansible.builtin.file: { path: "{{ folder_stage }}/.install", state: absent }
     # An installer records where it installed. Those records hold the staging path, which differs in every version, so each version
     # of the same pin would differ byte for byte and restart what runs from the folder. Each listed record must exist, goes, and no
-    # file of the part may still hold the staging path.
+    # file of the part may still hold the staging path, and no link may point into it.
     - name: Find the records of the installers
       ansible.builtin.find:
         paths: "{{ folder_parts }}/{{ item.part }}/{{ item.path | dirname }}"
@@ -109,6 +109,24 @@
         fail_msg: "instance.host_unavailable: the installer of {{ item.item.name }} left the staging path in {{ item.stdout_lines | first | default('') }}"
         quiet: true
       loop: "{{ folder_staged.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+    # `grep -r` never reads a link's target, so a link that points into the staging folder needs its own look: it would dangle once the
+    # version is renamed, and its target differs in every version.
+    - name: Look for links into the staging folder in the installed parts
+      ansible.builtin.command:
+        argv: [find, "{{ folder_parts }}/{{ item.name }}", -type, l, -lname, "*{{ folder_stage }}*"]
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: folder_staged_links
+      changed_when: false
+    - name: Require that no installed link points into the staging folder
+      ansible.builtin.assert:
+        that: item.stdout == ''
+        fail_msg: >-
+          instance.host_unavailable: the installer of {{ item.item.name }} left the staging path
+          in the link {{ item.stdout_lines | first | default('') }}
+        quiet: true
+      loop: "{{ folder_staged_links.results }}"
       loop_control: { label: "{{ item.item.name }}" }
     # A Debian package part gives no program: its libraries go into `lib`, which each container's `ld.so` reads through
     # `/etc/ld.so.conf.d/zz-orbit-browser.conf`, and its fonts into `fonts`, which `/etc/fonts/fonts.conf` names. The trust module's

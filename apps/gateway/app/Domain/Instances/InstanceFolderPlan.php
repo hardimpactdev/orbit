@@ -52,8 +52,9 @@ final readonly class InstanceFolderPlan
      * Installs the C toolchain of the container image (InstanceImage::BuildPackages) in a container built from an older image, so
      * that the pinned Rust in this folder can link (docs/reference/development-containers.md#a-default-that-already-runs). It does
      * nothing while every package has the dpkg status `install ok installed`: `dpkg -s` also succeeds for a package that is only
-     * unpacked or half configured, which a timeout can leave. Otherwise it finishes any unfinished setup, installs through the
-     * `sudo` of `agent`, whose development deploy step runs it, and fails unless every package is then installed.
+     * unpacked or half configured, which a timeout can leave. Otherwise it finishes any unfinished setup (repairing it with
+     * `apt-get -f install` when configuring fails), installs through the `sudo` of `agent`, whose development deploy step runs it,
+     * and fails unless every package is then installed.
      */
     public static function buildToolchain(): string
     {
@@ -77,8 +78,14 @@ if ! missing; then
 fi
 
 # A deploy step runs as `agent`, whose passwordless sudo is the one root path of a container.
-sudo -n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
 sudo -n apt-get update -qq
+
+# Finish a setup that a timeout left half done. A package that is only unpacked may lack a dependency, so configuring fails and
+# every retry would fail the same way: `apt-get -f install` fetches what is missing and repairs it, and configuring then runs again.
+if ! sudo -n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a; then
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -f install -y -qq
+    sudo -n env DEBIAN_FRONTEND=noninteractive dpkg --configure -a
+fi
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $PACKAGES
 
 if missing; then
