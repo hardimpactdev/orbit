@@ -16,14 +16,17 @@ it('runs no migration inside a test but those that name their reason', function 
         if ($file->getExtension() !== 'php' || $relative === 'tests/Unit/Architecture/TestMigrationsTest.php') {
             continue;
         }
-        // The call, not a word of a comment or a string: `migrate:fresh` or `migrate` as the command name of Artisan.
-        if (preg_match('/(?:Artisan::call|->artisan|->call)\(\s*[\'"]migrate(?::fresh|:rollback)?[\'"]/', (string) file_get_contents((string) $file)) === 1) {
+        // The call outside comments, not a word of a string: `migrate:fresh` or `migrate` as the command name of Artisan.
+        $code = '';
+        foreach (token_get_all((string) file_get_contents((string) $file)) as $token) {
+            if (! is_array($token) || ! in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
+                $code .= is_array($token) ? $token[1] : $token;
+            }
+        }
+        if (preg_match('/(?:Artisan::call|->artisan|->call)\(\s*[\'"]migrate(?::fresh|:rollback)?[\'"]/', $code) === 1) {
             $found[] = $relative;
         }
     }
-    $allowed = array_keys($reasons);
-    sort($found);
-    sort($allowed);
-
-    expect($found)->toBe($allowed);
+    // A file may drop its migration and stay listed; a new file that migrates must name its reason.
+    expect(array_values(array_diff($found, array_keys($reasons))))->toBe([]);
 });

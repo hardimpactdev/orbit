@@ -35,7 +35,13 @@ function workspaceRepositories(string $folder): string
     static $template = null;
     if ($template === null) {
         $template = sys_get_temp_dir().'/workspace-read-template-'.bin2hex(random_bytes(6));
-        register_shutdown_function(static fn () => new LocalProcess(['rm', '-rf', '--', $template])->run());
+        // Only the process that built the template removes it: a forked child that exits runs inherited shutdown functions too.
+        $owner = getmypid();
+        register_shutdown_function(static function () use ($template, $owner): void {
+            if (getmypid() === $owner) {
+                new LocalProcess(['rm', '-rf', '--', $template])->run();
+            }
+        });
         mkdir($template, 0700);
         copy(base_path('tests/Fixtures/workspace-git-incus.py'), $template.'/incus');
         chmod($template.'/incus', 0700);
