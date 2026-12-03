@@ -37,7 +37,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"succeeded":true') &&
         steps.observe.outputs.stdout.contains('"mcp_replayed_http_operation":true') &&
         steps.observe.outputs.stdout.contains('"one_activity_per_request":true') &&
-        steps.observe.outputs.stdout.contains('"instance_update_reverb_parity":true') &&
+        steps.observe.outputs.stdout.contains('"instance_record_reverb_parity":true') &&
         steps.observe.outputs.stdout.contains('"same_reserved_instance":true') &&
         steps.observe.outputs.stdout.contains('"registered":true') &&
         steps.observe.outputs.stdout.contains('"commit_matches":true') &&
