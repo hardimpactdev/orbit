@@ -73,7 +73,7 @@ cache_config() {
             export ORBIT_RUST_CONN_OPERATIONS_SOCKET="$1/stock-provider.sock"
         fi
         if [[ "$5" == broadcast-parity ]]; then
-            export ORBIT_ENGINE_KINDS=firewall.allow,firewall.remove
+            export ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
         fi
         "$3" artisan config:cache --no-interaction --quiet
         chmod 0600 "$APP_CONFIG_CACHE"
