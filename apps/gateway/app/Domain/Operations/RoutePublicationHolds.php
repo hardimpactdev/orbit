@@ -794,6 +794,22 @@ final class RoutePublicationHolds
         }
     }
 
+    /** The admitted Route create plan with the whole Caddyfiles its publisher can now write under its hold.
+     * @return array<string,mixed>
+     */
+    public function heldCreatePlan(Operation $operation): array
+    {
+        $plan = ValidatedData::object($operation->input['route_create']);
+        $route = Route::query()->findOrFail(ValidatedData::integer($plan['route_id']));
+        // A restore publishes its retiring Route with its removing target active, as at its admission.
+        $route = $operation->kind === 'instance.restore' ? StartInstanceRestoreAction::candidate($route) : $route;
+        $lifecycle = ValidatedData::object($operation->input['route_lifecycle']);
+
+        return app(NativeRouteCreatePlan::class)->refreshCaddy($route, $plan,
+            preparedWorkloads: in_array($operation->kind, ['instance.create', 'instance.register'], true),
+            publicActivated: ($lifecycle['public_activated'] ?? false) === true);
+    }
+
     /** Only unstarted creates can replace their whole publication from the current catalog; their resource intent stays fixed. */
     private function refreshPublication(Operation $operation): void
     {
@@ -806,13 +822,7 @@ final class RoutePublicationHolds
                 return;
             }
             $input = $current->input;
-            $plan = ValidatedData::object($input['route_create']);
-            $route = Route::query()->findOrFail(ValidatedData::integer($plan['route_id']));
-            // A restore publishes its retiring Route with its removing target active, as at its admission.
-            $route = $current->kind === 'instance.restore' ? StartInstanceRestoreAction::candidate($route) : $route;
-            $lifecycle = ValidatedData::object($input['route_lifecycle']);
-            $input['route_create'] = app(NativeRouteCreatePlan::class)->refreshCaddy($route, $plan,
-                $current->kind === 'instance.create', ($lifecycle['public_activated'] ?? false) === true);
+            $input['route_create'] = $this->heldCreatePlan($current);
             if (is_array($input['direct_provisioning'] ?? null)) {
                 $input['direct_provisioning']['route'] = $input['route_create'];
             }
