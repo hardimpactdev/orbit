@@ -67,6 +67,7 @@ final readonly class RouteRustFamily
 
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
+            'conn:launch:retry' => ['conn', 'conn.launch'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
 
             'project:maintenance:inspect' => ['project', 'project.detect'],

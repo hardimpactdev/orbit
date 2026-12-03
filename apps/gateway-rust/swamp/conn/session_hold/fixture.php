@@ -26,6 +26,8 @@ if ($argv[1] === 'cleanup') {
             Operation::query()->where('kind', 'conn.session_hold')->where('input->conn_environment_id', $leg['environment_id'])->delete();
             ConnPairing::query()->where('conn_environment_id', $leg['environment_id'])->delete();
             ConnEnvironment::query()->whereKey($leg['environment_id'])->delete();
+            Operation::query()->where('kind', 'instance.complete')->where('target_type', 'instance')
+                ->where('target_id', $leg['instance_id'])->delete();
             Instance::query()->whereKey($leg['instance_id'])->delete();
             DB::table('route_publication_holds')->where('operation_id', $leg['cancel_operation'])->delete();
             Operation::query()->whereKey($leg['cancel_operation'])->delete();
@@ -51,6 +53,29 @@ if ($argv[1] === 'cleanup') {
             DB::table('settings')->insert($fixture['switch']);
         }
     });
+
+    return;
+}
+
+if ($argv[1] === 'seed-launch-retry') {
+    $fixture = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+    $case = json_decode(file_get_contents($argv[3]), true, flags: JSON_THROW_ON_ERROR);
+    $launch = Operation::query()->where('kind', 'conn.launch')->where('target_type', 'conn_profile')
+        ->where('target_id', $fixture['profile_id'])->where('status', 'queued')->findOrFail($case['result']['id']);
+    if (($case['target'] ?? 'launch') === 'application') {
+        $instance = Instance::query()->findOrFail($case['body']['target']['instance_id']);
+        Instance::withoutEvents(static fn () => $instance->update(['status' => 'source_resolved']));
+        $completion = Operation::withoutEvents(static fn () => Operation::query()->create([
+            'kind' => 'instance.complete', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
+            'status' => 'failed', 'sequence' => 2, 'attempts' => 1, 'input' => [],
+            'error_code' => 'instance.container_process_inactive', 'finished_at' => now(),
+        ]));
+        $launch->forceFill(['status' => 'succeeded', 'finished_at' => now(), 'state' => [
+            'launch_phase' => 'ready', 'launch_children' => ['completion_operation_id' => ['id' => $completion->id]],
+        ]])->save();
+    } else {
+        $launch->forceFill(['status' => 'waiting', 'state' => [...($launch->state ?? []), 'launch_phase' => 'needs_retry']])->save();
+    }
 
     return;
 }

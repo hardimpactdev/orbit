@@ -26,23 +26,48 @@ struct Launch {
     cancel_requested_at: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum Control {
+    Cancel,
+    Retry,
+}
+
 pub(in crate::families::conn_tasks::conn::public) async fn cancel(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(selector): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    handle(Control::Cancel, peer, selector, headers, body).await
+}
+
+pub(in crate::families::conn_tasks::conn::public) async fn retry(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(selector): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(Control::Retry, peer, selector, headers, body).await
+}
+
+async fn handle(
+    control: Control,
+    peer: SocketAddr,
+    selector: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
-        let answer = match record(peer, &selector, &body, &request_id).await {
+        let answer = match record(control, peer, &selector, &body, &request_id).await {
             Ok((answer, Some(operation))) => {
                 drop(laravel::task::spawn(async move { wake(operation).await }));
                 answer
             }
             Ok((answer, None)) => answer,
             Err(_) => {
-                tracing::error!(%request_id, "Conn launch cancellation failed");
+                tracing::error!(%request_id, "Conn launch control failed");
                 unhandled()
             }
         };
@@ -56,6 +81,7 @@ pub(in crate::families::conn_tasks::conn::public) async fn cancel(
 }
 
 async fn record(
+    control: Control,
     peer: SocketAddr,
     selector: &str,
     body: &[u8],
@@ -106,9 +132,18 @@ async fn record(
     if !allows_serving(caller.id, node).await? {
         return refusal(super::super::missing());
     }
-    if let Err(message) = crate::public_http::strict_object(body, &[]) {
-        return refusal(input::validation(json!({"body": [message]})));
-    }
+    let target = match control {
+        Control::Cancel => {
+            if let Err(message) = crate::public_http::strict_object(body, &[]) {
+                return refusal(input::validation(json!({"body": [message]})));
+            }
+            None
+        }
+        Control::Retry => match retry_target(body) {
+            Ok(target) => Some(target),
+            Err(answer) => return refusal(answer),
+        },
+    };
     if tx
         .query("select id from nodes where id = ? and wireguard_ip = ? and status = 'active'")
         .bind(caller.id)
@@ -125,6 +160,16 @@ async fn record(
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
+    if let Some(target) = target {
+        let changed =
+            match record_retry(&mut tx, &mut state, id, caller.id, target, request_id).await? {
+                Ok(changed) => changed,
+                Err(answer) => return refusal(answer),
+            };
+        let answer = snapshot::response(&mut tx, id, request_id, &SharedInstanceAdmission).await?;
+        tx.commit().await?;
+        return Ok((answer, changed.then_some(id)));
+    }
     if !state["dispatch_committed_at"].is_null() {
         return refusal(error(
             StatusCode::CONFLICT,
@@ -179,6 +224,91 @@ async fn record(
     Ok((answer, Some(id)))
 }
 
+fn retry_target(body: &[u8]) -> Result<&'static str, Answer> {
+    let fields = crate::public_http::strict_object(body, &["target"])
+        .map_err(|message| input::validation(json!({"body": [message]})))?;
+    let message = match fields.get("target") {
+        Some(Value::String(target)) if target == "launch" => return Ok("launch"),
+        Some(Value::String(target)) if target == "application" => return Ok("application"),
+        None | Some(Value::Null) => json!(["The target field is required."]),
+        Some(Value::String(target)) if target.trim().is_empty() => {
+            json!(["The target field is required."])
+        }
+        Some(Value::Array(target)) if target.is_empty() => json!(["The target field is required."]),
+        Some(Value::Object(target)) if target.is_empty() => {
+            json!(["The target field is required."])
+        }
+        Some(Value::String(_)) => json!(["The selected target is invalid."]),
+        Some(_) => json!([
+            "The target field must be a string.",
+            "The selected target is invalid."
+        ]),
+    };
+    Err(input::validation(json!({"target": message})))
+}
+
+async fn record_retry(
+    tx: &mut AnyTransaction<'_>,
+    state: &mut Value,
+    id: i64,
+    caller: i64,
+    target: &str,
+    request_id: &str,
+) -> laravel::Result<Result<bool, Answer>> {
+    if state["launch_retry_requests"].get(target).is_some() {
+        return Ok(Ok(false));
+    }
+    let (_, projection, _) =
+        snapshot::response(tx, id, request_id, &SharedInstanceAdmission).await?;
+    let action = &projection["data"]["actions"][format!("retry_{target}")];
+    if action["available"] != true {
+        let details = action["requires"]
+            .as_str()
+            .map_or_else(|| json!({}), |requires| json!({"requires": requires}));
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "conn.launch_retry_unavailable",
+            action["reason"]
+                .as_str()
+                .unwrap_or("The launch cannot retry this work."),
+            details,
+        )));
+    }
+    if !state.is_object() {
+        *state = json!({});
+    }
+    let now = laravel::time::Timestamp::now();
+    let at = now.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let retry = json!({"id": uuid::Uuid::new_v4().to_string(), "node_id": caller, "request_id": request_id, "requested_at": at});
+    state["launch_retry_requests"][target] = retry.clone();
+    state["launch_last_retry"][target] = retry;
+
+    let launch = target == "launch";
+    if launch {
+        state["launch_phase"] = json!(if !state["launch_thread"].is_null() {
+            "publishing"
+        } else if !state["dispatch_committed_at"].is_null() {
+            "dispatching"
+        } else {
+            "preparing"
+        });
+    }
+    let updated = tx.query("update operations set state = ?, sequence = sequence + 1, updated_at = ?,
+        status = case when ? then 'waiting' else status end, error_code = case when ? then null else error_code end where id = ?")
+        .bind(state.to_string()).bind(now.strftime("%Y-%m-%d %H:%M:%S").to_string()).bind(launch).bind(launch).bind(id)
+        .statement().await;
+    match updated {
+        Ok(_) => Ok(Ok(true)),
+        Err(reason) if reason.to_string().contains("operation.version_retired") => Ok(Err(error(
+            StatusCode::CONFLICT,
+            "conn.launch_retry_unavailable",
+            "The Operation version for this retry has retired.",
+            json!({}),
+        ))),
+        Err(reason) => Err(reason),
+    }
+}
+
 async fn cancel_queued_wake(
     tx: &mut AnyTransaction<'_>,
     launch: i64,
@@ -223,17 +353,17 @@ async fn cancel_queued_wake(
 async fn wake(operation: i64) {
     let publish = crate::engine::publish(
         subjects::ENGINE_START.into(),
-        crate::engine::headers(&[("Nats-Msg-Id", format!("conn-launch-cancel-{operation}"))]),
+        crate::engine::headers(&[(
+            "Nats-Msg-Id",
+            format!("conn-launch-control-{operation}-{}", uuid::Uuid::new_v4()),
+        )]),
         json!({"operation": operation}).to_string().into_bytes(),
     );
     if !tokio::time::timeout(Duration::from_secs(2), publish)
         .await
         .is_ok_and(|result| result.is_ok())
     {
-        tracing::warn!(
-            operation,
-            "Conn launch cancellation reconciliation wake failed"
-        );
+        tracing::warn!(operation, "Conn launch control reconciliation wake failed");
     }
 }
 
@@ -249,6 +379,30 @@ fn unhandled() -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_accepts_only_the_documented_targets() {
+        assert_eq!(retry_target(br#"{"target":"launch"}"#), Ok("launch"));
+        assert_eq!(
+            retry_target(br#"{"target":"application"}"#),
+            Ok("application")
+        );
+        let missing = retry_target(br#"{"target":[]}"#).unwrap_err();
+        assert_eq!(
+            missing.1["error"]["details"]["target"],
+            json!(["The target field is required."])
+        );
+        let unknown = retry_target(br#"{"target":"workspace"}"#).unwrap_err();
+        assert_eq!(
+            unknown.1["error"]["details"]["target"],
+            json!(["The selected target is invalid."])
+        );
+        let duplicate = retry_target(br#"{"target":"launch","target":"application"}"#).unwrap_err();
+        assert_eq!(
+            duplicate.1["error"]["details"]["body"],
+            json!(["The request body contains duplicate top-level keys."])
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_stops_only_its_unstarted_dedicated_wake() -> laravel::Result<()> {

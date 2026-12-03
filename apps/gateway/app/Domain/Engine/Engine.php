@@ -134,7 +134,10 @@ final readonly class Engine
                 return;
             }
             if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
-                ->where('kind', OperationKinds::ConnLaunch)->whereIn('status', [OperationStatus::Queued, OperationStatus::Waiting])->exists()) {
+                ->where('kind', OperationKinds::ConnLaunch)
+                ->where(static fn ($query) => $query->whereIn('status', [OperationStatus::Queued, OperationStatus::Waiting])
+                    ->orWhere(static fn ($retry) => $retry->where('status', OperationStatus::Succeeded)->whereNotNull('state->launch_retry_requests->application')))
+                ->exists()) {
                 ReconcileSwampOperations::dispatch();
 
                 return;

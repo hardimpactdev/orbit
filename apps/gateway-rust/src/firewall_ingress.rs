@@ -258,7 +258,9 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .path()
                 .strip_prefix("/api/v1/conn/launches/")
                 .and_then(|path| path.split_once('/'))
-                .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel"));
+                .is_some_and(|(operation, action)| {
+                    !operation.is_empty() && matches!(action, "cancel" | "retry")
+                }));
     let public_conn_cancel = request.method() == laravel::axum::http::Method::POST
         && request
             .uri()
