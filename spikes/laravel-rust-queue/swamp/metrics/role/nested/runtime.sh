@@ -149,7 +149,11 @@ PYTHON
         | python3 -c 'import json,sys; assert {"metrics.enable.r1", "metrics.disable.r1"}.issubset(json.load(sys.stdin)["plans"])' >"$base/plans.log"
     as_orbit php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .2; done' _ "$base/consumer.log"
-    "$bundle/agent" execute serve >"$base/executor.log" 2>&1 &
+    (
+        # Match the deployed orbit-agent.service umask.
+        umask 022
+        exec "$bundle/agent" execute serve
+    ) >"$base/executor.log" 2>&1 &
     as_orbit php "$bundle/observe.php" executor-ready "$base" >"$base/executor-ready.log" 2>&1
 fi
 
