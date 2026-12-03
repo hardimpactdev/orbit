@@ -255,6 +255,23 @@ pub(crate) fn foreign_uts(namespace: &impl AsFd, own: &std::path::Path) -> Resul
 }
 
 impl Guest {
+    /// Pin the current network namespace through the already verified init.
+    pub(crate) fn network(&self, system: &impl System) -> Result<OwnedFd, String> {
+        let namespace = rustix::fs::openat(
+            &self.process,
+            "ns/net",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| error.to_string())?;
+        let theirs = rustix::fs::fstat(&namespace).map_err(|error| error.to_string())?;
+        let ours = rustix::fs::stat(system.path("/proc/self/ns/net")).map_err(|error| error.to_string())?;
+        if (theirs.st_dev, theirs.st_ino) == (ours.st_dev, ours.st_ino) {
+            return Err("the network namespace is the executor's own".to_owned());
+        }
+        Ok(namespace)
+    }
+
     /// The init's UTS namespace, pinned at the verification ([`At::guest`]).
     pub(crate) fn uts(&self) -> std::os::fd::BorrowedFd<'_> {
         self.uts.as_fd()

@@ -799,8 +799,12 @@ pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> lar
 }
 
 pub(crate) async fn request_read(operation: i64, node: i64, name: &str, action: &str, input: Value) -> laravel::Result<Option<Value>> {
+    request_read_at(operation, node, name, action, &node.to_string(), input).await
+}
+
+pub(crate) async fn request_read_at(operation: i64, node: i64, name: &str, action: &str, target: &str, input: Value) -> laravel::Result<Option<Value>> {
     let step = StepRow {
-        id: 0, name: name.into(), node_id: node, action: action.into(), target: node.to_string(),
+        id: 0, name: name.into(), node_id: node, action: action.into(), target: target.into(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
         first_order_expires_ms: None, optional: 0, on_failure: 0, success: None,

@@ -30,6 +30,8 @@ The worker settles the stored readback. A cancel recorded before the deadline wi
 
 `ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
 
+When a receipt plan uses multiple Nodes, PHP checks the capabilities of each step's Node and freezes the participating Nodes, step targets and order at admission. Rust sends each step to its recorded Node and checks that Node on the receipt. An expired signed order is recovered from the journal of the Node that received it, using the same operation, step, action and target. The Operation keeps its fence while the outcome is unknown.
+
 The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. First-Router preparation uses the admitted APT source in `ORBIT_RUST_ROUTER_APT_SOURCE`.
 
 The APT Tool plans cover first install at an explicit coordinate, update to an explicit higher coordinate, physical removal of an owned package, and convergence of explicitly selected, owned Tools at exact pins. These plans require an active APT manager and default sources. Convergence qualifies a regular `/etc/apt/sources.list`, an absent source-parts directory and an absent Linux Homebrew prefix. It refreshes the source for each member that needs repair.

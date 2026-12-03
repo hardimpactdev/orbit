@@ -373,3 +373,29 @@ fn resolved_query_reports_the_link_on_an_uncached_lookup() {
     }
     assert!(system.ran.borrow().iter().all(|argv| argv.iter().any(|arg| arg == "--cache=no")));
 }
+
+#[test]
+fn local_bearer_refuses_readable_or_symlinked_credentials_before_connecting() {
+    let system = Fake::new();
+    system.write("/credential", &[b'a'; 64]);
+    fs::set_permissions(system.path("/credential"), fs::Permissions::from_mode(0o644))
+        .expect("public mode");
+    let mut input = json!({
+        "destination": "127.0.0.1:99",
+        "path": "/v1/responses",
+        "credential_path": "/credential",
+        "budget_ms": 1000,
+    });
+    let refuse = |input: &serde_json::Value| {
+        let error = local_bearer_read(&system, input).expect_err("unsafe credential");
+        assert_eq!(error.code, "http.local_bearer.credential_unavailable");
+        assert_eq!(error.detail, "local private bearer credential unavailable");
+    };
+    refuse(&input);
+
+    fs::set_permissions(system.path("/credential"), fs::Permissions::from_mode(0o600))
+        .expect("private mode");
+    std::os::unix::fs::symlink("credential", system.path("/link")).expect("link");
+    input["credential_path"] = json!("/link");
+    refuse(&input);
+}

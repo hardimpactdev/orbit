@@ -29,6 +29,26 @@ fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     Ok(plan)
 }
 
+fn bound_step(plan: &Value, step: &StepRow, local: bool) -> bool {
+    let spec = &plan["steps"][&step.name];
+    if spec["action"] != step.action || spec["node"] != step.node_id || !spec["input"].is_object() {
+        return false;
+    }
+    if local {
+        return step.target == "gateway";
+    }
+    let node = step.node_id.to_string();
+    if let Some(participants) = plan["participants"].as_array() {
+        return step.node_id > 0
+            && participants.contains(&json!(step.node_id))
+            && spec["target"] == step.target
+            && (step.target == node
+                || (matches!(step.action.as_str(), "nft.table.ensure" | "nft.counter.read")
+                    && step.target.split_once(':').is_some_and(|(owner, _)| owner == node)));
+    }
+    plan["participants"].is_null() && step.target == node
+}
+
 fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
@@ -191,16 +211,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let work = if let Some(step) = next {
                 let spec = spec(step);
                 let local = analytics && step.node_id == 0;
-                let target = if local {
-                    "gateway".to_owned()
-                } else {
-                    step.node_id.to_string()
-                };
-                if spec["action"] != step.action
-                    || spec["node"] != step.node_id
-                    || step.target != target
-                    || !spec["input"].is_object()
-                {
+                if !bound_step(&plan, step, local) {
                     return Err(engine::fail("engine.order_invalid"));
                 }
                 if let Some(parent) = spec["requires"].as_str() {
@@ -365,11 +376,12 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
     let result = if conn_restart {
         restart::read(id, step, spec).await
     } else {
-        let result = engine::request_read(
+        let result = engine::request_read_at(
             id,
             step.node_id,
             &step.name,
             &step.action,
+            &step.target,
             spec["input"].clone(),
         )
         .await;
@@ -455,7 +467,7 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
             return Ok(());
         };
         let spec = &plan["steps"][&name];
-        if spec["action"] != step.action || !spec["expect"].is_null() {
+        if !bound_step(&plan, step, false) || !spec["expect"].is_null() {
             return Ok(());
         }
         let Some(result) = mutation_result(step, &line, &format!("{id}:{name}"), spec, &steps)
@@ -513,6 +525,12 @@ async fn apply_journal(
         return Ok(());
     };
     let mut step = steps[index].clone();
+    if !bound_step(plan, &step, false)
+        || (plan["participants"].is_array()
+            && (last["node"] != step.node_id || last["target"] != step.target))
+    {
+        return Ok(());
+    }
     let spec = &plan["steps"][&step.name];
     let receipt = match journal["result"].as_str() {
         Some("absent") => {
@@ -570,6 +588,29 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn multi_node_steps_require_the_admitted_node_and_target() {
+        let mut witness = step(1, "witness", None);
+        witness.node_id = 2;
+        witness.action = "nft.counter.read".into();
+        witness.target = "2:ai-router-forwarder".into();
+        let mut admitted = json!({
+            "participants": [1, 2],
+            "steps": {"witness": {
+                "node": 2, "target": "2:ai-router-forwarder", "action": "nft.counter.read", "input": {}
+            }},
+        });
+        assert!(bound_step(&admitted, &witness, false));
+
+        admitted["participants"] = json!([1]);
+        assert!(!bound_step(&admitted, &witness, false));
+        admitted["participants"] = json!([1, 2]);
+        witness.target = "1:ai-router-forwarder".into();
+        assert!(!bound_step(&admitted, &witness, false));
+        admitted["steps"]["witness"]["target"] = json!(witness.target);
+        assert!(!bound_step(&admitted, &witness, false));
     }
 
     #[test]

@@ -123,6 +123,7 @@ impl Run for Families {
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
+            Action::HttpLocalBearerRead => host(order, orbit_executor_host::local_bearer_read, json),
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusAclRead => incus_read(order, orbit_executor_incus::acl_read),

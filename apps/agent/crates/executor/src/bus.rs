@@ -750,6 +750,7 @@ mod tests {
             "file.read_content",
             "file.read_root",
             "http.probe.at",
+            "tcp.connect.read_at",
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",

@@ -63,6 +63,7 @@ final readonly class ExecutorOrderSigner
         'git.ref.ensure',
         'git.worktree.read',
         'hostname.ensure',
+        'http.local_bearer.read',
         'http.probe',
         'incus.acl.ensure',
         'incus.acl.read',

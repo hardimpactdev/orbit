@@ -3,13 +3,14 @@
 use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
+    os::fd::AsFd as _,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpSocket;
 
-use crate::{invalid, parse, Failure, System};
+use crate::{at::At, invalid, parse, Failure, System};
 
 const MAX_BUDGET_MS: u64 = 15_000;
 
@@ -19,6 +20,8 @@ struct Input {
     source: IpAddr,
     destination: SocketAddr,
     budget_ms: u64,
+    at: Option<At>,
+    connect_ms: Option<u64>,
 }
 
 /// The observed outcome of one TCP connection attempt.
@@ -39,17 +42,70 @@ pub enum TcpConnect {
 /// # Errors
 ///
 /// Refuses a malformed endpoint or budget, an unavailable local address, or a network error other than a refusal or timeout.
-pub fn tcp_connect_read(_: &impl System, input: &serde_json::Value) -> Result<TcpConnect, Failure> {
+pub fn tcp_connect_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<TcpConnect, Failure> {
     let input: Input = parse(input)?;
     if input.source.is_ipv4() != input.destination.is_ipv4()
         || !unicast(input.source)
         || !unicast(input.destination.ip())
         || input.destination.port() == 0
         || !(1..=MAX_BUDGET_MS).contains(&input.budget_ms)
+        || match (&input.at, input.connect_ms) {
+            (None, None) => false,
+            (Some(at), Some(connect_ms)) => {
+                !at.valid() || connect_ms == 0 || input.budget_ms.saturating_sub(connect_ms) < 2_000
+            }
+            _ => true,
+        }
     {
         return Err(invalid("TCP source, destination or budget"));
     }
 
+    let deadline = Instant::now() + Duration::from_millis(input.budget_ms);
+    let (Some(at), Some(connect_ms)) = (&input.at, input.connect_ms) else {
+        return observe(&input, deadline);
+    };
+
+    let query = |argv: &[String]| {
+        let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+        if left == 0 {
+            return Err("the TCP observation budget ended".to_owned());
+        }
+        system.run(u32::try_from(left.min(10)).unwrap_or(10), argv)
+    };
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let namespace = guest.network(system).map_err(|_| failed())?;
+    let answer = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                rustix::thread::move_into_link_name_space(
+                    namespace.as_fd(),
+                    Some(rustix::thread::LinkNameSpaceType::Network),
+                )
+                .map_err(|_| failed())?;
+                let connect_deadline = Instant::now() + Duration::from_millis(connect_ms);
+                if deadline.saturating_duration_since(connect_deadline) < Duration::from_secs(1) {
+                    return Err(failed());
+                }
+                observe(&input, connect_deadline)
+            })
+            .map_err(|_| failed())?
+            .join()
+            .map_err(|_| failed())?
+    })?;
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    let after = guest.network(system).map_err(|_| failed())?;
+    let before = rustix::fs::fstat(&namespace).map_err(|_| failed())?;
+    let after = rustix::fs::fstat(&after).map_err(|_| failed())?;
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) || Instant::now() > deadline {
+        return Err(failed());
+    }
+    Ok(answer)
+}
+
+fn observe(input: &Input, deadline: Instant) -> Result<TcpConnect, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -71,7 +127,7 @@ pub fn tcp_connect_read(_: &impl System, input: &serde_json::Value) -> Result<Tc
         })?;
 
         match tokio::time::timeout(
-            Duration::from_millis(input.budget_ms),
+            deadline.saturating_duration_since(Instant::now()),
             socket.connect(input.destination),
         )
         .await
@@ -152,6 +208,7 @@ mod tests {
             json!({"source":"127.0.0.1", "destination":"224.0.0.1:55", "budget_ms":100}),
             json!({"source":"127.0.0.1", "destination":"127.0.0.1:0", "budget_ms":100}),
             json!({"source":"127.0.0.1", "destination":"127.0.0.1:55", "budget_ms":15001}),
+            json!({"source":"127.0.0.1", "destination":"127.0.0.1:55", "budget_ms":5000, "connect_ms":100, "at":{"instance":{"name":"../foreign","project":"default"}}}),
         ] {
             assert_eq!(
                 tcp_connect_read(&NodeSystem::new("."), &input)

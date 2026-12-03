@@ -83,9 +83,9 @@ pub(crate) async fn publish_step_before(
             return Ok(false);
         }
         tx.query("update operations set state=json_set(state, '$.engine.receipt_publication',
-            json_object('step', ?, 'expires_ms', ?, 'sends', ?)) where id=?
+            json_object('step', ?, 'expires_ms', ?, 'sends', ?, 'node', ?, 'target', ?)) where id=?
             and json_type(state, '$.engine.receipt_plan')='object'")
-            .bind(&step.name).bind(expiry).bind(step.sends).bind(id).statement().await?;
+            .bind(&step.name).bind(expiry).bind(step.sends).bind(step.node_id).bind(&step.target).bind(id).statement().await?;
         tx.commit().await?;
     }
     publish(

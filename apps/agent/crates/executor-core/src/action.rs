@@ -261,6 +261,8 @@ actions! {
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
     /// the Node.
     HostnameEnsure = "hostname.ensure", Host, Node, fenced;
+    /// Read one local HTTP status with a protected bearer credential.
+    HttpLocalBearerRead = "http.local_bearer.read", Host, Node, read_only;
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.

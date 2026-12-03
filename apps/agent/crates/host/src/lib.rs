@@ -77,6 +77,7 @@ mod machine;
 mod line;
 mod lock;
 mod nft;
+mod local_bearer;
 mod probe;
 mod read;
 mod resolved;
@@ -170,6 +171,7 @@ pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
+pub use local_bearer::{local_bearer_read, LocalBearerStatus};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
@@ -775,6 +777,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at"]),
+        (5, "tcp.connect.read", &["tcp.connect.read_at"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
