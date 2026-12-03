@@ -602,6 +602,14 @@ Deno.test({
     try {
       const setup = f.phases(["container", "workspace", "fetch"]);
       assert(setup.ok, setup.output);
+      const before = f.state();
+      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...before, checkout_probe_failures: 11 }));
+      const unready = f.run("checkout");
+      assert(!unready.ok, unready.output);
+      assertEquals(f.result().error_code, "instance.container_checkout_not_ready");
+      assertEquals(f.state().unready_guest_execs ?? 0, 0);
+      assertEquals(f.state().workspace_calls, before.workspace_calls);
+
       Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), checkout_probe_failures: 2 }));
       const checkout = f.run("checkout");
       assert(checkout.ok, checkout.output);
