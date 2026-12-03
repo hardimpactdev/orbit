@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Nodes;
 
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tools\ToolConvergeObservations;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -48,10 +49,11 @@ final class NodeConvergeResult
             'failed_phase' => ['sometimes', Rule::in(self::Phases)],
             'error_code' => ['sometimes', Rule::in(['operation.native_failed'])],
             'tools' => ['present', 'array', 'list', 'max:10000'],
-            'tools.*' => ['required', 'array:id,status,installed_version'],
+            'tools.*' => ['required', 'array:id,status,installed_version,error_code'],
             'tools.*.id' => ['required', 'integer', 'min:1', 'distinct:strict'],
             'tools.*.status' => ['required', Rule::in(['installed', 'failed'])],
             'tools.*.installed_version' => ['present', 'nullable', 'string', 'max:255', 'not_regex:/[\x00-\x20\x7f]/'],
+            'tools.*.error_code' => ['present', 'nullable', 'string', 'regex:'.ToolConvergeObservations::ErrorCodePattern],
             // Each Instance container without Chromium's trust store and why (docs/reference/development-containers.md#trust).
             't3_restart_deferred' => ['sometimes', 'array', 'list', 'max:1000'],
             't3_restart_deferred.*' => ['required', 'string', 'distinct', 'regex:/\A[a-z0-9-]{1,63}\/[A-Za-z0-9-]{1,63}\z/D'],
@@ -113,7 +115,7 @@ final class NodeConvergeResult
         foreach (is_array($raw['tools'] ?? null) ? $raw['tools'] : [] as $tool) {
             $observation = ValidatedData::object($tool);
             if (! is_int($observation['id']) || in_array($rows[4]['status'], ['skipped', 'unchanged'], true)
-                || ($observation['status'] === 'installed' && ($observation['installed_version'] === null || $observation['installed_version'] === ''))) {
+                || ($observation['status'] === 'installed' && ($observation['installed_version'] === null || $observation['installed_version'] === '' || $observation['error_code'] !== null))) {
                 self::invalid();
             }
         }

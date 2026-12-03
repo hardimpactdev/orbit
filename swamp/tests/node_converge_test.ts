@@ -58,7 +58,7 @@ Deno.test("converge reports all phases, live no-op counts and measured elapsed t
         assertEquals(result.changed, 0);
         assertEquals(result.elapsed_seconds, 7);
         assertEquals(result.failed_phase, undefined);
-        const completed = [{ id: 5, status: "installed" as const, installed_version: "1.10" }];
+        const completed = [{ id: 5, status: "installed" as const, installed_version: "1.10", error_code: null }];
         await Deno.writeTextFile(`${folder}/tools-result.json`, JSON.stringify(completed));
         await Deno.writeTextFile(`${folder}/tools.json`, "");
         await Deno.writeTextFile(`${folder}/tools-meta.json`, JSON.stringify({ exit_code: 124, elapsed_seconds: 8900 }));
@@ -97,7 +97,7 @@ Deno.test("an isolated Tool failure retains both receipts without failing the ph
     const folder = await Deno.makeTempDir();
     try {
         await reports(folder);
-        const tools = [{ id: 1, status: "failed", installed_version: null }, { id: 2, status: "installed", installed_version: "2.3.4" }];
+        const tools = [{ id: 1, status: "failed" as const, installed_version: null, error_code: "tool.package_already_installed" }, { id: 2, status: "installed" as const, installed_version: "2.3.4", error_code: null }];
         await Deno.writeTextFile(`${folder}/tools-result.json`, JSON.stringify(tools));
         const result = await convergeResult(folder);
         assertEquals(result.tools, tools);
@@ -231,11 +231,25 @@ for (const installed_version of [null, "", "2.3.4 private-text", "2.3.4\nprivate
         const folder = await Deno.makeTempDir();
         try {
             await reports(folder);
-            await Deno.writeTextFile(`${folder}/tools-result.json`, JSON.stringify([{ id: 1, status: "installed", installed_version }]));
+            await Deno.writeTextFile(`${folder}/tools-result.json`, JSON.stringify([{ id: 1, status: "installed", installed_version, error_code: null }]));
             const result = await convergeResult(folder);
             assertEquals(result.failed_phase, "tools");
             assertEquals(result.tools, []);
             assertEquals(result.phases.slice(5).map((phase) => phase.status), ["skipped", "skipped"]);
+        } finally { await Deno.remove(folder, { recursive: true }); }
+    });
+}
+
+for (const [name, tool] of [["an installed Tool with a code", { id: 1, status: "installed", installed_version: "2.3.4", error_code: "tool.package_held" }],
+    ["a code with package manager text", { id: 1, status: "failed", installed_version: null, error_code: "brew: private output" }],
+    ["a Tool without its code", { id: 1, status: "failed", installed_version: null }]] as const) {
+    Deno.test(`a Tool observation with ${name} cannot reach the terminal result`, async () => {
+        const folder = await Deno.makeTempDir();
+        try {
+            await reports(folder);
+            await Deno.writeTextFile(`${folder}/tools-result.json`, JSON.stringify([tool]));
+            const result = await convergeResult(folder);
+            assertEquals([result.failed_phase, result.tools], ["tools", []]);
         } finally { await Deno.remove(folder, { recursive: true }); }
     });
 }

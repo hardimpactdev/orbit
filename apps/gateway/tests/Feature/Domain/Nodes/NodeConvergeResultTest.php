@@ -92,9 +92,12 @@ it('fails closed on malformed, inconsistent or secret-bearing nested terminal ev
     'wrong failed phase' => [fn (): array => [...converge_receipt('roles'), 'failed_phase' => 'agent']],
     'unbounded code' => [fn (): array => [...converge_receipt('roles'), 'error_code' => 'private-canary']],
     'false cleanup code' => [fn (): array => [...converge_receipt('roles'), 'error_code' => 'node.converge_cleanup_failed']],
-    'null installed version' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => null]])],
-    'empty installed version' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '']])],
-    'duplicate Tool' => [fn (): array => converge_receipt(null, array_fill(0, 2, ['id' => 1, 'status' => 'installed', 'installed_version' => '1.2.3']))],
+    'null installed version' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => null, 'error_code' => null]])],
+    'empty installed version' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '', 'error_code' => null]])],
+    'duplicate Tool' => [fn (): array => converge_receipt(null, array_fill(0, 2, ['id' => 1, 'status' => 'installed', 'installed_version' => '1.2.3', 'error_code' => null]))],
+    'installed Tool with an error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '1.2.3', 'error_code' => 'tool.package_protected']])],
+    'Tool without its error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'failed', 'installed_version' => null]])],
+    'unbounded Tool error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'brew: error: private-canary']])],
 ]);
 
 beforeEach(function (): void {
@@ -109,11 +112,14 @@ beforeEach(function (): void {
 it('projects each admitted Tool independently without failing the parent or changing assignments', function (): void {
     $role = $this->node->roles()->create(['role' => 'app-prod', 'status' => 'active']);
     $before = $role->refresh()->getAttributes();
-    $result = converge_receipt(null, [['id' => $this->tools[0]->id, 'status' => 'failed', 'installed_version' => null], ['id' => $this->tools[1]->id, 'status' => 'installed', 'installed_version' => '2.3.4']]);
+    $result = converge_receipt(null, [['id' => $this->tools[0]->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'tool.package_already_installed'], ['id' => $this->tools[1]->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null]]);
     $operation = app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'result' => $result]);
     expect($operation->status)->toBe(OperationStatus::Succeeded)->and($operation->error_code)->toBeNull()
         ->and($operation->lock_key)->toBeNull()->and($operation->result)->toBe($result)
         ->and($this->tools[0]->refresh()->status->value)->toBe('failed')->and($this->tools[0]->installed_version)->toBe('1.0.0')
+        // The row shows the helper's refusal, not the generic update failure, and the stored result names it.
+        ->and($this->tools[0]->error_code)->toBe('tool.package_already_installed')
+        ->and($operation->result['tools'][0]['error_code'])->toBe('tool.package_already_installed')
         ->and($this->tools[1]->refresh()->status->value)->toBe('installed')->and($this->tools[1]->installed_version)->toBe('2.3.4')
         ->and($role->refresh()->getAttributes())->toBe($before);
     $again = app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'result' => $result]);
@@ -122,7 +128,7 @@ it('projects each admitted Tool independently without failing the parent or chan
 
 it('keeps each Instance container without Chromium\'s trust store and its reason in a successful Operation result', function (): void {
     // docs/reference/development-containers.md#trust: one container's own state never fails the converge; the result names it.
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
     $listed = [['container' => 'orbit-instances/instance-7', 'reason' => 'version mismatch: 0.25.5-3 != 0.26.2-2'],
         ['container' => 'orbit-instances/instance-8', 'reason' => 'path refused: /home/agent/.pki/nssdb/pkcs11.txt is symlink'],
         ['container' => 'orbit-instances-nested/instance-9', 'reason' => 'no agent home'],
@@ -142,7 +148,7 @@ it('keeps each Instance container without Chromium\'s trust store and its reason
 });
 
 it('does not project unadmitted or incomplete Tool receipts', function (string $case): void {
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
     if ($case === 'unadmitted') {
         $observations[0]['id'] = 999999;
     } else {
@@ -154,7 +160,7 @@ it('does not project unadmitted or incomplete Tool receipts', function (string $
 })->with(['unadmitted', 'incomplete']);
 
 it('rolls back Tool projection if the terminal evidence belongs to another run', function (): void {
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
     expect(fn () => app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'run_id' => 'another-run', 'result' => converge_receipt(null, $observations)]))->toThrow(ResourceOperationException::class, 'another Swamp run');
     expect($this->tools[0]->refresh()->installed_version)->toBe('1.0.0')->and($this->operation->refresh()->status)->toBe(OperationStatus::Running);
 });
@@ -174,7 +180,7 @@ it('withdraws recorded Gateway DNS ownership after a separate VPN joins and leav
     $input = $this->operation->input;
     $input['_converge']['intent']['roles'] = [['runtime' => ['gateway_dns' => $local]]];
     $this->operation->update(['input' => $input]);
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0.0'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0.0', 'error_code' => null])->all();
     app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'result' => converge_receipt(null, $observations)]);
     expect($state->owned($this->node->id))->toBeTrue();
 
@@ -355,7 +361,7 @@ it('refuses an unchanged phase that cannot skip, follows a failure or reports wo
 
         return $receipt;
     }],
-    'unchanged tools with observations' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '1']], ['tools'])],
+    'unchanged tools with observations' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '1', 'error_code' => null]], ['tools'])],
     'digest of input' => [fn (): array => converge_receipt(null, [], [], ['input' => str_repeat('a', 64)])],
     'digest not hex' => [fn (): array => converge_receipt(null, [], [], ['agent' => 'secret'])],
     'no digests' => [function (): array {
@@ -382,7 +388,7 @@ it('keeps the full-scope digests across a scoped converge and drops each phase i
     $full = array_combine(NodeConvergeResult::Skippable, array_map(static fn (string $c): string => str_repeat($c, 64), ['a', 'b', 'c', 'd', 'e']));
     $scoped = array_fill_keys(NodeConvergeResult::Skippable, str_repeat('f', 64));
     $projection = app(NodeConvergeProjection::class);
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
     $projection->apply($this->operation, [...$this->native, 'result' => converge_receipt(null, $observations, [], $full)]);
     expect($this->node->refresh()->converge_digests)->toBe($full)
         ->and($this->node->converge_digests_full)->toBeTrue();
@@ -437,7 +443,7 @@ it('renews the recorded host approval only when the converge that captured it su
     $this->node->forceFill(['release_inputs' => ['host' => $prior]])->saveQuietly();
     $snapshot = $this->operation->input['_converge'] + ['release_inputs' => ['roles' => [], 'host' => $full ? $desired : null]];
     $this->operation->update(['input' => ['_converge' => $snapshot]]);
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
 
     $operation = app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native,
         'status' => $failure === null ? 'succeeded' : 'failed', 'result' => converge_receipt($failure, $observations)]);
@@ -454,7 +460,7 @@ it('retains the deferred T3 receipt without crediting its role, then credits an 
     $role = $this->node->roles()->create(['role' => 'app-dev', 'status' => 'active']);
     $snapshot = $this->operation->input['_converge'] + ['release_inputs' => ['roles' => [$role->id => str_repeat('a', 64)], 'host' => null]];
     $this->operation->update(['input' => ['_converge' => $snapshot]]);
-    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4'])->all();
+    $observations = $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null])->all();
     $result = converge_receipt(null, $observations, [], ['roles' => str_repeat('b', 64)]);
     $deferred = ['orbit-instances/instance-7'];
     $projection = app(NodeConvergeProjection::class);
@@ -480,7 +486,7 @@ it('records each apt repository by its own reported publication, and leaves one 
         'error_code' => 'tool.repository_unconfirmed', 'operation_id' => $this->operation->id]);
 
     app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => $failure === null ? 'succeeded' : 'failed',
-        'result' => converge_receipt($failure, $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0.0'])->all())
+        'result' => converge_receipt($failure, $this->tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0.0', 'error_code' => null])->all())
             + ['repositories' => $reported]]);
 
     expect([$record->refresh()->status->value, $record->error_code])->toBe([$status, $code]);

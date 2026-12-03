@@ -119,11 +119,18 @@
       register: tool_verified
     - name: Record only the bounded successful observation
       ansible.builtin.set_fact:
-        tool_results: "{{ tool_results + [{'id': tool.id, 'status': 'installed', 'installed_version': (tool_verified.stdout | from_json).installed_version}] }}"
+        tool_results: "{{ tool_results + [{'id': tool.id, 'status': 'installed', 'installed_version': (tool_verified.stdout | from_json).installed_version, 'error_code': none}] }}"
   rescue:
+    # The failure names its code only when the Tool helper refused (its stdout is exactly `{"error_code":"tool.…"}`, converge_tool.ts) or an
+    # assert's message is a code (tool.repository_failed). Any other failure, a package manager command or a timeout, names none: package
+    # manager output never reaches the result, and the Gateway records the generic install or update failure.
     - name: Record this Tool failure and continue the loop
+      vars:
+        tool_failure_codes: >-
+          {{ (ansible_failed_result.stdout | default('') | string | regex_findall('^\{"error_code":"(tool\.[a-z][a-z0-9_]{1,60})"\}\s*$'))
+             + (ansible_failed_result.msg | default('') | string | regex_findall('^(tool\.[a-z][a-z0-9_]{1,60})$')) }}
       ansible.builtin.set_fact:
-        tool_results: "{{ tool_results + [{'id': tool.id, 'status': 'failed', 'installed_version': none}] }}"
+        tool_results: "{{ tool_results + [{'id': tool.id, 'status': 'failed', 'installed_version': none, 'error_code': tool_failure_codes | first | default(none, true)}] }}"
 - name: Checkpoint completed Tool observations
   ansible.builtin.copy:
     dest: "{{ orbit_run }}/tools-result.json"

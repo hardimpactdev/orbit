@@ -20,7 +20,10 @@ const DeferredRestarts = z.array(z.string().regex(/^[a-z0-9-]{1,63}\/[A-Za-z0-9-
 export const Result = z.object({
     phases: z.array(z.object({ name: z.enum(phases), status: z.enum(["succeeded", "failed", "skipped", "unchanged"]), changed: z.number().int().nonnegative(), elapsed_seconds: z.number().finite().nonnegative() }).strict()).length(7),
     changed: z.number().int().nonnegative(), elapsed_seconds: z.number().finite().nonnegative(), cleanup_complete: z.boolean(),
-    tools: z.array(z.object({ id: z.number().int().positive(), status: z.enum(["installed", "failed"]), installed_version: z.string().min(1).max(255).regex(/^[^\x00-\x20\x7f]+$/).nullable() }).strict().refine((tool) => tool.status === "failed" || tool.installed_version !== null)).max(10000),
+    // A failed Tool names the code of the Tool helper's refusal, or null for a failure that names none (node-converge-tool.yml).
+    tools: z.array(z.object({ id: z.number().int().positive(), status: z.enum(["installed", "failed"]), installed_version: z.string().min(1).max(255).regex(/^[^\x00-\x20\x7f]+$/).nullable(),
+        error_code: z.string().regex(/^tool\.[a-z][a-z0-9_]{1,60}$/).nullable() }).strict()
+        .refine((tool) => tool.status === "failed" || (tool.installed_version !== null && tool.error_code === null))).max(10000),
     // Each apt repository the phase published or removed, as that repository's own add or removal (docs/reference/tools.md#apt-repositories).
     repositories: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/).max(63), status: z.enum(["ready", "failed", "removed"]),
         error_code: z.enum(["tool.repository_key_mismatch", "tool.repository_unavailable", "tool.repository_failed", "tool.repository_remove_failed"]).nullable() }).strict()

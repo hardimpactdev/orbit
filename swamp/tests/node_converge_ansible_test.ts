@@ -602,9 +602,10 @@ Deno.test("with a working Tool helper, a refused Tool is marked failed alone and
         assertMatch(phase.output, /tool\.manager_unsupported/);
         assertMatch(phase.output, /tool\.package_already_installed/);
         assertMatch(phase.output, /Refresh applicable apt candidate metadata[\s\S]*?skipping: \[localhost\]/);
-        assertEquals(phase.recorded, [{ id: 3, status: "failed", installed_version: null },
-            { id: 4, status: "failed", installed_version: null }, { id: 5, status: "installed", installed_version: observed },
-            { id: 6, status: "installed", installed_version: dashVersion }, { id: 7, status: "failed", installed_version: null }]);
+        // Each refusal names its code, whichever task of the Tool raised it.
+        assertEquals(phase.recorded, [{ id: 3, status: "failed", installed_version: null, error_code: "tool.package_protected" },
+            { id: 4, status: "failed", installed_version: null, error_code: "tool.manager_unsupported" }, { id: 5, status: "installed", installed_version: observed, error_code: null },
+            { id: 6, status: "installed", installed_version: dashVersion, error_code: null }, { id: 7, status: "failed", installed_version: null, error_code: "tool.package_already_installed" }]);
     } finally { await Deno.remove(folder, { recursive: true }); }
 });
 
@@ -688,7 +689,7 @@ switch (mode) {
         const tool = { id: 3, manager: "apt", package: "tree", desired_version: "2.0", protected: [], repository: null };
         const phase = await toolsPhase(folder, Deno.execPath(), [tool], helper);
         assertEquals(phase.code, 0, phase.output);
-        assertEquals(phase.recorded, [{ id: 3, status: "installed", installed_version: "2.0" }], phase.output);
+        assertEquals(phase.recorded, [{ id: 3, status: "installed", installed_version: "2.0", error_code: null }], phase.output);
         assertEquals((await Deno.readTextFile(refresh)).trim(), "root");
         // The preference contract, read from what each task does rather than how it is named or how many tasks there are: a repository's
         // add computes its held preferences on the control host and writes them before anything of the repository is published; a Tool

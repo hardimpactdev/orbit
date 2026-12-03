@@ -172,7 +172,7 @@ it('publishes the catalog repository its enrolled Tools reference in a file-mode
 
     $converge->update(['state' => ['swamp_run_id' => 'converge-run']]);
     app(ToolConvergeProjection::class)->apply($converge, ['run_id' => 'converge-run', 'status' => 'succeeded', 'started_at' => now()->toAtomString(), 'finished_at' => now()->toAtomString(),
-        'result' => ['succeeded' => true, 'changed' => 2, 'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0']],
+        'result' => ['succeeded' => true, 'changed' => 2, 'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]],
             'repositories' => [['name' => 'vendor', 'status' => 'ready', 'error_code' => null]], 'cleanup_complete' => true]]);
 
     repositoryApi('GET', "apt-repositories/{$vendor->id}")->assertJsonPath('data.status', 'ready')->assertJsonPath('data.tool_count', 1);
@@ -340,7 +340,7 @@ it('publishes an unconfirmed repository in a database-mode convergence, which co
     expect($converge->input['intent']['repositories'])->toBe([['id' => $vendor->id, 'repository' => ['name' => 'vendor', ...$this->definition], 'repository_packages' => ['tree'], 'ready' => false]]);
     $converge->update(['state' => ['swamp_run_id' => 'converge-run']]);
     app(ToolConvergeProjection::class)->apply($converge, ['run_id' => 'converge-run', 'status' => 'succeeded', 'started_at' => now()->toAtomString(), 'finished_at' => now()->toAtomString(),
-        'result' => ['succeeded' => true, 'changed' => 1, 'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0']],
+        'result' => ['succeeded' => true, 'changed' => 1, 'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]],
             'repositories' => [['name' => 'vendor', 'status' => 'ready', 'error_code' => null]], 'cleanup_complete' => true]]);
 
     repositoryApi('GET', "apt-repositories/{$vendor->id}")->assertJsonPath('data.status', 'ready');

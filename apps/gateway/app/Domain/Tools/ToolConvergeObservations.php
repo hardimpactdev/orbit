@@ -14,6 +14,9 @@ use Illuminate\Support\Facades\Validator;
 
 final readonly class ToolConvergeObservations
 {
+    /** The code a failed Tool's observation names: the Tool helper's refusal (docs/reference/tools.md#convergence-failures). */
+    public const string ErrorCodePattern = '/\A(tool\.[a-z][a-z0-9_]{1,60})\z/D';
+
     /** @param array<int, array<string, mixed>> $plans
      * @return list<array<string, mixed>>
      */
@@ -21,10 +24,11 @@ final readonly class ToolConvergeObservations
     {
         $valid = Validator::make(['tools' => $raw], [
             'tools' => ['present', 'array', 'list', 'max:10000'],
-            'tools.*' => ['required', 'array:id,status,installed_version'],
+            'tools.*' => ['required', 'array:id,status,installed_version,error_code'],
             'tools.*.id' => ['required', 'integer', 'min:1', 'distinct:strict'],
             'tools.*.status' => ['required', 'in:installed,failed'],
             'tools.*.installed_version' => ['present', 'nullable', 'string', 'max:255', 'not_regex:/[\x00-\x20\x7f]/'],
+            'tools.*.error_code' => ['present', 'nullable', 'string', 'regex:'.self::ErrorCodePattern],
         ]);
         if (! is_array($raw) || $valid->fails() || ($complete && count($raw) !== count($plans))) {
             $this->invalid();
@@ -35,7 +39,7 @@ final readonly class ToolConvergeObservations
             $id = $observation['id'];
             $plan = is_int($id) ? ($plans[$id] ?? null) : null;
             $version = $observation['installed_version'];
-            if ($plan === null || ($observation['status'] === 'installed' && ! is_string($version))) {
+            if ($plan === null || ($observation['status'] === 'installed' && (! is_string($version) || $observation['error_code'] !== null))) {
                 $this->invalid();
             }
             $desired = $plan['desired_version'] ?? null;
@@ -68,11 +72,13 @@ final readonly class ToolConvergeObservations
                 continue;
             }
             $installed = $observation['status'] === 'installed';
-            $repair = $tool->installed_version !== null || ($plan['tool_status'] ?? null) === ToolStatus::Installed->value
-                || $tool->failed_operation === ToolOperation::Update;
+            // A failure is an update's when the Tool was installed: a version Orbit observed, or the status it had at admission. A Tool
+            // that never was installed fails its install, whatever an earlier failure was called.
+            $repair = $tool->installed_version !== null || ($plan['tool_status'] ?? null) === ToolStatus::Installed->value;
+            // The failure names the helper's refusal; one that names none, such as a package manager command, is the generic install or update failure.
             $state = ['status' => $installed ? ToolStatus::Installed : ToolStatus::Failed,
                 'failed_operation' => $installed ? null : ($repair ? ToolOperation::Update : ToolOperation::Install),
-                'error_code' => $installed ? null : (($plan['manager_unavailable'] ?? false) ? 'tool.manager_unsupported' : ($repair ? 'tool.update_failed' : 'tool.install_failed'))];
+                'error_code' => $installed ? null : ($observation['error_code'] ?? ($repair ? 'tool.update_failed' : 'tool.install_failed'))];
             // An observation never changes the Tool's repository: only an admission sets it.
             $tool->receive($operation->id, $state, owned: $installed && array_key_exists('owned', $plan) ? true : null,
                 version: ValidatedData::nullableString($observation['installed_version']), observed: is_string($observation['installed_version']));

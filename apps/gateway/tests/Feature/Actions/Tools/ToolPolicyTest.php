@@ -276,7 +276,7 @@ it('can cancel or repair a pinned first install after manager setup failed', fun
         $plans = array_column(app(ToolConvergeIntent::class)->capture($node), null, 'id');
         $observations = app(ToolConvergeObservations::class);
         $observations->record(policyConvergence($node), $plans, $observations->validate([
-            ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '5.18.0'],
+            ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '5.18.0', 'error_code' => null],
         ], $plans, true));
         $tool->refresh();
         expect($tool->manager->status->value)->toBe('active');
@@ -409,6 +409,41 @@ it('holds admissions for retained timeout locks and old admitted Tools without h
     expect($policy->change('file', $path)['mode'])->toBe('file');
 });
 
+it('records the code a failed convergence observation names, and classes a failure by whether the Tool was installed, not by an earlier failure', function (): void {
+    // docs/reference/tools.md#convergence-failures
+    policySwamp();
+    $node = policyNode('dev');
+    $tree = policyTool($node, 'tree', null);
+    $manager = ToolManagerRecord::query()->create(['node_id' => $node->id, 'name' => 'brew', 'status' => 'active']);
+    // fzf as tool 41 stood: failed at an update, never observed installed, so the helper refuses its present, unowned package every run.
+    $fzf = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $manager->id, 'package' => 'fzf', 'status' => 'failed',
+        'failed_operation' => ToolOperation::Update, 'error_code' => 'tool.update_failed', 'owned' => false]);
+    $plans = array_column(app(ToolConvergeIntent::class)->capture($node), null, 'id');
+    $results = app(ToolConvergeObservations::class);
+    $record = fn (array $observations) => $results->record(policyConvergence($node), $plans, $results->validate($observations, $plans, false));
+
+    $record([['id' => $fzf->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'tool.package_already_installed']]);
+    expect($fzf->refresh()->error_code)->toBe('tool.package_already_installed')->and($fzf->failed_operation)->toBe(ToolOperation::Install);
+
+    // A failure that names no code, a package manager command, is the generic one of its operation: install for the Tool that never was
+    // installed (the earlier update failure does not carry over), update for the one that was.
+    $record([['id' => $fzf->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+        ['id' => $tree->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null]]);
+    expect($fzf->refresh()->error_code)->toBe('tool.install_failed')->and($fzf->failed_operation)->toBe(ToolOperation::Install)
+        ->and($tree->refresh()->error_code)->toBe('tool.update_failed')->and($tree->failed_operation)->toBe(ToolOperation::Update);
+
+    // A refusal on the installed Tool is named too, and a later success clears it.
+    $record([['id' => $tree->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'tool.package_held']]);
+    expect($tree->refresh()->error_code)->toBe('tool.package_held')->and($tree->failed_operation)->toBe(ToolOperation::Update);
+    $record([['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0-1', 'error_code' => null]]);
+    expect($tree->refresh()->error_code)->toBeNull()->and($tree->failed_operation)->toBeNull();
+
+    foreach ([['status' => 'installed', 'installed_version' => '1.0-1', 'error_code' => 'tool.package_held'],
+        ['status' => 'failed', 'installed_version' => null, 'error_code' => 'brew: private output'], ['status' => 'failed', 'installed_version' => null]] as $invalid) {
+        expect(fn () => $results->validate([['id' => $tree->id, ...$invalid]], $plans, false))->toThrow(ResourceOperationException::class);
+    }
+});
+
 it('keeps an unavailable cask local and a failed existing Tool repair eligible for direct correction', function (): void {
     policySwamp();
     $node = policyNode('dev');
@@ -420,8 +455,9 @@ it('keeps an unavailable cask local and a failed existing Tool repair eligible f
     expect($plans[$cask->id]['manager_unavailable'])->toBeTrue()->and($plans[$tree->id]['manager'])->toBe('apt');
     $results = app(ToolConvergeObservations::class);
     $failed = $results->validate([
-        ['id' => $tree->id, 'status' => 'failed', 'installed_version' => '1.0-1'],
-        ['id' => $cask->id, 'status' => 'failed', 'installed_version' => null],
+        ['id' => $tree->id, 'status' => 'failed', 'installed_version' => '1.0-1', 'error_code' => null],
+        // The helper refuses a manager the Node cannot run before any command, and the observation names that refusal.
+        ['id' => $cask->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'tool.manager_unsupported'],
     ], $plans, true);
     $results->record(policyConvergence($node), $plans, $failed);
     expect($cask->refresh()->installed_version)->toBe('1.5.13,600')->and($cask->error_code)->toBe('tool.manager_unsupported')
@@ -445,7 +481,7 @@ it('records a successful cask build change as a change in both executors', funct
     $tool->update(['desired_version' => '1.5.13,602']);
     $plans = array_column(app(ToolConvergeIntent::class)->capture($node), null, 'id');
     $results = app(ToolConvergeObservations::class);
-    $observed = $results->validate([['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5.13,602']], $plans, true);
+    $observed = $results->validate([['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5.13,602', 'error_code' => null]], $plans, true);
     $results->record(policyConvergence($node), $plans, $observed);
     expect($tool->refresh()->installed_version)->toBe('1.5.13,602');
 });
@@ -515,7 +551,7 @@ it('never grants uninstall authority to a first install whose retry Orbit refuse
     } else {
         $plans = array_column(app(ToolConvergeIntent::class)->capture($node), null, 'id');
         $observations = app(ToolConvergeObservations::class);
-        $observations->record(policyConvergence($node), $plans, $observations->validate([['id' => $tool->id, 'status' => 'failed', 'installed_version' => null]], $plans, false));
+        $observations->record(policyConvergence($node), $plans, $observations->validate([['id' => $tool->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null]], $plans, false));
         expect($tool->refresh()->error_code)->toBe('tool.install_failed');
     }
     expect($tool->installed_version)->toBeNull();
@@ -655,7 +691,7 @@ it('records ownership only from a successful install, adoption or converged inst
         ->toThrow(fn (ToolOperationException $error) => expect($error->errorCode)->toBe('tool.state_invalid'));
     $plans = array_column(app(ToolConvergeIntent::class)->capture($node), null, 'id');
     $observations = app(ToolConvergeObservations::class);
-    $observations->record(policyConvergence($node), $plans, $observations->validate([['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.10']], $plans, false));
+    $observations->record(policyConvergence($node), $plans, $observations->validate([['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null]], $plans, false));
     expect($nano->refresh()->owned)->toBeTrue()
         ->and($operations->execute('remove', $node->id, 'apt', 'nano', null, $nano)->input['package_owned'])->toBeTrue();
 });
@@ -870,7 +906,7 @@ it('records a convergence acquisition read after its deadline as on time, withou
     $tree = policyTool($node, 'tree', '1.0');
     $tree->update(['owned' => false, 'status' => 'failed', 'failed_operation' => 'install', 'installed_version' => null]);
     $plans = app(ToolConvergeIntent::class)->capture($node);
-    $observed = [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0']];
+    $observed = [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]];
     if ($kind === 'tool.converge') {
         $operation = app(StartToolConvergeAction::class)->execute($node, 'test', [$tree->id]);
         $report = ['succeeded' => true, 'changed' => 1, 'tools' => $observed, 'cleanup_complete' => true];
@@ -977,8 +1013,8 @@ it('records each repository a late convergence report published as its own add, 
     $operation = $kind === 'tool.converge' ? app(StartToolConvergeAction::class)->execute($node, 'test') : policyNodeConverge($node);
     expect($record->refresh()->ready())->toBeFalse()->and($operation->input['intent']['repositories'] ?? $operation->input['_converge']['intent']['repositories'])->toHaveCount(1);
     $published = [['name' => 'proof', 'status' => 'ready', 'error_code' => null]];
-    $observed = $phase === 'skipped' ? [] : [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.10'],
-        ...($phase === 'finished' ? [['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.10']] : [])];
+    $observed = $phase === 'skipped' ? [] : [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null],
+        ...($phase === 'finished' ? [['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null]] : [])];
     if ($kind === 'tool.converge') {
         $report = ['succeeded' => $phase === 'finished', 'changed' => 0, 'tools' => $observed, 'repositories' => $published, 'cleanup_complete' => true];
         $jobs = [['name' => 'tools', 'status' => $phase === 'finished' ? 'succeeded' : 'failed', 'steps' => [['name' => 'Report Tool converge', 'status' => 'succeeded', 'outputs' => ['stdout' => json_encode($report)]]]]];
@@ -1036,7 +1072,7 @@ it('lets a stale receipt change only what no newer receipt changed', function (s
     $newer->update(['lock_key' => null]);
     if ($older->kind === 'tool.converge') {
         policyReadRun($older, 'succeeded', [], 2, [['name' => 'tools', 'status' => 'succeeded', 'steps' => [['name' => 'Report Tool converge', 'status' => 'succeeded',
-            'outputs' => ['stdout' => json_encode(['succeeded' => true, 'changed' => 0, 'tools' => [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0']], 'cleanup_complete' => true])]]]]]);
+            'outputs' => ['stdout' => json_encode(['succeeded' => true, 'changed' => 0, 'tools' => [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]], 'cleanup_complete' => true])]]]]]);
     } else {
         policyReadRun($older, 'succeeded', $installed('1.0'), late: 2);
     }
@@ -1139,7 +1175,7 @@ it('never lets a preceding-release receipt read after the upgrade acquire a pack
             'installed_version' => '1.0', 'protected' => []];
         $operation = Operation::query()->create(['kind' => 'node.converge', 'target_type' => 'node_footprint', 'target_id' => $node->id, 'node_id' => $node->id,
             'status' => 'running', 'lock_key' => 'converge-old', 'input' => ['_converge' => ['intent' => ['tools' => [$plan], 'repositories' => []]]]]);
-        policyReadRun($operation, 'succeeded', [], -2, policyConvergeJobs($operation, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0']]));
+        policyReadRun($operation, 'succeeded', [], -2, policyConvergeJobs($operation, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]]));
     }
     expect($tool->refresh()->owned)->toBeFalse()
         ->and(app(StartToolOperationAction::class)->execute('remove', $node->id, 'apt', 'tree', null, $tool)->input['package_owned'])->toBeFalse();
@@ -1160,7 +1196,7 @@ it('never lets an older convergence read late decide a repository that a newer a
         'finished_at' => now()->toAtomString(), 'result' => ['succeeded' => $added, 'changed' => 0, 'tools' => [], 'repositories' => $outcome($added), 'cleanup_complete' => true]]);
     expect($record->refresh()->status->value)->toBe($added ? 'ready' : 'failed');
 
-    $observed = $tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.10'])->all();
+    $observed = $tools->map(fn (Tool $tool): array => ['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null])->all();
     policyReadRun($older, 'succeeded', [], 2, policyConvergeJobs($older, $observed, 'succeeded', $outcome(! $added)));
     expect($record->refresh()->status->value)->toBe($added ? 'ready' : 'failed');
 })->with(['tool.converge', 'node.converge'])->with(['the add succeeded' => [true], 'the add failed' => [false]]);
@@ -1176,9 +1212,9 @@ it('keeps the desired state of the newest admission when an older convergence re
     policyFile([$entry('2.0')], $path);
     $newer = app(StartToolConvergeAction::class)->execute($node, 'test');
     expect($tool->refresh()->desired_version)->toBe('2.0');
-    policyReadRun($newer, 'succeeded', [], -2, policyConvergeJobs($newer, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.0']]));
+    policyReadRun($newer, 'succeeded', [], -2, policyConvergeJobs($newer, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '2.0', 'error_code' => null]]));
     app(ManageToolPolicyAction::class)->change('database', null);
-    policyReadRun($older, 'succeeded', [], 2, policyConvergeJobs($older, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0']]));
+    policyReadRun($older, 'succeeded', [], 2, policyConvergeJobs($older, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]]));
     expect($tool->refresh()->only(['desired_version', 'installed_version']))->toBe(['desired_version' => '2.0', 'installed_version' => '2.0'])
         ->and(app(ToolConvergeIntent::class)->capture($node)[0]['desired_version'])->toBe('2.0');
 });
@@ -1302,15 +1338,15 @@ it('counts every valid observation of a partial convergence, and a checkpointed 
     $nano = policyTool($node, 'nano', '1.0');
     $nano->update(['owned' => false, 'status' => 'failed', 'failed_operation' => 'install', 'installed_version' => null]);
     $operation = $kind === 'node.converge' ? policyNodeConverge($node) : app(StartToolConvergeAction::class)->execute($node, 'test');
-    policyReadRun($operation, 'failed', [], -2, policyConvergeJobs($operation, [['id' => $tree->id, 'status' => 'failed', 'installed_version' => null],
-        ['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.0']], 'failed'));
+    policyReadRun($operation, 'failed', [], -2, policyConvergeJobs($operation, [['id' => $tree->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+        ['id' => $nano->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]], 'failed'));
     expect($tree->refresh()->status->value)->toBe('failed')->and($nano->refresh()->only(['owned', 'installed_version']))->toBe(['owned' => true, 'installed_version' => '1.0']);
     if ($kind === 'tool.converge') {
         $htop = policyTool($node, 'htop', '1.0');
         $htop->update(['owned' => false, 'status' => 'failed', 'failed_operation' => 'install', 'installed_version' => null]);
         Operation::query()->whereNotNull('lock_key')->update(['lock_key' => null]);
         $cancelled = app(StartToolConvergeAction::class)->execute($node, 'test', [$htop->id]);
-        $checkpoint = ['succeeded' => false, 'changed' => 1, 'tools' => [['id' => $htop->id, 'status' => 'installed', 'installed_version' => '1.0']], 'cleanup_complete' => true];
+        $checkpoint = ['succeeded' => false, 'changed' => 1, 'tools' => [['id' => $htop->id, 'status' => 'installed', 'installed_version' => '1.0', 'error_code' => null]], 'cleanup_complete' => true];
         policyReadRun($cancelled, 'cancelled', [], -2, [['name' => 'tools', 'status' => 'cancelled', 'steps' => [['name' => 'Converge tools', 'status' => 'cancelled'],
             ['name' => 'Report Tool converge', 'status' => 'succeeded', 'outputs' => ['stdout' => json_encode($checkpoint)]]]]]);
         expect($htop->refresh()->owned)->toBeTrue()
@@ -1631,7 +1667,7 @@ it('orders a version by the reading a decision made and a link by what the Tool 
         'Decode package state' => ['succeeded', ['compliant' => true, 'present' => true, 'installed_version' => $version]], 'Assert package state' => ['succeeded']];
     if ($history === 'O4') {
         // The convergence's plan captured the adopted link, so the adoption came first and its report of 1.5 is the newer reading.
-        policyReadRun($open, 'succeeded', [], 2, policyConvergeJobs($open, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5']]));
+        policyReadRun($open, 'succeeded', [], 2, policyConvergeJobs($open, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5', 'error_code' => null]]));
         expect($tool->refresh()->installed_version)->toBe('1.5');
 
         return;
@@ -1661,7 +1697,7 @@ it('never lets a receipt read on time or late change the repository a migrated T
     $node = Node::query()->findOrFail($h['node_id']);
     $repository = $tool->apt_repository_id;
     // The convergence's plan predates the reference (it carries no repository_id); its report records the version and nothing else.
-    policyReadRun($open, 'succeeded', [], $late, policyConvergeJobs($open, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5']]));
+    policyReadRun($open, 'succeeded', [], $late, policyConvergeJobs($open, [['id' => $tool->id, 'status' => 'installed', 'installed_version' => '1.5', 'error_code' => null]]));
 
     expect($tool->refresh()->only(['installed_version', 'apt_repository_id']))->toBe(['installed_version' => '1.5', 'apt_repository_id' => $repository]);
     policyApi($node, 'GET', "apt-repositories/{$repository}")->assertOk()->assertJsonPath('data.tool_count', 1);
@@ -1680,7 +1716,7 @@ it('never lets an older direct or convergence receipt undo the repository a newe
     expect($tree->refresh()->apt_repository_id)->toBe($repository->id);
 
     if ($kind === 'tool.converge') {
-        policyReadRun($older, 'succeeded', [], 2, policyConvergeJobs($older, [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.10']]));
+        policyReadRun($older, 'succeeded', [], 2, policyConvergeJobs($older, [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null]]));
     } else {
         policyReadRun($older, 'succeeded', ['Choose package action' => ['succeeded', ['ready' => true, 'mutate' => true, 'installed_version' => '1.0']],
             'Apply the package' => ['succeeded'], 'Check apt package' => ['succeeded'],

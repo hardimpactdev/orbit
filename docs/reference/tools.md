@@ -96,6 +96,14 @@ Run `orbit tool:converge --node=ID` on Linux or macOS to reconcile only the Node
 
 Linux full [`node:converge`](/cli/node/converge) includes all eligible Tools; role-only and base-only runs do not. Use `--tool-id=ID` on `tool:converge` to select specific memberships without resolving unrelated catalog entries. Convergence first publishes each [apt repository](#apt-repositories) its selected Tools reference, then reconciles the packages. Convergence runs Ansible from the Swamp control Node over pinned SSH. The phase deadline scales with the number of selected Tools, up to the execution limit. If the phase times out, Orbit retains completed Tool observations. Direct package installs, updates, and removals use native SSH with the same admission and package policy.
 
+### Convergence failures
+
+A convergence judges each Tool alone: one that fails stays failed, and the others still converge. The Tool's row shows why in `error_code`, and the Operation result names the same code on that Tool's observation (`tools[].error_code`).
+
+The code is the Tool helper's refusal when it refused the Tool, such as `tool.package_already_installed` for a package already on the Node that Orbit does not own (repair it with `tool:adopt`), `tool.package_protected`, `tool.manager_unsupported` or `tool.package_held`. A failed apt repository add stops its Tools with `tool.repository_failed`. A failure that names no code, such as a package manager command that failed or a timeout, shows the generic `tool.install_failed` or `tool.update_failed`. Package manager output never reaches the result.
+
+The failure is an update's when the Tool was installed, by an observed version or by its status at admission, and an install's otherwise. An earlier failure of a Tool that was never installed does not make a later one an update.
+
 ## Where Tools run and Tool Managers
 
 Tools run on active SSH-managed Nodes with a WireGuard IP and pinned SSH host fingerprint (`tool.node_inactive` or `tool.node_unmanaged`, 409, otherwise). The managers are fixed in code:

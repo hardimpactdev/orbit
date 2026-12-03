@@ -146,7 +146,7 @@ it('admits a converge that selects a failed release Tool beside an apt Tool and 
     $converge->update(['state' => ['swamp_run_id' => 'fixture']]);
     $done = app(ToolConvergeProjection::class)->apply($converge, ['run_id' => 'fixture', 'status' => 'succeeded', 'started_at' => now()->toAtomString(),
         'finished_at' => now()->toAtomString(), 'result' => ['succeeded' => true, 'changed' => 0, 'cleanup_complete' => true,
-            'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0-1']]]]);
+            'tools' => [['id' => $tree->id, 'status' => 'installed', 'installed_version' => '1.0-1', 'error_code' => null]]]]);
     expect($done->result)->toMatchArray(['outcome' => 'applied', 'release_operations' => [$retry->id]]);
 });
 
