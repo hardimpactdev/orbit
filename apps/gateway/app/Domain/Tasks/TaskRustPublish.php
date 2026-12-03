@@ -20,6 +20,7 @@ use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -71,7 +72,7 @@ final readonly class TaskRustPublish
         }
         $state = $operation->state ?? [];
         $state[self::Provider] = $draft;
-        $state['swamp_start']['workflow'] = self::Workflow;
+        $state['swamp_start'] = [...ValidatedData::object($state['swamp_start']), 'workflow' => self::Workflow];
         $this->store->change($operation, ['state' => $state]);
         app(SwampDispatch::class)->start($operation);
     }
@@ -84,15 +85,17 @@ final readonly class TaskRustPublish
     /** @param array<string,mixed> $data */
     public function qualified(Operation $operation, array $data): Operation
     {
-        $run = $data['run_id'];
+        $run = ValidatedData::string($data['run_id']);
         $input = $operation->input;
-        $draft = $operation->state[self::Provider];
-        $range = json_decode($data['result']['publish_identity'] ?? 'null', true);
+        $draft = ValidatedData::object($operation->state[self::Provider] ?? null);
+        $result = ValidatedData::object($data['result'] ?? []);
+        $range = json_decode(ValidatedData::nullableString($result['publish_identity'] ?? null) ?? 'null', true);
+        $workspace = ValidatedData::object($input['workspace']);
         $started = NativeRunTimestamp::parse($data['started_at'] ?? null);
         $finished = NativeRunTimestamp::parse($data['finished_at'] ?? null);
         $deadline = OperationRunBudgets::deadline($operation);
         if (! is_array($range) || ($range['head'] ?? null) !== $input['commit']
-            || ($range['tree'] ?? null) !== $input['tree'] || ($range['start'] ?? null) !== $input['workspace']['start']
+            || ($range['tree'] ?? null) !== $input['tree'] || ($range['start'] ?? null) !== $workspace['start']
             || ! is_string($digest = $range['objects_sha256'] ?? null) || preg_match('/\A[a-f0-9]{64}\z/D', $digest) !== 1
             || $started === null || $finished === null || $deadline === null
             || $finished->lessThan($started) || $finished->greaterThan($deadline) || ! $deadline->isFuture()) {
@@ -102,15 +105,15 @@ final readonly class TaskRustPublish
         if ($operation->cancel_requested_at !== null) {
             return $this->refuse($operation, $data, 'tasks.publish_failed');
         }
-        $recipient = self::recipient($operation->node_id);
-        if ($recipient === null || $this->read($input) !== $draft) {
+        $recipient = self::recipient(ValidatedData::integer($operation->node_id));
+        if ($recipient === null || ($live = $this->read($input)) === null || $live !== $draft) {
             return $this->refuse($operation, $data, 'tasks.head_moved');
         }
 
         $grant = $this->grant($input, ['contents' => 'write']);
         $bound = false;
         try {
-            $steps = $this->steps($input, $draft['remote'], $digest, $grant, $recipient);
+            $steps = $this->steps($input, $live['remote'], $digest, $grant, $recipient);
             $fresh = DB::transaction(function () use ($operation, $run, $steps, $draft, $grant, &$bound): Operation {
                 $fresh = Operation::query()->lockForUpdate()->findOrFail($operation->id);
                 if ($fresh->status->terminal() || ! self::ownsProvider($fresh) || RustReceiptPlan::owns($fresh)) {
@@ -120,7 +123,7 @@ final readonly class TaskRustPublish
                 if ($fresh->lock_key !== OperationStore::lockKey('task_group', $fresh->target_id) || $fresh->cancel_requested_at !== null) {
                     return $fresh;
                 }
-                $state = $fresh->state;
+                $state = ValidatedData::object($fresh->state);
                 unset($state[self::Provider]);
                 $state['publish_provider_run_id'] = $run;
                 $state['publish_draft'] = $draft;
@@ -146,22 +149,25 @@ final readonly class TaskRustPublish
     private function read(array $input): ?array
     {
         // Qualification intentionally accepts only simple caller text. The stock workflow owns body rewrites and all other cases.
-        $text = $input['pull_request'];
-        $body = $text['body'];
+        $text = ValidatedData::object($input['pull_request']);
+        $body = ValidatedData::string($text['body']);
         if (str_contains($body, '<!-- orbit:base -->') || preg_match('/[^\x09\x0A\x0D\x20-\x7E]/', $body) === 1
             || ($text['draft'] ?? null) !== true || strlen($body) > 65_000) {
             return null;
         }
         $repository = $this->repository($input);
+        $branch = ValidatedData::string($input['branch']);
+        $baseBranch = ValidatedData::string($input['base']);
+        $workspace = ValidatedData::object($input['workspace']);
         $grant = $this->grant($input, ['contents' => 'read', 'pull_requests' => 'read']);
         try {
             $token = $grant->reveal();
-            $base = $this->github->branchHead($token, $repository, $input['base']);
-            $remote = $this->github->branchHead($token, $repository, $input['branch']);
-            if ($base !== $input['workspace']['start'] || $remote === null) {
+            $base = $this->github->branchHead($token, $repository, $baseBranch);
+            $remote = $this->github->branchHead($token, $repository, $branch);
+            if ($base === null || $base !== $workspace['start'] || $remote === null) {
                 return null;
             }
-            $rows = array_values(array_filter($this->github->pullRequestsByHead($token, $repository, $input['branch']),
+            $rows = array_values(array_filter($this->github->pullRequestsByHead($token, $repository, $branch),
                 static fn ($row): bool => $row->state === GitHubPullRequestState::Open));
             if (count($rows) !== 1 || $rows[0]->title !== $text['title']) {
                 return null;
@@ -194,7 +200,7 @@ final readonly class TaskRustPublish
     /** @param array<string,mixed> $input */
     private function repository(array $input): GitHubRepository
     {
-        return GitHubRepository::fromOrigin($input['remote']) ?? throw new RuntimeException('tasks.publish_failed');
+        return GitHubRepository::fromOrigin(ValidatedData::string($input['remote'])) ?? throw new RuntimeException('tasks.publish_failed');
     }
 
     /** @param array<string,mixed> $input
@@ -202,15 +208,15 @@ final readonly class TaskRustPublish
      */
     private function steps(array $input, string $remote, string $digest, GitHubAccessToken $grant, string $recipient): array
     {
-        $workspace = $input['workspace'];
-        $directory = '/run/orbit/task-publish-'.$workspace['snapshot_id'];
+        $workspace = ValidatedData::object($input['workspace']);
+        $directory = '/run/orbit/task-publish-'.ValidatedData::string($workspace['snapshot_id']);
         $identity = ['user' => 'root', 'group' => 'root'];
         $file = [...$identity, 'mode' => '0600'];
         $source = $directory.'/copy.bundle';
         $bundle = $directory.'/candidate.bundle';
         $repository = $directory.'/candidate.git';
-        $ref = 'refs/heads/'.$workspace['branch'];
-        $target = 'refs/heads/'.$input['branch'];
+        $ref = 'refs/heads/'.ValidatedData::string($workspace['branch']);
+        $target = 'refs/heads/'.ValidatedData::string($input['branch']);
         $base = $workspace['start'];
         $credential = $directory.'/credential';
         $line = 'https://x-access-token:'.rawurlencode($grant->reveal()).'@github.com';
@@ -232,7 +238,7 @@ final readonly class TaskRustPublish
                 'recipient_path' => self::RecipientPath, 'sealed' => $sealed, 'sha256' => $credentialHash]],
             'push-candidate' => ['action' => 'git.ref.push', 'input' => ['repository' => $repository, 'url' => $input['remote'], 'ref' => $target,
                 'head' => $input['commit'], 'expected_remote' => $remote, 'budget_ms' => 10_000, 'start' => $base,
-                'objects_sha256' => $digest, 'stable_base' => ['ref' => 'refs/heads/'.$input['base'], 'commit' => $base],
+                'objects_sha256' => $digest, 'stable_base' => ['ref' => 'refs/heads/'.ValidatedData::string($input['base']), 'commit' => $base],
                 'credential_file' => ['path' => $credential, 'sha256' => $credentialHash]],
                 'receipt_expect' => ['ref' => $target, 'head' => $input['commit'], 'objects_sha256' => $digest, 'base_commit' => $base]],
             'remove-publication' => ['action' => 'file.ensure', 'input' => ['state' => 'absent', 'path' => $directory, 'recursive' => true],
@@ -260,19 +266,20 @@ final readonly class TaskRustPublish
     /** @return array<string,mixed> */
     public function outcome(Operation $operation): array
     {
-        $state = $operation->state;
-        $engine = $state['engine'];
-        $outcome = $engine['receipt_outcome'];
-        $grant = $state['publish_grant'];
-        $credential = new GitHubAccessToken(Crypt::decryptString($grant['encrypted']), $grant['expires_at']);
-        $draft = $state['publish_draft'];
-        $status = $outcome['status'];
+        $state = ValidatedData::object($operation->state);
+        $engine = ValidatedData::object($state['engine']);
+        $outcome = ValidatedData::object($engine['receipt_outcome']);
+        $grant = ValidatedData::object($state['publish_grant']);
+        $expires = ValidatedData::string($grant['expires_at']);
+        $credential = new GitHubAccessToken(Crypt::decryptString(ValidatedData::string($grant['encrypted'])), $expires);
+        $draft = ValidatedData::object($state['publish_draft']);
+        $status = ValidatedData::string($outcome['status']);
         $result = [];
         if ($status === 'succeeded') {
             $live = $this->read($operation->input);
             $draft['remote'] = $operation->input['commit'];
             if ($live === $draft) {
-                $base = $operation->input['workspace']['start'];
+                $base = ValidatedData::object($operation->input['workspace'])['start'];
                 $result = [
                     'base' => json_encode(['base_commit' => $base, 'default_commit' => $base, 'behind_by' => 0,
                         'overlapping_paths' => [], 'overlapping_more' => 0, 'merged_default' => null], JSON_THROW_ON_ERROR),
@@ -283,7 +290,7 @@ final readonly class TaskRustPublish
                 $status = 'failed';
             }
         }
-        if (! $this->github->revokeInstallationToken($credential) && now()->lessThan($grant['expires_at'])) {
+        if (! $this->github->revokeInstallationToken($credential) && now()->lessThan($expires)) {
             throw new RuntimeException('tasks.publish_grant_retirement_pending');
         }
         unset($state['publish_grant']);
@@ -302,8 +309,8 @@ final readonly class TaskRustPublish
             default => 'Confirm publication',
         }, 'detail' => $detail, 'stderr_recorded' => false] : null;
 
-        return [...(new EngineRun($operation->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+        return [...(new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms'])))->times(),
             'status' => $status, 'result' => $result, 'failure' => $failure,
-            'error_code' => $outcome['timed_out'] ? 'operation.timed_out' : null];
+            'error_code' => ($outcome['timed_out'] ?? null) === true ? 'operation.timed_out' : null];
     }
 }
