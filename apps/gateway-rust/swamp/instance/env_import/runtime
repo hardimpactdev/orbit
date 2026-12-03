@@ -301,11 +301,6 @@ act)
             if [[ $case_name == env_import && $owner == rust ]]; then
                 echo http-replay >stage
                 api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
-                echo mcp-replay >stage
-                rpc=$(php -r 'echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
-                    "params" => ["name" => "env-import", "arguments" => ["instance" => "1", "replace" => false, "Idempotency-Key" => $argv[1]]]],
-                    JSON_THROW_ON_ERROR);' "${base##*/}")
-                api --fail -H 'Content-Type: application/json' --data "$rpc" http://127.0.0.1:18431/mcp >mcp-replay.json
 
                 probe() {
                     local expected=$1 name=$2
@@ -321,6 +316,15 @@ act)
                 probe 403 inactive --interface 127.0.0.3 --data "$data" "$url"
                 probe 403 no-access --interface 127.0.0.4 --data "$data" "$url"
                 probe 422 invalid --data '{"replace":"1"}' "$url"
+
+                echo mcp-replay >stage
+                rpc=$(php -r 'echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+                    "params" => ["name" => "env-import", "arguments" => ["instance" => "1", "replace" => false, "Idempotency-Key" => $argv[1]]]],
+                    JSON_THROW_ON_ERROR);' "${base##*/}")
+                mcp_status=$(api -o mcp-replay.json -w '%{http_code}' -H 'Content-Type: application/json' --data "$rpc" http://127.0.0.1:18431/mcp)
+                mcp_code=$(python3 -c 'import json,sys; code=json.load(sys.stdin).get("error",{}).get("code","none"); print(code if isinstance(code,int) or code in ("none","peer.identity_unknown","gateway.unhandled") else "other")' <mcp-replay.json)
+                printf "mcp-http-%s-code-%s\n" "$mcp_status" "$mcp_code" >stage
+                [[ $mcp_status == 200 ]]
 
                 # Disconnect the public Unix endpoint without interrupting the private receipt worker.
                 mv instance.sock instance.offline
