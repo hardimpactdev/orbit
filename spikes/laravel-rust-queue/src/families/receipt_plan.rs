@@ -29,9 +29,6 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     };
     spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
-            if key == "finalize_label" {
-                return finalize::probe_evidence(expected, stdout);
-            }
             if key == "execute" {
                 return expected == true
                     && value["mode"]

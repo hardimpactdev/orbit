@@ -25,11 +25,14 @@ pub(crate) fn result(steps: &[StepRow]) -> Option<Value> {
         matches!(step.name.as_str(), "verify-reload" | "verify-restart") && step.status == "done"
     })?;
     let signal = steps.iter().find(|step| step.name == "signal-reload")?;
-    let elapsed = verified.done_ms?.saturating_sub(signal.first_sent_ms?);
+    let elapsed = verified
+        .done_ms?
+        .saturating_sub(signal.first_sent_ms?)
+        .max(0);
     Some(json!({"restart_ms": elapsed, "reloaded": verified.name == "verify-reload"}))
 }
 
-pub(crate) fn probe_evidence(expected: &Value, stdout: &str) -> bool {
+fn probe_evidence(expected: &Value, stdout: &str) -> bool {
     let Some(expected) = expected.as_str() else {
         return false;
     };

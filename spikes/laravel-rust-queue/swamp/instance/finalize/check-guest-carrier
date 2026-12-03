@@ -146,7 +146,12 @@ import json, sys
 instance = json.load(sys.stdin)
 assert all(sys.argv[1] not in instance[key] for key in ["devices", "expanded_devices"])
 ' "$device"
-    ctl exec "$guest" -- /usr/bin/test ! -e "/run/$device"
+
+    if ! ctl exec "$guest" -- /usr/bin/test ! -e "/run/$device"; then
+        ctl exec "$guest" -- /usr/bin/stat --format='%F %a %s' -- "/run/$device" >&2
+        printf '%s\n' 'Temporary device target still exists inside the guest.' >&2
+        return 1
+    fi
 }
 
 check_receipt() {
@@ -173,7 +178,10 @@ if ! check_receipt 1; then
     sed -n '1,8p' "$base/executor.log" >&2
     exit 1
 fi
-[[ $(git_guest symbolic-ref --short HEAD) == final && $(git_guest rev-parse HEAD) == "$commit" ]]
+if [[ $(git_guest symbolic-ref --short HEAD) != final || $(git_guest rev-parse HEAD) != "$commit" ]]; then
+    printf '%s\n' 'Guest branch or commit readback did not match.' >&2
+    exit 1
+fi
 detached "$transaction"
 printf '%s\n' 'Checking completed transaction replay.' >&2
 order finalize-carrier-replay draft final "$transaction"

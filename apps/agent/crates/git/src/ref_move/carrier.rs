@@ -185,11 +185,80 @@ pub(crate) fn invoke(
             return Err(carrier_error("could not detach guarded rename helper"));
         }
     }
+    clear_mountpoint(&timed(), guest, &device, &target)?;
+    if inspect()? {
+        return Err(carrier_error(
+            "guarded rename helper was mounted again during cleanup",
+        ));
+    }
     invocation.map(|changes| crate::checkout::CheckedOut {
         branch: Some(destination.to_owned()),
         head: Some(oid.to_owned()),
         changes,
     })
+}
+
+// Incus leaves an empty, mode-0000 file behind when it unmounts a file disk.
+fn clear_mountpoint(
+    system: &NodeSystem,
+    guest: &crate::Guest,
+    name: &str,
+    target: &str,
+) -> Result<(), Failure> {
+    let run = |args: &[&str]| {
+        let argv = [
+            INCUS,
+            "--project",
+            &guest.project,
+            "exec",
+            "--disable-stdin",
+            "--cwd",
+            "/",
+            &guest.name,
+            "--",
+            TIMEOUT,
+            KILL,
+            "10",
+            super::super::FIND,
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        system.exec(&argv, &[], &[])
+    };
+    let locate = || run(&["/run", "-maxdepth", "1", "-name", name, "-print", "-quit"]);
+    let found = locate()?;
+    if found.code != Some(0) {
+        return Err(carrier_error("could not inspect guarded rename mountpoint"));
+    }
+    if found.stdout.is_empty() {
+        return Ok(());
+    }
+    if found.stdout != format!("{target}\n").as_bytes() {
+        return Err(carrier_error("unexpected guarded rename mountpoint"));
+    }
+    let removed = run(&[
+        target,
+        "-maxdepth",
+        "0",
+        "-type",
+        "f",
+        "-uid",
+        "0",
+        "-perm",
+        "0000",
+        "-size",
+        "0c",
+        "-delete",
+    ])?;
+    let found = locate()?;
+    if removed.code != Some(0) || found.code != Some(0) || !found.stdout.is_empty() {
+        return Err(carrier_error(
+            "could not remove empty guarded rename mountpoint",
+        ));
+    }
+    Ok(())
 }
 
 fn carrier_error(detail: &'static str) -> Failure {
