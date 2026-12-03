@@ -666,47 +666,46 @@
       ]
     },
     "instance.rollback": {
-      "blockers": [
-        "Bind the retained AppProd branch to a full Rust receipt plan with the admitted repository, artifact, Route, runtime and environment facts.",
-        "Stage paired disposable AppProd fixtures with a live and retained release, production Route, worker and valid PHP runtime."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "120a991bceed80b731d5cc945df5edd34e7a9135",
+        "blob_sha": "2c551b024eacad4ed961c3ab87c243e1bf05c2a6",
         "brief_path": "spikes/laravel-rust-queue/instance-release-power/rollback-review.md",
         "path": "spikes/laravel-rust-queue/instance-release-power/rollback.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "Retained container release on an already converted AppProd Node. Hosted rollback is inventory. Guest dotenv and exact HTTP status are landed.",
+        "scope_notes": "Retained release on an already converted AppProd Node with Process workers, no SQL listeners, no separate testing environment and no scheduled timers. Hosted rollback remains chart inventory.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Coordinated guarded release publication and reversal across selector, Caddy configuration and worker ownership",
-          "Compose the former live drain deadline and retirement, with independent ownership readback"
+        "commit": "a8a167138fa19ef653dcd958b06f4db7a95cfe84",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/rollback.rs"
         ],
-        "rust_modules": [],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false,
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
         "verification": [
           "The guarded selector replacement test passed under the shared publication lock (d937b5362a). Guest manager reload and a bounded pinned PHP CLI extension read are available as separate actions.",
-          "The bounded former-live TCP Send-Q read passed focused tests for closing sockets, skipped states and refusal of unreadable rows."
+          "The bounded former-live TCP Send-Q read passed focused tests for closing sockets, skipped states and refusal of unreadable rows.",
+          "Focused tests passed for guarded upstream and link publication, rollback after failed reload, replay, the pinned interface and bridge address, guest unit enumeration and conditional Laravel cache refresh.",
+          "20 serial Gateway production release tests passed with 298 assertions.",
+          "Both public Swamp runs independently verified selected release, HTTPS, environment and worker handover, former-live retirement, history, fence release and zero leftovers."
         ]
       },
       "kind": "instance.rollback",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
-          "case_id": "instance-rollback-php-retained-app-prod",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "case_id": "retained-app-prod-rollback",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/rollback/evidence/retained-pair.json",
+          "notes": "Both PHP and Rust legs exercised the ordinary public Rollback API on independently sealed AppProd releases with real Caddy and FrankenPHP. The Rust leg records durable mutation and signed read milestones separately.",
+          "php_vs_rust_parity": true,
+          "run_id": "ff549e27-e5e0-403b-aad3-fcb6fabd1c2d",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:13:30Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/rollback/proof.yaml"
         }
       ]
