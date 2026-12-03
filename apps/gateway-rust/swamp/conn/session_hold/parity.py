@@ -90,6 +90,41 @@ def cancel(leg, mcp=False, expected=200):
                       (fixture["legs"][leg]["cancel_instance"],)).fetchone() == ("reserved",)
     return data["sequence"], request_id
 
+
+def launch(leg, case, expected=202):
+    client = HTTPConnection(host, 18080, timeout=5)
+    request_id = str(uuid.uuid4())
+    client.request("POST", "/api/v1/conn/launches", json.dumps(case["body"]), {
+        "Accept": "application/json", "Content-Type": "application/json",
+        "Idempotency-Key": case["key"], "X-Orbit-Request-Id": request_id,
+    })
+    response = client.getresponse()
+    assert response.status == expected, (mode, leg, case["body"]["target"]["kind"], response.status)
+    payload = json.load(response)
+    client.close()
+    assert db.execute("select count(*) from activity_log where request_id = ?", (request_id,)).fetchone()[0] == 0
+    if expected == 503:
+        assert payload["error"]["code"] == "conn.gateway_unavailable"
+        return None
+    data = payload["data"]
+    assert data["launch_id"] == case["key"] and data["profile_id"] == fixture["profile_id"]
+    assert data["initiator_node_id"] == fixture["caller_id"] and data["phase"] == "preparing"
+    target = case["body"]["target"]
+    assert data["instance_id"] == target.get("instance_id")
+    assert data["target_node_id"] == (fixture["default_node"] if target["kind"] == "new" else fixture["caller_id"])
+    return data
+
+
+def launch_cases(leg):
+    targets = [{"kind": "existing", "instance_id": fixture["legs"][leg]["instance_id"]},
+               {"kind": "new", "name": f"proof-{leg}-{uuid.uuid4().hex[:8]}"}]
+    return [{"key": str(uuid.uuid4()), "body": {
+        "expected_profile_id": fixture["profile_id"], "expected_node_id": fixture["caller_id"],
+        "project_id": fixture["project_id"], "target": target, "prompt": "Launch parity fixture",
+        "source": "mobile", "command_id": str(uuid.uuid4()), "thread_id": str(uuid.uuid4()),
+        "message_id": str(uuid.uuid4()),
+    }} for target in targets]
+
 def frames(path):
     if not path.exists():
         return []
@@ -102,6 +137,11 @@ if mode == "capture":
     sequence, cancel_request = cancel(owner)
     assert cancel(owner, mcp=True)[0] == sequence
     capture.joinpath("cancel-case.json").write_text(json.dumps({"sequence": sequence, "request_id": cancel_request}))
+    launches = launch_cases(owner)
+    for case in launches:
+        case["result"] = launch(owner, case)
+        assert launch(owner, case) == case["result"]
+    capture.joinpath("launch-cases.json").write_text(json.dumps(launches))
     capture.joinpath("held-case.json").write_text(json.dumps({"operation": operation, "request_id": request_id}))
 elif mode == "switchback":
     for leg in ("php", "rust"):
@@ -109,10 +149,14 @@ elif mode == "switchback":
         assert call(fixture["legs"][leg]["selector"], mcp=True) == case["operation"]
         cancelled = json.loads((root / leg / "cancel-case.json").read_text())
         assert cancel(leg, mcp=True)[0] == cancelled["sequence"]
+        launches = json.loads((root / leg / "launch-cases.json").read_text())
+        for case in launches:
+            assert launch(leg, case) == case["result"]
     print("conn-held-switchback=matched")
 elif mode == "offline":
     call(fixture["legs"]["rust"]["selector"], expected=503)
     cancel("rust", expected=503)
+    launch("rust", launch_cases("rust")[0], expected=503)
     print("conn-held-backend-outage=matched")
 elif mode == "read-held":
     call(fixture["legs"]["rust"]["selector"], expected=200)
@@ -124,12 +168,22 @@ elif mode == "compare":
         notices[runtime, *json.loads(notice)] += 1
     normalized = []
     cancellations = []
+    launches = []
     for leg in ("php", "rust"):
         path = root / leg
         case = json.loads((path / "held-case.json").read_text())
         batch = []
         cancellation = []
         cancelled = json.loads((path / "cancel-case.json").read_text())
+        launch_batch = []
+        for launch_case in json.loads((path / "launch-cases.json").read_text()):
+            data = launch_case["result"]
+            assert not any(key[2].startswith("operation.") and key[3] == data["id"] for key in notices)
+            for field in ("id", "launch_id", "target_node_id", "created_at"):
+                data.pop(field)
+            data["instance_id"] = "existing" if data["instance_id"] is not None else None
+            launch_batch.append(data)
+        launches.append(launch_batch)
         for frame in frames(path / "frames.jsonl"):
             event = frame["event"]
             payload = json.loads(frame["data"])
@@ -174,5 +228,7 @@ elif mode == "compare":
     print("conn-held-admission-reverb=matched")
     assert cancellations[0] == cancellations[1], "cancel record frames differ"
     print("conn-cancel-reverb-switchback=matched")
+    assert launches[0] == launches[1], "launch admission snapshots differ"
+    print("conn-launch-http-switchback-and-reverb-silence=matched")
 else:
     raise SystemExit("unknown proof step")

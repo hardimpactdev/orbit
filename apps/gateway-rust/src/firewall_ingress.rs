@@ -251,6 +251,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         .strip_prefix("/api/v1/conn/environments/")
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(environment, action)| !environment.is_empty() && action == "session");
+    let public_conn_launch = request.method() == laravel::axum::http::Method::POST
+        && request.uri().path() == "/api/v1/conn/launches";
     let public_conn_cancel = request.method() == laravel::axum::http::Method::POST
         && request
             .uri()
@@ -258,7 +260,12 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .strip_prefix("/api/v1/conn/operations/")
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel");
-    if !public_write && !public_websocket && !public_conn_held_session && !public_conn_cancel {
+    if !public_write
+        && !public_websocket
+        && !public_conn_held_session
+        && !public_conn_cancel
+        && !public_conn_launch
+    {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

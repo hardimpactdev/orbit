@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use Orbit\Extensions\Conn\Models\ConnProfile;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -29,6 +30,20 @@ if ($argv[1] === 'cleanup') {
             DB::table('route_publication_holds')->where('operation_id', $leg['cancel_operation'])->delete();
             Operation::query()->whereKey($leg['cancel_operation'])->delete();
             Instance::query()->whereKey($leg['cancel_instance'])->delete();
+        }
+        Operation::query()->where('kind', 'conn.launch')->where('target_type', 'conn_profile')->where('target_id', $fixture['profile_id'])->delete();
+        DB::table('conn_profile_bindings')->where('node_id', $fixture['caller_id'])->delete();
+        if ($fixture['old_profile_binding'] !== null) {
+            DB::table('conn_profile_bindings')->insert($fixture['old_profile_binding']);
+        }
+        ConnProfile::query()->whereKey($fixture['profile_id'])->delete();
+        Operation::query()->whereKey($fixture['guard_operation'])->delete();
+        DB::table('instance_runtimes')->where('instance_id', $fixture['default_instance'])->delete();
+        Instance::query()->whereKey($fixture['default_instance'])->delete();
+        DB::table('settings')->where('scope_type', 'gateway')->where('scope_id', 0)
+            ->whereIn('key', ['ai_router.enabled', 'ai_router.node_id'])->delete();
+        if ($fixture['old_model_settings'] !== []) {
+            DB::table('settings')->insert($fixture['old_model_settings']);
         }
         Project::query()->whereKey($fixture['project_id'])->delete();
         $switch()->delete();
@@ -75,7 +90,34 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
     $nonce = bin2hex(random_bytes(6));
     $project = Project::withoutEvents(static fn () => Project::query()->create([
         'name' => 'Conn proof '.$nonce, 'code' => 'ZCX', 'slug' => 'conn-proof-'.$nonce,
-        'root' => '.', 'default_branch' => 'main', 'repository_url' => 'https://github.com/example/conn-proof',
+        'type' => 'node-package', 'root' => '.', 'default_branch' => 'main', 'repository_url' => 'https://github.com/example/conn-proof',
+    ]));
+    $profile = ConnProfile::withoutEvents(static fn () => ConnProfile::query()->create(['name' => 'proof '.$nonce, 'settings' => []]));
+    $bindings = DB::table('conn_profile_bindings')->where('node_id', $caller->id);
+    $oldBinding = $bindings->first();
+    $bindings->delete();
+    DB::table('conn_profile_bindings')->insert(['node_id' => $caller->id, 'conn_profile_id' => $profile->id]);
+    $appDev = Node::query()->whereHas('roles', static fn ($query) => $query->where('role', 'app-dev')->where('status', 'active'))->firstOrFail();
+    $default = Instance::withoutEvents(static fn () => Instance::query()->create([
+        'project_id' => $project->id, 'node_id' => $appDev->id, 'name' => 'default',
+        'checkout_path' => '/srv/'.$nonce.'-default', 'status' => 'active',
+    ]));
+    DB::table('instance_runtimes')->insert([
+        'instance_id' => $default->id, 'node_id' => $appDev->id, 'incus_project' => 'orbit-proof',
+        'container_name' => 'conn-proof-'.$nonce, 'bridge_address' => '192.0.2.108',
+        'runtime_version' => 'proof-runtime', 'agent_version' => 'proof-agent',
+        'power_state' => 'running', 'seed_commit' => str_repeat('a', 40),
+    ]);
+    $modelSettings = DB::table('settings')->where('scope_type', 'gateway')->where('scope_id', 0)
+        ->whereIn('key', ['ai_router.enabled', 'ai_router.node_id']);
+    $oldModelSettings = $modelSettings->get()->all();
+    $modelSettings->delete();
+    foreach (['ai_router.enabled' => '1', 'ai_router.node_id' => (string) $appDev->id] as $key => $value) {
+        DB::table('settings')->insert(['scope_type' => 'gateway', 'scope_id' => 0, 'key' => $key, 'value' => $value, 'is_secret' => false]);
+    }
+    $guard = Operation::withoutEvents(static fn () => Operation::query()->create([
+        'kind' => 'ai_router.task_guard', 'target_type' => 'node', 'target_id' => $appDev->id, 'node_id' => $appDev->id,
+        'status' => 'succeeded', 'sequence' => 1, 'attempts' => 1, 'input' => ['intent' => ['state' => 'present']],
     ]));
     $secret = bin2hex(random_bytes(24));
     $legs = [];
@@ -111,6 +153,8 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
 
     }
 
-    return ['project_id' => $project->id, 'caller_id' => $caller->id, 'switch' => $oldSetting, 'legs' => $legs];
+    return ['project_id' => $project->id, 'caller_id' => $caller->id, 'switch' => $oldSetting, 'legs' => $legs,
+        'profile_id' => $profile->id, 'old_profile_binding' => $oldBinding, 'old_model_settings' => $oldModelSettings,
+        'guard_operation' => $guard->id, 'default_instance' => $default->id, 'default_node' => $appDev->id];
 });
 file_put_contents($file, json_encode($fixture, JSON_THROW_ON_ERROR), LOCK_EX);
