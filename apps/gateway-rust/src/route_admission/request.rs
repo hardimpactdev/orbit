@@ -25,6 +25,281 @@ pub struct Update {
 
 const WEB_ROOT_ERROR: &str = "The web root must be a normalized relative path inside the checkout, such as apps/docs/public. It cannot be ., absolute, or contain ...";
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Create {
+    pub domain: String,
+    pub publication: Publication,
+    pub target: CreateTarget,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateTarget {
+    App {
+        instance: i64,
+        web_root: Option<String>,
+    },
+    Proxy {
+        node: Option<i64>,
+        ingress: Option<i64>,
+        process: Option<i64>,
+        upstream: Option<String>,
+    },
+}
+
+pub async fn create(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    bytes: &[u8],
+) -> laravel::Result<Result<Create, Answer>> {
+    let fields = match strict_body(
+        bytes,
+        &[
+            "domain",
+            "publication",
+            "instance_id",
+            "node_id",
+            "cluster_id",
+            "ingress_node_id",
+            "upstream",
+            "process_id",
+            "web_root",
+        ],
+        false,
+    ) {
+        Ok(fields) => fields,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let mut errors = Map::new();
+    let domain = text(&fields, "domain", 253, true, false, &mut errors)
+        .map(|value| value.trim().to_lowercase())
+        .unwrap_or_default();
+    if fields.get("domain").is_some_and(Value::is_string) && !valid_domain(&domain) {
+        add(&mut errors, "domain", "The Route domain is invalid.");
+    }
+    let publication = match fields.get("publication") {
+        None => Publication::Private,
+        Some(value) => match value.as_str() {
+            Some("private") => Publication::Private,
+            Some("public") => Publication::Public,
+            _ => {
+                add(
+                    &mut errors,
+                    "publication",
+                    "The selected publication is invalid.",
+                );
+                Publication::Private
+            }
+        },
+    };
+    let present = |name| {
+        fields.get(name).is_some_and(|value| {
+            !value.is_null() && !value.as_str().is_some_and(|text| text.trim().is_empty())
+        })
+    };
+    let proxy = present("upstream") || present("process_id");
+    let target = if proxy {
+        let node = identifier(
+            tx,
+            &fields,
+            "node_id",
+            "select id from nodes where id=?",
+            false,
+            &mut errors,
+        )
+        .await?;
+        let ingress = identifier(
+            tx,
+            &fields,
+            "ingress_node_id",
+            "select id from nodes where id=?",
+            false,
+            &mut errors,
+        )
+        .await?;
+        let upstream = text(&fields, "upstream", 253, false, false, &mut errors);
+        let process = identifier(
+            tx,
+            &fields,
+            "process_id",
+            "select id from processes where id=?",
+            false,
+            &mut errors,
+        )
+        .await?;
+        if present("web_root") {
+            add(
+                &mut errors,
+                "web_root",
+                "A custom proxy Route has no web root.",
+            );
+        }
+        if present("instance_id") {
+            add(
+                &mut errors,
+                "scope",
+                "A custom proxy Route cannot own an App or Instance.",
+            );
+        }
+        if publication == Publication::Public {
+            if fields.contains_key("cluster_id")
+                || present("node_id")
+                || !present("process_id")
+                || present("upstream")
+            {
+                add(
+                    &mut errors,
+                    "scope",
+                    "A public custom proxy requires a Process and optional Ingress, without Node scope, Cluster scope, or an upstream URL.",
+                );
+            }
+        } else if !present("node_id")
+            || fields.contains_key("cluster_id")
+            || fields.contains_key("ingress_node_id")
+        {
+            add(
+                &mut errors,
+                "scope",
+                "A private custom proxy requires a Node and no Cluster.",
+            );
+        }
+        let has_upstream = fields
+            .get("upstream")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if has_upstream == present("process_id") {
+            add(
+                &mut errors,
+                "upstream",
+                "Supply exactly one custom proxy upstream or Process.",
+            );
+        }
+        CreateTarget::Proxy {
+            node,
+            ingress,
+            process,
+            upstream,
+        }
+    } else {
+        let instance = identifier(
+            tx,
+            &fields,
+            "instance_id",
+            "select id from instances where id=?",
+            true,
+            &mut errors,
+        )
+        .await?;
+        let web_root = text(&fields, "web_root", 255, false, true, &mut errors);
+        if web_root
+            .as_deref()
+            .is_some_and(|root| !valid_root(root.trim()))
+        {
+            add(&mut errors, "web_root", WEB_ROOT_ERROR);
+        }
+        if ["node_id", "cluster_id", "ingress_node_id"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+        {
+            add(
+                &mut errors,
+                "node_id",
+                "An app Route derives its scope from the Instance.",
+            );
+        }
+        CreateTarget::App {
+            instance: instance.unwrap_or_default(),
+            web_root,
+        }
+    };
+    Ok(if errors.is_empty() {
+        Ok(Create {
+            domain,
+            publication,
+            target,
+        })
+    } else {
+        Err(validation(Value::Object(errors)))
+    })
+}
+
+fn text(
+    fields: &Map<String, Value>,
+    key: &str,
+    max: usize,
+    required: bool,
+    nullable: bool,
+    errors: &mut Map<String, Value>,
+) -> Option<String> {
+    let label = key.replace('_', " ");
+    match fields.get(key) {
+        None | Some(Value::Null) if required => {
+            add(errors, key, &format!("The {label} field is required."));
+            None
+        }
+        None => None,
+        Some(Value::Null) if nullable => None,
+        Some(Value::String(value)) => {
+            if required && value.trim().is_empty() {
+                add(errors, key, &format!("The {label} field is required."));
+            } else if value.chars().count() > max {
+                add(
+                    errors,
+                    key,
+                    &format!("The {label} field must not be greater than {max} characters."),
+                );
+            }
+            Some(value.clone())
+        }
+        Some(_) => {
+            add(errors, key, &format!("The {label} field must be a string."));
+            None
+        }
+    }
+}
+
+async fn identifier(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    fields: &Map<String, Value>,
+    key: &str,
+    existence_query: &str,
+    required: bool,
+    errors: &mut Map<String, Value>,
+) -> laravel::Result<Option<i64>> {
+    let label = key.replace('_', " ");
+    let Some(value) = fields.get(key) else {
+        if required {
+            add(errors, key, &format!("The {label} field is required."));
+        }
+        return Ok(None);
+    };
+    if required && (value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty())) {
+        add(errors, key, &format!("The {label} field is required."));
+        return Ok(None);
+    }
+    let id = value.as_i64().or_else(|| {
+        let s = value.as_str()?.trim();
+        let id = s.parse::<i64>().ok()?;
+        (s.strip_prefix('+').unwrap_or(s) == id.to_string() || s == "-0").then_some(id)
+    });
+    let Some(id) = id else {
+        add(
+            errors,
+            key,
+            &format!("The {label} field must be an integer."),
+        );
+        return Ok(None);
+    };
+    if tx
+        .query(existence_query)
+        .bind(id)
+        .scalar::<i64>()
+        .await?
+        .is_none()
+    {
+        add(errors, key, &format!("The selected {label} is invalid."));
+    }
+    Ok(Some(id))
+}
+
 pub fn update(bytes: &[u8]) -> Result<Update, Answer> {
     let fields = strict_body(bytes, &["domain", "publication", "web_root"], false)?;
     let mut errors = Map::new();
