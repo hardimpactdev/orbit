@@ -91,6 +91,9 @@ except (AssertionError, KeyError, ValueError, OSError):
 fi
 [[ $action == prepare && $# == 2 ]]
 mkdir -m 700 "$scratch"
+cat > "$scratch/authorized.pub"
+grep -Eq '^ssh-ed25519 [A-Za-z0-9+/=]+( |$)' "$scratch/authorized.pub"
+ssh-keygen -l -f "$scratch/authorized.pub" >/dev/null
 ! incus info "$guest" >/dev/null 2>&1
 node mkdir -m 700 "$remote"
 source_image=$(node incus --project orbit-instances image info orbit-instance | awk '/^Fingerprint: /{print $2}')
@@ -158,7 +161,7 @@ router sh -ec '
     cat > /home/orbit/.ssh/authorized_keys
     chown orbit:orbit /home/orbit/.ssh/authorized_keys
     chmod 600 /home/orbit/.ssh/authorized_keys
-' 
+' < "$scratch/authorized.pub"
 router sh -ec 'cat >/usr/local/bin/cli-proxy-api; chmod 755 /usr/local/bin/cli-proxy-api' <"$scratch/cli-proxy-api"
 router cat /etc/ssh/ssh_host_ed25519_key.pub >"$scratch/host.pub"
 printf '%s %s\n' "$address" "$client"
