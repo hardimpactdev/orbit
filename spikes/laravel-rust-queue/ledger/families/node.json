@@ -422,9 +422,7 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "The private manifests cover Caddy publication, target drop-in, trust, service, firewall, probes, private DNS composition and guarded publication, source firewall and the DNS grace deadline. The stock Caddy installation from a digest-pinned local Debian artifact still requires a signed package operation. Live qualification remains pending.",
-        "Stock admission holds Cluster members and private DNS publishers before rendering or moving the assignment. Rust must bind and retain those holds through grace, withdrawal and late receipt settlement.",
-        "The multi-Node Rust worker, direct admission binding, stock terminal projection integration and qualified live fixture adapter remain pending."
+        "The persistent paired Swamp workflow has no qualified disposable multi-Node relocation adapter. Real stock-versus-Rust receipts, DNS grace, source withdrawal, operation projection, and fixture teardown still require a passing live pair."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -438,20 +436,22 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
+        "commit": "b86c4fac039dacbfbd2cd56be73ee8f31038fce1",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/role_relocate.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate/graph.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate/worker.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/role_relocate_dns.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.role_relocate",
-      "stage": "blocked",
+      "stage": "implemented",
       "swamp_proofs": [
         {
           "case_id": "role-relocate-dedicated-ingress",
@@ -466,7 +466,7 @@
         {
           "case_id": "role-relocate-dedicated-ingress",
           "evidence_path": null,
-          "notes": "Paired workflow holds the shared host lock through both adapter legs and teardown. Shell-only success and failure checks are recorded in swamp/node/role_relocate/evidence/local-checks.json. Wave 12 Caddy manifest unit checks and nested workflow validation are recorded in swamp/node/role_relocate/evidence/wave12-caddy-manifest.json. The live pair is pending. Target drop-in and trust, source firewall and the DNS grace deadline have focused local coverage in swamp/node/role_relocate/evidence/wave12-runtime-firewall-grace.json.",
+          "notes": "Local graph, executor and Gateway checks passed. Matching worker and agent builds and isolated validation of paired.yaml under the host lock are recorded in swamp/node/role_relocate/evidence/wave12-worker-local.json. The live pair is pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
