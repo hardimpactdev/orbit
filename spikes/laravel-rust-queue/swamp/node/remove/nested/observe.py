@@ -116,7 +116,7 @@ if owner == "stock-php" and operation["status"] != "succeeded":
     record_native_failure(op_id)
 assert operation["status"] == "succeeded", (operation["status"], operation.get("error_code"))
 terminal_ms = round((time.monotonic() - started) * 1000)
-request("DELETE", "nodes/2", 404)
+assert request("DELETE", "nodes/2", 202)["id"] == op_id
 result = operation["result"]
 assert result == {
     "schema_version": 1, "node_id": 2, "name": "target", "removed": True, "offline": True,
@@ -155,7 +155,7 @@ run_id = state["swamp_run_id"]
 verdict = {
     "owner": owner, "status": "succeeded", "terminal_ms": terminal_ms,
     "normalized_result": result, "independent_effects": True, "replay_same_operation": True,
-    "no_departing_node_access": True, "hold_released": True, "deleted_target_returns_404": True,
+    "no_departing_node_access": True, "hold_released": True, "replay_after_deletion": True,
     "signed_orders": len(orders), "signed_receipts": len(receipts), "signed_reads": len(reads),
 }
 if owner == "rust":

@@ -5,9 +5,12 @@ declare(strict_types=1);
 use App\Domain\Engine\EngineRun;
 use App\Domain\Nodes\NodeConvergeResult;
 use App\Domain\Nodes\RustNodeAgentRekey;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationRequestFingerprint;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Node;
@@ -162,3 +165,27 @@ it('settles removal through the stock projection and releases its publication ho
     'cancelled' => ['cancelled', false, null],
     'settled timeout' => ['failed', true, 'operation.timed_out'],
 ]);
+
+it('replays a deleted offline Node only for the authenticated caller with the saved request', function (): void {
+    $target = nodeReceiptTarget();
+    $caller = nodeReceiptHub();
+    $body = ['offline' => true, 'force' => true];
+    $headers = ['Idempotency-Key' => 'offline-removal-replay'];
+    $fingerprint = app(OperationRequestFingerprint::class)->make(
+        $caller, 'node:remove', ['node' => $target], json_encode($body, JSON_THROW_ON_ERROR), new StartsOperation('node.remove'),
+    );
+    $operation = app(OperationIdempotency::class)->under('node.remove', $headers['Idempotency-Key'], $fingerprint,
+        fn (): Operation => nodeReceiptOutcome($target, 'node.remove', ['offline' => true, 'caller_node_id' => $caller->id], 'succeeded'));
+    $operation->forceFill(['status' => OperationStatus::Succeeded, 'lock_key' => null])->save();
+    $target->deleteQuietly();
+    $path = '/api/v1/nodes/'.$target->id;
+
+    $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip]);
+    $this->deleteJson($path, $body, $headers)->assertAccepted()->assertJsonPath('data.id', $operation->id);
+    $this->deleteJson($path, ['offline' => true, 'force' => false], $headers)->assertConflict();
+    $this->deleteJson($path, $body)->assertNotFound();
+
+    $other = nodeReceiptTarget();
+    $this->withServerVariables(['REMOTE_ADDR' => $other->wireguard_ip]);
+    $this->deleteJson($path, $body, $headers)->assertNotFound();
+});

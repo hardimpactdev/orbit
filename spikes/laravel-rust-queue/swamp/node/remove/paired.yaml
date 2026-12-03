@@ -55,7 +55,7 @@ jobs:
                   assert leg["owner"] == owner
                   assert leg["status"] == "succeeded"
                   assert leg["replay_same_operation"] is True
-                  assert leg["deleted_target_returns_404"] is True
+                  assert leg["replay_after_deletion"] is True
                   assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
                   assert leg["independent_effects"] is True
                   assert leg["no_departing_node_access"] is True

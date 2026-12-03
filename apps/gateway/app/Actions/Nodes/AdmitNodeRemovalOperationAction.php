@@ -66,10 +66,10 @@ final readonly class AdmitNodeRemovalOperationAction
                 $nodes = array_values(array_unique([...$nodes, $hubId]));
             }
 
-            return app(PeerConfigurationFence::class)->hold($nodes, function () use ($node, $offline, $force, $snapshot, $execution, $requestId, $candidate, $hub, $nodes): Operation {
+            return app(PeerConfigurationFence::class)->hold($nodes, function () use ($node, $caller, $offline, $force, $snapshot, $execution, $requestId, $candidate, $hub, $nodes): Operation {
                 $steps = $hub === null ? null : $candidate->steps($node, $hub, $execution['intent']);
                 $operation = $this->operations->execute('node.remove', 'node', $node->id, $node->id,
-                    ['offline' => $offline, 'force' => $force, '_node_removal' => $snapshot,
+                    ['offline' => $offline, 'force' => $force, ...($offline ? ['caller_node_id' => $caller->id] : []), '_node_removal' => $snapshot,
                         'intent' => $execution['intent'], 'execution_secrets' => [],
                         'participant_node_ids' => $execution['participant_node_ids'], 'peer_configuration_nodes' => $nodes],
                     'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id), start: $steps === null);

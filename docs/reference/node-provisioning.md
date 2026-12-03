@@ -391,6 +391,8 @@ A network converge holds its peer configuration through settlement. Node removal
 
 ### Signed offline removal
 
+The original active caller can replay the same keyed offline removal after the Node record is gone.
+
 The signed offline removal plan also holds the Hub peer configuration and private DNS through settlement. The Gateway deletes the departing Node record after the Hub confirms peer file absence, the remaining live peer set, and the expected private DNS answers. [Signed admission](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
 
 ## Why it works this way
