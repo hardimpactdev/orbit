@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:21:00Z",
+  "updated_at": "2026-12-03T04:31:06Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -19,13 +19,13 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "d20bd8ae84",
+      "head_sha": "05d68feee8",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "20%",
+      "root_disk_pct": "21%",
       "inner_pool_pct": "66%",
       "owned_families": [
         "firewall",
@@ -55,7 +55,7 @@
         }
       ],
       "completed_subagents_count": 8,
-      "summary": "is registered for opt-in admission. Both Rust binaries built from the same source pin, all 12 receipt-plan tests passed, and the Gateway projection tests passed for both AI Router operations. The next guard pairing includes the blocking systemd transition fix."
+      "summary": "he Router\u2019s non-loopback source address. I reproduced that in a disposable namespace and changed the probe to use `127.0.0.1` while keeping the device restriction. The stock fixture\u2019s systemd credential directory remains a separate failure under investigation."
     },
     {
       "name": "mig-tasks-sabre",
@@ -108,7 +108,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "2792be0a3a",
+      "head_sha": "e70cfc17da",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -125,7 +125,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "l Create handover bound a Rust Complete child with eight engine steps. Execution reached the signed manager reload, where the order lacked the required `reloaded: true` field. The agent is correcting that order and checking the rest of the graph before replay."
+      "summary": "eal Create handover. It recorded eight engine steps and five signed mutations, verified the running unit and workspace rights, and preserved the original T3 identity and checkout. Cleanup found zero leftovers. The matching PHP leg is running from the same pin."
     },
     {
       "name": "mig-instance-deploy",
@@ -245,7 +245,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T04:21:00Z"
+      "updated_at": "2026-12-03T04:31:06Z"
     }
   },
   "in_progress_operations": {
