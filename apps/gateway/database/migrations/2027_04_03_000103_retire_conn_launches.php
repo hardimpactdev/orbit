@@ -20,12 +20,12 @@ return new class extends Migration
             // Recorded Operations of the removed kinds stay as history; only the version declarations that admitted them go.
             DB::table('operation_version_dependencies')->whereIn('kind', self::Kinds)->orWhereIn('child_kind', self::Kinds)->delete();
             DB::table('deprecated_operation_versions')->whereIn('kind', self::Kinds)->delete();
+            Schema::table('executor_wake_notices', function (Blueprint $table): void {
+                // Keep reconcile_conn writable while the outgoing Gateway (and rollbacks) still insert it;
+                // default false lets this release omit the column so a later migration can drop it safely.
+                $table->boolean('reconcile_conn')->default(false)->change();
+            });
         });
         Schema::dropIfExists('conn_launch_intents');
-        Schema::table('executor_wake_notices', function (Blueprint $table): void {
-            // Keep reconcile_conn writable while the outgoing Gateway (and rollbacks) still insert it;
-            // default false lets this release omit the column so a later migration can drop it safely.
-            $table->boolean('reconcile_conn')->default(false)->change();
-        });
     }
 };
