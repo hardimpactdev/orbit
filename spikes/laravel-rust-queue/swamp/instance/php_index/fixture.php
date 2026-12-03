@@ -26,15 +26,29 @@ $commit = trim(file_get_contents($base.'/index-seed'));
 requireIndexFact($id >= 1600000000 && preg_match('/\A[a-f0-9]{40}\z/', $commit) === 1, 'fixture_identity');
 $owner = file($base.'/case', FILE_IGNORE_NEW_LINES)[1] ?? '';
 if ($phase === 'capabilities') {
+    app(\App\Infrastructure\Engine\EngineBus::class)->ensureNode(2);
     $bus = app(\App\Domain\Engine\MachineBus::class);
     for ($try = 0; $try < 80; $try++) {
         if (in_array('phpactor.index.ensure', $bus->nodeActions(2), true)
             && in_array('git.worktree.index_flags', $bus->nodeFeatures(2), true)) {
+            touch($base.'/index-capabilities-ready');
+
             return;
         }
         usleep(250_000);
     }
     throw new RuntimeException('worker_capability_missing');
+}
+
+if ($phase === 'ownership') {
+    $accepted = json_decode(file_get_contents($base.'/accepted.json'), true, flags: JSON_THROW_ON_ERROR);
+    $operation = Operation::query()->findOrFail($accepted['operation']);
+    if ($owner === 'rust' && data_get($operation->state, 'engine.owner') !== 'rust') {
+        fwrite(STDERR, "fixture-check: stock_owner\n");
+        exit(1);
+    }
+
+    return;
 }
 
 if ($phase === 'seed') {

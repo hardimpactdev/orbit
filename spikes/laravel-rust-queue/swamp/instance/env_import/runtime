@@ -208,6 +208,7 @@ services)
             { cat "$base/keys/executor.pub"; cat "$base/keys/index-root.pem"; } |
                 ssh -F /dev/null -i "$base/keys/identity" -o IdentitiesOnly=yes -o BatchMode=yes                     -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/keys/index-known-hosts"                     root@127.0.0.2 "/var/lib/php-index-$fixture/node-fixture" start-executor "$fixture" "$(cat "$base/index-bus-port")" >/dev/null
             php "$base/index-fixture.php" "$base" capabilities
+            test -f "$base/index-capabilities-ready"
         fi
         if [[ $case_name == env_import || $case_name == sync_environment ]]; then
             echo executor-capabilities >"$base/stage"
@@ -266,6 +267,7 @@ act)
             ssh -F /dev/null -i "$base/keys/identity" -o IdentitiesOnly=yes -o BatchMode=yes                 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/keys/index-known-hosts"                 root@127.0.0.2 "/var/lib/php-index-$fixture/node-fixture" rebaseline "$fixture" >/dev/null
         fi
         php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/accepted.json"
+        php "$base/index-fixture.php" "$base" ownership
         cd "$base"
         id=$(python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["instance"]==int(sys.argv[1]) and type(data["operation"]) is int; print(data["operation"])' "$(cat index-instance)" <accepted.json)
     else
