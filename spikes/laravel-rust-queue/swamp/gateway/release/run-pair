@@ -80,7 +80,7 @@ run_owner() (
             [[ ! -d /sys/fs/cgroup/system.slice/$host_unit ]] || failed=1
         fi
         if (( owns_unit )); then
-            nested systemctl stop "$unit" || failed=1
+            nested systemctl stop "$unit" 2>/dev/null || true
             nested systemctl reset-failed "$unit" 2>/dev/null
             nested sh -ec 'test "$(systemctl show -p MainPID --value "$1")" = 0; test ! -d "/sys/fs/cgroup/system.slice/$1"' _ "$unit" || failed=1
         fi
