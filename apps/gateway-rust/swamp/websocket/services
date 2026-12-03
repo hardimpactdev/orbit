@@ -46,8 +46,14 @@ case $action in
             launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
         fi
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
-            -addext 'subjectAltName=DNS:gateway.orbit,DNS:reverb.orbit' -keyout "$dir/ca/key" -out "$dir/ca/root.pem" 2>/dev/null
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Orbit-proof-CA \
+            -addext 'basicConstraints=critical,CA:TRUE' -keyout "$dir/ca/root.key" -out "$dir/ca/root.pem" 2>/dev/null
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.orbit \
+            -keyout "$dir/ca/key" -out "$dir/ca/server.csr" 2>/dev/null
+        printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:gateway.orbit,DNS:reverb.orbit\n' >"$dir/ca/server.ext"
+        openssl x509 -req -in "$dir/ca/server.csr" -CA "$dir/ca/root.pem" -CAkey "$dir/ca/root.key" \
+            -extfile "$dir/ca/server.ext" -days 1 -out "$dir/ca/server.pem" 2>/dev/null
+        rm "$dir/ca/root.key" "$dir/ca/server.csr" "$dir/ca/server.ext"
         cat >"$dir/Gatewayfile" <<CADDY
 {
     admin off
@@ -56,7 +62,7 @@ case $action in
 }
 https://gateway.orbit {
     bind 10.232.0.1
-    tls $dir/ca/root.pem $dir/ca/key
+    tls $dir/ca/server.pem $dir/ca/key
     root * $PWD/public
     php_fastcgi unix/$dir/fpm.sock
 }
@@ -93,7 +99,7 @@ FPM
 }
 https://reverb.orbit {
     bind 10.232.0.2
-    tls $dir/ca/root.pem $dir/ca/key
+    tls $dir/ca/server.pem $dir/ca/key
     reverse_proxy 127.0.0.1:18080
 }
 CADDY
