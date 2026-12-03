@@ -19,6 +19,7 @@ use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceCompleteServices;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationRunBudgets;
@@ -134,6 +135,44 @@ it('projects the signed services outcome through Complete and refuses expired qu
         ->and($operation->lock_key)->toBeNull()
         ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved)
         ->and(app(RustReceiptPlan::class)->read($instance->node_id, ['must-not-send' => ['file.stat', []]], hrtime(true) / 1e9 - 1))->toBeNull();
+});
+
+it('plans guarded workspace changes for shared paths and a nested Laravel runtime', function (): void {
+    $paths = [
+        '/workspace' => ['directory', 33, '0755', 2, ['artisan', 'script', 'bootstrap', 'symlink', 'hard']],
+        '/workspace/artisan' => ['file', 2750, '0664', 1, []],
+        '/workspace/script' => ['file', 33, '4755', 1, []],
+        '/workspace/bootstrap' => ['directory', 2750, '0770', 2, ['cache']],
+        '/workspace/bootstrap/cache' => ['directory', 2750, '0770', 2, []],
+        '/workspace/symlink' => ['symlink', 33, '0777', 1, []],
+        '/workspace/hard' => ['file', 33, '0644', 2, []],
+    ];
+    $inode = array_flip(array_keys($paths));
+    $read = static function (array $requests) use ($paths, $inode): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $path = $input['path'];
+            [$kind, $uid, $mode, $links, $names] = $paths[$path];
+            $answers[$key] = $action === 'file.read'
+                ? ['type' => $kind, 'listing' => ['truncated' => false, 'names' => $names]]
+                : ['status' => 'revision', 'kind' => $kind, 'metadata' => ['mode' => $mode, 'uid' => $uid, 'links' => $links,
+                    'revision' => ['device' => 1, 'inode' => $inode[$path], 'ctime_unix_seconds' => 1, 'ctime_nanoseconds' => 2]]];
+        }
+
+        return $answers;
+    };
+    $workspace = new ReflectionMethod(RustInstanceCompleteServices::class, 'workspace');
+    $plan = $workspace->invoke(app(RustInstanceCompleteServices::class), $read, [], '/workspace');
+    $changes = collect($plan)->pluck('input')->keyBy('path');
+
+    expect($changes->all())->toHaveCount(5)
+        ->and($changes['/workspace'])->toMatchArray(['uid' => 2750, 'mode' => '0775'])
+        ->and($changes['/workspace/script'])->toMatchArray(['uid' => 2750, 'mode' => '0775'])
+        ->and($changes['/workspace/bootstrap/cache'])->toMatchArray(['uid' => 33, 'mode' => '0770'])
+        ->and($changes['/workspace/symlink'])->not->toHaveKey('mode')
+        ->and($changes['/workspace/hard'])->not->toHaveKey('uid')
+        ->and($changes['/workspace/hard']['mode'])->toBe('0664')
+        ->and($changes['/workspace/hard']['from_revision']['inode'])->toBe($inode['/workspace/hard']);
 });
 
 /** @param array<string, mixed> $result */
