@@ -119,6 +119,7 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         || $runtime === null || $runtime->clone_source_instance_id !== $admission['default_instance_id']
         || $runtime->power_state->value !== 'running' || $runtime->incus_project !== 'orbit-instances'
         || $runtime->t3_port === null || $runtime->fleet_start_pending) {
+        fwrite(STDERR, "Complete fixture placement-refused\n");
         exit(3);
     }
 
@@ -165,6 +166,7 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
                 || ($child->result['ready'] ?? false) !== true
                 || ($composedRust ? ($child->state['swamp_run_id'] ?? null) !== 'engine-'.$childId
                     : preg_match('/\A[a-f0-9-]{36}\z/', (string) ($child->state['swamp_run_id'] ?? '')) !== 1)))) {
+            fwrite(STDERR, "Complete fixture member-refused\n");
             exit(3);
         }
         $signed = $steps->filter(static fn (object $step): bool => $step->first_order_expires_ms !== null);
@@ -175,11 +177,13 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         if ($composedRust && $settled && ($steps->contains(static fn (object $step): bool => $step->status !== 'done')
             || array_diff($required, $signed->pluck('name')->all()) !== []
             || data_get($child->state, 'engine.receipt_outcome.status') !== 'succeeded')) {
+            fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);
         }
         $chosen = $steps->firstWhere('name', 'node-select');
         $selected = $chosen === null || ! is_string($chosen->output) ? null : json_decode($chosen->output, true);
         if ($composedRuntime && $composedRust && $settled && $selected !== trim(file_get_contents($base.'/node-version'))) {
+            fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);
         }
         echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,

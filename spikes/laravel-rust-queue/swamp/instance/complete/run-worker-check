@@ -111,6 +111,9 @@ cleanup() {
                 cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
                 if [ -f native-exit ]; then printf "Native retry exit: "; cat native-exit; fi
                 if [ -r consumer.log ]; then grep -oE "complete[.]scope[.]refused[.][a-z-]+" consumer.log | sort -u || :; fi
+                if [ -r native-composed.err ]; then
+                    grep -oE "^Complete fixture (placement|member|runtime)-refused$|\"(completion_status|owner|plan|steps|current_step|failed_step|executor_error|completion_error)\":(\"[a-z0-9._-]{1,120}\"|[0-9]{1,4}|null)" native-composed.err || :
+                fi
                 for log in holder.log seed.log php.log swamp.log worker.log consumer.log rust-engine.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log native-retry.err native-composed.err; do
                   if [ -r "$log" ]; then
                     grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
