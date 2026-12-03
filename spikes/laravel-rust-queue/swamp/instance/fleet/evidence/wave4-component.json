@@ -1,0 +1,44 @@
+{
+  "case_id": "instance-fleet-stock",
+  "checked_at": "2026-12-02T23:51:42Z",
+  "source_commit": "315c9db174fa7033dda236ed80b0ef1360859958",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "native_workflow_validation": "passed",
+  "live_placement_gate": {
+    "seeded_nested_defaults": 0,
+    "nested_incus_project_present": false,
+    "nested_image_present": false,
+    "zfs_instance_pool_present": false,
+    "zfs_device_present": false
+  },
+  "component_checks": {
+    "gateway_suites": [
+      "CloneCreateHandoverTest.php",
+      "InstanceCompleteTest.php"
+    ],
+    "gateway_tests_passed": 141,
+    "gateway_assertions": 719,
+    "rust_test_filter": "instance_fleet::",
+    "rust_tests_passed": 19,
+    "gateway_cases": [
+      "keeps the Rust Fleet admission unfenced and projects its bound settled verdict",
+      "cancels the queued Rust Fleet with no signed start",
+      "starts a nested clone's fleet beside its completion: the create has no fleet step, and the completion skips clone-fleet"
+    ],
+    "rust_cases": [
+      "a_committed_fleet_graph_has_the_stock_dependencies_and_never_takes_the_instance_hold",
+      "a_cancelled_unclaimed_wait_never_builds_orders_and_replay_stays_cancelled",
+      "an_expired_unclaimed_wait_never_reserves_a_signed_order",
+      "replies_to_an_uncertain_resend_match_only_the_current_generation",
+      "old_poll_receipts_cannot_settle_a_new_generation",
+      "signed_attempts_survive_an_unavailable_bus_and_keep_their_nonce_on_retry"
+    ],
+    "signed_attempts_persisted_before_delivery": 3,
+    "verified_real_order_signatures": true,
+    "replay_kept_same_nonces": true,
+    "live_executor_delivery_observed": false
+  },
+  "live_run_id": null,
+  "php_vs_rust_parity": false,
+  "leftovers": 0
+}
