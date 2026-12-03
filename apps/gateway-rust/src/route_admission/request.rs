@@ -275,11 +275,23 @@ async fn identifier(
         add(errors, key, &format!("The {label} field is required."));
         return Ok(None);
     }
-    let id = value.as_i64().or_else(|| {
-        let s = value.as_str()?.trim();
-        let id = s.parse::<i64>().ok()?;
-        (s.strip_prefix('+').unwrap_or(s) == id.to_string() || s == "-0").then_some(id)
-    });
+    let id = match value {
+        Value::Bool(true) => Some(1),
+        Value::Number(number) => number.as_i64().or_else(|| {
+            let number = number.as_f64()?;
+            if number.fract() != 0.0 {
+                return None;
+            }
+            format!("{number:.0}").parse::<i64>().ok()
+        }),
+        Value::String(value) => {
+            let value = value.trim();
+            value.parse::<i64>().ok().filter(|id| {
+                value.strip_prefix('+').unwrap_or(value) == id.to_string() || value == "-0"
+            })
+        }
+        _ => None,
+    };
     let Some(id) = id else {
         add(
             errors,
