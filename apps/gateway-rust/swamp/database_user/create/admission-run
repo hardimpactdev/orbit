@@ -14,7 +14,10 @@ cleanup() {
 trap cleanup EXIT
 mode=${1:-admission}
 case "$mode" in
-admission)
+admission|missing-identity|missing-host-key)
+    # Both processes see the same public fixture configuration.
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4'
+    if [[ $mode == missing-identity ]]; then export ORBIT_SWAMP_SSH_PUBLIC_KEY=''; fi
     export DB_CONNECTION=sqlite DB_DATABASE="$dir/gateway.sqlite"
     export APP_ENV=testing APP_DEBUG=false APP_CONFIG_CACHE="$dir/config.php" CACHE_STORE=array
     export APP_PACKAGES_CACHE="$dir/packages.php" APP_SERVICES_CACHE="$dir/services.php"
@@ -24,7 +27,7 @@ admission)
     mkdir -p "$dir/storage"/{logs,framework/{cache,views,sessions}}
     touch "$DB_DATABASE"
     php "$gateway/artisan" migrate --force --no-interaction >"$dir/migrate.log" 2>&1 || { echo "Disposable schema could not migrate" >&2; exit 1; }
-    php "$proof/admission-seed.php" "$gateway" >"$dir/seed.log" 2>&1
+    php "$proof/admission-seed.php" "$gateway" "$mode" >"$dir/seed.log" 2>&1
     grep -qx "Database user seed ready" "$dir/seed.log" || { echo "Disposable seed failed" >&2; exit 1; }
     bind_ip=127.0.0.1
     export ORBIT_RUST_FAMILIES=database_user,database_server,database
@@ -57,7 +60,7 @@ terminal)
     rm "$dir/keys"
     ;;
 *)
-    echo "Expected admission or terminal" >&2
+    echo "Unexpected admission scenario" >&2
     exit 2
     ;;
 esac
@@ -130,4 +133,4 @@ ORBIT_RUST_FAMILIES='' php -S "127.0.0.1:$stock_port" -t public "$dir/router.php
 pids+=("$!")
 stock="http://127.0.0.1:$stock_port"
 wait_http "$stock"
-python3 "$proof/admission-probe.py" "$candidate" "$stock" "$DB_DATABASE" "$listener_pid"
+python3 "$proof/admission-probe.py" "$candidate" "$stock" "$DB_DATABASE" "$listener_pid" "$mode"

@@ -186,7 +186,7 @@ Validation refuses the slug `default`, key patterns starting with `*`, `?`, `[`,
 
 ## Add a user
 
-`database:user:create` adds or updates an additional user on a managed MySQL or PostgreSQL connection (for example a read-only reporting login). `database:user:list` lists users created for a connection.
+`database:user:create` adds or updates an additional user on a managed MySQL or PostgreSQL connection (for example a read-only reporting login). `database:user:list` lists users created for a connection. Orbit checks the target Node’s stored SSH address, user and host key before it checks the worker’s public key. An incomplete target returns HTTP 503 with `swamp.ssh_target_unavailable`. A missing or invalid worker public key returns HTTP 503 with `swamp.ssh_identity_unavailable`. Both refusals leave the Operation and credential intent counts unchanged.
 
 ```bash
 orbit database:user:create dlf-leden --username=reporting --read-only

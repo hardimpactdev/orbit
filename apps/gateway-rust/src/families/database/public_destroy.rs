@@ -229,10 +229,6 @@ async fn managed_plan(
         .select_one_as::<Host>()
         .await?
         .ok_or_else(|| std::io::Error::other("database server disappeared during removal"))?;
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, host.node, &mut ssh).await? {
-        return Ok(Err(answer));
-    }
     let databases = match database_names(target, &host.driver) {
         Ok(names) => names,
         Err(answer) => return Ok(Err(answer)),
@@ -246,6 +242,9 @@ async fn managed_plan(
         .select_as::<(String,)>().await?;
     users.retain(|(user,)| !user.is_empty() && user != "default" && !reserved(&host.driver, user));
     let users: Vec<String> = users.into_iter().map(|(user,)| user).collect();
+    if let Err(answer) = firewall_swamp::ssh_input(tx, host.node).await? {
+        return Ok(Err(answer));
+    }
     let Some(statements) = destroy_statements::render(&host.driver, &databases, &users) else {
         return Ok(Err(reject(
             StatusCode::UNPROCESSABLE_ENTITY,

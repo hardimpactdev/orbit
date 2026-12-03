@@ -580,20 +580,9 @@ async fn query_intent(
                 json!({"container":container,"user":user,"database":database}),
             )
         } else {
-            if !crate::firewall_swamp::valid_identity(
-                std::env::var("ORBIT_SWAMP_SSH_PUBLIC_KEY")
-                    .unwrap_or_default()
-                    .trim(),
-            ) {
-                return Ok(Err(reject(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "swamp.ssh_identity_unavailable",
-                    "Configure the swamp worker SSH public key before starting native SSH work.",
-                )));
-            }
-            let Some(node) = tx.query("select node_id from node_roles where role='swamp' and status in ('active','provisioning') limit 1")
-                .scalar::<i64>().await? else {
-                return Ok(Err(reject(StatusCode::CONFLICT, "swamp.node_missing", "No Node holds the swamp role.")));
+            let node = match crate::firewall_swamp::ssh_identity(tx).await? {
+                Ok((control, _)) => control,
+                Err(answer) => return Ok(Err(answer)),
             };
             (
                 node,

@@ -408,6 +408,9 @@ pub(crate) async fn commit(
         return Ok(reject(StatusCode::CONFLICT, "database.name_conflict", &format!(
             "User [{username}] belongs to another connection on Database server [{server_slug}].")));
     }
+    if let Err(answer) = crate::firewall_swamp::ssh_input(&mut tx, node).await? {
+        return Ok(answer);
+    }
     let known = tx
         .query(
             "select id from database_users where database_connection_id=? and username=? limit 1",
@@ -495,8 +498,11 @@ mod tests {
         assert!(parse(br#"{"username":"1guest","password":"one"}"#).is_err());
     }
 
-    #[tokio::test]
-    async fn worker_commits_full_user_intent_and_replays_without_exposing_credentials() {
+    const PUBLIC_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4";
+    const USER: &[u8] = br#"{"username":"shop_user","password":"custody-fixture-only"}"#;
+
+    async fn fixture(public_key: &'static str) -> (tempfile::NamedTempFile, laravel::Application) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let uri = format!("sqlite://{}", file.path().display());
         let app = laravel::Application::configure()
@@ -505,6 +511,7 @@ mod tests {
                 "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             )]))
             .with_config(move |config, _| {
+                config.set(crate::firewall_swamp::WorkerSshPublicKey(public_key.into()));
                 config.database.add_connection(
                     "gateway",
                     laravel::config::database::ConnectionConfig::new(uri),
@@ -515,7 +522,7 @@ mod tests {
         app.scope(async || {
             let db = gateway_db().unwrap();
             for statement in [
-                "create table nodes (id integer primary key, name text, status text, wireguard_ip text)",
+                "create table nodes (id integer primary key, name text, status text, wireguard_ip text, user text, ssh_host_key_type text, ssh_host_key text)",
                 "create table node_access (consumer_node_id integer, serving_node_id integer)",
                 "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
                 "create table activity_log (id integer primary key, log_name text, description text, event text, properties text,
@@ -535,9 +542,10 @@ mod tests {
                 "create table operation_idempotency_aliases (operation_id integer, fingerprint text, kind text, key text)",
                 "create table rust_firewall_starts (operation_id integer)",
                 "create table rust_firewall_notices (type text, fleet integer, notice text)",
-                "insert into nodes values (1,'gateway','active','10.45.0.1'),
+                "insert into nodes (id,name,status,wireguard_ip) values (1,'gateway','active','10.45.0.1'),
                     (2,'inactive','inactive','10.45.0.2'), (3,'denied','active','10.45.0.3')",
-                "insert into node_roles values (1,'gateway','active')",
+                "update nodes set user='orbit', ssh_host_key_type='ssh-ed25519', ssh_host_key='host-key' where id=1",
+                "insert into node_roles values (1,'gateway','active'), (1,'swamp','active')",
                 "insert into processes values (2,'database-mysql')",
                 "insert into database_servers values (3,'mysql','mysql',1,2)",
                 "insert into database_connections values (4,'shop','mysql','shop_owner','shop',3)",
@@ -545,7 +553,98 @@ mod tests {
             ] {
                 db.query(statement).statement().await.unwrap();
             }
-            let raw = br#"{"username":"shop_user","password":"custody-fixture-only"}"#;
+        }).await;
+        (file, app)
+    }
+
+    async fn assert_ssh_refusal(code: &str, message: &str) {
+        let db = gateway_db().unwrap();
+        let reply = commit(
+            "ssh-refusal",
+            1,
+            None,
+            4,
+            "shop".into(),
+            parse(USER).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.1,
+            json!({"error":{"code":code,"message":message,"details":{}}})
+        );
+        assert_eq!(
+            db.query("select count(*) from operations")
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            db.query("select count(*) from database_execution_intents")
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_worker_ssh_identity() {
+        let (_file, app) = fixture("").await;
+        app.scope(async || {
+            assert_ssh_refusal(
+                "swamp.ssh_identity_unavailable",
+                "Configure the swamp worker SSH public key before starting native SSH work.",
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refuses_a_truncated_worker_ssh_identity() {
+        // The encoded length still matches Ed25519, but padding replaces the final key byte.
+        let (_file, app) = fixture(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=",
+        )
+        .await;
+        app.scope(async || {
+            assert_ssh_refusal(
+                "swamp.ssh_identity_unavailable",
+                "Configure the swamp worker SSH public key before starting native SSH work.",
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_node_host_key() {
+        let (_file, app) = fixture(PUBLIC_KEY).await;
+        app.scope(async || {
+            gateway_db()
+                .unwrap()
+                .query("update nodes set ssh_host_key=null where id=1")
+                .statement()
+                .await
+                .unwrap();
+            assert_ssh_refusal(
+                "swamp.ssh_target_unavailable",
+                "Official SSH requires the stored target address, user and host key.",
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn worker_commits_full_user_intent_and_replays_without_exposing_credentials() {
+        let (_file, app) = fixture(PUBLIC_KEY).await;
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            let raw = USER;
             for peer in ["10.45.0.9:0", "10.45.0.2:0", "10.45.0.3:0"] {
                 let mut headers = HeaderMap::new();
                 headers.insert("content-type", "application/json".parse().unwrap());

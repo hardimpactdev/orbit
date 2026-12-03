@@ -453,8 +453,7 @@ pub(crate) async fn commit(
         Ok(ips) => ips,
         Err(answer) => return Ok(answer),
     };
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(&mut tx, false, input.node_id, &mut ssh).await? {
+    if let Err(answer) = firewall_swamp::ssh_input(&mut tx, input.node_id).await? {
         return Ok(answer);
     }
     let now = engine::now();

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import uuid
 
-base, stock, dbpath, listener_pid = sys.argv[1:]
+base, stock, dbpath, listener_pid, scenario = sys.argv[1:]
 db = sqlite3.connect(dbpath)
 password = secrets.token_urlsafe(27)
 
@@ -25,15 +25,53 @@ def request(path, data, key=None, peer="127.0.0.1", endpoint=None, method="POST"
     return int(status), json.loads(raw), request_id
 
 
-def activity(id_, status):
+def activity(id_, status, command="database:user:create"):
     rows = db.execute("select command,status,properties from activity_log where request_id=? and command=?",
-                      (id_, "database:user:create")).fetchall()
+                      (id_, command)).fetchall()
     assert len(rows) == 1, f"Activity count was {len(rows)}"
     assert rows[0][1] == status and password not in rows[0][2], "Activity status or credential redaction"
 
 
 payload = {"username": "app_writer", "password": password, "read_only": False}
 route = "/api/v1/database-connections/shop-mysql/users"
+if scenario in ("missing-identity", "missing-host-key"):
+    expected = {
+        "missing-identity": ("swamp.ssh_identity_unavailable",
+                             "Configure the swamp worker SSH public key before starting native SSH work."),
+        "missing-host-key": ("swamp.ssh_target_unavailable",
+                             "Official SSH requires the stored target address, user and host key."),
+    }
+    error, message = expected[scenario]
+    cases = [
+        ("database:user:create", route, payload),
+        ("database:create", "/api/v1/database-connections", {"slug": "fixture-db", "server": "proof-mysql"}),
+    ]
+    if scenario == "missing-identity":
+        cases.append(("database:query", "/api/v1/database-connections/proof-external/query",
+                      {"sql": "SELECT 1", "write": True}))
+    observations = {}
+    for command, path, data in cases:
+        observations[command] = {}
+        for leg, endpoint in [("php", stock), ("rust", base)]:
+            code, body, request_id = request(path, data, endpoint=endpoint)
+            assert code == 503 and body == {"error": {"code": error, "message": message, "details": {}}}, (leg, command, code, body)
+            activity(request_id, "failed", command)
+            counts = db.execute("select (select count(*) from operations),"
+                                "(select count(*) from database_execution_intents)").fetchone()
+            assert counts == (0, 0), (leg, command, counts)
+            observations[command][leg] = {"http": code, "body": body, "failed_activities": 1,
+                                          "operations": counts[0], "intents": counts[1]}
+    # The candidate really crossed the selected socket, even though its refusal matched PHP.
+    os.kill(int(listener_pid), signal.SIGTERM)
+    for _ in range(20):
+        code, body, _ = request(route, payload)
+        if code == 503 and body["error"]["code"] == "database_user.gateway_unavailable":
+            break
+    else:
+        raise AssertionError("Candidate did not depend on the Rust listener")
+    print(json.dumps({"scenario": scenario, **observations, "verified": True}))
+    sys.exit(0)
+
 code, http, id_ = request(route, payload, "proof-mysql")
 assert code == 202, f"HTTP writer admission returned {code} {http.get('error', {}).get('code')}"
 activity(id_, "succeeded")

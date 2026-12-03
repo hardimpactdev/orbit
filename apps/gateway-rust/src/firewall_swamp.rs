@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error};
 
+pub(crate) struct WorkerSshPublicKey(pub String);
+
 #[derive(laravel::db::FromRow)]
 struct SshTarget {
     wireguard_ip: Option<String>,
@@ -60,8 +62,26 @@ pub(crate) async fn ssh_input(
             json!({}),
         )));
     };
-    let public_key = std::env::var("ORBIT_SWAMP_SSH_PUBLIC_KEY").unwrap_or_default();
-    let public_key = public_key.trim();
+    let (control, public_key) = match ssh_identity(tx).await? {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    Ok(Ok(json!({
+        "control_node_id": control,
+        "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+        "public_key": public_key,
+        "target": {"name": "target", "node_id": node, "host": host, "user": user, "port": 22,
+            "host_keys": [format!("{key_type} {key}")]}
+    })))
+}
+
+pub(crate) async fn ssh_identity(
+    tx: &mut AnyTransaction<'_>,
+) -> laravel::Result<Result<(i64, String), Answer>> {
+    let config = laravel::config::config();
+    let public_key = config.get::<WorkerSshPublicKey>().map_or("", |key| {
+        key.0.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
+    });
     if !valid_identity(public_key) {
         return Ok(Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -84,16 +104,10 @@ pub(crate) async fn ssh_input(
             json!({}),
         )));
     };
-    Ok(Ok(json!({
-        "control_node_id": control.node_id,
-        "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
-        "public_key": public_key,
-        "target": {"name": "target", "node_id": node, "host": host, "user": user, "port": 22,
-            "host_keys": [format!("{key_type} {key}")]}
-    })))
+    Ok(Ok((control.node_id, public_key.to_owned())))
 }
 
-pub(crate) fn valid_identity(key: &str) -> bool {
+fn valid_identity(key: &str) -> bool {
     use base64::Engine as _;
     key.strip_prefix("ssh-ed25519 ")
         .and_then(|rest| rest.split(' ').next())
@@ -103,7 +117,9 @@ pub(crate) fn valid_identity(key: &str) -> bool {
                 .decode(encoded)
                 .ok()
         })
-        .is_some_and(|bytes| bytes.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"))
+        .is_some_and(|bytes| {
+            bytes.len() == 51 && bytes.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
+        })
 }
 
 pub async fn start(

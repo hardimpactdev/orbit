@@ -492,6 +492,9 @@ pub(crate) async fn commit(
     let now = engine::now();
     let mut public = json!({});
     if let Some(index) = index {
+        if let Err(answer) = firewall_swamp::ssh_input(&mut tx, node).await? {
+            return Ok(answer);
+        }
         let (Some(process), Some(name)) = (target.process, target.process_name) else {
             return Ok(reject(
                 StatusCode::BAD_GATEWAY,
@@ -501,10 +504,6 @@ pub(crate) async fn commit(
         };
         if !super::create::valid_slug(&name) {
             return Ok(unavailable());
-        }
-        let mut ssh = json!({});
-        if let Err(answer) = firewall_swamp::plan(&mut tx, false, node, &mut ssh).await? {
-            return Ok(answer);
         }
         public = json!({"server_id":target.server,"container":format!("orbit-process-{process}-{name}"),"index":index});
         let payload = json!({"commands":[],"projection":{"connection_update":patch},
