@@ -38,8 +38,8 @@
     },
     "ai_router.task_guard": {
       "blockers": [
-        "Paired live stock-vs-Rust first-install and removal with a distinct enrolled Swamp witness are outstanding. No live result has been counted.",
-        "The current candidate qualifies one managed Router without forwarders and requires an existing managed WireGuard trust rule."
+        "Both Gateway owners completed ordinary apply and removal, with 14 and 8 Rust receipts and zero fixture leftovers. Both authenticated task-source probes returned HTTP 401 instead of the required 204.",
+        "Caddy reported permission denied reading the task slot. The live process lacked CREDENTIALS_DIRECTORY, /run/credentials had mode 0000, and both loaded credential slots were absent. Minimal synthetic LoadCredential units also lacked CREDENTIALS_DIRECTORY and exited 2 in both private nested-gateway and normal nested-app-dev systemd. The disposable fleet failed to make the required systemd credential slots available."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -48,7 +48,7 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard.mmd",
         "revision": "R1",
-        "scope_notes": "Public and console apply and removal for one configured router with an outside observer. Host execution remains pending.",
+        "scope_notes": "Public and console first install and removal for one configured Router without forwarders and with a distinct outside witness.",
         "status": "approved"
       },
       "family": "ai_router",
@@ -66,10 +66,21 @@
       },
       "kind": "ai_router.task_guard",
       "stage": "blocked",
-      "swamp_proofs": []
+      "swamp_proofs": [
+        {
+          "case_id": "ai-router-task-guard-first-install-and-remove",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/ai_router/task_guard/evidence/sabre-paired-blocked.json",
+          "notes": "Both Operation lifecycles, replay, fence release, redaction, firewall order and source behavior passed. Authenticated task-source access returned 401 on both owners. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "04a06bef-7a0f-4495-84bf-7b0e1e310542",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T04:31:58Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/task_guard/fixture/paired.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:11:02Z"
+  "updated_at": "2026-12-03T04:33:23Z"
 }
