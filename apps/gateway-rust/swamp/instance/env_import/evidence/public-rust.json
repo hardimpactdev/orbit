@@ -1,0 +1,60 @@
+{"index_failure_terms": [], "runs": [{"run_id": "157a6705-fdad-40c1-95b3-2a607587ab07", "status": "succeeded", "steps": {"stock": {"setup": "succeeded", "check-setup": "succeeded", "act": "succeeded", "check-act": "succeeded", "observe": "succeeded", "check-observe": "succeeded"}, "cleanup": {"cleanup": "succeeded", "check-cleanup": "succeeded"}}}], "operations": [[1, "succeeded", null, null, "engine-1"]], "fixture_stage": "observations", "php_exception_types": [], "error_codes": [], "diagnostics": {"services.err": [], "migrate.log": ["idmap"], "sshd.log": [], "vault.log": [], "serve.log": ["disconnect"], "worker.log": ["Disconnect", "disconnect"], "token.err": [], "queue.log": [], "act.err": [], "observe.err": [], "run.err": [], "ready.err": [], "engine.log": [], "executor.log": ["not found"], "nats.log": [], "holder.err": [], "consumer.log": [], "terminal.json": [], "accepted.json": []}, "readiness_http_status": "200", "http_status": "202", "fixture_checks_failed": [], "cleanup_verified": true}
+{
+  "scenario_id": "host-env-import-adopts-owned-file",
+  "run_id": "157a6705-fdad-40c1-95b3-2a607587ab07",
+  "php_build": "5f8adeaee121f0361aada41540fef0d60c90d97a",
+  "owner": "rust",
+  "rust_source": "5f8adeaee121f0361aada41540fef0d60c90d97a",
+  "rust_binary_sha256": "615ebb7f2e3ac4f0ad9b3e702887bec4f373980d4a17dfbe838a4a08ef3d3695",
+  "executor_sha256": "6a6a6528fc732e269fe2259c739e7ff0c8b6f4ce87635430738cc126a41c159c",
+  "status": "succeeded",
+  "steps": {
+    "stock": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "engine-1",
+  "http_status": 202,
+  "public_result": {
+    "instance_id": 1,
+    "operation": "import",
+    "changed": true,
+    "key_count": 2
+  },
+  "point_reads": 2,
+  "accepted_to_terminal_ms": 2880,
+  "checks": {
+    "public_result_matches": true,
+    "vault_copy_absent": true,
+    "owned_regular_file": true,
+    "file_digest_unchanged": true,
+    "stored_value_encrypted": true,
+    "existing_value_preserved": true,
+    "public_results_value_free": true,
+    "staging_absent": true,
+    "mcp_replays_same_operation": true,
+    "unknown_error": true,
+    "inactive_error": true,
+    "no_access_error": true,
+    "invalid_error": true,
+    "outage_error": true,
+    "php_switchback_replays_same_operation": true,
+    "one_activity_per_request": true,
+    "rust_served_http_and_mcp": true,
+    "idempotent_replay": true,
+    "owner_bound_at_public_admission": true,
+    "guarded_read_confirmed": true,
+    "sealed_ranges_removed": true
+  },
+  "leftovers": 0
+}
