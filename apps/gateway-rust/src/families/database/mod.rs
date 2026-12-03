@@ -8,6 +8,7 @@ mod import;
 pub(crate) mod owned_drop;
 pub(crate) mod public_sql;
 mod read;
+pub(crate) mod removal_slots;
 mod server_close;
 mod server_create;
 mod server_destroy;

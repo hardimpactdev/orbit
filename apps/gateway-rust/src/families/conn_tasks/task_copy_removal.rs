@@ -49,6 +49,16 @@ pub struct DatabaseRemoval {
     pub sqlite: Vec<Value>,
 }
 
+impl DatabaseRemoval {
+    /// Run before teardown and outside the writer transaction. The admission
+    /// transaction must recapture and compare this snapshot before recording it.
+    pub async fn check_replication_slots(
+        &self,
+    ) -> laravel::Result<Option<crate::activity_http::Answer>> {
+        super::super::database::removal_slots::preflight(&self.servers).await
+    }
+}
+
 /// Store the credential-free snapshot in the protected intent format consumed
 /// by the native workflow. Called by the credential worker after preflight.
 pub async fn record_databases(
