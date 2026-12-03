@@ -55,6 +55,7 @@ mod sanitizer;
 pub mod schedule_admission;
 mod schedule_material;
 mod swamp_execution_copies;
+mod swamp_schedule;
 mod task_cancel;
 mod unix_descriptor;
 mod writable_gateway;
