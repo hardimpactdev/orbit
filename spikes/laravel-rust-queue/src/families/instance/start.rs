@@ -2,6 +2,7 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::Next;
 use crate::engine::{StepRow, fail};
@@ -174,6 +175,12 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
             }),
         });
     };
+    if let Some(step) = postboot_files(container, &at, steps)? {
+        return Ok(step);
+    }
+    if let Some(step) = manager_proxy(container, &at, steps)? {
+        return Ok(step);
+    }
     if let Some(step) = boot_units(container, &at, steps)? {
         return Ok(step);
     }
@@ -188,6 +195,266 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
         ));
     }
     fleet(input, &at, steps, &club)
+}
+
+fn postboot_files(
+    container: &Value,
+    at: &Value,
+    steps: &[StepRow],
+) -> laravel::Result<Option<Next>> {
+    let php_link = "/usr/local/bin/php";
+    let Some(link) = output(steps, "read-php-link")? else {
+        return Ok(Some(read(
+            "read-php-link",
+            "file.read",
+            json!({"path": php_link, "at": at}),
+        )));
+    };
+    let wanted = container["php"].as_str().filter(|value| !value.is_empty());
+    if (link["type"] == "symlink" || (link["state"] == "absent" && wanted.is_some()))
+        && !done(steps, "converge-php-link")
+    {
+        return Ok(Some(mutation(
+            "converge-php-link",
+            "file.ensure",
+            json!({
+                "state": "link", "path": php_link, "at": at, "target": wanted, "uid": 0, "gid": 0,
+            }),
+            None,
+        )));
+    }
+
+    let mut cli = String::new();
+    for (index, line) in container["php_cli_ini"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+    {
+        if let Some(module) = line.strip_prefix("extension=") {
+            let step = format!("php-cli-module-{index}");
+            let Some(seen) = output(steps, &step)? else {
+                return Ok(Some(read(
+                    &step,
+                    "file.read",
+                    json!({"path": module, "at": at}),
+                )));
+            };
+            if seen["type"] != "file" {
+                continue;
+            }
+        }
+        cli.push_str(line);
+        cli.push('\n');
+    }
+    let runtime = "memory_limit = 1G\nauto_prepend_file = /opt/orbit-runtime/current/php-data-bridge/bridge/prepend.php\nzend.exception_ignore_args = 1\nsession.upload_progress.enabled = 0\n";
+    for (name, path, desired) in [
+        (
+            "php-runtime",
+            "/etc/orbit/php/conf.d/99-orbit-runtime.ini",
+            runtime,
+        ),
+        ("php-cli", "/etc/orbit/php/php-cli.ini", cli.as_str()),
+    ] {
+        let observe = format!("read-{name}");
+        let Some(seen) = output(steps, &observe)? else {
+            return Ok(Some(read(
+                &observe,
+                "file.read",
+                json!({"path": path, "at": at}),
+            )));
+        };
+        if seen["state"] == "absent" && !desired.is_empty() {
+            for (step, directory) in [
+                ("php-config-directory", "/etc/orbit/php"),
+                ("php-conf-d-directory", "/etc/orbit/php/conf.d"),
+            ] {
+                if (name == "php-runtime" || step == "php-config-directory") && !done(steps, step) {
+                    return Ok(Some(mutation(
+                        step,
+                        "file.ensure",
+                        json!({
+                            "state": "directory", "path": directory, "at": at,
+                            "owner": {"uid": 0, "gid": 0, "mode": "0755"},
+                        }),
+                        None,
+                    )));
+                }
+            }
+        }
+        if let Some(step) = converge_guest_text(steps, name, path, at, &seen, desired)? {
+            return Ok(Some(step));
+        }
+    }
+
+    let path = "/etc/hosts";
+    let Some(seen) = output(steps, "read-private-names")? else {
+        return Ok(Some(read(
+            "read-private-names",
+            "file.read",
+            json!({
+                "path": path, "at": at, "content": {"offset": 0, "length": 32768},
+            }),
+        )));
+    };
+    let current = file_text(&seen)?.unwrap_or_default();
+    let desired = render_private_names(&current, &container["private_names"])?;
+    if current.lines().eq(desired.lines()) {
+        return Ok(None);
+    }
+    converge_guest_text(steps, "converge-private-names", path, at, &seen, &desired)
+}
+
+fn manager_proxy(
+    container: &Value,
+    at: &Value,
+    steps: &[StepRow],
+) -> laravel::Result<Option<Next>> {
+    let proxy = &container["proxy_environment"];
+    if proxy.is_null() {
+        return Ok(None);
+    }
+    let values = [field(proxy, "NO_PROXY")?, field(proxy, "no_proxy")?];
+    if values.iter().any(|value| {
+        !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".,_:/-%[]".contains(c))
+    }) {
+        return Err(invalid());
+    }
+    const MARKER: &str = "# Managed by Orbit: attached Node service.\n";
+    let assignments = format!("NO_PROXY={} no_proxy={}", values[0], values[1]);
+    for (name, path, desired) in [
+        (
+            "manager-proxy",
+            "/etc/systemd/system.conf.d/99-orbit-node-services.conf",
+            format!("{MARKER}[Manager]\nDefaultEnvironment={assignments}\n"),
+        ),
+        (
+            "login-proxy",
+            "/etc/profile.d/99-orbit-node-services.sh",
+            format!("{MARKER}export {assignments}\n"),
+        ),
+    ] {
+        let observe = format!("read-{name}");
+        let Some(seen) = output(steps, &observe)? else {
+            return Ok(Some(read(
+                &observe,
+                "file.read",
+                json!({"path": path, "at": at, "prefix": MARKER}),
+            )));
+        };
+        if seen["state"] != "absent" && (seen["type"] != "file" || seen["prefix_matches"] != true) {
+            return Ok(Some(Next::Fail("instance.node_service_unit_conflict")));
+        }
+        let directory = format!("directory-{name}");
+        if seen["state"] == "absent" && !done(steps, &directory) {
+            let (parent, _) = path.rsplit_once('/').ok_or_else(invalid)?;
+            return Ok(Some(mutation(
+                &directory,
+                "file.ensure",
+                json!({
+                    "state": "directory", "path": parent, "at": at,
+                    "owner": {"uid": 0, "gid": 0, "mode": "0755"},
+                }),
+                None,
+            )));
+        }
+        if let Some(step) = converge_guest_text(steps, name, path, at, &seen, &desired)? {
+            return Ok(Some(step));
+        }
+    }
+    for ((step, key), value) in [
+        ("manager-no-proxy-upper", "NO_PROXY"),
+        ("manager-no-proxy-lower", "no_proxy"),
+    ]
+    .into_iter()
+    .zip(values)
+    {
+        if !done(steps, step) {
+            return Ok(Some(mutation(
+                step,
+                "systemd.manager.ensure",
+                json!({
+                    "at": at, "environment": {"name": key, "value": value}, "budget_ms": 4000,
+                }),
+                None,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn converge_guest_text(
+    steps: &[StepRow],
+    name: &str,
+    path: &str,
+    at: &Value,
+    seen: &Value,
+    desired: &str,
+) -> laravel::Result<Option<Next>> {
+    let absent = seen["state"] == "absent";
+    if done(steps, name) || (absent && desired.is_empty()) {
+        return Ok(None);
+    }
+    if !absent && seen["type"] != "file" {
+        return Err(invalid());
+    }
+    if !absent
+        && seen["sha256"] == hex::encode(Sha256::digest(desired.as_bytes()))
+        && !desired.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut input = json!({"path": path, "at": at, "state": if desired.is_empty() { "absent" } else { "file" }});
+    if absent {
+        input["expect_absent"] = json!(true);
+    } else {
+        input["from_revision"] = json!({
+            "sha256": seen["sha256"], "uid": seen["uid"], "gid": seen["gid"], "mode": seen["mode"],
+        });
+    }
+    if !desired.is_empty() {
+        input["owner"] = json!({"uid": 0, "gid": 0, "mode": "0644"});
+        input["content"] = json!({"blob": {"content": desired}});
+    }
+    Ok(Some(mutation(name, "file.ensure", input, None)))
+}
+
+fn render_private_names(hosts: &str, names: &Value) -> laravel::Result<String> {
+    const BEGIN: &str = "# BEGIN Orbit private names";
+    const END: &str = "# END Orbit private names";
+    let mut inside = false;
+    let mut output = String::new();
+    for line in hosts.lines() {
+        match line {
+            BEGIN => inside = true,
+            END => inside = false,
+            _ if !inside => {
+                output.push_str(line);
+                output.push('\n');
+            }
+            _ => {}
+        }
+    }
+    if let Some(names) = names.as_array().filter(|names| !names.is_empty()) {
+        output.push_str(BEGIN);
+        output.push('\n');
+        for item in names {
+            let host = field(item, "host")?;
+            let name = field(item, "name")?;
+            if [host, name]
+                .iter()
+                .any(|value| value.chars().any(char::is_whitespace))
+            {
+                return Err(invalid());
+            }
+            output.push_str(&format!("{host} {name}\n"));
+        }
+        output.push_str(END);
+        output.push('\n');
+    }
+    Ok(output)
 }
 
 fn invalid() -> laravel::Error {
@@ -754,6 +1021,43 @@ mod tests {
         assert_eq!(
             egress(&container, &outer, &root, false),
             Err("instance.nic_filters_missing")
+        );
+    }
+
+    #[test]
+    fn existing_guest_settings_write_requires_the_observed_revision() {
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
+        let before = hex::encode(Sha256::digest(b"before"));
+        let seen = json!({"state": "present", "type": "file", "sha256": before, "uid": 0, "gid": 33, "mode": "0640"});
+        let path = "/etc/orbit/php/php-cli.ini";
+        assert!(
+            converge_guest_text(&[], "php-cli", path, &at, &seen, "before")
+                .unwrap()
+                .is_none()
+        );
+        let Some(Next::Step { spec, .. }) =
+            converge_guest_text(&[], "php-cli", path, &at, &seen, "after").unwrap()
+        else {
+            panic!("expected a guarded write");
+        };
+        assert_eq!(
+            spec["input"]["from_revision"],
+            json!({"sha256": before, "uid": 0, "gid": 33, "mode": "0640"})
+        );
+        assert_eq!(spec["input"]["content"]["blob"]["content"], "after");
+    }
+
+    #[test]
+    fn private_names_replace_the_owned_block_and_keep_other_hosts_lines() {
+        let old = "127.0.0.1 localhost\n# BEGIN Orbit private names\n10.0.0.2 stale.test\n# END Orbit private names\n# manually kept\n";
+        assert_eq!(
+            render_private_names(old, &json!([{"host": "10.0.0.3", "name": "current.test"}]))
+                .unwrap(),
+            "127.0.0.1 localhost\n# manually kept\n# BEGIN Orbit private names\n10.0.0.3 current.test\n# END Orbit private names\n"
+        );
+        assert_eq!(
+            render_private_names(old, &Value::Null).unwrap(),
+            "127.0.0.1 localhost\n# manually kept\n"
         );
     }
 

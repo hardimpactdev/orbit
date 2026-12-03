@@ -942,7 +942,7 @@
         "commit": "3aa093a03f",
         "missing_primitives": [
           "Run the nested app-account reconciliation on the current nftables guard and supplemental groups, with the old-image behavior accounted for before activation.",
-          "Wire guest PHP link/settings and private names, changed PHP unit restart, and composed manager proxy environment into the start plan.",
+          "Dispatch and verify the stock running-unit restart after PHP settings change.",
           "Verify fleet proxy/T3 restart and Doctor readiness against the stock start fixtures and project bound lifecycle receipts."
         ],
         "rust_modules": [
@@ -953,6 +953,7 @@
         "uses_orbit_nats": true,
         "verification": [
           "Focused start planner tests passed for conditional root sizing, effective configuration and NIC refusals, and stock machine-name rendering.",
+          "The gated planner now composes the guest PHP link and settings, guarded private-name block and composed proxy drop-ins and manager variables. These postboot steps are not covered by the ordinary component pair.",
           "Focused host tests passed for guarded stopped guest writes, bounded guest boot directory enumeration, and same-read ActiveState plus Job.",
           "Focused Incus test passed for grow-only root convergence and the refusal to alter incompatible or larger roots.",
           "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod.",
