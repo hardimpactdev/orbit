@@ -1,9 +1,9 @@
 {
   "scenario_id": "empty-project-setup",
-  "run_id": "3f2e540b-5fdc-43b6-bdcf-8d69200b5df1",
-  "php_build": "5f8adeaee121f0361aada41540fef0d60c90d97a",
+  "run_id": "721c8790-70e9-4c36-9161-3956d9737d0a",
+  "php_build": "3536db9fadcf8906a46662ff37e3f380f876c306",
   "owner": "rust",
-  "rust_source": "5f8adeaee121f0361aada41540fef0d60c90d97a",
+  "rust_source": "3536db9fadcf8906a46662ff37e3f380f876c306",
   "rust_binary_sha256": "615ebb7f2e3ac4f0ad9b3e702887bec4f373980d4a17dfbe838a4a08ef3d3695",
   "status": "succeeded",
   "steps": {
@@ -28,7 +28,7 @@
     "outcome": "succeeded",
     "no_op": true
   },
-  "accepted_to_terminal_ms": 501,
+  "accepted_to_terminal_ms": -273,
   "checks": {
     "public_identity_and_status": true,
     "public_result_matches": true,
@@ -37,6 +37,21 @@
     "no_machine_steps": true,
     "no_member_executed": true,
     "owner_matches": true,
+    "mcp_replays_same_operation": true,
+    "request_id_unknown": true,
+    "unknown_error": true,
+    "request_id_inactive": true,
+    "inactive_error": true,
+    "request_id_no_access": true,
+    "no_access_error": true,
+    "request_id_invalid": true,
+    "invalid_error": true,
+    "request_id_outage": true,
+    "outage_error": true,
+    "request_id_rollback": true,
+    "php_switchback_replays_same_operation": true,
+    "one_activity_per_request": true,
+    "rust_served_http_and_mcp": true,
     "owner_bound_at_public_admission": true
   },
   "leftovers": 0
