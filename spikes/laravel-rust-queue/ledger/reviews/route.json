@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "family": "route",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T02:45:14Z",
+  "commit": "669b3b2e708ac26b8bdbc14b10d7e74e73dc6eab",
+  "blocking_findings": [],
+  "notes": [
+    "All four Route mutations served by Rust pass through HandleOperationIdempotency before plan capture. PHP forwards its request fingerprint unchanged to the Rust admission transaction.",
+    "Create, update and destroy replayed HTTP 202 and the original Operation ID while running and after success on both owners. Each paired run passed live parity and cleanup, and the ledger run IDs, verification times and workflow hashes match.",
+    "Target set already replayed before plan capture and kept its existing proof.",
+    "The disposable Swamp records were removed. The committed evidence retains the observed results, cleanup status and binary hashes.",
+    "The reviewer suggested a PHP socket-spy regression test as a follow-up. The three persistent Swamp proofs directly exercise the Gateway replay path.",
+    "The initial staged bundle used the pre-f98295bbee publish-prior script for create and destroy. Only the update rerun used the revised Caddy certificate root setup."
+  ]
+}
