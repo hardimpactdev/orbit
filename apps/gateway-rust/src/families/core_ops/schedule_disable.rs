@@ -7,6 +7,7 @@ use laravel::axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
+use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ struct Schedule {
     target_id: i64,
     host_node_id: i64,
     trigger: String,
+    runtime_owner: Option<String>,
     status: String,
     desired_timer_state: String,
     calendar: String,
@@ -134,7 +136,7 @@ async fn admit(
     let id = id.to_string();
     let row = tx
         .query(
-            "select s.target_type, s.target_id, s.host_node_id, s.trigger, s.status,
+            "select s.target_type, s.target_id, s.host_node_id, s.trigger, s.runtime_owner, s.status,
         s.desired_timer_state, s.calendar, s.command, s.timeout_seconds,
         n.platform, n.status as node_status, n.wireguard_ip
         from schedules s left join nodes n on n.id=s.target_id where s.id=?",
@@ -194,19 +196,32 @@ async fn admit(
         )));
     }
 
-    if !remove_trigger(&id).await {
-        return Ok(Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "swamp.schedule_publish_unavailable",
-            "Swamp did not confirm the Schedule workflow change.",
-            json!({}),
-        )));
-    }
+    let command_hash = if row.runtime_owner.as_deref() == Some("rust_schedule_v1") {
+        let Some(command_hash) = remove_native_trigger(&mut tx, &id).await? else {
+            return Ok(Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "swamp.schedule_publish_unavailable",
+                "The Schedule runtime is unavailable.",
+                json!({}),
+            )));
+        };
+        command_hash
+    } else {
+        if !remove_trigger(&id).await {
+            return Ok(Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "swamp.schedule_publish_unavailable",
+                "Swamp did not confirm the Schedule workflow change.",
+                json!({}),
+            )));
+        }
+        hex::encode(Sha256::digest(row.command.as_bytes()))
+    };
 
     let input = json!({
         "id": id, "node_id": row.host_node_id, "caller_node_id": capture.caller_node_id,
         "calendar": row.calendar, "timeout_seconds": row.timeout_seconds,
-        "desired": row.desired_timer_state, "command_hash": hex::encode(Sha256::digest(row.command.as_bytes())),
+        "desired": row.desired_timer_state, "command_hash": command_hash,
         "command": {"$secret":"schedule.command","id":row.target_id}
     });
     let op = tx.query("insert into operations (operation_version,kind,target_type,target_id,node_id,
@@ -227,6 +242,26 @@ async fn admit(
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
     Ok(Ok((data, true)))
+}
+
+/// Disarm a Gateway-owned cron definition without cancelling its admitted fires.
+async fn remove_native_trigger(
+    tx: &mut AnyTransaction<'_>,
+    id: &str,
+) -> laravel::Result<Option<String>> {
+    let digest: Option<String> = tx
+        .query("select command_sha256 from schedule_native_definitions where schedule_id = ?")
+        .bind(id)
+        .scalar()
+        .await?;
+    if digest.is_none() {
+        return Ok(None);
+    }
+    tx.query("delete from schedule_native_triggers where schedule_id = ?")
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(digest)
 }
 
 async fn remove_trigger(id: &str) -> bool {
@@ -258,4 +293,58 @@ async fn remove_trigger(id: &str) -> bool {
         .kill_on_drop(true);
     matches!(tokio::time::timeout(Duration::from_secs(10), command.status()).await,
         Ok(Ok(status)) if status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_disable_disarms_only_the_bound_trigger() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = gateway_db()?;
+            for sql in [
+                "create table schedule_native_definitions (schedule_id text, command_sha256 text)",
+                "create table schedule_native_triggers (schedule_id text)",
+                "create table schedule_native_fires (schedule_id text, operation_id integer)",
+                "insert into schedule_native_definitions values ('mine','digest')",
+                "insert into schedule_native_triggers values ('mine'),('another')",
+                "insert into schedule_native_fires values ('mine', 4)",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let mut tx = db.begin().await?;
+            assert!(remove_native_trigger(&mut tx, "another").await?.is_none());
+            assert_eq!(
+                remove_native_trigger(&mut tx, "mine").await?.as_deref(),
+                Some("digest")
+            );
+            tx.commit().await?;
+            assert_eq!(
+                db.query("select schedule_id from schedule_native_triggers")
+                    .scalar::<String>()
+                    .await?
+                    .as_deref(),
+                Some("another")
+            );
+            assert_eq!(
+                db.query("select operation_id from schedule_native_fires")
+                    .scalar::<i64>()
+                    .await?,
+                Some(4)
+            );
+            Ok(())
+        })
+        .await
+    }
 }
