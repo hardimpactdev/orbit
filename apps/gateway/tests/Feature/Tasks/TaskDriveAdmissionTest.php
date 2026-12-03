@@ -32,6 +32,8 @@ use App\Models\ProofWarmCopy;
 use App\Models\Task;
 use App\Models\TaskDriveClaim;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Tests\Support\MigratedDatabaseCopy;
+use Tests\Support\TimeBudget;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -789,10 +791,13 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
 });
 
 it('serializes overlapping two-process 1-slot claim-vs-claim and claim-vs-manual-start without SQLITE_BUSY', function (): void {
+    // Six PHP processes boot the Gateway here, a setup, two pairs of racing workers and a reset: 1 s of processor time and 1.6 s of wall clock in a four-worker run.
+    TimeBudget::seconds(15);
     $tmpDir = sys_get_temp_dir().'/orbit-drive-race-'.bin2hex(random_bytes(6));
     mkdir($tmpDir, 0777, true);
     $dbPath = $tmpDir.'/gateway.sqlite';
-    touch($dbPath);
+    // The child processes open a migrated copy of the shared test database: migrating a file in a child took 1.4 to 3.3 s of the test's 5 s.
+    MigratedDatabaseCopy::write($dbPath);
 
     try {
         $env = array_merge($_ENV, [
@@ -809,7 +814,6 @@ it('serializes overlapping two-process 1-slot claim-vs-claim and claim-vs-manual
 require {$gatewayPath}.'/vendor/autoload.php';
 \$app = require {$gatewayPath}.'/bootstrap/app.php';
 \$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
 \$node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->forceCreate([
     'name' => 'race-node', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
     'public_ssh_host' => '10.44.0.2', 'wireguard_ip' => '10.44.0.2', 'user' => 'orbit', 'tasks_max' => 1,

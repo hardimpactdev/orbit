@@ -128,6 +128,10 @@ PHPStan runs at level 9 across all four PHP projects. Fix root causes instead of
 
 `apps/gateway/phpunit.xml` enforces a 5-second default per-test limit, with explicit `#[Large]` attributes for slow tests. `apps/docs/phpunit.xml` sets `enforceTimeLimit="false"`.
 
+The limit counts the whole test: its setup, its body and its teardown. A migration inside it costs 1.4 to 3.3 s, so a test copies a migrated database instead of running `migrate` or `migrate:fresh`. `TestCase` migrates the in-memory database once per process, before any test's limit starts. A test that runs the Gateway in another process on a SQLite file of its own copies that database with `Tests\Support\MigratedDatabaseCopy::write($path)`.
+
+A size attribute belongs on a class, which a Pest file cannot give its generated class, and PHPUnit refuses the group names `medium` and `large` on a test. A test whose cost is its subject, such as a 5,001-commit Git fixture, names its budget with `Tests\Support\TimeBudget::seconds(N)` and the measured cost beside it. A budget never stands in for removing a migration or a booted process.
+
 ### Gateway tests and privilege
 
 `TestDatabaseGuard` and `TestDatabaseEnvironment` refuse to run tests against non-test databases (`ORBIT_TEST_DATABASE`). Never run `bin/test` or `cargo test` as root; privileged tests are marked `@group` / `--ignored` and run explicitly on disposable Linux hosts.
