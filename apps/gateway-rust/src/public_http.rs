@@ -357,19 +357,6 @@ pub async fn accepted_operation(
     ))
 }
 
-pub async fn operation_replay_receipt(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-    kind: &str,
-    identity: &crate::credential_admission::Replay,
-    request_id: &str,
-) -> laravel::Result<Option<Answer>> {
-    match operation_replay(tx, kind, &identity.key, &identity.fingerprint).await? {
-        Ok(Some(id)) => operation_receipt(tx, id, request_id).await.map(Some),
-        Ok(None) => Ok(None),
-        Err(answer) => Ok(Some(answer)),
-    }
-}
-
 /// Stage a committed native start for the Gateway worker. The existing outbox
 /// dispatches Operation IDs, and the worker resolves the pinned workflow.
 pub async fn stage_native_start(
