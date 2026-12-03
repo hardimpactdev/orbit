@@ -349,7 +349,7 @@ it('leaves stalled Rust firewall graphs to their recorded worker after rollback'
     $state = $operation->state;
     $state['engine'] = ['owner' => 'rust'];
     $operation->forceFill(['state' => $state])->save();
-    config(['orbit.rust_family_sockets.firewall' => '']);
+    config(['orbit.rust_families' => '', 'orbit.rust_socket' => '/test/firewall.sock']);
 
     app(Engine::class)->nudgeIfStalled($operation);
 
@@ -362,7 +362,7 @@ it('settles an old engine wake after the Rust firewall graph drained and the wor
     $state = $operation->state;
     $state['engine'] = ['owner' => 'rust'];
     $operation->forceFill(['state' => $state, 'status' => OperationStatus::Succeeded, 'lock_key' => null])->save();
-    config(['orbit.rust_family_sockets.firewall' => '', 'orbit.rust_engine_socket' => '']);
+    config(['orbit.rust_families' => '', 'orbit.rust_socket' => '/test/firewall.sock', 'orbit.rust_engine_socket' => '']);
 
     app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
 

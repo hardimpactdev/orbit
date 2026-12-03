@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Http;
 
 it('submits the Node and pinned Operation version through the private console endpoint', function (): void {
     config([
-        'orbit.rust_family_sockets.route' => '/fixture/route.sock',
+        'orbit.rust_families' => 'route', 'orbit.rust_socket' => '/fixture/route.sock',
         'orbit.rust_engine_socket' => '/fixture/engine.sock',
         'operation_versions' => ['route.caddy_converge' => ['current' => 2]],
     ]);
@@ -23,7 +23,7 @@ it('submits the Node and pinned Operation version through the private console en
 });
 
 it('refuses to submit a Caddy build without a configured worker', function (): void {
-    config(['orbit.rust_family_sockets.route' => '/fixture/route.sock', 'orbit.rust_engine_socket' => '']);
+    config(['orbit.rust_families' => 'route', 'orbit.rust_socket' => '/fixture/route.sock', 'orbit.rust_engine_socket' => '']);
     Http::fake();
 
     expect(fn () => app(RustCaddyBuild::class)->admit((new Node)->forceFill(['id' => 7])))

@@ -10,6 +10,7 @@ use App\Actions\WebSocket\StartRustWebSocketOperationAction;
 use App\Actions\WebSocket\StartWebSocketOperationAction;
 use App\Data\Operations\OperationData;
 use App\Data\WebSocket\WebSocketAppData;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
@@ -83,7 +84,7 @@ final class WebSocketAppsController extends Controller
     #[StartsOperation('websocket.sync', bindCaller: true)]
     public function sync(WebSocketChangeRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
     {
-        $socket = config()->string('orbit.rust_family_sockets.websocket');
+        $socket = RustGatewayRouting::socket('websocket');
         if ($socket !== '') {
             return $this->accepted($request, $rust->sync($request, $this->actor($request)->id, $socket));
         }

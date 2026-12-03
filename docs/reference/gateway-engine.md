@@ -111,7 +111,7 @@ The `instance.create` receipt plan covers a new non-web, same-Node development c
 
 ## Receipt-bound database operations in the development spike
 
-Set the database family socket on PHP to route the managed PostgreSQL table list and guarded integer row update, or the managed Valkey index update, to Rust. The database server family socket also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
+Include `database` in `ORBIT_RUST_FAMILIES` to route the managed PostgreSQL table list and guarded integer row update, or the managed Valkey index update, to Rust. The `database_server` entry also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
 
 The Node must report journaled Docker inspection and the operation's database action. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` to the enrolled executor X25519 public key for the Node. PostgreSQL table listing also requires `SPIKE_DATABASE_CATALOG_PUBLIC` and `SPIKE_DATABASE_CATALOG_KEY_FILE` for the Gateway's own X25519 pair. The file holds the standard-base64 private key. Use separate pairs for these two directions and keep the private key files at mode `0600`. The Gateway uses its Laravel application key to read the stored credentials and seals each credential to the action, step, Node, nonce and public input of its signed order.
 
@@ -119,7 +119,7 @@ The worker starts with a journaled Docker inspection and binds the remaining ste
 
 ## Fresh Valkey provisioning in the development spike
 
-Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` in PHP to select fresh private Valkey 8.1 creation on one Node. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved image digest and enroll the executor's recipient key. Existing servers, other image tags and SQL servers use their stock PHP admission. Database Server lists and details always use PHP. For create, close and destroy, PHP resumes admission when the Rust listener declines candidate scope or reports that the executor is unavailable before admitting the Operation.
+Include `database_server_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` to select fresh private Valkey 8.1 creation on one Node. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved image digest and enroll the executor's recipient key. Existing servers, other image tags and SQL servers use their stock PHP admission. Database Server lists and details always use PHP. For create, close and destroy, PHP resumes admission when the Rust listener declines candidate scope or reports that the executor is unavailable before admitting the Operation.
 
 The selected handler reserves the Server and Process and holds the Process fence until the signed receipts settle. The worker provisions the dedicated local volume and ACL, starts the configured container, and checks its exact run for health, NOAUTH on a fresh socket and authenticated PONG. The Gateway marks both records active after these receipts. [Configured Docker containers and dedicated volumes](/reference/executor#configured-docker-containers-and-dedicated-volumes)
 
@@ -131,7 +131,7 @@ A definitive failure releases the server fence. An uncertain mutation keeps the 
 
 ## Managed PostgreSQL removal in the development spike
 
-`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
+The `database` entry in `ORBIT_RUST_FAMILIES` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
 
 Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
 
@@ -139,7 +139,7 @@ Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrol
 
 ## Managed PostgreSQL import in the development spike
 
-With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
+With `database_import` enabled, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
 
 ## Task pull request plans
 
@@ -157,9 +157,9 @@ The development receipt plan for `conn.environment_restart` binds to the admitte
 
 ## PostgreSQL reader creation in the development spike
 
-`ORBIT_RUST_DATABASE_USER_CREATE_SOCKET` selects Rust admission for a fresh read-only, non-replication PostgreSQL user. PHP validates the request and runs stock admission when the candidate declines eligibility. The worker keeps the Server's user-creation hold and binds the Connection, Process, Docker run, and PostgreSQL resource identities. It records one signed order per role, credential, and ACL effect. It checks the table and sequence inventory again and projects the user and successful Operation in one transaction after a fresh SCRAM login attests the result.
+The `database_user_create` entry in `ORBIT_RUST_FAMILIES` selects Rust admission for a fresh read-only, non-replication PostgreSQL user. PHP validates the request and runs stock admission when the candidate declines eligibility. The worker keeps the Server's user-creation hold and binds the Connection, Process, Docker run, and PostgreSQL resource identities. It records one signed order per role, credential, and ACL effect. It checks the table and sequence inventory again and projects the user and successful Operation in one transaction after a fresh SCRAM login attests the result.
 
-The reader plan requires a standalone database, quiescent DDL, exclusive administrative writers, and an enrolled Node recipient. A partial failure after role creation retains the Server's user-creation hold. Keep receipt delivery available for admitted work when changing the socket setting. [PostgreSQL executor actions](/reference/executor#database-actions-bound-to-a-container-run)
+The reader plan requires a standalone database, quiescent DDL, exclusive administrative writers, and an enrolled Node recipient. A partial failure after role creation retains the Server's user-creation hold. Keep receipt delivery available for admitted work when changing the enabled families. [PostgreSQL executor actions](/reference/executor#database-actions-bound-to-a-container-run)
 
 ## Which kinds run on the engine
 
@@ -870,15 +870,15 @@ Because the PHP client only answers server pings while reading, `EngineBus::clie
 
 The shared PHP and Rust deployment keeps the PHP subscription on both machine durables. The standalone Rust consumer uses the same durable names and delivery subjects on its isolated broker.
 
-The private Rust worker recovers stalled Rust-owned firewall and Route engine graphs and host-control plans. It publishes wakeups to the same engine stream after scanning the shared store. PHP continues to enforce Gateway budgets and to recover its engine and native Swamp runs. A family socket change leaves each pending run with its recorded owner.
+The private Rust worker recovers stalled Rust-owned firewall and Route engine graphs and host-control plans. It publishes wakeups to the same engine stream after scanning the shared store. PHP continues to enforce Gateway budgets and to recover its engine and native Swamp runs. Changing the enabled families leaves each pending run with its recorded owner.
 
-In a development Gateway, set `ORBIT_RUST_<FAMILY>_SOCKET` to select a private listener for routes with that family’s middleware. For example, `ORBIT_RUST_DATABASE_USER_SOCKET` selects the backend for Database user routes independently of Database connections and servers. Empty sockets select PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
+Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for routes with that family’s middleware. The `database_user` entry selects the backend for Database user routes independently of Database connections and servers. An empty list serves every family in PHP. The public Gateway checks the caller and forwards accepted requests over the private Unix socket. It returns HTTP 503 when the selected listener is unavailable. Each listener serves the method, request media type, and response contract of its attached routes.
 
-On a development Gateway, `ORBIT_RUST_ROUTE_SOCKET` selects Rust admission and execution for private Route mutations and manual Caddy publication. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, withdrawal of a published secondary Route, and retargeting a published web-root Route between checkouts on the same development Node. For a manual build or a target change, the Node executor must support publishing Caddy from a staged file. Requests outside the selected mutation's scope return HTTP 422. Route reads and target clearing use PHP.
+The `route` entry in `ORBIT_RUST_FAMILIES` selects Rust admission and execution for private Route mutations and manual Caddy publication. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, withdrawal of a published secondary Route, and retargeting a published web-root Route between checkouts on the same development Node. For a manual build or a target change, the Node executor must support publishing Caddy from a staged file. Requests outside the selected mutation's scope return HTTP 422. Route reads and target clearing use PHP.
 
 Tool and Cluster writes enter the PHP controllers, which validate the request and admit Operations under the applicable Tool or Cluster hold.
 
-To record changes to the agent role in Rust, start the candidate with `SPIKE_NODE_ROLES_SOCKET` and give the PHP Gateway the same path in `ORBIT_RUST_NODE_ROLES_SOCKET`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles socket setting so the Gateway publishes committed notices through its normal broadcaster.
+To record changes to the agent role in Rust, include `node_roles` in `ORBIT_RUST_FAMILIES`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles family enabled so the Gateway publishes committed notices through its normal broadcaster.
 
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
@@ -940,7 +940,7 @@ With `schedule.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS`, the 
 
 With the Instance Rust socket configured, host registration can bind a Rust worker for a request that only needs to protect a shared `.env`. The Node must advertise metadata-only `file.ensure`. The PHP consumer projects the checked result before acknowledging the delivery.
 
-With `ORBIT_RUST_INSTANCE_SOCKET` set, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Start the private Instance listener with `SPIKE_INSTANCE_SOCKET` set to the same path. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker.
+With `instance` enabled, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker.
 
 The Finalize candidate uses the private receipt worker for a default branch rename of a Conn reservation. The worker checks the result of the guarded rename before changing guest names. It probes for the new label after SIGHUP and can restart the service when the reload does not produce it. PHP applies the existing reservation settlement and completion handover.
 
@@ -950,19 +950,19 @@ To retry completion for a prepared clone without a Route, the worker must advert
 
 With `instance.complete` in `ORBIT_RUST_RECEIPT_PLANS`, the worker can take an eligible Create handover with one captured Process, a prepared private runtime store and the current guest account. PHP qualifies the checkout and store before binding the signed steps. The worker applies guarded workspace metadata, publishes the unit and reloads the guest manager. PHP settles the verified unit result under the Instance hold.
 
-The Instance socket also enables plan selection for container Destroy and the background Fleet child of a clone. Destroy covers the admitted container removal graph without an inner volume, protected CI placement, or PHP-FPM pool changes. PHP retains the existing Route withdrawal and removal projections. Fleet matches each polling receipt to the nonce of the reserved attempt using `Nats-Msg-Id`, so a receipt from an earlier poll cannot settle a later poll.
+The `instance` entry in `ORBIT_RUST_FAMILIES` allows plan selection for container Destroy. The background Fleet child of a clone also requires `instance.fleet` in `ORBIT_RUST_RECEIPT_PLANS` and removed from `ORBIT_RUST_EXCLUDED_OPERATIONS`. Destroy covers the admitted container removal graph without an inner volume, protected CI placement, or PHP-FPM pool changes. PHP retains the existing Route withdrawal and removal projections. Fleet matches each polling receipt to the nonce of the reserved attempt using `Nats-Msg-Id`, so a receipt from an earlier poll cannot settle a later poll.
 
 With `instance.sync_environment` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a development host checkout with a pre-existing environment group and a single `.env` write. The operation must have no testing database or runtime refresh work. The executor fetches the admitted content in memory for the account-scoped write. PHP projects the checked write receipt using the existing environment result contract.
 
 The subscriber forwards the delivering Node, the receipt line and the JetStream message ID separately. For signed power, the worker verifies that the message ID matches the issued attempt. The subscriber projects committed Instance results before acknowledging the delivery. If a signed Wake finds the container stopped, the original Operation keeps its hold and continues on its native boot workflow.
 
-Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Clearing the Project socket stops new selection. The engine consumer continues routing starts for stored Rust owners. [Project socket settings](/reference/gateway-environment#rust-development-sockets)
+Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Removing `project` from `ORBIT_RUST_FAMILIES` restores PHP admission. Keep the engine socket and Rust worker available until the recorded Rust owners settle. [Project worker settings](/reference/gateway-environment#rust-development-sockets)
 
 The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
 
 When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
 
-With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
+With `database` enabled, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
 
 The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
 

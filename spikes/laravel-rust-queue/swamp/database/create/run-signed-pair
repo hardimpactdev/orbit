@@ -202,11 +202,10 @@ remote bash -ec '
         sleep .1
     done
     test -S "$SPIKE_FIREWALL_SOCKET"
-    export ORBIT_RUST_DATABASE_CREATE_SOCKET="" ORBIT_RUST_DATABASE_CREATE_SERVER=""
+    export ORBIT_RUST_FAMILIES="" ORBIT_RUST_DATABASE_CREATE_SERVER=""
     nohup php -S "10.45.0.1:$2" -t public public/index.php >"$stage/stock.log" 2>&1 </dev/null &
     echo "$!" > "$stage/stock.pid"
-    export ORBIT_RUST_DATABASE_CREATE_SOCKET="$stage/rust.sock"
-    export ORBIT_RUST_DATABASE_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_FAMILIES=database_create,database ORBIT_RUST_SOCKET="$stage/rust.sock"
     export ORBIT_RUST_DATABASE_CREATE_SERVER="mdb-$(cat nonce)02-pg"
     nohup php -S "10.45.0.1:$3" -t public public/index.php >"$stage/candidate.log" 2>&1 </dev/null &
     echo "$!" > "$stage/candidate.pid"

@@ -879,8 +879,8 @@ it('ends a wait cancelled before its start without running it', function (): voi
 });
 
 it('leaves Fleet on PHP by default with the instance Rust family selected', function (): void {
-    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_family_sockets.instance' => '/run/instance.sock',
-        'orbit.rust_receipt_plans' => []]);
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.rust_families' => 'instance', 'orbit.rust_socket' => '/run/instance.sock',
+        'orbit.rust_receipt_plans' => [InstanceFleetOperation::Kind]]);
     $this->bus = fleetBus();
     app()->instance(MachineBus::class, $this->bus);
     $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));

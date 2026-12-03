@@ -22,6 +22,7 @@ base=spikes/laravel-rust-queue
 tar -C "$base/swamp/tasks/provision" -cf - run-routing-control routing-control.yaml | remote tar -xf - -C "$fixture"
 remote tee "$fixture/observe.php" <"$base/conn-project-tasks-design/tasks/cancel-r2-native/observe.php" >/dev/null
 remote bash -euc '
+    if [[ -r /home/orbit/.config/swamp/env.sh ]]; then source /home/orbit/.config/swamp/env.sh; fi
     cd "$1"
     gw=apps/gateway
     dependency=/home/orbit/orbit/apps/gateway

@@ -50,11 +50,11 @@ mount --bind "$E/nsswitch.conf" /etc/nsswitch.conf
 readlink /proc/$$/ns/net''')
 # The Route host remains private and starts with an empty Caddy server.
 replace("routing/start", 'SPIKE_FIREWALL_SOCKET="$socket" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &\n    for i in {1..100}; do test -S "$socket" && break; sleep .1; done\n    test -S "$socket" || { cat "$R/rust.log"; exit 1; }',
-        '''if [[ -n ${ORBIT_RUST_ROUTE_SOCKET:-} ]]; then
-        SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
-        for i in {1..100}; do test -S "$ORBIT_RUST_ROUTE_SOCKET" && break; sleep .1; done
-        test -S "$ORBIT_RUST_ROUTE_SOCKET"
+        '''if [[ -n ${ORBIT_RUST_SOCKET:-} ]]; then
+        SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 setsid "$bundle/rust-gateway" serve >"$R/rust.log" 2>&1 </dev/null &
+        for i in {1..100}; do test -S "$ORBIT_RUST_SOCKET" && break; sleep .1; done
+        test -S "$ORBIT_RUST_SOCKET"
     fi''')
-replace("routing/start", 'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket" ;;', 'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="" ;;')
+replace("routing/start", 'start|rust) export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$socket" ;;', 'start|rust) : ;;')
 file = base / "routing/start"
 file.write_text(file.read_text().replace("127.0.0.1", "10.231.0.1"))

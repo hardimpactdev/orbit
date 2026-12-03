@@ -30,7 +30,7 @@ app_env() {
     if [[ $owner == rust && -f $base/keys/executor-key ]]; then
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
         export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
-        export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/work/engine.sock"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/work/engine.sock"
         export ORBIT_RUST_RECEIPT_PLANS=instance.clone
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
     fi

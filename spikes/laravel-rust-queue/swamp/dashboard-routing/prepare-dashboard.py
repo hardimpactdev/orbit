@@ -12,9 +12,8 @@ def replace(path, before, after):
     file.write_text(text.replace(before, after))
 
 if release in ('stock', 'php'):
-    replace('routing/start', 'start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket"',
-            'start|rust) unset ORBIT_RUST_FIREWALL_SOCKET')
-    replace('routing/start', '["rust_family_sockets"]["firewall"];', '["rust_family_sockets"]["firewall"] ?? "";')
+    replace('routing/start', 'start|rust) export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$socket"',
+            'start|rust) unset ORBIT_RUST_FAMILIES')
     replace('routing/start', '$([[ $action == php ]] && echo php || echo rust)', 'php')
 if release == 'stock':
     replace('control', '\n        worker\n', '\n')

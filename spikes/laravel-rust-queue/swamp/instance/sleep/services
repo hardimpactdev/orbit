@@ -119,15 +119,15 @@ if [[ $owner == rust ]]; then
     php "$base/seed.php" nats-seed "$base" "$id"
     export ORBIT_NATS_SEED="$(cat "$base/nats-seed")" SPIKE_NATS_SEED_FILE="$base/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
     install -d -m 0700 "$base/sockets"
-    export ORBIT_RUST_ENGINE_SOCKET="$base/sockets/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/sockets/instance.sock"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/sockets/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/sockets/instance.sock"
     php "$base/seed.php" nats-config "$base" "$id"
     launch nats "$base/nats-server" -c "$base/nats.conf"
     wait_for grep -F 'Server is ready' "$base/nats.log"
     export TOKIO_WORKER_THREADS=2
     launch rust-worker "$base/rust-gateway" engine:worker
     wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
-    launch rust-family env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_INSTANCE_SOCKET" "$base/rust-gateway" serve
-    wait_for test -S "$ORBIT_RUST_INSTANCE_SOCKET"
+    launch rust-family env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+    wait_for test -S "$ORBIT_RUST_SOCKET"
     launch bus-php php artisan orbit:engine-consume
     wait_for grep -F 'consuming receipts and engine events' "$base/bus-php.log"
     launch bus-tap "$base/rust-gateway" bus:tap

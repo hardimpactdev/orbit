@@ -32,10 +32,10 @@ timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/
     || { printf 'nats-ready\n' >"$D/readiness-failure"; exit 1; }
 if [[ $backend == rust ]]; then
     mkdir -m700 "$D/sockets"
-    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_FIREWALL_SOCKET="$D/sockets/firewall.sock"
-    SPIKE_FIREWALL_SOCKET="$ORBIT_RUST_FIREWALL_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
+    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$D/sockets/firewall.sock"
+    SPIKE_FIREWALL_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
     launch rust-worker "$B" engine:worker
-    if ! timeout 10 bash -c 'until [[ -S $ORBIT_RUST_FIREWALL_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'; then
+    if ! timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'; then
         failure=rust-sockets
         for process in rust-api rust-worker; do
             if grep -Fq 'Gateway socket needs a private directory' "$D/$process.log"; then

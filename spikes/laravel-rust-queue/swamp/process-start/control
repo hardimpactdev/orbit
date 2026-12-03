@@ -8,9 +8,10 @@ cd "$release/php/apps/gateway"
 source "$D/env.sh"
 R="$D/routing"
 export ORBIT_ENGINE_KINDS=process.start,process.stop
+unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET
 if [[ $leg == rust ]]; then
     mkdir -m700 "$D/private"
-    export ORBIT_RUST_PROCESS_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+    export ORBIT_RUST_FAMILIES=process ORBIT_RUST_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
 fi
 ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
 ssh-keygen -q -t ed25519 -N '' -f "$D/keys/host-ssh"

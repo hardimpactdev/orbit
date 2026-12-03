@@ -12,6 +12,7 @@ use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
@@ -63,7 +64,7 @@ final readonly class StartInstanceEnvironmentImportAction
 
     private function canReadSealed(int $node): bool
     {
-        if (config()->string('orbit.rust_family_sockets.instance') === '' || config()->string('orbit.rust_engine_socket') === '') {
+        if (RustGatewayRouting::socket('instance') === '' || config()->string('orbit.rust_engine_socket') === '') {
             return false;
         }
         $bus = app(MachineBus::class);

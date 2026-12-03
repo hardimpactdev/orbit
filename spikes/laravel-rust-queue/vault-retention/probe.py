@@ -139,7 +139,8 @@ def leg(owner, directory, gateway, artifact, rust=None):
     for kind in ('config', 'packages', 'services', 'routes', 'events'):
         env[f'APP_{kind.upper()}_CACHE'] = str(home / 'cache' / (kind + '.php'))
     if rust:
-        env['ORBIT_RUST_VAULT_SOCKET'] = str(directory / 'private' / 'vault.sock')
+        env['ORBIT_RUST_FAMILIES'] = 'vault'
+        env['ORBIT_RUST_SOCKET'] = str(directory / 'private' / 'vault.sock')
 
     php = ['php', '-d', f'auto_prepend_file={HERE / "notice-observer.php"}']
 
@@ -174,10 +175,10 @@ def leg(owner, directory, gateway, artifact, rust=None):
 
         if rust:
             rust_env = {**env, 'SPIKE_GATEWAY_DB': str(db), 'SPIKE_NATIVE_DB': str(home / 'native.sqlite'),
-                        'SPIKE_VAULT_SOCKET': env['ORBIT_RUST_VAULT_SOCKET'], 'SPIKE_TRACE_FAMILY_INGRESS': '1',
+                        'SPIKE_VAULT_SOCKET': env['ORBIT_RUST_SOCKET'], 'SPIKE_TRACE_FAMILY_INGRESS': '1',
                         'TOKIO_WORKER_THREADS': '2'}
             launch(stack, directory, 'rust', trace('rust', rust, 'serve'), rust_env, home)
-            wait(lambda: Path(env['ORBIT_RUST_VAULT_SOCKET']).is_socket())
+            wait(lambda: Path(env['ORBIT_RUST_SOCKET']).is_socket())
         launch(stack, directory, 'php', trace('php', *php, '-S', ':'.join(map(str, GATEWAY)), '-t', 'public'), env, gateway)
         wait(lambda: request(GATEWAY, '/up')[0] == 200)
 

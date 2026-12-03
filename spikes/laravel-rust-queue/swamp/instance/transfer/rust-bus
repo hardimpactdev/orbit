@@ -8,7 +8,7 @@ transfer_bus_env() {
     export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker"
     export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock"
     export ORBIT_RUST_RECEIPT_PLANS=instance.transfer
-    export ORBIT_RUST_INSTANCE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET"
+    export ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$ORBIT_RUST_ENGINE_SOCKET"
 }
 
 start_transfer_bus() {

@@ -1,6 +1,6 @@
 # Gateway family cutover
 
-The family socket switches admission for new Operations. Already admitted Operations keep their owner and drain through the same shared Gateway store. Start with firewall. Rehearse a second asynchronous family before enabling subsequent families one at a time.
+The enabled-family list switches admission for new Operations. Already admitted Operations keep their owner and drain through the same shared Gateway store. Start with firewall. Rehearse a second asynchronous family before enabling subsequent families one at a time.
 
 ## Current ownership
 
@@ -19,7 +19,7 @@ Keep PHP as the single authenticated subscriber and acknowledger. The owner reco
 
 1. Rehearse firewall first, then an asynchronous family such as Route or Process. The Process host-control plans have a separate admission switch, `ORBIT_RUST_HOST_CONTROL`. Keep `ai_router.task_guard`, `instance.start`, `node.add` and `instance.fleet` on PHP.
 2. Before enabling a family, verify both runtimes use the same Gateway store, both machine durables exist and PHP is their sole subscriber, and PHP can reach the Rust listener and worker sockets. Confirm both services restart automatically. Record the open Operations and pending acknowledgements for the rehearsal.
-3. Set the family socket, starting with `ORBIT_RUST_FIREWALL_SOCKET`. Rebuild the Laravel config cache and reload the ingress workers. Submit a fresh keyed write and verify its recorded owner, worker delivery and terminal result through public Operation polling. Retry a pre-switch key and confirm it returns the original Operation ID.
-4. To reverse admission, clear the same family socket, rebuild the cache and reload ingress. Keep the Rust engine socket and worker available for its admitted Operations. Verify a fresh write routes to PHP and watch both sets of admitted work through terminal settlement.
+3. Start with `ORBIT_RUST_FAMILIES=firewall`. Rebuild the Laravel config cache and reload the ingress workers. Submit a fresh keyed write. Read its recorded owner from the Gateway store with `SELECT json_extract(state,'$.engine.owner') FROM operations WHERE id = ?`, binding the admitted Operation ID. Check worker delivery and use public Operation polling to verify the terminal result. Retry a pre-switch key and confirm it returns the original Operation ID.
+4. To reverse admission, remove the family from `ORBIT_RUST_FAMILIES`, rebuild the cache and reload ingress. Keep the Rust engine socket and worker available for its admitted Operations. Verify a fresh write routes to PHP and watch both sets of admitted work through terminal settlement.
 
 Watch the age of queued and running rows by recorded owner, lock release, pending acknowledgements and redeliveries on both durables, and unavailable worker errors. Match orders and receipts by Operation and step. Restart each runtime during the rehearsal, exercise an unrelated PHP family throughout, and require every admitted Operation to settle with one target effect.

@@ -67,7 +67,7 @@ for owner in stock rust; do
         pids+=("$!")
         timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
         if [[ $owner == rust ]]; then
-            export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_PROJECT_SOCKET="$base/private/engine.sock"
+            export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_FAMILIES=project ORBIT_RUST_SOCKET="$base/private/engine.sock"
             export ORBIT_ENGINE_KINDS=project.observe,tasks.maintenance_finish
             export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/worker.seed" SPIKE_NATIVE_DB="$base/native.sqlite"
             "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &

@@ -83,7 +83,7 @@ it('removes the old close route', function (): void {
 });
 
 it('selects the Rust route for a keyed close when the server socket is configured', function (): void {
-    config(['orbit.rust_family_sockets.database_server' => sys_get_temp_dir().'/orbit-database-'.bin2hex(random_bytes(8)).'.sock']);
+    config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => sys_get_temp_dir().'/orbit-database-'.bin2hex(random_bytes(8)).'.sock']);
 
     $this->withHeader('Idempotency-Key', 'selected-close')
         ->patchJson($this->path, ['require_password' => true])

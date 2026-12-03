@@ -8,6 +8,7 @@ use App\Domain\Integrations\IntegrationAvailability;
 use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Http\Middleware\RouteRustFamily;
 use Closure;
@@ -27,7 +28,7 @@ final readonly class RouteVaultRetention
     /** @param Closure(Request): Response $next */
     public function handle(Request $request, Closure $next): Response
     {
-        $socket = config()->string('orbit.rust_family_sockets.vault');
+        $socket = RustGatewayRouting::socket('vault');
         if ($socket === '' || ! app(DestroyVaultRequest::class)->keepItems()) {
             return $next($request);
         }

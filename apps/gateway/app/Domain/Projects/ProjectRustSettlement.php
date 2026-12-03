@@ -9,6 +9,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Swamp\NativeRunTimestamp;
@@ -27,12 +28,11 @@ final readonly class ProjectRustSettlement
 
     public static function enabled(string $kind): bool
     {
-        $socket = config()->string('orbit.rust_family_sockets.project');
-        if ($socket === '' || ! in_array($kind, config()->array('orbit.engine.kinds'), true)
+        if (! in_array('project', RustGatewayRouting::enabledFamilies(), true) || ! in_array($kind, config()->array('orbit.engine.kinds'), true)
             || OperationVersions::admit($kind) !== 1) {
             return false;
         }
-        if ($socket !== config()->string('orbit.rust_engine_socket') || ! app(RustEngineWorker::class)->supportsLocalPlan($kind)) {
+        if (config()->string('orbit.rust_engine_socket') === '' || ! app(RustEngineWorker::class)->supportsLocalPlan($kind)) {
             throw new ResourceOperationException('project.gateway_unavailable', 'The Gateway could not reach the handler for this family.', 503);
         }
 

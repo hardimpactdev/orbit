@@ -244,9 +244,10 @@ def switch(owner, firewall=False):
     link = D / "next-gateway"
     link.symlink_to(B / "candidate/apps/gateway")
     link.replace(D / "gateway")
+    families = [family for family, enabled in (("activity", owner == "rust"), ("firewall", firewall)) if enabled]
     subprocess.run(["php", D / "gateway/artisan", "config:cache", "-q"], env={
-        **os.environ, "ORBIT_RUST_FIREWALL_SOCKET": str(D / "firewall.sock") if firewall else "",
-        "ORBIT_RUST_ACTIVITY_SOCKET":str(D / "activity.sock") if owner == "rust" else ""}, check=True)
+        **os.environ, "ORBIT_RUST_FAMILIES": ",".join(families),
+        "ORBIT_RUST_SOCKET": str(D / "activity.sock")}, check=True)
     master = int((D / "fpm.pid").read_text())
     old = subprocess.check_output(["pgrep", "-P", str(master)], text=True).split()
     os.kill(master, signal.SIGUSR2)
@@ -295,10 +296,11 @@ def compare_family_switches():
     observations = []
     for activity, firewall in ((False, False), (True, False), (True, True), (False, True)):
         switch("rust" if activity else "php", firewall)
-        activity_start, firewall_start = len(traces()), len(traces("firewall.log"))
+        trace_start = len(traces())
         response = family_batch()
-        activity_rows = traces()[activity_start:]
-        firewall_rows = traces("firewall.log")[firewall_start:]
+        rows = traces()[trace_start:]
+        activity_rows = [row for row in rows if row[1] == API + "/2"]
+        firewall_rows = [row for row in rows if row[1] == "/api/v1/firewall-rules"]
         require(activity_rows == (trace_for(API + "/2") if activity else []), "wrong Activity handler")
         require(firewall_rows == (trace_for("/api/v1/firewall-rules") if firewall else []), "wrong firewall handler")
         require(DB.execute("select count(*) from operations").fetchone()[0] == 1, "read batch created an Operation")

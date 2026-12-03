@@ -38,21 +38,21 @@ for owner in php rust; do
         export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)"
         export DB_CONNECTION=sqlite DB_DATABASE="$PWD/gateway.sqlite" ORBIT_HOME="$PWD/orbit-home"
         export CACHE_STORE=array QUEUE_CONNECTION=sync SESSION_DRIVER=array LOG_CHANNEL=stderr
-        export ORBIT_RUST_VAULT_SOCKET='' BROADCAST_CONNECTION=null
+        export ORBIT_RUST_FAMILIES='' BROADCAST_CONNECTION=null
         mkdir "$ORBIT_HOME"
         touch "$DB_DATABASE"
         (cd "$checkout"; php artisan migrate --force --no-interaction) >migrate.log 2>&1 || { tail -15 migrate.log >&2; exit 1; }
 
         if [[ $owner == rust ]]; then
-            export ORBIT_RUST_VAULT_SOCKET="$PWD/vault.sock"
-            SPIKE_VAULT_SOCKET="$ORBIT_RUST_VAULT_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+            export ORBIT_RUST_FAMILIES=vault ORBIT_RUST_SOCKET="$PWD/vault.sock"
+            SPIKE_VAULT_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
                 SPIKE_TRACE_FAMILY_INGRESS=1 "$base/gateway-rust" serve >rust.log 2>&1 &
             echo $! >rust.pid
             for _ in {1..50}; do
-                [[ -S $ORBIT_RUST_VAULT_SOCKET ]] && break
+                [[ -S $ORBIT_RUST_SOCKET ]] && break
                 sleep 0.1
             done
-            test -S "$ORBIT_RUST_VAULT_SOCKET"
+            test -S "$ORBIT_RUST_SOCKET"
         fi
         started=$(date +%s%N)
         php "$base/gateway.php" "$checkout" "$owner" >"$base/$owner.json"

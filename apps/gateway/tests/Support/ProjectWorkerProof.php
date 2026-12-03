@@ -26,7 +26,7 @@ final readonly class ProjectWorkerProof
     public static function connect(string $socket, string $kind): self
     {
         config([
-            'orbit.rust_family_sockets.project' => $socket,
+            'orbit.rust_families' => 'project', 'orbit.rust_socket' => $socket,
             'orbit.rust_engine_socket' => $socket,
             'orbit.engine.kinds' => [$kind],
         ]);

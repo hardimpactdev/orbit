@@ -49,8 +49,7 @@ export ORBIT_SWAMP_ADDRESS=10.231.0.1 ORBIT_SWAMP_CA_PATH="$D/keys/swamp-cert"
 ENV
     "$B/routing/start" "$D" "$B" start''')
 if release=='stock':
-    replace('routing/start','start|rust) export ORBIT_RUST_FIREWALL_SOCKET="$socket"', 'start|rust) unset ORBIT_RUST_FIREWALL_SOCKET')
-    replace('routing/start','["rust_family_sockets"]["firewall"];','["rust_family_sockets"]["firewall"] ?? "";')
+    replace('routing/start','start|rust) export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$socket"', 'start|rust) unset ORBIT_RUST_FAMILIES')
     replace('control','\n        worker\n','\n')
     replace('routing/start', '$([[ $action == php ]] && echo php || echo rust)', 'php')
 else:

@@ -48,8 +48,8 @@ for leg in stock configured; do
     export APP_KEY="base64:$(openssl rand -base64 32)"
     export APP_CONFIG_CACHE="$state/cache/config.php" APP_PACKAGES_CACHE="$state/cache/packages.php"
     export APP_SERVICES_CACHE="$state/cache/services.php" APP_ROUTES_CACHE="$state/cache/routes.php" APP_EVENTS_CACHE="$state/cache/events.php"
-    export ORBIT_RUST_TASKS_SOCKET=
-    if [[ $leg == configured ]]; then export ORBIT_RUST_TASKS_SOCKET="$state/unavailable.sock"; fi
+    unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET
+    if [[ $leg == configured ]]; then export ORBIT_RUST_FAMILIES=tasks ORBIT_RUST_SOCKET="$state/unavailable.sock"; fi
     mkdir -p "$state"/{cache,home,storage/{logs,framework/{views,cache/data,sessions}}}
     touch "$DB_DATABASE"
     php artisan package:discover --quiet

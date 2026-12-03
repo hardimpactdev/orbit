@@ -20,7 +20,9 @@ The Gateway is a Laravel application that reads its settings from a `.env` file.
 
 For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the comma-separated IDs of qualified Nodes whose executors run independently of the observer service. Include `fleet.rollout` in `ORBIT_RUST_RECEIPT_PLANS` and configure `ORBIT_RUST_ENGINE_SOCKET`.
 
-`ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. Set `ORBIT_RUST_NODE_ROLES_SOCKET` to select the private listener that records changes to the agent role after PHP authorizes and validates the request. These settings default to empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
+`ORBIT_RUST_FAMILIES` selects API families by comma-separated name, such as `firewall,route`. The list defaults to empty. Set `ORBIT_RUST_SOCKET` to the private HTTP listener's path. Its default is `/run/orbit-gateway-rust/http.sock`. Rebuild the Gateway's cached configuration and reload its web workers to apply the change. Remove a family from the list to restore PHP routing.
+
+`ORBIT_RUST_EXCLUDED_OPERATIONS` is a comma-separated list of Operation kinds that PHP handles inside a selected family. The default list is `ai_router.task_guard,instance.start,node.add,instance.fleet`. `ORBIT_RUST_ENGINE_SOCKET` identifies the separate worker for persisted Rust-owned Operations. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 ### Task cancel writer
 
@@ -44,13 +46,13 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 ### Project worker
 
-Set `ORBIT_RUST_DATABASE_CREATE_SOCKET` to the private database listener and `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. Both settings default to empty. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
+Include `database_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
 
-Set `ORBIT_RUST_DATABASE_IMPORT_SOCKET` to select the guarded PostgreSQL import listener behind the PHP API. The setting is independent of `ORBIT_RUST_DATABASE_SOCKET` and defaults to empty. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
+Include `database_import` in `ORBIT_RUST_FAMILIES` to select guarded PostgreSQL import behind the PHP API. This selection is independent of `database`. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
 
-Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` in PHP to the private listener and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` to the approved numeric Node ID. Both settings default to empty. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved Valkey 8.1 repository digest. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
+Include `database_server_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` to the approved numeric Node ID. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved Valkey 8.1 repository digest. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
 
-Set `ORBIT_RUST_DATABASE_USER_CREATE_SOCKET` to select the private listener for fresh read-only PostgreSQL users. The setting defaults to empty and is independent of the database-user list socket. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` on the Rust listener and worker to the enrolled executor X25519 public key for that Node. [PostgreSQL reader creation](/reference/gateway-engine#postgresql-reader-creation-in-the-development-spike)
+Include `database_user_create` in `ORBIT_RUST_FAMILIES` to select creation of fresh read-only PostgreSQL users. This selection is independent of `database_user`. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` on the Rust listener and worker to the enrolled executor X25519 public key for that Node. [PostgreSQL reader creation](/reference/gateway-engine#postgresql-reader-creation-in-the-development-spike)
 
 Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Add `process.start`, `process.stop`, `process.restart` or `schedule.enable` to `ORBIT_ENGINE_KINDS` for the controls you want to enable. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
@@ -64,7 +66,7 @@ Add `tasks.pr_ready` or `tasks.pr_merge` to `ORBIT_ENGINE_KINDS` with `ORBIT_RUS
 
 Add `tasks.dependency_merge` to `ORBIT_ENGINE_KINDS` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to the dependency merge worker. Install the read-only `operation-dependency-merge-read` workflow with ID `4822e726-4db4-4247-a400-97d45ab3f3cc` in the serving Swamp repository. PHP checks the deployed workflow and worker plan before choosing this path. [Task pull request plans](/reference/gateway-engine#task-pull-request-plans)
 
-Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGINE_SOCKET` and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs with qualified findings evidence, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store.
+Include `project` in `ORBIT_RUST_FAMILIES`, configure `ORBIT_RUST_ENGINE_SOCKET`, and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs with qualified findings evidence, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store.
 
 Add `tasks.maintenance_finish` with `project.observe` to enable atomic settlement for eligible maintenance groups. Clear the Project setting to restore PHP admission for new work. Keep the engine listener and subscriber available until outstanding Rust-owned work settles.
 
@@ -79,7 +81,7 @@ Set `ORBIT_RUST_NODE_ADD_NAME` on PHP to select one Node name for queued, rolele
 
 ### Vault, Analytics, and Metrics
 
-Set `ORBIT_RUST_VAULT_SOCKET` on PHP to the listener configured by Rust's `SPIKE_VAULT_SOCKET` to opt in to keep-items teardown. Keep the Gateway engine subscriber running to relay the committed notices.
+Include `vault` in `ORBIT_RUST_FAMILIES` to opt in to keep-items teardown. Keep the Gateway engine subscriber running to relay the committed notices.
 
 Set `ORBIT_RUST_ANALYTICS_DISABLE_SOCKET` on PHP to the listener configured by Rust's `SPIKE_ANALYTICS_DISABLE_SOCKET` to opt in to record-only Analytics detachment. Set `SPIKE_ANALYTICS_DISABLE_GATEWAY` on Rust to the deployed PHP Gateway directory so the private planner reads the same configuration. The Gateway engine subscriber relays the committed notices.
 

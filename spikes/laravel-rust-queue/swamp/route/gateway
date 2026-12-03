@@ -48,10 +48,10 @@ launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
 timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
 if [[ $backend == rust ]]; then
     mkdir -m700 "$D/sockets"
-    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_ROUTE_SOCKET="$D/sockets/route.sock"
-    SPIKE_ROUTE_SOCKET="$ORBIT_RUST_ROUTE_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
+    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/sockets/route.sock"
+    SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
     launch rust-worker "$B" engine:worker
-    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ROUTE_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
 launch consumer php artisan orbit:engine-consume
 launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=120
