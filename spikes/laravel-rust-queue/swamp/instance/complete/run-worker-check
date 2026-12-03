@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|finalize-php)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|finalize-php)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -174,7 +174,16 @@ if [[ $mode != check ]]; then
     if node ss -ltn "sport = :$origin_port" | grep -q ":$origin_port"; then exit 1; fi
     orbit mkdir "$gateway_base/mig-$fixture"
     orbit sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$gateway_base" < "$here/git-origin"
-    orbit "$gateway_base/git-origin" prepare "$gateway_base/mig-$fixture/origin"
+    pin=()
+    if [[ $mode == composed-runtime-* ]]; then
+        node_version=$(/opt/orbit-runtime/current/bin/node --version)
+        node_version=${node_version#v}
+        [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        pin=(--node-version "$node_version")
+        orbit touch "$gateway_base/composed-runtime"
+        printf '%s\n' "$node_version" | orbit tee "$gateway_base/node-version" >/dev/null
+    fi
+    orbit "$gateway_base/git-origin" prepare "$gateway_base/mig-$fixture/origin" "${pin[@]}"
     orbit tar -cf - -C "$gateway_base/mig-$fixture" origin |
         node tar -xf - --no-same-owner -C "$node_base"
     for runner in node orbit; do
@@ -200,7 +209,7 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         [[ -x $rust_worker ]]
         orbit sh -ec 'umask 077; cat > "$1/rust-worker"; chmod 700 "$1/rust-worker"' _ "$gateway_base" < "$rust_worker"
     fi
-    if [[ $mode == composed-rust ]]; then
+    if [[ $mode == composed*-rust ]]; then
         agent_binary=${MIG_COMPLETE_AGENT:?Provide an executor binary with the Complete capabilities.}
         [[ -x $agent_binary ]]
         node sh -ec 'umask 077; cat > "$1/proof-agent"; chmod 700 "$1/proof-agent"' _ "$node_base" < "$agent_binary"
@@ -332,12 +341,31 @@ native_case() {
     ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset"
 }
 create=$(run_phase create)
-if [[ $mode == composed-* ]]; then
+if [[ $mode == composed-runtime-* ]]; then
+    node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c '
+import shutil
+from pathlib import Path
+live = Path("/var/lib/orbit/vite-plus-home/js_runtime")
+shared = Path("/opt/orbit-runtime/current/vite-plus-home/js_runtime")
+assert shared.is_dir()
+live.parent.mkdir(mode=0o2770, parents=True, exist_ok=True)
+if live.is_symlink():
+    live.unlink()
+elif live.exists():
+    assert live.is_dir()
+    shutil.rmtree(live)
+live.symlink_to(shared)
+assert live.is_symlink()
+'
+elif [[ $mode == composed-* ]]; then
     runtime_prepare=$(git -C "$repo" show "$revision:swamp/ansible/instance_node_runtime.py")
     node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
         jq -e '.status == "converted" or .status == "unchanged"' >/dev/null
 fi
 deploy=$(run_phase deploy)
+if [[ $mode == composed-runtime-* ]]; then
+    node incus exec --project orbit-instances "instance-$high_id" -- test -L /var/lib/orbit/vite-plus-home/js_runtime
+fi
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
 if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
@@ -375,7 +403,7 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         run_phase composed-definition
         run_phase clone >&2
         before=$(node_facts)
-        expected_owner=${mode#composed-}
+        expected_owner=${mode##*-}
         native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
@@ -406,11 +434,17 @@ shared = Path("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node")
 store = Path("/var/lib/orbit/vite-plus-home/js_runtime")
 private = store / "node"
 assert store.is_dir() and not store.is_symlink() and private.is_dir() and not private.is_symlink()
+assert not list(store.parent.glob("js_runtime.complete-*"))
 for version in shared.iterdir():
     if re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version.name) and (version / "bin/node").is_file():
         local = private / version.name
         assert local.is_dir() and not local.is_symlink()
 '
+        if [[ $mode == composed-runtime-* ]]; then
+            actual_version=$(node incus exec "$guest" --project orbit-instances -- "/var/lib/orbit/vite-plus-home/js_runtime/node/$node_version/bin/node" --version)
+            [[ $actual_version == "v$node_version" ]]
+            composed=$(jq -ce --arg version "$node_version" '. + {converted_store:true,pinned_node:$version,installed_binary_verified:true}' <<<"$composed")
+        fi
         composed=$(jq -ce --arg run "$native_run" '
             . + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true,workspace_rights:true,prepared_store:true}
         ' <<<"$composed")

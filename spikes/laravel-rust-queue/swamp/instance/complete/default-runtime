@@ -177,8 +177,12 @@ field() {
 if [[ $phase == composed-definition ]]; then
     project=$(field project_id <"$base/admitted.json")
     [[ $project =~ ^[1-9][0-9]*$ ]]
+    definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/usr/bin/sleep","infinity"]}}'
+    if [[ -f $base/composed-runtime ]]; then
+        definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/opt/orbit-runtime/current/bin/node","-e","setInterval(()=>{},60000)"]}}'
+    fi
     response=$(api -H 'Content-Type: application/json' -w '%{http_code}' -o "$base/composed-definition.json" \
-        -d '{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/usr/bin/sleep","infinity"]}}' \
+        -d "$definition" \
         "http://127.0.0.1:18431/api/v1/projects/$project/process-definitions")
     [[ $response == 201 ]]
     touch "$base/composed"

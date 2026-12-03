@@ -225,6 +225,52 @@ it('qualifies the prepared store through both confined runtime recipe aliases', 
         ->and($scope->invoke($services, $read, [], [...$prepared, 'runtime' => $link('/unrelated')]))->toBeFalse();
 });
 
+it('stages an inherited store with an exact exchange guard and cleanup after staging', function (): void {
+    $store = '/var/lib/orbit/vite-plus-home/js_runtime';
+    $revision = ['device' => 1, 'inode' => 2, 'ctime_unix_seconds' => 3, 'ctime_nanoseconds' => 4];
+    $directory = static fn (array $names = []): array => ['type' => 'directory', 'listing' => ['names' => $names, 'truncated' => false]];
+    $read = static function (array $requests) use ($directory, $store, $revision): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $answers[$key] = match ($input['path']) {
+                $store.'.complete-12' => ['state' => 'absent'],
+                dirname($store) => ['kind' => 'directory', 'metadata' => ['uid' => 33]],
+                $store => ['kind' => 'symlink', 'metadata' => ['revision' => $revision]],
+                '/opt/orbit-runtime/current/vite-plus-home' => $directory(),
+                '/opt/orbit-runtime/current/vite-plus-home/js_runtime/node' => $directory(['24.22.1']),
+                '/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1/bin/node' => ['kind' => 'file'],
+                default => throw new RuntimeException('Unexpected fixture read.'),
+            };
+        }
+
+        return $answers;
+    };
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'storeChanges');
+    $graph = $scope->invoke(app(RustInstanceCompleteServices::class), $read, [],
+        ['store' => ['type' => 'symlink'], 'runtime' => $directory()], 12);
+
+    expect(array_keys($graph))->toBe(['store-stage', 'store-node', 'store-copy-24-22-1', 'store-stage-revision', 'store-publish', 'store-retire-stage'])
+        ->and($graph['store-publish']['from_step'])->toBe('store-stage-revision')
+        ->and($graph['store-publish']['input']['publication']['replacing'])->toBe($revision)
+        ->and($graph['store-publish']['input']['publication']['staged'])->toBe($store.'.complete-12')
+        ->and($graph['store-retire-stage']['cleanup_after'])->toBe('store-stage');
+});
+
+it('binds a direct Node consumer to the Vite version read and refuses unknown pin sources', function (): void {
+    $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'nodeDemand');
+    $unit = "WorkingDirectory=/srv/workspace\nExecStart=\"/opt/orbit-runtime/current/bin/node\" \"x.js\"\n";
+    $absent = ['state' => 'absent'];
+    $facts = ['node-pin' => ['type' => 'file'], 'nvm-pin' => $absent, 'manifest' => $absent, 'environment' => ['status' => 'absent']];
+    $services = app(RustInstanceCompleteServices::class);
+    $graph = $method->invoke($services, fn () => $facts, [], '/srv/workspace', $unit);
+
+    expect($graph['node-select']['expect'])->toBe(['source' => '.node-version'])
+        ->and($graph['node-select']['capture'])->toBe('node_version')
+        ->and($graph['node-install']['from_step'])->toBe('node-select')
+        ->and($method->invoke($services, fn () => [...$facts, 'manifest' => ['type' => 'file']], [], '/srv/workspace', $unit))->toBeNull()
+        ->and($method->invoke($services, fn () => [...$facts, 'environment' => ['kind' => 'file', 'size' => 1]], [], '/srv/workspace', $unit))->toBeNull();
+});
+
 it('revalidates the pre-observed Complete against the live handover binding', function (): void {
     $node = containerDefaultNode();
     $project = containerDefaultProject();

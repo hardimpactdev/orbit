@@ -19,7 +19,7 @@ use InvalidArgumentException;
 use RuntimeException;
 
 /**
- * Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process.
+ * Captures the bounded Complete lane for a current app account and one ordinary Process.
  *
  * @phpstan-type Fields array<string, mixed>
  * @phpstan-type Observations array<string, Fields>
@@ -165,7 +165,6 @@ final readonly class RustInstanceCompleteServices
             'php-cli' => $this->entries($at, '/etc/orbit/php/php-cli.ini'),
             'unit' => ['file.read', ['at' => $at, 'path' => $unitPath]],
             'store' => $this->entries($at, self::PrivateStore),
-            'node' => $this->entries($at, self::PrivateStore.'/node'),
             'runtime' => $this->entries($at, self::Runtime),
         ];
         $observed = $read($requests);
@@ -184,7 +183,8 @@ final readonly class RustInstanceCompleteServices
             || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)) {
             return $this->refused('checkout-or-files');
         }
-        if (! $this->preparedStore($read, $at, $observed)) {
+        $storeChanges = $this->storeChanges($read, $at, $observed, $runtime->instance_id);
+        if ($storeChanges === null) {
             return $this->refused('node-store');
         }
         if (! $this->currentUnits($read, $at, $observed)) {
@@ -194,18 +194,29 @@ final readonly class RustInstanceCompleteServices
         if ($workspaceChanges === null) {
             return $this->refused(hrtime(true) / 1e9 >= $deadline ? 'workspace-deadline' : 'workspace-inventory');
         }
+        $content = ValidatedData::string($process['content']);
+        $demand = $this->nodeDemand($read, $at, ValidatedData::string($workspace), $content);
+        if ($demand === null) {
+            return $this->refused('node-demand');
+        }
+        if (($storeChanges !== [] || $demand !== []) && ! $this->receipts->available('instance.complete', $node,
+            $demand === [] ? [] : ['vite.node.select', 'vite.node.install'],
+            $storeChanges === [] ? [] : ['file.ensure.guest_directory_publish', 'file.ensure.guest_directory_copy'])) {
+            return $this->refused('node-capabilities');
+        }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
 
-        return $this->steps($at, $git, $unit, ValidatedData::string($process['content']), $helper, $markDigest, $workspaceChanges);
+        return $this->steps($at, $git, $unit, $content, $helper, $markDigest, $workspaceChanges, [...$storeChanges, ...$demand]);
     }
 
     /**
      * @param  Fields  $at
      * @param  Fields  $git
      * @param  array<string, Fields>  $workspaceChanges
+     * @param  array<string, Fields>  $storeChanges
      * @return array<string, Fields>
      */
-    private function steps(array $at, array $git, string $unit, string $content, string $helper, string $markDigest, array $workspaceChanges): array
+    private function steps(array $at, array $git, string $unit, string $content, string $helper, string $markDigest, array $workspaceChanges, array $storeChanges = []): array
     {
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
         $file = static fn (string $path, string $text, string $mode): array => [
@@ -217,6 +228,7 @@ final readonly class RustInstanceCompleteServices
         return [
             'node-helper' => $file('/usr/local/libexec/orbit-instance-node-runtime.py', $helper, '0755'),
             ...$workspaceChanges,
+            ...$storeChanges,
             'write-unit' => $file(self::UnitRoot.'/'.$unit, $content, '0644'),
             'reload-manager' => ['action' => 'systemd.manager.ensure', 'input' => ['at' => $at, 'reloaded' => true, 'force' => true, 'budget_ms' => 2000]],
             'start-unit' => ['action' => 'systemd.unit.ensure', 'input' => [...$unitRequest, 'strict' => true, 'enabled' => true, 'state' => 'running']],
@@ -246,9 +258,61 @@ final readonly class RustInstanceCompleteServices
             && is_int($process['id'] ?? null) && ($process['desired'] ?? 'running') === 'running'
             && ($process['environment'] ?? null) === null && is_string($process['content'] ?? null)
             && preg_match_all('/^ExecStart=/m', $process['content']) === 1
-            && preg_match('~^ExecStart="/usr/bin/sleep" "infinity"$~m', $process['content']) === 1
+            && (preg_match('~^ExecStart="/usr/bin/sleep" "infinity"$~m', $process['content']) === 1
+                || self::nodeProcess($process['content']))
             && preg_match_all('/^EnvironmentFile=.*$/m', $process['content'], $environment) === 1
             && $environment[0] === ['EnvironmentFile=-/srv/workspace/.env'];
+    }
+
+    private static function nodeProcess(string $content): bool
+    {
+        return preg_match('~^ExecStart="/opt/orbit-runtime/current/bin/node"(?: "[^"\r\n]*")+$~m', $content) === 1
+            && preg_match('~^WorkingDirectory=/srv/workspace$~m', $content) === 1
+            && ! str_contains($content, 'VP_NODE_VERSION=');
+    }
+
+    /**
+     * @param  Read  $read
+     * @param  Fields  $at
+     * @return array<string, Fields>|null
+     */
+    private function nodeDemand(\Closure $read, array $at, string $workspace, string $unit): ?array
+    {
+        if (! self::nodeProcess($unit)) {
+            return [];
+        }
+        if ($workspace !== '/srv/workspace') {
+            return null;
+        }
+        $facts = $read([
+            'node-pin' => $this->entries($at, $workspace.'/.node-version'),
+            'nvm-pin' => $this->entries($at, $workspace.'/.nvmrc'),
+            'manifest' => $this->entries($at, $workspace.'/package.json'),
+            'environment' => ['file.stat', ['at' => $at, 'path' => $workspace.'/.env', 'revision' => true]],
+        ]);
+        if ($facts === null || ($facts['nvm-pin']['state'] ?? null) !== 'absent'
+            || ($facts['manifest']['state'] ?? null) !== 'absent'
+            || (($facts['environment']['status'] ?? null) !== 'absent'
+                && ! (($facts['environment']['kind'] ?? null) === 'file' && ($facts['environment']['size'] ?? null) === 0))) {
+            return null;
+        }
+        $pin = $facts['node-pin'];
+        if (($pin['state'] ?? null) !== 'absent' && ($pin['type'] ?? null) !== 'file') {
+            return null;
+        }
+        $home = dirname(self::PrivateStore);
+        $cache = $home.'/cache';
+        $context = ['at' => $at, 'uid' => InstanceHostIntent::AppUid, 'gid' => InstanceHostIntent::AppGid,
+            'home' => InstanceHostIntent::AppHome, 'store' => $home, 'cache' => $cache,
+            'directory' => $workspace, 'vite' => self::Runtime.'/bin/vp'];
+
+        return [
+            'node-cache' => ['action' => 'file.ensure', 'input' => ['at' => $at, 'state' => 'directory', 'path' => $cache,
+                'owner' => ['uid' => InstanceHostIntent::AppUid, 'gid' => InstanceHostIntent::AppGid, 'mode' => '0775']]],
+            'node-select' => ['action' => 'vite.node.select', 'input' => $context,
+                'expect' => ['source' => ($pin['type'] ?? null) === 'file' ? '.node-version' : 'default'], 'capture' => 'node_version'],
+            'node-install' => ['action' => 'vite.node.install', 'input' => ['context' => $context], 'from_step' => 'node-select'],
+        ];
     }
 
     /** @param Observations $observed */
@@ -377,6 +441,69 @@ final readonly class RustInstanceCompleteServices
         return true;
     }
 
+    /**
+     * @param  Read  $read
+     * @param  Fields  $at
+     * @param  Observations  $observed
+     * @return array<string, Fields>|null
+     */
+    private function storeChanges(\Closure $read, array $at, array $observed, int $instance): ?array
+    {
+        if (($observed['store']['type'] ?? null) === 'directory') {
+            $node = $read(['node' => $this->entries($at, self::PrivateStore.'/node')]);
+
+            return $node !== null && $this->preparedStore($read, $at, [...$observed, ...$node]) ? [] : null;
+        }
+        $inherited = ($observed['store']['type'] ?? null) === 'symlink';
+        if (! $inherited && ($observed['store']['state'] ?? null) !== 'absent') {
+            return null;
+        }
+        $staged = self::PrivateStore.'.complete-'.$instance;
+        $checks = $read([
+            'staged' => $this->entries($at, $staged),
+            'home' => $this->stat($at, dirname(self::PrivateStore)),
+            ...($inherited ? ['inherited' => $this->stat($at, self::PrivateStore)] : []),
+        ]);
+        if ($checks === null || ($checks['staged']['state'] ?? null) !== 'absent'
+            || ($checks['home']['kind'] ?? null) !== 'directory'
+            || data_get($checks, 'home.metadata.uid') !== InstanceHostIntent::AppUid) {
+            return null;
+        }
+        $previous = data_get($checks, 'inherited.metadata.revision');
+        if ($inherited && (($checks['inherited']['kind'] ?? null) !== 'symlink' || ! is_array($previous))) {
+            return null;
+        }
+        $sources = $this->recipeVersions($read, $at, $observed['runtime']);
+        if ($sources === null) {
+            return null;
+        }
+        $owner = ['uid' => InstanceHostIntent::AppUid, 'gid' => InstanceHostIntent::AppGid];
+        $directory = static fn (string $path): array => ['action' => 'file.ensure', 'input' => [
+            'at' => $at, 'state' => 'directory', 'path' => $path, 'owner' => [...$owner, 'mode' => '2770'],
+        ]];
+        $steps = ['store-stage' => $directory($staged), 'store-node' => $directory($staged.'/node')];
+        foreach ($sources as $version => $source) {
+            $steps['store-copy-'.str_replace('.', '-', $version)] = ['action' => 'file.ensure', 'input' => [
+                'at' => $at, 'state' => 'copy_directory', 'copy' => ['source' => $source, 'path' => $staged.'/node/'.$version, ...$owner],
+            ]];
+        }
+        [$action, $stat] = $this->stat($at, $staged);
+
+        return [
+            ...$steps,
+            'store-stage-revision' => ['action' => $action, 'input' => $stat, 'expect' => ['kind' => 'directory'], 'capture' => 'directory_revision'],
+            'store-publish' => ['action' => 'file.ensure', 'from_step' => 'store-stage-revision', 'input' => [
+                'at' => $at, 'state' => 'publish_directory', 'publication' => [
+                    'path' => self::PrivateStore, 'staged' => $staged, 'uid' => InstanceHostIntent::AppUid,
+                    ...($inherited ? ['replacing' => $previous] : []),
+                ],
+            ]],
+            'store-retire-stage' => ['action' => 'file.ensure', 'cleanup_after' => 'store-stage', 'input' => [
+                'at' => $at, 'state' => 'absent', 'path' => $staged, 'recursive' => true,
+            ]],
+        ];
+    }
+
     /** @param Read $read
      * @param  array<string,mixed>  $at
      * @param  Observations  $observed
@@ -388,21 +515,45 @@ final readonly class RustInstanceCompleteServices
         if ($store === null || ! in_array('node', $store, true) || $versions === null) {
             return false;
         }
-        $runtime = $this->runtimeDirectory(self::Runtime, $observed['runtime']);
-        if ($runtime === null) {
+        $sources = $this->recipeVersions($read, $at, $observed['runtime']);
+        if ($sources === null) {
             return false;
+        }
+        $requests = [];
+        foreach ($sources as $version => $_) {
+            if (! in_array($version, $versions, true)) {
+                return false;
+            }
+            $requests[$version] = $this->entries($at, self::PrivateStore.'/node/'.$version);
+        }
+        $locals = $requests === [] ? [] : $read($requests);
+
+        return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
+    }
+
+    /**
+     * @param  Read  $read
+     * @param  Fields  $at
+     * @param  Fields  $observedRuntime
+     * @return array<string,string>|null
+     */
+    private function recipeVersions(\Closure $read, array $at, array $observedRuntime): ?array
+    {
+        $runtime = $this->runtimeDirectory(self::Runtime, $observedRuntime);
+        if ($runtime === null) {
+            return null;
         }
         $sharedHome = $runtime.'/vite-plus-home';
         $recipe = $read(['recipe' => $this->entries($at, $sharedHome)]);
         $sharedHome = $recipe === null ? null : $this->runtimeDirectory($sharedHome, $recipe['recipe']);
         if ($sharedHome === null) {
-            return false;
+            return null;
         }
         $shared = $sharedHome.'/js_runtime/node';
         $inventory = $read(['versions' => $this->entries($at, $shared)]);
         $sharedVersions = $inventory === null ? null : $this->names($inventory['versions']);
         if ($sharedVersions === null) {
-            return false;
+            return null;
         }
         $requests = [];
         foreach ($sharedVersions as $version) {
@@ -411,30 +562,23 @@ final readonly class RustInstanceCompleteServices
             }
         }
         if ($requests === []) {
-            return true;
+            return [];
         }
         $versionsWithBinaries = $read($requests);
         if ($versionsWithBinaries === null) {
-            return false;
+            return null;
         }
-        $requests = [];
+        $sources = [];
         foreach ($versionsWithBinaries as $version => $versionBin) {
             if (($versionBin['kind'] ?? null) === 'symlink') {
-                return false;
+                return null;
             }
             if (($versionBin['kind'] ?? null) === 'file') {
-                if (! in_array($version, $versions, true)) {
-                    return false;
-                }
-                $requests[$version] = $this->entries($at, self::PrivateStore.'/node/'.$version);
+                $sources[$version] = $shared.'/'.$version;
             }
         }
-        if ($requests === []) {
-            return true;
-        }
-        $locals = $read($requests);
 
-        return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
+        return $sources;
     }
 
     /** @param Fields $reply */

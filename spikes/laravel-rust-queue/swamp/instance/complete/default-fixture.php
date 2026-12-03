@@ -111,6 +111,7 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
     $composed = str_starts_with($action, 'composed-');
     $settled = $action === 'composed-outcome';
     $composedRust = $composed && is_file($base.'/composed-rust');
+    $composedRuntime = $composed && is_file($base.'/composed-runtime');
     $cloneStates = $settled ? ['active'] : ($composedRust ? ['source_resolved', 'active'] : ['source_resolved']);
     if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
         || $create->target_id !== $cloneId || (! $composed && ($create->result['services'] ?? null) !== 'seed')
@@ -159,7 +160,7 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         $process = is_int($id) ? Process::query()->find($id) : null;
         if (count($members) !== 1 || ! is_string($unit) || preg_match('/\Aorbit-process-[a-zA-Z0-9._-]+[.]service\z/', $unit) !== 1
             || $process?->owner_id !== $cloneId || $process->desired_state->value !== 'running'
-            || ! is_string($member['content'] ?? null) || ! str_contains($member['content'], '/usr/bin/sleep')
+            || ! is_string($member['content'] ?? null) || ! str_contains($member['content'], $composedRuntime ? '/opt/orbit-runtime/current/bin/node' : '/usr/bin/sleep')
             || ($settled && ($process->status->value !== 'active' || $clone->first_setup_pending
                 || ($child->result['ready'] ?? false) !== true
                 || ($composedRust ? ($child->state['swamp_run_id'] ?? null) !== 'engine-'.$childId
@@ -167,16 +168,26 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
             exit(3);
         }
         $signed = $steps->filter(static fn (object $step): bool => $step->first_order_expires_ms !== null);
+        $required = ['write-unit', 'reload-manager', 'start-unit'];
+        if ($composedRuntime) {
+            $required = [...$required, 'store-publish', 'store-retire-stage', 'node-install'];
+        }
         if ($composedRust && $settled && ($steps->contains(static fn (object $step): bool => $step->status !== 'done')
-            || array_diff(['write-unit', 'reload-manager', 'start-unit'], $signed->pluck('name')->all()) !== []
+            || array_diff($required, $signed->pluck('name')->all()) !== []
             || data_get($child->state, 'engine.receipt_outcome.status') !== 'succeeded')) {
+            exit(3);
+        }
+        $chosen = $steps->firstWhere('name', 'node-select');
+        $selected = $chosen === null || ! is_string($chosen->output) ? null : json_decode($chosen->output, true);
+        if ($composedRuntime && $composedRust && $settled && $selected !== trim(file_get_contents($base.'/node-version'))) {
             exit(3);
         }
         echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,
             'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null,
             'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count(),
             'create_handover' => true, 'ready' => $settled, 'instance_active' => $settled,
-            'captured_member_projected' => $settled, 'used_signed_services' => $composedRust && $settled],
+            'captured_member_projected' => $settled, 'used_signed_services' => $composedRust && $settled,
+            ...($composedRuntime && $composedRust && $settled ? ['node_version' => $selected, 'converted_store' => true] : [])],
             JSON_THROW_ON_ERROR);
         exit;
     }

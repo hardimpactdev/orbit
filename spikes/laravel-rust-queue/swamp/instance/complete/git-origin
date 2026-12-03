@@ -5,6 +5,7 @@ import argparse
 import http.server
 import os
 import pathlib
+import re
 import shutil
 import ssl
 import subprocess
@@ -17,13 +18,16 @@ def git(*args, cwd=None):
     ).strip()
 
 
-def prepare(root):
+def prepare(root, node_version):
     root.mkdir(mode=0o700)
     workspace = root / "checkout"
     workspace.mkdir()
     git("init", "--quiet", "--initial-branch=main", cwd=workspace)
     (workspace / "README.md").write_text("# Instance Complete proof workspace\n")
     git("add", "README.md", cwd=workspace)
+    if node_version:
+        (workspace / ".node-version").write_text(node_version + "\n")
+        git("add", ".node-version", cwd=workspace)
     git(
         "-c", "user.name=Orbit Proof", "-c", "user.email=proof@example.invalid",
         "commit", "--quiet", "-m", "Create proof workspace", cwd=workspace,
@@ -123,11 +127,14 @@ def main():
     parser.add_argument("action", choices=["prepare", "serve"])
     parser.add_argument("root", type=pathlib.Path)
     parser.add_argument("--port", type=int, default=0, metavar="PORT")
+    parser.add_argument("--node-version")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     if args.action == "prepare":
-        prepare(args.root)
+        if args.node_version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.node_version):
+            parser.error("node-version must be an exact release")
+        prepare(args.root, args.node_version)
     else:
         serve(args.root, args.port)
 
