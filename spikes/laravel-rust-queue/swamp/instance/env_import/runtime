@@ -252,10 +252,10 @@ act)
         cd "$base/source/apps/gateway"
         if [[ -f $base/index-paired ]]; then
             ORBIT_RUST_RECEIPT_PLANS= php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/prime.json"
-            prime=$(jq -er '.operation | select(type=="number")' "$base/prime.json")
+            prime=$(python3 -c 'import json,sys; v=json.load(sys.stdin)["operation"]; assert type(v) is int and v>0; print(v)' <"$base/prime.json")
             for _ in {1..120}; do
                 php "$base/fixture.php" "$base" settle
-                case $(api --fail "http://127.0.0.1:18431/api/v1/operations/$prime" | jq -er .data.status) in
+                case $(api --fail "http://127.0.0.1:18431/api/v1/operations/$prime" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])') in
                     succeeded) touch "$base/prime-ready"; break ;;
                     queued|running|waiting) sleep 2 ;;
                     *) exit 1 ;;
