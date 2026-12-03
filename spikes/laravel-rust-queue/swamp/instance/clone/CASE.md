@@ -6,4 +6,4 @@ The Swamp controller runs on `nested-gateway`. The two Node identities run in an
 
 The workflow submits Clone through the Gateway API, waits for terminal settlement, and verifies the requested owner. It checks the active Instance and private preview, the exact release commit and origin, the untouched candidate, and the linked environment's contents and permissions. The trusted TLS request must return the stock undeployed preview response with status 503. The cleanup job stops the namespace and verifies that the fixture account and home disappeared. The launcher removes fixture staging and temporary access.
 
-Stock Clone checks recursive submodule status and refuses candidates with submodules before creating a release. Successful recursive checkout would require a change to that contract.
+Stock Clone checks recursive submodule status and refuses candidates with submodules before creating a release. The `submodules` scenario initializes a two-level submodule tree and checks refusal and release of the Instance lock for both owners.

@@ -6,7 +6,8 @@ inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^p1-[a-f0-9]{16}$'}
-  required: [fixture]
+    scenario: {type: string, enum: [anonymous, private, submodules]}
+  required: [fixture, scenario]
 jobs:
 - name: clone
   steps:
@@ -47,6 +48,11 @@ jobs:
     task:
       type: assert
       expr: >-
+        (inputs.scenario == "submodules" &&
+        steps.observe.outputs.stdout.contains('"recursive_submodules_refused":true') &&
+        steps.observe.outputs.stdout.contains('"preview_unpublished":true') &&
+        steps.observe.outputs.stdout.contains('"instance_lock_released":true')) ||
+        (inputs.scenario != "submodules" &&
         steps.observe.outputs.stdout.contains('"candidate_active": true') &&
         steps.observe.outputs.stdout.contains('"clone_active": true') &&
         steps.observe.outputs.stdout.contains('"preview_active": true') &&
@@ -54,7 +60,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"source_unchanged": true') &&
         steps.observe.outputs.stdout.contains('"protected_environment": true') &&
         steps.observe.outputs.stdout.contains('"tls_site_served": true') &&
-        steps.observe.outputs.stdout.contains('"undeployed_preview": true')
+        steps.observe.outputs.stdout.contains('"undeployed_preview": true'))
       message: Check the published preview, Git identity and private environment.
       severity: high
 - name: cleanup

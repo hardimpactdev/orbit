@@ -6,7 +6,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 owner=${1:-php}
 scenario=${2:-anonymous}
-[[ $scenario == anonymous || $scenario == private ]]
+[[ $scenario == anonymous || $scenario == private || $scenario == submodules ]]
 [[ $owner == php || $owner == rust ]]
 if [[ $owner == rust ]]; then
     : "${MIG_CLONE_GATEWAY:?Path to the rebuilt Rust Gateway}"
@@ -240,8 +240,8 @@ started_at=$(date +%s%3N)
 run_status=0
 run_id=$(orbit bash -ec '
     cd "$1/repo"
-    exec swamp workflow run instance-clone-proof --input "fixture=$2" --skip-reports --timeout 12m --json
-' _ "$gateway_base" "$fixture" 2>/dev/null | jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))') || run_status=$?
+    exec swamp workflow run instance-clone-proof --input "fixture=$2" --input "scenario=$3" --skip-reports --timeout 12m --json
+' _ "$gateway_base" "$fixture" "$scenario" 2>/dev/null | jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))') || run_status=$?
 [[ -n $run_id ]] || exit 1
 history=$(orbit swamp workflow history get "$run_id" --repo-dir "$gateway_base/repo" --json 2>/dev/null |
     jq -ce '{status, checks: [.jobs[].steps[] | select(.name == "check" or .name == "check-cleanup") | .status], steps: [.jobs[].steps[] | {name,status}]}')
@@ -262,6 +262,6 @@ fi
 elapsed_ms=$(( $(date +%s%3N) - started_at ))
 summary=$(orbit cat "$gateway_base/observed.json" |
     jq -ce --arg run_id "$run_id" --arg scenario "$scenario" --argjson elapsed_ms "$elapsed_ms" '
-        {scenario_id:(if $scenario == "private" then "production-clone-private-repository" else "production-clone-private-preview" end),run_id:$run_id,elapsed_ms:$elapsed_ms,
+        {scenario_id:(if $scenario == "private" then "production-clone-private-repository" elif $scenario == "submodules" then "production-clone-refuses-recursive-submodules" else "production-clone-private-preview" end),run_id:$run_id,elapsed_ms:$elapsed_ms,
          job:"clone",assert_step:"check",cleanup_job:"cleanup",cleanup_assert_step:"check-cleanup",observed:.}
     ')

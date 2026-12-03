@@ -47,7 +47,8 @@ set_exception_handler(static function (Throwable $failure) use (&$checkpoint): n
 requireFixture(DB::connection()->getDatabaseName() === "$base/gateway.sqlite", 'isolated_database');
 
 $checkout = "/home/orbit/apps/clone-$fixture";
-$private = trim(file_get_contents("$base/scenario")) === 'private';
+$scenario = trim(file_get_contents("$base/scenario"));
+$private = $scenario === 'private';
 $origin = $private ? "https://github.com/orbit-proof/$fixture.git" : "https://git.clone.test/$fixture.git";
 $domain = "preview-$fixture.clone.test";
 $source = json_decode(file_get_contents("$base/checkout.json"), true, flags: JSON_THROW_ON_ERROR);
@@ -174,6 +175,16 @@ switch ($phase) {
         $target = Instance::query()->findOrFail($operation->target_id);
         $candidate = Instance::query()->findOrFail($target->clone_candidate_id);
         $route = $target->routes()->sole();
+        if ($scenario === 'submodules') {
+            requireFixture($operation->status->value === 'failed' && $operation->lock_key === null
+                && $result['id'] === $operation->id, 'clone_refused');
+            requireFixture((data_get($operation->state, 'engine.owner') === 'rust') === ($owner === 'rust'), 'requested_owner');
+            requireFixture($candidate->status->value === 'active' && $candidate->starting_commit === $source['head']
+                && ! $route->sites_published && $target->clone_completed_at === null, 'clone_refusal_state');
+            echo json_encode(['operation_id' => $operation->id, 'recursive_submodules_refused' => true,
+                'instance_lock_released' => true, 'preview_unpublished' => true], JSON_THROW_ON_ERROR), "\n";
+            break;
+        }
         requireFixture($operation->status->value === 'succeeded' && $operation->lock_key === null && $result['id'] === $operation->id, 'clone_terminal');
         requireFixture((data_get($operation->state, 'engine.owner') === 'rust') === ($owner === 'rust'), 'requested_owner');
         requireFixture($candidate->status->value === 'active' && $candidate->starting_commit === $source['head']

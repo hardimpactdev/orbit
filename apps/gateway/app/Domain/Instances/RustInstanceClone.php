@@ -15,6 +15,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -40,7 +41,7 @@ final readonly class RustInstanceClone
             || $candidate->source_is_laravel !== false
             || $candidate->selected_php_version !== null
             || $input['branch'] !== $candidate->branch
-            || isset($input['candidate']['container'])
+            || isset(ValidatedData::object($input['candidate'])['container'])
             || $input['sqlite'] !== null || $input['initial_completed']
             || $input['members'] !== [] || $input['schedule_members'] !== []
             || ($input['route_execution_secrets'] ?? null) !== []
@@ -51,8 +52,9 @@ final readonly class RustInstanceClone
         }
         $candidateApplication = ApplicationDirectory::resolve($candidate->checkout_path, $candidate->root ?? $candidate->project->root);
         $checks = [];
+        $provisioning = ValidatedData::object($input['direct_provisioning']);
         foreach (['composer.json', 'package.json', 'pnpm-lock.yaml', 'package-lock.json', '.node-version', '.nvmrc',
-            $input['direct_provisioning']['entry_point']] as $index => $path) {
+            ValidatedData::string($provisioning['entry_point'])] as $index => $path) {
             $checks['profile-'.$index] = ['file.read', ['path' => $candidateApplication.'/'.$path]];
         }
         $observations = $this->receipts->read($candidate->node_id, $checks);
@@ -114,14 +116,17 @@ final readonly class RustInstanceClone
         $context = $this->contexts->resolveForClone($target, true);
         $values = $this->environments->values($target);
         $input = $operation->input;
-        if ($context->path !== $target->production_home || array_keys($values) !== $input['rust_clone']['environment_keys']) {
+        $plan = ValidatedData::object($input['rust_clone']);
+        $node = $operation->node_id;
+        if ($node === null || $context->path !== $target->production_home || array_keys($values) !== $plan['environment_keys']) {
             throw self::unavailable();
         }
         $credential = app(InstanceGitHubReadTokens::class)->line($operation);
-        $input['rust_clone']['environment_sha256'] = $this->bus->putContent($operation->node_id, $this->renderer->render($context, $values))['sha256'];
+        $plan['environment_sha256'] = $this->bus->putContent($node, $this->renderer->render($context, $values))['sha256'];
         if ($credential !== '') {
-            $input['rust_clone']['credential_sha256'] = $this->bus->putContent($operation->node_id, $credential)['sha256'];
+            $plan['credential_sha256'] = $this->bus->putContent($node, $credential)['sha256'];
         }
+        $input['rust_clone'] = $plan;
         $operation->forceFill(['input' => $input])->save();
         $this->receipts->bind($operation, $steps, $promoted);
     }

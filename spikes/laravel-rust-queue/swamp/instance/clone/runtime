@@ -12,7 +12,7 @@ domain="preview-$fixture.clone.test"
 cd "$base"
 owner=$(cat owner)
 scenario=$(cat scenario)
-[[ $scenario == anonymous || $scenario == private ]]
+[[ $scenario == anonymous || $scenario == private || $scenario == submodules ]]
 [[ $owner == php || $owner == rust ]]
 trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
 
@@ -165,6 +165,18 @@ serve() {
     chmod 644 "$checkout/public/index.html" "$checkout/.gitignore"
     candidate_git -C "$checkout" add .
     candidate_git -C "$checkout" -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qm fixture
+    if [[ $scenario == submodules ]]; then
+        for repo in /home/orbit/leaf /home/orbit/middle; do
+            candidate_git init -q -b main "$repo"
+            candidate_git -C "$repo" -c user.email=proof@example.invalid -c user.name='Clone proof' commit --allow-empty -qm fixture
+        done
+        candidate_git -C /home/orbit/middle -c protocol.file.allow=always submodule add --quiet /home/orbit/leaf nested
+        candidate_git -C /home/orbit/middle -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qam nested
+        candidate_git -C "$checkout" -c protocol.file.allow=always submodule add --quiet /home/orbit/middle modules
+        candidate_git -C "$checkout" -c protocol.file.allow=always submodule update --init --recursive --quiet
+        candidate_git -C "$checkout" -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qam modules
+        proof_check recursive_submodules test "$(candidate_git -C "$checkout" submodule status --recursive | wc -l)" = 2
+    fi
     head=$(candidate_git -C "$checkout" rev-parse HEAD)
     candidate_git -C "$checkout" remote add origin "$origin"
     candidate_git -C "$checkout" update-ref refs/remotes/origin/main "$head"
@@ -337,7 +349,8 @@ case "$phase" in
             api "http://127.0.0.1:18431/api/v1/operations/$operation" >"$base/terminal.json"
             status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <"$base/terminal.json")
             case "$status" in
-                succeeded) exit 0 ;;
+                succeeded) [[ $scenario != submodules ]]; exit ;;
+                failed) [[ $scenario == submodules ]]; exit ;;
                 running|waiting|queued) sleep 1 ;;
                 *) exit 1 ;;
             esac
@@ -352,6 +365,11 @@ case "$phase" in
         home="/home/$user"
         target="$home/releases/initial"
         source="/home/orbit/apps/clone-$fixture"
+        if [[ $scenario == submodules ]]; then
+            proof_check release_absent test ! -e "$home"
+            cat "$base/result.json"
+            exit 0
+        fi
         head=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["head"])' <"$base/checkout.json")
         origin=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["origin"])' <"$base/checkout.json")
         proof_check release_head test "$(runuser -u "$user" -- git -C "$target" rev-parse HEAD)" = "$head"
