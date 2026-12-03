@@ -105,7 +105,9 @@ it('settles the indexed Process with its native registration after both results 
     if ($rustBroadcast) {
         DB::beginTransaction();
         $projection->apply($operation, $terminal);
-        $this->assertDatabaseCount('rust_broadcast_outbox', 1);
+        expect(DB::table('rust_broadcast_outbox')->where('channel', 'orbit')->orderBy('id')->pluck('event')->all())
+            ->toBe(['operation.updated', 'instance.updated']);
+        $this->assertDatabaseCount('rust_broadcast_outbox', 3);
         DB::rollBack();
         $this->assertDatabaseCount('rust_broadcast_outbox', 0);
         expect($operation->fresh()->status->value)->toBe('running')

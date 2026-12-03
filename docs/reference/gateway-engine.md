@@ -903,7 +903,7 @@ With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed sta
 
 Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.
 
-With `ORBIT_RUST_DIRECT_BROADCAST=true`, PHP stages Instance records when it settles work owned by Rust. Registration and restore stage `instance.updated`, and removal stages `instance.deleted`. Each record commits with its Instance change. The Rust worker publishes the committed snapshot on the Orbit channel. Applying the same terminal result again creates no second snapshot.
+With `ORBIT_RUST_DIRECT_BROADCAST=true`, PHP stages Instance records when it settles work owned by Rust. Registration and restore stage `instance.updated`, and removal stages `instance.deleted`. The Instance record and the terminal Operation notices commit with the change in projection order. The Rust worker publishes the committed snapshots on their Reverb channels. Applying the same terminal result again creates no second snapshot.
 
 In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a Rust owner, a frozen public pin snapshot and a worker-file hold. The Rust worker stages the bytes and sends a signed file write followed by a signed metadata read. PHP projects readiness after the worker records both receipts and verifies the digest, account IDs and mode. Cancellation or timeout stops new steps. A step that may already have reached the executor keeps the hold until it settles. [Fixture settings](/reference/gateway-environment#node-worker-first-pin-fixture)
 

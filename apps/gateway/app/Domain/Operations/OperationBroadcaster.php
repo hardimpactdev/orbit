@@ -7,11 +7,13 @@ namespace App\Domain\Operations;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Broadcasting\RustRecordOutbox;
+use App\Domain\Instances\InstanceRecordBroadcaster;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Instances\Power\ExecutorWakeNotices;
 use App\Domain\Instances\Power\InstanceWake;
 use App\Models\Operation;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Sends an operation's notices (docs/reference/events.mdx#operation): every change on the operation's own channel,
@@ -48,7 +50,7 @@ final readonly class OperationBroadcaster
 
     public static function stagesProgressInTransaction(Operation $operation): bool
     {
-        return self::usesWakeOutbox($operation) || self::usesRustOutbox($operation);
+        return self::usesWakeOutbox($operation) || self::usesRustOutbox($operation) || InstanceRecordBroadcaster::usesRustOutbox($operation);
     }
 
     private static function usesRustOutbox(Operation $operation): bool
@@ -74,7 +76,7 @@ final readonly class OperationBroadcaster
 
             return;
         }
-        if (self::usesRustOutbox($operation)) {
+        if (self::usesRustOutbox($operation) || InstanceRecordBroadcaster::usesRustOutbox($operation)) {
             RustRecordOutbox::stage($type, $channel, array_values($notice));
 
             return;
