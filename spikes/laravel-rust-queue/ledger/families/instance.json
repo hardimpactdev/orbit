@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T03:31:12Z",
+  "updated_at": "2026-12-03T03:41:09Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -358,8 +358,8 @@
     },
     "instance.finalize": {
       "blockers": [
-        "Integrate fixed workspace-account helper delivery and pin the checkout, Git directory and descendant writes with no-follow descriptors. The local Rust prototype passed native loose/packed ref contention, publication recovery, branch config and reflog byte parity, and stale or unrelated HEAD refusals.",
-        "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
+        "Provide an applied model router task guard in the isolated Gateway. Ordinary Conn reserve returned ai_router.disabled before it admitted the guest Create.",
+        "Run paired ordinary Conn Finalize proofs after reservation admits, including the original live device session and the completion handover."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -373,22 +373,22 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Guest branch rename binding the expected source branch and commit at mutation time, accepting HEAD on the destination and refusing unrelated HEAD states."
+        "commit": "a4aba889d9",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance_fleet/instance_finalize.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "in_progress",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.finalize",
-      "stage": "approved",
+      "stage": "in_progress",
       "swamp_proofs": [
         {
           "case_id": "instance-finalize-stock",
           "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "notes": "Native workflow schema validation passed. The stock ingress preflight created and deployed a disposable default, then reserve refused before Create because the fixture has no applied model router guard. The live signed carrier component passed rename, replay, stale commit refusal and teardown.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",

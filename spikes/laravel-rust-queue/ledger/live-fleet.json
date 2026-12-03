@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:33:55Z",
+  "updated_at": "2026-12-03T03:41:09Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -11,7 +11,7 @@
     "active_instances": 4,
     "running_subagents": 3,
     "in_progress_families_count": 2,
-    "in_progress_operations_count": 4,
+    "in_progress_operations_count": 5,
     "reviewed_families_approved": 22
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "d66a7a25c7",
+      "head_sha": "5920d00868",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "19%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "73%",
       "owned_families": [
         "firewall",
         "route",
@@ -108,14 +108,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "9651877185",
+      "head_sha": "2142907e24",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
       ],
@@ -125,7 +125,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": " commit. Detaching the helper left an empty mode-0000 mountpoint, so the agent added cleanup for that exact file. Complete\u2019s first composed run stopped after its launcher changed mid-run. Cleanup passed, and the next attempt uses a frozen copy of the launcher."
+      "summary": "e ordinary Conn pair is still blocked at the model guard. Composed Complete reached the real Create handover and fell back to PHP because its qualification compared the original caller to the app-dev Node. The fix will bind the child to Create\u2019s actual caller."
     },
     {
       "name": "mig-instance-deploy",
@@ -159,7 +159,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
       ],
@@ -169,7 +169,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "The branch contains five proven operations. Migrate now has Gateway admission and publication-hold wiring, and its stock leg has been captured. The Rust runtime and first-seed readback are still in progress. Both filesystems are below the 75% limit."
+      "summary": "The first Rust run stalled during trust setup. The worker matched the bundle read but discarded the digest needed for the next order. The worker now keeps that receipt data and fails explicitly if a binding cannot be resolved. A fresh fixture is running."
     },
     {
       "name": "mig-conn-shark",
@@ -259,7 +259,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:33:55Z"
+      "updated_at": "2026-12-03T03:41:09Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -267,7 +267,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:33:55Z"
+      "updated_at": "2026-12-03T03:41:09Z"
     }
   },
   "in_progress_operations": {
@@ -286,6 +286,13 @@
       "status": "in_progress"
     },
     "instance.complete": {
+      "instance": "mig-instance-shark",
+      "family": "instance",
+      "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
+    },
+    "instance.finalize": {
       "instance": "mig-instance-shark",
       "family": "instance",
       "branch": "migration/instance",
