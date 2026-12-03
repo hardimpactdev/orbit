@@ -1,7 +1,7 @@
 id: 6358ee36-c821-5eb9-9953-7dbec5f6abc3
 name: php-stock-php-index
 version: 1
-description: Drive the stock PHP case php-index-retakes-same-commit-seed on an isolated nested fleet.
+description: Drive a same-commit PHP symbol index refresh through Artisan on an isolated nested fleet.
 inputs:
   type: object
   properties:
