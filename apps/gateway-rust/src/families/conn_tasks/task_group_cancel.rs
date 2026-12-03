@@ -64,6 +64,19 @@ pub(crate) async fn admit(
     if let Some(answer) = extension_refusal().await? {
         return Ok(answer);
     }
+    admit_for_caller(&caller, &caller.name, group, replay, id, Some(id), discard).await
+}
+
+pub(super) async fn admit_for_caller(
+    caller: &NodeRow,
+    triggered_by: &str,
+    group: i64,
+    replay: Replay,
+    id: &str,
+    op_request_id: Option<&str>,
+    discard: bool,
+) -> laravel::Result<Answer> {
+    let store = gateway_db()?;
     let mut snapshot = store.begin().await?;
     if let Some(answer) = replay_answer(&mut snapshot, &replay, id).await? {
         return Ok(answer);
@@ -155,8 +168,8 @@ pub(crate) async fn admit(
             owner: copy.owner,
             instance: copy.container.instance_id,
             node: copy.container.node,
-            caller: &caller.name,
-            request_id: Some(id),
+            caller: triggered_by,
+            request_id: op_request_id,
             key: &replay.key,
             fingerprint: &replay.fingerprint,
             workspace: &copy.workspace,
@@ -177,7 +190,17 @@ pub(crate) async fn admit(
     }
     let node = tx.query("select node_id from node_roles where role='swamp' and status in ('active','provisioning') limit 1")
         .scalar::<i64>().await?.ok_or_else(|| engine::fail("tasks.cancel.swamp_missing"))?;
-    let answer = record_empty(&mut tx, group, &current, node, &caller.name, &replay, id).await?;
+    let answer = record_empty(
+        &mut tx,
+        group,
+        &current,
+        node,
+        triggered_by,
+        &replay,
+        id,
+        op_request_id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(answer)
 }
@@ -260,6 +283,7 @@ async fn existing_cancel(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_empty(
     tx: &mut AnyTransaction<'_>,
     group: i64,
@@ -268,6 +292,7 @@ async fn record_empty(
     caller: &str,
     replay: &Replay,
     request: &str,
+    op_request_id: Option<&str>,
 ) -> laravel::Result<Answer> {
     let now = engine::now();
     let input = json!({"group_id":group,"project_id":row.project,"instance_id":null});
@@ -278,7 +303,7 @@ async fn record_empty(
              sequence,attempts,triggered_by,request_id,idempotency_key,idempotency_fingerprint,created_at,updated_at)
          values (1,'[]','tasks.cancel','task_group',?,?,?,?,'[]','queued',1,0,?,?,?,?,?,?) returning id",
     ).bind(group).bind(node).bind(format!("task_group:{group}")).bind(input.to_string())
-        .bind(caller).bind(request).bind(&replay.key).bind(&replay.fingerprint).bind(&now).bind(&now)
+        .bind(caller).bind(op_request_id).bind(&replay.key).bind(&replay.fingerprint).bind(&now).bind(&now)
         .insert_returning_id().await?.ok_or_else(|| engine::fail("tasks.cancel.operation_missing"))?;
     firewall_notices::operation(tx, operation, true, true).await?;
     let mut state = json!({"swamp_start":{"key":format!("operation:{operation}"),"workflow":"operation-task-cancel"}});
@@ -422,9 +447,18 @@ mod tests {
             key: "cancel-10".to_owned(),
             fingerprint: "original".to_owned(),
         };
-        let (status, body, _) = record_empty(&mut tx, 10, &row, 3, "gateway", &replay, "first")
-            .await
-            .unwrap();
+        let (status, body, _) = record_empty(
+            &mut tx,
+            10,
+            &row,
+            3,
+            "gateway",
+            &replay,
+            "first",
+            Some("first"),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             body["data"]["input"],

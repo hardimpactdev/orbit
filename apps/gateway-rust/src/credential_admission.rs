@@ -121,6 +121,7 @@ pub(crate) enum Operation {
     TaskSync {
         group: i64,
     },
+    ProofPoolDrain {},
     DatabaseSql {
         slug: String,
         connection: i64,
@@ -392,6 +393,14 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::ProofPoolDrain {} if request.replay.is_none() => {
+                crate::families::conn_tasks::proof_pool_drain_admission::commit(
+                    request.caller,
+                    &request.request_id,
+                )
+                .await
+            }
+            Operation::ProofPoolDrain {} => Ok(invalid()),
             Operation::DatabaseSql {
                 slug,
                 connection,

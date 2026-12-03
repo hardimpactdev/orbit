@@ -12,6 +12,7 @@ pub(crate) mod executor;
 pub mod instance_admission;
 pub(crate) mod project;
 pub(crate) mod proof;
+pub(crate) mod proof_pool_drain_admission;
 pub mod proof_warm_pool;
 mod task_cancel_admission;
 pub mod task_copy_cancel;
@@ -38,6 +39,7 @@ mod tasks_sync;
 mod tasks_sync_plan;
 
 pub(super) fn register(routing: &mut Routing) {
+    proof_pool_drain_admission::register(routing);
     task_cancel_admission::register(routing);
     task_sync_admission::register(routing);
     project::register(routing);

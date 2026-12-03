@@ -1,0 +1,23 @@
+id: 9f2a4c7e-6d18-4b03-8e52-7a1c3f9b4d08
+name: gateway-proof-pool-drain
+version: 1
+description: Compare Proof pool drain (idle warm copy live destroy, busy warm copy skip, running proof copy preserved, refusals, outage, switchback, Reverb) between PHP and Rust.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-proof-pool-drain
+      methodName: execute
+      inputs:
+        timeout: 300000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe proof-pool-drain
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("pool-drain=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("pool-drain-reverb=matched")'
+      message: Proof pool drain live destroy, refusals, outage, switchback and Reverb must match.
+      severity: high
