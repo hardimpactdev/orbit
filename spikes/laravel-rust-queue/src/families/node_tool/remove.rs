@@ -1,4 +1,4 @@
-//! Preflight for the approved offline removal's live Hub peer mutation.
+//! Guards and independent observations for the approved offline removal.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,8 +8,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use orbit_executor_core::action::Action;
 use orbit_nats::{crypto::OrderSigner, machine::OrderPayload};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 type PeerSet = BTreeMap<String, BTreeSet<String>>;
 
@@ -17,15 +17,136 @@ type PeerSet = BTreeMap<String, BTreeSet<String>>;
 struct HubLink {
     public_key: Option<String>,
     up: bool,
+    listen_port: u16,
+    fwmark: u32,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileRevision {
+    sha256: String,
+    uid: u32,
+    gid: u32,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum FileObservation {
+    Absent,
+    Present {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(flatten)]
+        revision: FileRevision,
+    },
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+enum DnsStatus {
+    #[serde(rename = "NOERROR")]
+    Answer,
+    #[serde(rename = "NXDOMAIN")]
+    MissingName,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsObservation {
+    rcode: DnsStatus,
+    authoritative: bool,
+    matches: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     HubNotReady,
     PeerSetChanged,
+    HubConfigChanged,
+    PeerFileChanged,
+    DnsMismatch,
     InvalidPeer,
     InvalidOrder,
     OversizeOrder,
+}
+
+fn hub_config_update(
+    admitted: &FileRevision,
+    observed: &FileObservation,
+    desired_sha256: &str,
+) -> Result<Value, Refusal> {
+    let FileObservation::Present { kind, revision } = observed else {
+        return Err(Refusal::HubConfigChanged);
+    };
+    if kind != "file"
+        || revision != admitted
+        || admitted.uid != 0
+        || admitted.gid != 0
+        || admitted.mode != "0600"
+    {
+        return Err(Refusal::HubConfigChanged);
+    }
+    Ok(json!({
+        "state": "file",
+        "path": "/etc/wireguard/orbit.conf",
+        "from_sha256": admitted.sha256,
+        "content": {"blob": {"sha256": desired_sha256}},
+        "owner": {"user": "root", "group": "root", "mode": "0600"},
+    }))
+}
+
+/// Carry the admitted file identity into the delete itself. An independent
+/// read must still agree with the admission snapshot before constructing it.
+fn peer_file_removal(
+    path: &str,
+    admitted: &FileRevision,
+    observed: &FileObservation,
+) -> Result<Value, Refusal> {
+    match observed {
+        FileObservation::Present { kind, revision } if kind == "file" && revision == admitted => {
+            Ok(json!({"path": path, "state": "absent", "from_revision": admitted}))
+        }
+        _ => Err(Refusal::PeerFileChanged),
+    }
+}
+
+fn verify_hub(
+    link: &HubLink,
+    hub_key: &str,
+    expected_port: u16,
+    expected_remaining: &PeerSet,
+    live: &PeerSet,
+    departing_file: &FileObservation,
+) -> Result<(), Refusal> {
+    if !link.up
+        || link.public_key.as_deref() != Some(hub_key)
+        || link.listen_port != expected_port
+        || link.fwmark != u32::from(expected_port)
+    {
+        return Err(Refusal::HubNotReady);
+    }
+    if live != expected_remaining {
+        return Err(Refusal::PeerSetChanged);
+    }
+    if !matches!(departing_file, FileObservation::Absent) {
+        return Err(Refusal::PeerFileChanged);
+    }
+    Ok(())
+}
+
+/// A NOERROR answer without records is NODATA and cannot prove name removal.
+fn verify_dns(neighbor: &DnsObservation, departing: &DnsObservation) -> Result<(), Refusal> {
+    if neighbor.authoritative
+        && neighbor.rcode == DnsStatus::Answer
+        && neighbor.matches
+        && departing.authoritative
+        && departing.rcode == DnsStatus::MissingName
+        && !departing.matches
+    {
+        Ok(())
+    } else {
+        Err(Refusal::DnsMismatch)
+    }
 }
 
 /// Qualify the exact admitted /32 peer set against independent Hub observations.
@@ -137,12 +258,102 @@ mod tests {
             &HubLink {
                 public_key: Some(hub.clone()),
                 up: link_up,
+                listen_port: 51820,
+                fwmark: 51820,
             },
             51820,
             &key(1),
             &admitted,
             &live,
         )
+    }
+
+    #[test]
+    fn removal_carries_the_full_file_revision_and_refuses_drift() {
+        let revision = json!({"sha256": "a".repeat(64), "uid": 0, "gid": 0, "mode": "0600"});
+        let admitted = serde_json::from_value(revision.clone()).unwrap();
+        let mut read = revision.clone();
+        read["state"] = json!("present");
+        read["type"] = json!("file");
+        let path = "/etc/wireguard/orbit-peers.d/departing.conf";
+        let removal =
+            |read| peer_file_removal(path, &admitted, &serde_json::from_value(read).unwrap());
+        assert_eq!(
+            removal(read.clone()).unwrap(),
+            json!({"path": path, "state": "absent", "from_revision": revision})
+        );
+        read["mode"] = json!("0644");
+        assert_eq!(removal(read), Err(Refusal::PeerFileChanged));
+        assert_eq!(
+            removal(json!({"state": "absent"})),
+            Err(Refusal::PeerFileChanged)
+        );
+    }
+
+    #[test]
+    fn hub_config_uses_the_admitted_digest_and_refuses_unexpected_metadata() {
+        let revision = json!({"sha256": "a".repeat(64), "uid": 0, "gid": 0, "mode": "0600"});
+        let admitted = serde_json::from_value(revision.clone()).unwrap();
+        let mut read = revision.clone();
+        read["state"] = json!("present");
+        read["type"] = json!("file");
+        let desired = "b".repeat(64);
+        let update =
+            |read| hub_config_update(&admitted, &serde_json::from_value(read).unwrap(), &desired);
+        let payload = update(read.clone()).unwrap();
+        assert_eq!(payload["from_sha256"], revision["sha256"]);
+        assert_eq!(payload["content"]["blob"]["sha256"], desired);
+        read["uid"] = json!(1000);
+        assert_eq!(update(read), Err(Refusal::HubConfigChanged));
+    }
+
+    #[test]
+    fn hub_readback_requires_settings_neighbors_and_file_absence() {
+        let hub = key(200);
+        let mut link = HubLink {
+            public_key: Some(hub.clone()),
+            up: true,
+            listen_port: 51820,
+            fwmark: 51820,
+        };
+        let expected = PeerSet::from([(key(2), BTreeSet::from(["10.10.0.2/32".to_owned()]))]);
+        let absent = FileObservation::Absent;
+        let present = serde_json::from_value(json!({
+            "state": "present", "type": "file", "sha256": "a".repeat(64), "uid": 0, "gid": 0, "mode": "0600"
+        })).unwrap();
+        let verify = |link: &HubLink, live: &PeerSet, file: &FileObservation| {
+            verify_hub(link, &hub, 51820, &expected, live, file)
+        };
+        assert_eq!(verify(&link, &expected, &absent), Ok(()));
+        assert_eq!(
+            verify(&link, &expected, &present),
+            Err(Refusal::PeerFileChanged)
+        );
+        assert_eq!(
+            verify(&link, &PeerSet::new(), &absent),
+            Err(Refusal::PeerSetChanged)
+        );
+        link.fwmark = 0;
+        assert_eq!(verify(&link, &expected, &absent), Err(Refusal::HubNotReady));
+    }
+
+    #[test]
+    fn dns_readback_requires_authoritative_neighbor_and_departure_answers() {
+        let read = |rcode, authoritative, matches| {
+            serde_json::from_value(
+                json!({"rcode": rcode, "authoritative": authoritative, "matches": matches}),
+            )
+            .unwrap()
+        };
+        let neighbor = read("NOERROR", true, true);
+        let departing = read("NXDOMAIN", true, false);
+        assert_eq!(verify_dns(&neighbor, &departing), Ok(()));
+        for invalid in [read("NOERROR", true, false), read("NXDOMAIN", false, false)] {
+            assert_eq!(verify_dns(&neighbor, &invalid), Err(Refusal::DnsMismatch));
+        }
+        for invalid in [read("NOERROR", true, false), read("NOERROR", false, true)] {
+            assert_eq!(verify_dns(&invalid, &departing), Err(Refusal::DnsMismatch));
+        }
     }
 
     #[test]

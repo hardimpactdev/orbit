@@ -1,0 +1,36 @@
+{
+  "scenario_id": "node-remove-offline-roleless-peer",
+  "base_commit": "7ee272ae811d56e56a10dc6fe7b73d9cb89f05fa",
+  "observed_at": "2026-12-03T00:09:22Z",
+  "scope": "candidate unit tests, stock intent unit test, and nested Gateway capability preflight",
+  "checks": [
+    {
+      "test": "families::node_tool::remove::tests",
+      "expected": "Guard both Hub files, preserve the admitted neighbor peer set, and require an authoritative exact neighbor answer and authoritative departing NXDOMAIN",
+      "observed": "7 passed",
+      "test_runtime_ms": 700
+    },
+    {
+      "test": "orbit-executor-host identity_network",
+      "expected": "Reject live peer drift and inexact DNS answers, and report WireGuard link settings and DNS response code",
+      "observed": "10 passed",
+      "test_runtime_ms": 170
+    },
+    {
+      "test": "NodeRemovalInputTest.php",
+      "expected": "Stock offline removal intent",
+      "observed": "1 passed, 4 assertions",
+      "test_runtime_ms": 1920
+    }
+  ],
+  "nested_gateway_preflight": {
+    "lock_wait_limit_seconds": 15,
+    "observed": "Running nested Gateway with WireGuard, dig, PHP, and the orbit interface available",
+    "fixture_created": false,
+    "outer_disk_percent_final": 33,
+    "inner_pool_percent_final": 57
+  },
+  "paired_workflow_run_id": null,
+  "php_vs_rust_parity": false,
+  "paired_teardown_verified": false
+}
