@@ -149,7 +149,33 @@ pub fn apt_apply(system: &impl System, input: &serde_json::Value) -> Result<u32,
     Ok(1)
 }
 
-fn lock(system: &impl System, path: &str, deadline: Instant) -> Result<File, Failure> {
+#[derive(Debug)]
+struct PackageLock(File);
+
+impl Drop for PackageLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec.
+        let _ = set_ofd_lock(&self.0, libc::F_UNLCK);
+    }
+}
+
+fn set_ofd_lock(file: &File, kind: libc::c_int) -> std::io::Result<()> {
+    let request = libc::flock {
+        l_type: libc::c_short::try_from(kind).map_err(std::io::Error::other)?,
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).map_err(std::io::Error::other)?,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: file owns the fd and request is a valid flock for the duration of the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &request) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn lock(system: &impl System, path: &str, deadline: Instant) -> Result<PackageLock, Failure> {
     let busy = || {
         Failure::new(
             "apt.lock_unavailable",
@@ -167,25 +193,16 @@ fn lock(system: &impl System, path: &str, deadline: Instant) -> Result<File, Fai
     if !file.metadata().map_err(|_| busy())?.is_file() {
         return Err(busy());
     }
-    let request = libc::flock {
-        l_type: libc::c_short::try_from(libc::F_WRLCK).map_err(|_| busy())?,
-        l_whence: libc::c_short::try_from(libc::SEEK_SET).map_err(|_| busy())?,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    };
     loop {
         // OFD locks conflict with the POSIX locks used by APT and dpkg, including between threads here.
-        // SAFETY: file owns the fd and request is a valid flock for the duration of the call.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &request) } == 0 {
-            return Ok(file);
-        }
-        if !matches!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EACCES | libc::EAGAIN | libc::EINTR)
-        ) || Instant::now() >= deadline
-        {
-            return Err(busy());
+        match set_ofd_lock(&file, libc::F_WRLCK) {
+            Ok(()) => return Ok(PackageLock(file)),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES | libc::EAGAIN | libc::EINTR)
+                ) && Instant::now() < deadline => {}
+            Err(_) => return Err(busy()),
         }
         std::thread::sleep(Duration::from_millis(100));
     }

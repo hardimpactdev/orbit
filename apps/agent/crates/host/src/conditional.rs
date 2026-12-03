@@ -175,9 +175,9 @@ pub(crate) fn create_file(
     if !DIGEST.is_match(&content.blob.sha256) {
         return Err(invalid("blob reference"));
     }
-    let dest = Entry::open(system, path).map_err(|_| failed())?;
+    let mut dest = Entry::open(system, path).map_err(|_| failed())?;
     if exclusive {
-        dest.folder.try_lock().map_err(|_| failed())?;
+        dest.lock_folder().map_err(|_| failed())?;
     }
     if file_present(&dest.path, ids, &content.blob.sha256, exclusive, failed)? {
         return Ok(0);
@@ -252,18 +252,22 @@ pub(crate) fn delete_file(
         return Err(invalid("file or digest"));
     }
     let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
-    let dest = match Entry::open(system, path) {
+    let mut dest = match Entry::open(system, path) {
         Ok(dest) => dest,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(failed()),
     };
-    delete_entry(&dest, sha256, owned)
+    delete_entry(&mut dest, sha256, owned)
 }
 
-pub(crate) fn delete_entry(dest: &Entry, sha256: &str, owned: Option<Ids>) -> Result<u32, Failure> {
+pub(crate) fn delete_entry(
+    dest: &mut Entry,
+    sha256: &str,
+    owned: Option<Ids>,
+) -> Result<u32, Failure> {
     let failed = || Failure::new("file.delete_failed", "conditional file deletion failed");
     // Serialize conditional deletes in this directory. The descriptor also pins the parent across the check and unlink.
-    dest.folder.try_lock().map_err(|_| failed())?;
+    dest.lock_folder().map_err(|_| failed())?;
     let Some((file, before)) = regular(&dest.path).map_err(|_| {
         if owned.is_some() {
             conflict()
@@ -349,11 +353,27 @@ pub fn symlink_publish_if_absent(
 
 pub(crate) struct Entry {
     pub(crate) folder: File,
+    folder_locked: bool,
     pub(crate) folder_path: PathBuf,
     pub(crate) path: PathBuf,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if self.folder_locked {
+            // Closing our descriptor alone leaves a concurrent fork holding the directory lock.
+            let _ = self.folder.unlock();
+        }
+    }
+}
+
 impl Entry {
+    fn lock_folder(&mut self) -> Result<(), std::fs::TryLockError> {
+        self.folder.try_lock()?;
+        self.folder_locked = true;
+        Ok(())
+    }
+
     pub(crate) fn open(system: &impl System, path: &str) -> io::Result<Self> {
         let path = system.path(path);
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
@@ -373,6 +393,7 @@ impl Entry {
         let path = folder_path.join(leaf);
         Self {
             folder,
+            folder_locked: false,
             folder_path,
             path,
         }
