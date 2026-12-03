@@ -68,7 +68,67 @@ def reader_sql(f, password, database, query, expected=None):
         assert result.returncode == 0 and result.stdout.decode().strip() == expected, "reader query"
 
 
-def exercise(runtime, endpoint):
+def capture_records(runtime, capture, operation, request_id, password):
+    rows = []
+    for line in (capture / "frames.jsonl").read_text().splitlines():
+        frame = json.loads(line)
+        if frame["channel"] != "private-orbit":
+            continue
+        envelope = json.loads(frame["data"])
+        event = frame["event"]
+        data = envelope["data"]
+        if event.startswith("operation.") and envelope["id"] == operation:
+            envelope["id"] = data["id"] = "operation"
+            data["target_id"] = "server"
+        elif event.startswith("activity.") and data["request_id"] == request_id:
+            envelope["id"] = data["id"] = "activity"
+            data["request_id"] = "request"
+            data["occurred_at"] = "timestamp"
+            if data["duration_ms"] is not None:
+                assert type(data["duration_ms"]) is int
+                data["duration_ms"] = 0
+        else:
+            continue
+        assert password not in frame["data"]
+        envelope["at"] = "timestamp"
+        rows.append(envelope)
+    assert sum(row["type"] == "operation.created" for row in rows) == 1
+    assert sum(row["type"] == "activity.created" for row in rows) == 1
+    assert sum(row["type"] == "activity.updated" for row in rows) == 1
+    operations = [row for row in rows if row["type"].startswith("operation.")]
+    assert max(operations, key=lambda row: row["data"]["sequence"])["data"]["status"] == "succeeded"
+    # Activity and Operation events are delivered independently by the web and queue workers.
+    rows.sort(key=lambda row: (row["type"], row["data"].get("sequence", 0)))
+    (stage / f"{runtime}-broadcast.json").write_text(json.dumps(rows, sort_keys=True) + "\n")
+
+
+def subscribe(runtime):
+    capture = stage / f"{runtime}-reverb"
+    capture.mkdir(mode=0o700)
+    address = (stage / "reverb-address").read_text().strip()
+    auth = (stage / "reverb-auth-url").read_text().strip()
+    with (capture / "subscriber.log").open("w") as log:
+        subscriber = subprocess.Popen(
+            ["php", str(stage / "subscriber.php"), str(capture), auth, address, address,
+             str(Path.home() / ".orbit/ca/root.pem")],
+            cwd=Path.home() / "orbit/apps/gateway", stdout=subprocess.DEVNULL, stderr=log,
+        )
+    try:
+        for _ in range(100):
+            if (capture / "subscribed-private-orbit").exists():
+                assert (capture / "unauthorized-denied").exists()
+                return subscriber, capture
+            assert subscriber.poll() is None, "Reverb subscriber exited"
+            time.sleep(0.1)
+        raise AssertionError("Reverb subscription timed out")
+    except BaseException:
+        if subscriber.poll() is None:
+            subscriber.terminate()
+            subscriber.wait(timeout=5)
+        raise
+
+
+def exercise(runtime, endpoint, capture=None):
     f = fixture(runtime, "setup")
     f.setup()
     f.sql(f"""SET ROLE "{f.target_db}";
@@ -94,6 +154,11 @@ def exercise(runtime, endpoint):
         subprocess.run(["php", str(stage / "dispatch-native.php"), str(identifier), key],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
     receipt = f.wait(identifier, limit=120)
+    if capture is not None:
+        with sqlite3.connect(db_path, uri=True) as db:
+            request_id, = db.execute("select request_id from operations where id=?", (identifier,)).fetchone()
+        time.sleep(2)
+        capture_records(runtime, capture, identifier, request_id, password)
     assert receipt["status"] == "succeeded", (receipt["status"], receipt["error_code"], receipt["failed_step"])
     assert receipt["result"] == {"backend": "active"}
     with sqlite3.connect(db_path, uri=True) as db:
@@ -146,6 +211,18 @@ def exercise(runtime, endpoint):
                                           "default_table_and_sequence_select": True, "sibling_unchanged": True}})
 
 
+def exercise_with_optional_reverb(runtime, endpoint):
+    if not pass_through or not (stage / "reverb-address").exists():
+        exercise(runtime, endpoint)
+        return
+    subscriber, capture = subscribe(runtime)
+    try:
+        exercise(runtime, endpoint, capture)
+    finally:
+        subscriber.terminate()
+        subscriber.wait(timeout=5)
+
+
 def compare():
     php = json.loads((stage / "php.json").read_text())
     rust = json.loads((stage / "rust.json").read_text())
@@ -153,6 +230,11 @@ def compare():
     result = {"matched": True, "php": php, "rust": rust, "rust_credential_redaction": True}
     if not pass_through:
         result["signed_rust_actions"] = actions
+    if pass_through and (stage / "reverb-address").exists():
+        php_frames = json.loads((stage / "php-broadcast.json").read_text())
+        rust_frames = json.loads((stage / "rust-broadcast.json").read_text())
+        assert php_frames == rust_frames, "PHP and Rust Reverb payloads differed"
+        result["reverb_frames"] = len(php_frames)
     emit("comparison.json", result)
 
 
@@ -174,7 +256,7 @@ try:
     if phase == "recipient":
         print(json.dumps({node: (stage / "recipient.pub").read_text().strip()}))
     else:
-        {"stock": lambda: exercise("php", stock), "candidate": lambda: exercise("rust", candidate),
+        {"stock": lambda: exercise_with_optional_reverb("php", stock), "candidate": lambda: exercise_with_optional_reverb("rust", candidate),
          "compare": compare, "cleanup": cleanup}[phase]()
 except Exception as error:
     frames = traceback.extract_tb(error.__traceback__)
