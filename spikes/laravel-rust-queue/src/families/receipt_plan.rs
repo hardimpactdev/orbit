@@ -53,6 +53,7 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
     };
+    let alternatives = spec["expect_one_of"].as_object();
     let exact = spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
             if key == "execute" {
@@ -64,9 +65,10 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
             }
             value.get(key) == Some(expected)
         })
-    });
+    }) || (spec["expect"].as_array().is_some_and(Vec::is_empty)
+        && alternatives.is_some_and(|fields| !fields.is_empty()));
     exact
-        && spec["expect_one_of"].as_object().is_none_or(|fields| {
+        && alternatives.is_none_or(|fields| {
             fields.iter().all(|(key, options)| {
                 options.as_array().is_some_and(|options| {
                     value
@@ -692,6 +694,17 @@ mod tests {
             r#"{"main_pid":0,"active_state":"failed"}"#
         ));
         assert!(!evidence(&spec, r#"{"main_pid":0}"#));
+    }
+
+    #[test]
+    fn a_php_empty_array_can_bind_explicit_alternatives() {
+        let spec = json!({"expect": [], "expect_one_of": {"state": ["timed_out", "refused"]}});
+        assert!(evidence(&spec, r#"{"state":"refused"}"#));
+        assert!(evidence(&spec, r#"{"state":"timed_out"}"#));
+        assert!(!evidence(&spec, r#"{"state":"connected"}"#));
+        assert!(!evidence(&spec, "{}"));
+        assert!(!evidence(&json!({"expect": []}), "{}"));
+        assert!(!evidence(&json!({"expect": [], "expect_one_of": {}}), "{}"));
     }
 
     #[test]
