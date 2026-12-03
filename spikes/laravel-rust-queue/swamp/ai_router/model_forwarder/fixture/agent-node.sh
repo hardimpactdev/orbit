@@ -40,7 +40,13 @@ case "$mode" in
         parent=$(sed -n 's/^0:://p' /proc/self/cgroup)
         group="/sys/fs/cgroup${parent%/}/forwarder-node"
         mkdir "$group"
-        ip netns exec forwarder bash -ec '
+        # Enter only the network namespace. The ip netns exec mount overlay
+        # replaces /sys and hides the disposable cgroup subtree.
+        nsenter --net=/run/netns/forwarder -- bash -ec '
+            if [[ ! -w $1/cgroup.procs ]]; then
+                printf "model-forwarder fixture: agent-cgroup-unavailable\n" >&2
+                exit 1
+            fi
             echo $$ >"$1/cgroup.procs"
             exec unshare --pid --mount --cgroup --fork --mount-proc --kill-child \
                 bash "$4/forwarder-agent-node.sh" namespace "$2" "$3" "$4" "$1"
