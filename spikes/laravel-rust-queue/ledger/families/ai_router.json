@@ -4,8 +4,8 @@
   "operations": {
     "ai_router.model_forwarder": {
       "blockers": [
-        "Durable multi-node stages and matching receipt settlement are required.",
-        "The landed nftables actions cover the owned table and counters. They leave the source-qualified bridge probe and cleanup outstanding."
+        "Multi-Node binding, witness journal recovery and source-bound Incus namespace TCP observation are available; the forwarder still needs a durable operation plan for bridge resources, counter readback and cleanup.",
+        "Read-only nested topology check found no bridge on nested-gateway. Both nested-app-dev and nested-app-prod have docker0 and orbitinst0. No external topology limit has been established."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -20,9 +20,8 @@
       "family": "ai_router",
       "implementation": {
         "missing_primitives": [
-          "Isolated bridge-path observation with namespace cleanup",
-          "Guard credential-slot delivery",
-          "Source-qualified guard connectivity observation"
+          "Isolated bridge attachment, return route and cleanup orchestration",
+          "Forwarder plan integration of shared guard credential delivery and witnessed connectivity"
         ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
@@ -37,9 +36,8 @@
     },
     "ai_router.task_guard": {
       "blockers": [
-        "Durable multi-node stages, witness receipt binding, and journal lookup on the admitted witness Node are required.",
-        "Guard key custody and local credential-backed HTTP readback still need admission and settlement.",
-        "The source-bound TCP primitive is built and unit-tested. The ordinary Gateway operation does not use it yet."
+        "Paired live stock-vs-Rust first-install and removal with a distinct enrolled Swamp witness are outstanding. No live result has been counted.",
+        "The current candidate qualifies one managed Router without forwarders and requires an existing managed WireGuard trust rule."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -53,17 +51,16 @@
       },
       "family": "ai_router",
       "implementation": {
-        "missing_primitives": [
-          "Guard credential-slot delivery",
-          "Bound local credential-backed guard HTTP observation"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs",
+          "spikes/laravel-rust-queue/src/families/core_ops/mod.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs",
+          "apps/agent/crates/host/src/local_bearer.rs",
           "apps/agent/crates/host/src/tcp_connect.rs"
         ],
         "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "ai_router.task_guard",
       "stage": "blocked",
@@ -72,5 +69,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:43:01Z"
+  "updated_at": "2026-12-03T03:36:52Z"
 }
