@@ -28,19 +28,22 @@ struct Entry {
     removed: bool,
 }
 
+pub(crate) struct SeededEnvironment {
+    pub(crate) keys: Vec<String>,
+    pub(crate) own_keys: Vec<String>,
+    pub(crate) shared_keys: Vec<String>,
+    pub(crate) mail_mailer: Option<String>,
+}
+
 /// Merge the template, stored retry values, and the clone's admitted attachments
 /// on the key-holding worker. Only key names enter the Operation input.
-#[allow(
-    dead_code,
-    reason = "The Conn create admission calls this on the credential worker"
-)]
-pub(crate) async fn seed(
+pub(crate) async fn seed_detailed(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
     source: i64,
     owned: &BTreeMap<String, String>,
     forget: &[String],
-) -> laravel::Result<Result<Vec<String>, Answer>> {
+) -> laravel::Result<Result<SeededEnvironment, Answer>> {
     let template = tx.query("select p.name,p.is_laravel,t.entries,
         (select r.domain from routes r join route_targets a on a.route_id=r.id
          where a.instance_id=i.id and r.web_root is null order by r.id limit 1) as domain
@@ -84,6 +87,14 @@ pub(crate) async fn seed(
         Ok(shared) => shared,
         Err(answer) => return Ok(Err(answer)),
     };
+    let shared_keys: Vec<String> = shared.values.keys().cloned().collect();
+    let mut own_keys: std::collections::BTreeSet<String> = owned
+        .keys()
+        .chain(forget.iter())
+        .chain(shared.forget.iter())
+        .chain(shared_keys.iter())
+        .cloned()
+        .collect();
     for key in shared.forget {
         values.remove(&key);
     }
@@ -97,6 +108,7 @@ pub(crate) async fn seed(
         .or_insert_with(|| "true".into());
     if template.is_laravel == Some(true) && template.domain.is_some() {
         values.insert("APP_URL".into(), "https://{{instance.domain}}".into());
+        own_keys.insert("APP_URL".into());
     }
     let key = values.entry("APP_KEY".into()).or_default();
     if key.is_empty() {
@@ -116,6 +128,7 @@ pub(crate) async fn seed(
         }
     }
 
+    let mail_mailer = values.get("MAIL_MAILER").cloned();
     let entries: Vec<_> = values
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -123,7 +136,27 @@ pub(crate) async fn seed(
     if let Err(answer) = super::super::environment::put_many(tx, instance, &entries).await? {
         return Ok(Err(answer));
     }
-    Ok(Ok(values.into_keys().collect()))
+    Ok(Ok(SeededEnvironment {
+        keys: values.into_keys().collect(),
+        own_keys: own_keys.into_iter().collect(),
+        shared_keys,
+        mail_mailer,
+    }))
+}
+
+/// Merge the template, stored retry values, and the clone's admitted attachments
+/// on the key-holding worker. Only key names enter the Operation input.
+#[allow(dead_code, reason = "Existing tests call seed directly")]
+pub(crate) async fn seed(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    source: i64,
+    owned: &BTreeMap<String, String>,
+    forget: &[String],
+) -> laravel::Result<Result<Vec<String>, Answer>> {
+    Ok(seed_detailed(tx, instance, source, owned, forget)
+        .await?
+        .map(|seeded| seeded.keys))
 }
 
 pub(super) fn unreadable() -> Answer {

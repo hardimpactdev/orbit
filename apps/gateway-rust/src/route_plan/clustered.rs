@@ -21,9 +21,9 @@ pub(crate) struct Node {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Lan {
-    port: u16,
-    protocol: String,
-    source: Ipv4Addr,
+    pub(crate) port: u16,
+    pub(crate) protocol: String,
+    pub(crate) source: Ipv4Addr,
 }
 
 fn invalid() -> laravel::Error {

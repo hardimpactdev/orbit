@@ -24,7 +24,7 @@ struct Placement {
     development: bool,
 }
 
-pub(super) async fn qualify(
+pub(crate) async fn qualify(
     tx: &mut AnyTransaction<'_>,
     project: i64,
     node: i64,
@@ -234,7 +234,7 @@ fn php_refusal(version: Option<&str>) -> laravel::Result<Option<Answer>> {
         }))
 }
 
-pub(super) fn instance_recipe() -> laravel::Result<Value> {
+pub(crate) fn instance_recipe() -> laravel::Result<Value> {
     let checkout = std::env::var("ORBIT_GATEWAY_CHECKOUT")
         .unwrap_or_else(|_| "/home/orbit/orbit/apps/gateway".into());
     let checkout = std::path::Path::new(&checkout);

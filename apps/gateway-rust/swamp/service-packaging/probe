@@ -37,6 +37,7 @@ cleanup() {
     if declare -F cleanup_project >/dev/null; then cleanup_project; fi
     if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
     if declare -F cleanup_held_session >/dev/null; then cleanup_held_session; fi
+    if declare -F cleanup_conn_instance_aliases >/dev/null; then cleanup_conn_instance_aliases; fi
     if [[ ${schedule_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-schedule.service || true; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
@@ -137,7 +138,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-conn-instance-aliases || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
     if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
@@ -196,6 +197,9 @@ if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadc
     exit
 elif [[ ${1:-} == broadcast-conn-held ]]; then
     source "$root/apps/gateway-rust/swamp/conn/session_hold/paired"
+    exit
+elif [[ ${1:-} == broadcast-conn-instance-aliases ]]; then
+    source "$root/apps/gateway-rust/swamp/conn/instance_aliases/paired"
     exit
 elif [[ ${1:-} == broadcast-recovery ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/recovery"

@@ -30,6 +30,16 @@ pub(super) async fn render(
     process: i64,
     definition: &str,
 ) -> laravel::Result<Option<Value>> {
+    render_with_status(tx, instance, process, definition, false).await
+}
+
+async fn render_with_status(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    process: i64,
+    definition: &str,
+    allow_reserved: bool,
+) -> laravel::Result<Option<Value>> {
     let Some(row) = tx.query("select d.name, d.spec, i.checkout_path, coalesce(i.root, project.root) as root,
             project.php_version, i.vite_port, i.ssr_port,
             case when exists(select 1 from processes source
@@ -54,8 +64,8 @@ pub(super) async fn render(
             join instance_runtimes runtime on runtime.instance_id = i.id
             join process_definitions d on d.id = ? and d.project_id = i.project_id
             join processes p on p.id = ? and p.owner_type = 'instance' and p.owner_id = i.id and p.source_definition_id = d.id
-            where i.id = ? and i.status = 'source_resolved'")
-        .bind(definition).bind(process).bind(instance).select_one_as::<Unit>().await?
+            where i.id = ? and (i.status = 'source_resolved' or (? and i.status = 'reserved'))")
+        .bind(definition).bind(process).bind(instance).bind(allow_reserved).select_one_as::<Unit>().await?
     else {
         return Ok(None);
     };
@@ -84,13 +94,19 @@ struct RetryPlacement {
 }
 
 /// Refresh the Process records for a container clone retry under the admission writer reservation.
-#[allow(
-    dead_code,
-    reason = "The Conn completion alias consumes this during admission"
-)]
+#[cfg(test)]
 pub(in crate::families::conn_tasks::conn::public) async fn refresh_retry(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
+) -> laravel::Result<Vec<Value>> {
+    capture_for_development(tx, instance, false).await
+}
+
+/// Capture or refresh the development Process records for a container clone (during create or completion retry).
+pub(crate) async fn capture_for_development(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    allow_reserved: bool,
 ) -> laravel::Result<Vec<Value>> {
     let mismatch = || crate::engine::fail("engine.instance_plan_mismatch");
     let placement = tx
@@ -100,9 +116,11 @@ pub(in crate::families::conn_tasks::conn::public) async fn refresh_retry(
             r.t3_port is not null as runs_t3 from instances i
             join instance_runtimes r on r.instance_id=i.id
             join projects p on p.id=i.project_id
-            where i.id=? and i.status='source_resolved' and r.clone_source_instance_id is not null",
+            where i.id=? and (i.status='source_resolved' or (? and i.status='reserved'))
+              and r.clone_source_instance_id is not null",
         )
         .bind(instance)
+        .bind(allow_reserved)
         .select_one_as::<RetryPlacement>()
         .await?
         .ok_or_else(mismatch)?;
@@ -200,7 +218,7 @@ pub(in crate::families::conn_tasks::conn::public) async fn refresh_retry(
             .as_deref()
             .ok_or_else(mismatch)?;
         units.push(
-            render(tx, instance, record.id, definition)
+            render_with_status(tx, instance, record.id, definition, allow_reserved)
                 .await?
                 .ok_or_else(mismatch)?,
         );

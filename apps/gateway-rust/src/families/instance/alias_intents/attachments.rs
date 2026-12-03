@@ -3,7 +3,264 @@ use std::{collections::BTreeMap, net::Ipv4Addr};
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde_json::json;
 
-use crate::activity_http::{Answer, error};
+use crate::{
+    activity_http::{Answer, error},
+    families::database::public_create::{self, PreparedInstanceDatabase},
+};
+
+pub(crate) struct CloneDatabasePlan {
+    pub(crate) primary_connection_id: Option<i64>,
+    pub(crate) server_database: serde_json::Value,
+    pub(crate) server_valkey: serde_json::Value,
+    pub(crate) owned_values: BTreeMap<String, String>,
+    pub(crate) owned_forget: Vec<String>,
+}
+
+#[derive(laravel::db::FromRow)]
+struct DefaultDbTarget {
+    driver: String,
+    database: Option<String>,
+    username: Option<String>,
+    path: Option<String>,
+    server_slug: Option<String>,
+    server_driver: Option<String>,
+    checkout_path: String,
+}
+
+#[derive(laravel::db::FromRow)]
+struct DefaultValkeyTarget {
+    prefix: String,
+    connection_id: i64,
+}
+
+/// Mirror `InstanceDatabaseClonePlanner::plan` + `containerDatabase` + `serverDatabase` + `valkey`
+/// for a container clone under the admission writer transaction.
+pub(crate) async fn prepare_clone_databases(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    source: i64,
+    is_laravel: bool,
+) -> laravel::Result<Result<CloneDatabasePlan, Answer>> {
+    let mut owned_values = BTreeMap::new();
+    let mut owned_forget = Vec::new();
+    let mut primary_connection_id = None;
+    let mut server_database = serde_json::Value::Null;
+
+    let default_db = tx
+        .query(
+            r#"select c.driver,c."database",c.username,c.path,s.slug as server_slug,
+                      s.driver as server_driver,i.checkout_path
+               from database_connection_targets t
+               join database_connections c on c.id=t.database_connection_id
+               join instances i on i.id=t.instance_id
+               left join database_servers s on s.id=c.database_server_id
+               where t.instance_id=? and t.prefix='DB' order by t.id limit 1"#,
+        )
+        .bind(source)
+        .select_one_as::<DefaultDbTarget>()
+        .await?;
+
+    if let Some(default_db) = default_db {
+        match default_db.driver.as_str() {
+            "mysql" | "pgsql" => {
+                let (Some(server_slug), Some(source_db), Some(source_owner)) = (
+                    default_db.server_slug.as_deref(),
+                    default_db.database.as_deref(),
+                    default_db.username.as_deref(),
+                ) else {
+                    return Ok(Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "instance.database_clone_unsupported",
+                        &format!(
+                            "The default Instance's {} database is not on a Database server.",
+                            default_db.driver
+                        ),
+                        json!([]),
+                    )));
+                };
+                if default_db.server_driver.as_deref() == Some("redis") {
+                    return Ok(Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.driver_unsupported",
+                        &format!(
+                            "The default Instance's database is on Valkey server [{server_slug}], which holds no Instance databases."
+                        ),
+                        json!([]),
+                    )));
+                }
+                let prepared =
+                    match public_create::prepare_for_instance(tx, server_slug, instance).await? {
+                        Ok(prepared) => prepared,
+                        Err(answer) => return Ok(Err(answer)),
+                    };
+                let now = crate::engine::now();
+                tx.query(
+                    "insert into database_connection_targets
+                        (instance_id,database_connection_id,prefix,network,shared,created_at,updated_at)
+                     values (?,?,'DB','wireguard',0,?,?)
+                     on conflict(instance_id,prefix) do update set
+                        database_connection_id=excluded.database_connection_id,network='wireguard',updated_at=excluded.updated_at",
+                )
+                .bind(instance)
+                .bind(prepared.connection_id)
+                .bind(&now)
+                .bind(&now)
+                .statement()
+                .await?;
+                project_prepared("DB", &prepared, &mut owned_values, &mut owned_forget);
+                primary_connection_id = Some(prepared.connection_id);
+                server_database = json!({
+                    "intent_id": prepared.intent_id,
+                    "connection_id": prepared.connection_id,
+                    "server_id": prepared.server_id,
+                    "node_id": prepared.node_id,
+                    "source": source_db,
+                    "source_owner": source_owner,
+                });
+            }
+            "sqlite" => {
+                // Validate the default's SQLite path as InstanceDatabaseClonePlanner does;
+                // containerDatabase() returns null because SQLite comes with the ZFS clone.
+                if default_db
+                    .path
+                    .as_deref()
+                    .and_then(|path| sqlite_relative(path, &default_db.checkout_path))
+                    .is_none()
+                {
+                    return Ok(Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "instance.database_clone_unsupported",
+                        "The default Instance's SQLite database is not inside its checkout.",
+                        json!([]),
+                    )));
+                }
+            }
+            other => {
+                return Ok(Err(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "instance.database_clone_unsupported",
+                    &format!("Orbit cannot copy a [{other}] database."),
+                    json!([]),
+                )));
+            }
+        }
+    }
+
+    let valkey_targets = tx
+        .query(
+            "select t.prefix,t.database_connection_id as connection_id
+             from database_connection_targets t
+             join database_connections c on c.id=t.database_connection_id
+             where t.instance_id=? and c.driver='redis' order by t.id",
+        )
+        .bind(source)
+        .select_as::<DefaultValkeyTarget>()
+        .await?;
+    let mut server_valkey = serde_json::Value::Null;
+    if valkey_targets.len() > 1 {
+        return Ok(Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "instance.database_clone_unsupported",
+            "The default Instance has more than one Valkey connection; a clone takes one.",
+            json!([]),
+        )));
+    }
+    if let Some(default_valkey) = valkey_targets.first() {
+        let prepared = match public_create::prepare_valkey_for_instance(
+            tx,
+            instance,
+            default_valkey.connection_id,
+        )
+        .await?
+        {
+            Ok(prepared) => prepared,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        let now = crate::engine::now();
+        tx.query(
+            "insert into database_connection_targets
+                (instance_id,database_connection_id,prefix,network,shared,created_at,updated_at)
+             values (?,?,?,'wireguard',0,?,?)
+             on conflict(instance_id,prefix) do update set
+                database_connection_id=excluded.database_connection_id,network='wireguard',updated_at=excluded.updated_at",
+        )
+        .bind(instance)
+        .bind(prepared.connection_id)
+        .bind(&default_valkey.prefix)
+        .bind(&now)
+        .bind(&now)
+        .statement()
+        .await?;
+        project_prepared(
+            &default_valkey.prefix,
+            &prepared,
+            &mut owned_values,
+            &mut owned_forget,
+        );
+        if is_laravel {
+            owned_values.insert(
+                format!("{}_PREFIX", default_valkey.prefix),
+                format!("orbit_instance_{instance}_database_"),
+            );
+            owned_values.insert(
+                "HORIZON_PREFIX".into(),
+                format!("orbit_instance_{instance}_horizon:"),
+            );
+        }
+        server_valkey = json!({
+            "intent_id": prepared.intent_id,
+            "connection_id": prepared.connection_id,
+            "server_id": prepared.server_id,
+            "node_id": prepared.node_id,
+        });
+    }
+
+    Ok(Ok(CloneDatabasePlan {
+        primary_connection_id,
+        server_database,
+        server_valkey,
+        owned_values,
+        owned_forget,
+    }))
+}
+
+fn project_prepared(
+    prefix: &str,
+    prepared: &PreparedInstanceDatabase,
+    values: &mut BTreeMap<String, String>,
+    forget: &mut Vec<String>,
+) {
+    let key = |suffix| format!("{prefix}_{suffix}");
+    let secure = matches!(prepared.driver.as_str(), "mysql" | "pgsql");
+    let mut set = |suffix, value: Option<String>| {
+        let key = key(suffix);
+        match value {
+            Some(value) => {
+                forget.retain(|existing| existing != &key);
+                values.insert(key, value);
+            }
+            None => {
+                values.remove(&key);
+                if !forget.contains(&key) {
+                    forget.push(key);
+                }
+            }
+        }
+    };
+    let required = |value: Option<String>| {
+        if secure {
+            Some(value.unwrap_or_default())
+        } else {
+            value
+        }
+    };
+    set("CONNECTION", Some(prepared.driver.clone()));
+    set("HOST", Some(prepared.host.clone().unwrap_or_default()));
+    set("PORT", Some(prepared.port.unwrap_or_default().to_string()));
+    set("DATABASE", required(prepared.database.clone()));
+    set("USERNAME", required(prepared.username.clone()));
+    set("PASSWORD", required(prepared.password.clone()));
+}
 
 #[derive(laravel::db::FromRow)]
 struct Shared {

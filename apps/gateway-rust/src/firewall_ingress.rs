@@ -330,13 +330,26 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 !environment.is_empty()
                     && matches!(action, "sessions/cleanup" | "pairings" | "pairings/revoke")
             });
+    let public_conn_instance_alias = request.method() == laravel::axum::http::Method::POST
+        && (request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/conn/projects/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(project, action)| !project.is_empty() && action == "instances")
+            || request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/conn/instances/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(instance, action)| !instance.is_empty() && action == "complete"));
     if !public_write
         && !public_websocket
         && !public_analytics_metrics
         && !public_conn_held_session
         && !public_conn_cancel
         && !public_conn_launch
-        && !public_analytics_metrics
+        && !public_conn_instance_alias
         && !public_conn_provider
         && !public_database_user
         && !public_database_server

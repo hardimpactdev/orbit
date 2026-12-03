@@ -1,11 +1,715 @@
-use laravel::db::AnyTransaction;
-
-use crate::route_publication::{
-    catalog::{Config, StoredCatalog},
-    certificates::{self, CertificateNode, PublicRoot, RouteLeaf},
-    checkout,
-    contributions::Contributions,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    path::PathBuf,
 };
+
+use laravel::{axum::http::StatusCode, db::AnyTransaction};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    activity_http::{Answer, error},
+    route_plan::{self, Caddy, ClusterLan, Snapshot, Ssh, VpnCapture},
+    route_publication::{
+        caddy::{ActivationOrigin, RouteSite},
+        catalog::{Config, StoredCatalog},
+        catalog_app, catalog_routes,
+        certificates::{self, CertificateNode, PublicRoot, RouteLeaf},
+        checkout,
+        contributions::Contributions,
+        dns,
+    },
+};
+
+pub(crate) struct PreparedRouteContributions {
+    pub(crate) caddy: BTreeMap<i64, Contributions>,
+    pub(crate) dns: Vec<dns::Hostname>,
+    pub(crate) root: PublicRoot,
+    pub(crate) agent_pins: BTreeMap<String, String>,
+    pub(crate) gateway_checkout: String,
+    pub(crate) gateway_web: String,
+    pub(crate) gateway_home: PathBuf,
+    pub(crate) websocket_port: u16,
+}
+
+#[derive(laravel::db::FromRow)]
+struct NodeMeta {
+    id: i64,
+    platform: String,
+    architecture: Option<String>,
+    user: String,
+    lan_ip: Option<String>,
+}
+
+impl NodeMeta {
+    fn agent_key(&self) -> String {
+        let arch = match self.architecture.as_deref() {
+            Some("amd64" | "x86_64") => "x86_64",
+            Some("arm64" | "aarch64") if self.platform == "macos" => "aarch64",
+            other => other.unwrap_or_default(),
+        };
+        format!("{}-{arch}", self.platform)
+    }
+}
+
+/// Collect extension-supplied Caddy/DNS contributions, CA root, and pinned agent digests
+/// on the private worker BEFORE opening the SQLite writer transaction.
+pub(crate) async fn prepare_contributions(
+    db: &laravel::db::AnyConnection,
+    workload_node: i64,
+) -> laravel::Result<PreparedRouteContributions> {
+    let mut node_ids = BTreeSet::from([workload_node]);
+    if let Some(router) = db
+        .query(
+            "select r.node_id from nodes n
+             join clusters c on c.id=n.cluster_id and c.state='active'
+             join node_roles r on r.cluster_id=c.id and r.role='router' and r.status='active'
+             join nodes rn on rn.id=r.node_id and rn.status='active'
+             where n.id=? order by r.id limit 1",
+        )
+        .bind(workload_node)
+        .scalar::<i64>()
+        .await?
+    {
+        node_ids.insert(router);
+    }
+    let vpns = db
+        .query(
+            "select n.id from nodes n where n.status='active' and exists (
+                select 1 from node_roles r where r.node_id=n.id and r.role='vpn' and r.status='active'
+             ) order by n.id",
+        )
+        .select_as::<Vpn>()
+        .await?;
+    for vpn in vpns {
+        node_ids.insert(vpn.id);
+    }
+
+    let mut caddy = BTreeMap::new();
+    for id in node_ids {
+        caddy.insert(id, Contributions::read(id).await?);
+    }
+    let dns = dns::read_contributions().await?;
+    let gateway_home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| crate::route_engine::invalid("certificate.signer_unavailable"))?;
+    let root = PublicRoot::load(&gateway_home).await?;
+    let gateway_checkout = std::env::var("ORBIT_GATEWAY_CHECKOUT")
+        .unwrap_or_else(|_| "/home/orbit/orbit/apps/gateway".into());
+    let gateway_web =
+        std::env::var("ORBIT_GATEWAY_WEB").unwrap_or_else(|_| "/home/orbit/web".into());
+    let websocket_port = std::env::var("ORBIT_WEBSOCKET_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8081);
+    let agent_pins = load_agent_pins(&gateway_checkout)?;
+    Ok(PreparedRouteContributions {
+        caddy,
+        dns,
+        root,
+        agent_pins,
+        gateway_checkout,
+        gateway_web,
+        gateway_home,
+        websocket_port,
+    })
+}
+
+fn load_agent_pins(gateway_checkout: &str) -> laravel::Result<BTreeMap<String, String>> {
+    let manifest_path = std::env::var("ORBIT_AGENT_DELIVERY")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(gateway_checkout).join("../agent/delivery/manifest.json"));
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| crate::route_engine::invalid("certificate.scope_invalid"))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|_| crate::route_engine::invalid("certificate.scope_invalid"))?;
+    let mut pins = BTreeMap::new();
+    if let Some(artifacts) = parsed["artifacts"].as_object() {
+        for (key, value) in artifacts {
+            if let Some(sha) = value["sha256"].as_str() {
+                pins.insert(key.clone(), sha.to_owned());
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Mirror `CreateRouteAction::ensureOwned($instance, null)` + `assertRouteDomain` for a
+/// web-serving Conn clone.
+pub(crate) async fn ensure_generated_private_route(
+    tx: &mut AnyTransaction<'_>,
+    instance_id: i64,
+    dns_contributions: &[dns::Hostname],
+) -> laravel::Result<Result<(i64, String), Answer>> {
+    #[derive(laravel::db::FromRow)]
+    struct InstanceRouteMeta {
+        project_id: i64,
+        node_id: i64,
+        name: String,
+        status: String,
+        project_slug: String,
+        node_tld: Option<String>,
+        cluster_id: Option<i64>,
+        cluster_name: Option<String>,
+        cluster_state: Option<String>,
+        cluster_tld: Option<String>,
+    }
+    let meta = tx
+        .query(
+            "select i.project_id,i.node_id,i.name,i.status,p.slug as project_slug,
+                    n.tld as node_tld,n.cluster_id,c.name as cluster_name,c.state as cluster_state,c.tld as cluster_tld
+             from instances i join projects p on p.id=i.project_id
+             join nodes n on n.id=i.node_id
+             left join clusters c on c.id=n.cluster_id
+             where i.id=?",
+        )
+        .bind(instance_id)
+        .select_one_as::<InstanceRouteMeta>()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+
+    if !matches!(
+        meta.status.as_str(),
+        "reserved" | "checkout_prepared" | "source_resolved" | "active"
+    ) {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "route.instance_inactive",
+            "A Route can be created only during Instance provisioning or after activation.",
+            json!([]),
+        )));
+    }
+
+    #[derive(laravel::db::FromRow)]
+    struct ExistingRoute {
+        id: i64,
+        domain: String,
+        provenance: String,
+    }
+    if let Some(existing) = tx
+        .query(
+            "select r.id,r.domain,r.provenance from routes r join route_targets t on t.route_id=r.id
+             where t.instance_id=? and r.web_root is null order by r.id limit 1",
+        )
+        .bind(instance_id)
+        .select_one_as::<ExistingRoute>()
+        .await?
+    {
+        if existing.provenance != "generated" {
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "route.retry_conflict",
+                "The Instance Route already exists with different immutable input.",
+                json!([]),
+            )));
+        }
+        if existing.domain.len() > 64 {
+            return Ok(Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "route.domain_invalid",
+                "The Instance Route domain exceeds the live CSR common-name limit of 64 characters.",
+                json!([]),
+            )));
+        }
+        return Ok(Ok((existing.id, existing.domain)));
+    }
+
+    let (route_node_id, route_cluster_id, effective_tld) = if meta.cluster_state.as_deref()
+        == Some("active")
+        && let Some(cluster_id) = meta.cluster_id
+    {
+        let has_router = tx
+                .query(
+                    "select r.id from node_roles r join nodes n on n.id=r.node_id
+                     where r.cluster_id=? and r.role='router' and r.status='active' and n.status='active' limit 1",
+                )
+                .bind(cluster_id)
+                .scalar::<i64>()
+                .await?
+                .is_some();
+        if !has_router {
+            let cluster_name = meta.cluster_name.as_deref().unwrap_or_default();
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "route.router_required",
+                &format!("Cluster [{cluster_name}] requires one active Router for its Routes."),
+                json!([]),
+            )));
+        }
+        (None, Some(cluster_id), meta.cluster_tld.or(meta.node_tld))
+    } else {
+        (Some(meta.node_id), None, meta.node_tld)
+    };
+
+    let Some(tld) = effective_tld.filter(|value| !value.is_empty()) else {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "route.tld_required",
+            "A generated Route requires a Node TLD or active Cluster TLD.",
+            json!([]),
+        )));
+    };
+    let domain = if meta.name == "default" {
+        format!("{}.{tld}", meta.project_slug)
+    } else {
+        format!("{}.{}.{tld}", meta.name, meta.project_slug)
+    }
+    .to_ascii_lowercase();
+    if !crate::route_engine::valid_domain(&domain) {
+        return Ok(Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "route.domain_invalid",
+            "The Route domain is invalid.",
+            json!([]),
+        )));
+    }
+    if domain.len() > 64 {
+        return Ok(Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "route.domain_invalid",
+            "The Instance Route domain exceeds the live CSR common-name limit of 64 characters.",
+            json!([]),
+        )));
+    }
+    let reserved = matches!(
+        domain.as_str(),
+        "gateway.orbit" | "metrics.orbit" | "reverb.orbit" | "analytics.orbit"
+    ) || dns_contributions
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(&domain));
+    if reserved {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "route.domain_conflict",
+            &format!("Route domain [{domain}] is reserved."),
+            json!([]),
+        )));
+    }
+    if tx
+        .query("select id from routes where domain=? limit 1")
+        .bind(&domain)
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "route.domain_conflict",
+            &format!("Route domain [{domain}] is already owned."),
+            json!([]),
+        )));
+    }
+    let now = crate::engine::now();
+    let route_id = tx
+        .query(
+            "insert into routes
+                (kind,project_id,node_id,cluster_id,generation_basis_node_id,domain,web_root,
+                 provenance,publication,status,sites_published,failed_step,error_code,created_at,updated_at)
+             values ('app',?,?,?,?,?,null,'generated','private','pending',0,null,null,?,?) returning id",
+        )
+        .bind(meta.project_id)
+        .bind(route_node_id)
+        .bind(route_cluster_id)
+        .bind(meta.node_id)
+        .bind(&domain)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+    tx.query(
+        "insert into route_targets (route_id,instance_id,position,created_at,updated_at)
+         values (?,?,0,?,?)",
+    )
+    .bind(route_id)
+    .bind(instance_id)
+    .bind(&now)
+    .bind(&now)
+    .statement()
+    .await?;
+    Ok(Ok((route_id, domain)))
+}
+
+/// Capture an unpublished standalone or clustered private container Route directly from SQLite
+/// and the pre-fetched worker contributions.
+pub(crate) async fn capture_unpublished(
+    tx: &mut AnyTransaction<'_>,
+    route_id: i64,
+    instance_id: i64,
+    prepared: &PreparedRouteContributions,
+) -> laravel::Result<Option<Map<String, Value>>> {
+    let invalid = || crate::route_engine::invalid("caddy.route_catalog_unavailable");
+    let stored = tx
+        .query(
+            "select sites_published,publication,node_id,cluster_id,
+             transition_node_id,transition_cluster_id,replaces_route_id,replaced_by_route_id
+             from routes where id=? and kind='app'",
+        )
+        .bind(route_id)
+        .select_one_as::<StoredRoute>()
+        .await?
+        .ok_or_else(invalid)?;
+    if stored.sites_published {
+        return Ok(None);
+    }
+    if stored.publication != "private"
+        || stored.transition_node_id.is_some()
+        || stored.transition_cluster_id.is_some()
+        || stored.replaces_route_id.is_some()
+        || stored.replaced_by_route_id.is_some()
+    {
+        return Err(route_plan::unavailable());
+    }
+    let workload_id = tx
+        .query("select node_id from instances where id=?")
+        .bind(instance_id)
+        .scalar::<i64>()
+        .await?
+        .ok_or_else(invalid)?;
+    let config = Config {
+        gateway_checkout: &prepared.gateway_checkout,
+        gateway_web: &prepared.gateway_web,
+        gateway_home: &prepared.gateway_home,
+        gateway_release_node: None,
+        websocket_port: prepared.websocket_port,
+        activation: Some(ActivationOrigin {
+            origin: "https://gateway.orbit",
+            host: "gateway.orbit",
+        }),
+    };
+    let control_node = tx
+        .query("select node_id from node_roles where role='swamp' and status in ('active','provisioning') limit 1")
+        .scalar::<i64>()
+        .await?
+        .ok_or_else(|| crate::route_engine::invalid("swamp.node_missing"))?;
+    let probe_ssh = node_ssh(tx, control_node).await?;
+    let vpn_nodes = tx
+        .query(
+            "select n.id from nodes n where n.status='active' and exists (
+                select 1 from node_roles r where r.node_id=n.id and r.role='vpn' and r.status='active'
+             ) order by n.id",
+        )
+        .select_as::<Vpn>()
+        .await?;
+    let vpn_ids: Vec<i64> = vpn_nodes.into_iter().map(|v| v.id).collect();
+
+    let all_stored_sites = capture_fleet_sites(tx).await?;
+    let before_dns: Vec<dns::Site<'_>> = all_stored_sites
+        .iter()
+        .map(|site| dns::Site {
+            domain: site.domain.as_str(),
+            node: site.node_id,
+            proxy: site.local_http_upstream.is_some() || !site.upstreams.is_empty(),
+            secondary: false,
+        })
+        .collect();
+
+    if let Some(cluster_id) = stored.cluster_id {
+        let router_id = tx
+            .query(
+                "select node_id from node_roles where role='router' and status='active'
+                 and cluster_id=? order by id limit 1",
+            )
+            .bind(cluster_id)
+            .scalar::<i64>()
+            .await?
+            .ok_or_else(invalid)?;
+        let mut participating = BTreeSet::from([workload_id, router_id]);
+        for &vpn_id in &vpn_ids {
+            participating.insert(vpn_id);
+        }
+        let mut after_sites = all_stored_sites.clone();
+        let domain = tx
+            .query("select domain from routes where id=?")
+            .bind(route_id)
+            .scalar::<String>()
+            .await?
+            .ok_or_else(invalid)?;
+        after_sites.retain(|site| site.domain != domain);
+        for id in [workload_id, router_id] {
+            after_sites.extend(catalog_app::capture_prospective(tx, route_id, id).await?);
+        }
+        let mut node_metas = BTreeMap::new();
+        for &id in &participating {
+            node_metas.insert(id, load_node_meta(tx, id).await?);
+        }
+        let mut cluster_nodes = Vec::with_capacity(participating.len());
+        for &id in &participating {
+            let meta = &node_metas[&id];
+            let contributions = prepared
+                .caddy
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| laravel::abort_with(503, "caddy.contributions_unavailable"))?;
+            let cert_node = if id == workload_id || id == router_id {
+                let pin = prepared
+                    .agent_pins
+                    .get(&meta.agent_key())
+                    .ok_or_else(|| crate::route_engine::invalid("certificate.scope_invalid"))?;
+                Some(CertificateNode {
+                    id: meta.id,
+                    platform: &meta.platform,
+                    user: &meta.user,
+                    agent_sha256: pin,
+                })
+            } else {
+                None
+            };
+            let before_lan = lan_rules_for_node(tx, meta, &all_stored_sites).await?;
+            let after_lan = lan_rules_for_node(tx, meta, &after_sites).await?;
+            cluster_nodes.push(ClusterNodeCapture {
+                contributions,
+                certificate_node: cert_node,
+                pools: Vec::new(),
+                ssh: node_ssh(tx, id).await?,
+                before_lan,
+                after_lan,
+                publishes_dns: vpn_ids.contains(&id),
+            });
+        }
+        let capture = ClusterCapture {
+            config,
+            root: &prepared.root,
+            workload: workload_id,
+            router: router_id,
+            nodes: cluster_nodes,
+            probe_ssh,
+            before_dns,
+            dns_contributions: prepared.dns.clone(),
+        };
+        return capture.plan(tx, route_id, instance_id).await;
+    }
+
+    // Standalone private container Route (with optional co-located or separate VPN DNS).
+    let meta = load_node_meta(tx, workload_id).await?;
+    let pin = prepared
+        .agent_pins
+        .get(&meta.agent_key())
+        .ok_or_else(|| crate::route_engine::invalid("certificate.scope_invalid"))?;
+    let contributions = prepared
+        .caddy
+        .get(&workload_id)
+        .cloned()
+        .ok_or_else(|| laravel::abort_with(503, "caddy.contributions_unavailable"))?;
+    let certificate_node = CertificateNode {
+        id: meta.id,
+        platform: &meta.platform,
+        user: &meta.user,
+        agent_sha256: pin,
+    };
+    let Some(captured) = renders(
+        tx,
+        route_id,
+        instance_id,
+        config,
+        contributions,
+        &certificate_node,
+        &prepared.root,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let ssh = node_ssh(tx, workload_id).await?;
+    let domain = captured.leaf.domain.clone();
+    let mut after_dns: Vec<dns::Site<'_>> = before_dns
+        .iter()
+        .filter(|site| site.domain != domain)
+        .map(|site| dns::Site {
+            domain: site.domain,
+            node: site.node,
+            proxy: site.proxy,
+            secondary: site.secondary,
+        })
+        .collect();
+    after_dns.push(dns::Site {
+        domain: &domain,
+        node: workload_id,
+        proxy: false,
+        secondary: false,
+    });
+
+    let mut before = Snapshot {
+        caddy: serde_json::from_value(captured.previous)?,
+        pools: Vec::new(),
+        dns: None,
+        certificate_scopes: captured.before_scopes,
+    };
+    let mut after = Snapshot {
+        caddy: serde_json::from_value(captured.proposed)?,
+        pools: Vec::new(),
+        dns: None,
+        certificate_scopes: captured.after_scopes,
+    };
+
+    let mut readonly_vpn = None;
+    if vpn_ids.contains(&workload_id) {
+        if vpn_ids.len() > 1 {
+            return Err(route_plan::unavailable());
+        }
+        before
+            .capture_private_dns(tx, workload_id, &before_dns, &prepared.dns)
+            .await?;
+        after
+            .capture_private_dns(tx, workload_id, &after_dns, &prepared.dns)
+            .await?;
+    } else if let Some(&vpn_id) = vpn_ids.first() {
+        if vpn_ids.len() > 1 {
+            return Err(route_plan::unavailable());
+        }
+        let vpn_contributions = prepared
+            .caddy
+            .get(&vpn_id)
+            .cloned()
+            .ok_or_else(|| laravel::abort_with(503, "caddy.contributions_unavailable"))?;
+        let vpn_catalog =
+            StoredCatalog::capture_with_contributions(tx, vpn_id, config, vpn_contributions)
+                .await?;
+        let vpn_caddy: Caddy = serde_json::from_value(vpn_catalog.render_stored()?)?;
+        let mut vpn_scopes: Vec<String> = vpn_catalog
+            .routes()
+            .iter()
+            .filter_map(|site| site.leaf_scope().map(str::to_owned))
+            .collect();
+        vpn_scopes.sort();
+        vpn_scopes.dedup();
+        let mut vpn_before = Snapshot {
+            caddy: serde_json::from_value(serde_json::to_value(&vpn_caddy)?)?,
+            pools: Vec::new(),
+            dns: None,
+            certificate_scopes: vpn_scopes.clone(),
+        };
+        let mut vpn_after = Snapshot {
+            caddy: vpn_caddy,
+            pools: Vec::new(),
+            dns: None,
+            certificate_scopes: vpn_scopes,
+        };
+        vpn_before
+            .capture_private_dns(tx, vpn_id, &before_dns, &prepared.dns)
+            .await?;
+        vpn_after
+            .capture_private_dns(tx, vpn_id, &after_dns, &prepared.dns)
+            .await?;
+        readonly_vpn = Some(VpnCapture {
+            ssh: node_ssh(tx, vpn_id).await?,
+            before: vpn_before,
+            after: vpn_after,
+        });
+    }
+
+    let input = route_plan::Input {
+        route: route_id,
+        instance: instance_id,
+        domain,
+        checkout: String::new(),
+        relative_root: String::new(),
+        application: String::new(),
+        laravel: false,
+        container: true,
+        wake: false,
+        serving_nodes: vec![workload_id],
+        ingress: None,
+        readonly_vpn,
+        before,
+        after,
+        previous_leaf: None,
+        leaf: captured.leaf,
+        root_certificate: prepared.root.pem().to_owned(),
+        ssh,
+        probe_ssh,
+    };
+    let payload = route_plan::build(&input)?;
+    Ok(Some(serde_json::from_str(&serde_json::to_string(
+        &payload,
+    )?)?))
+}
+
+async fn load_node_meta(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<NodeMeta> {
+    tx.query("select id,platform,architecture,user,lan_ip from nodes where id=?")
+        .bind(node_id)
+        .select_one_as::<NodeMeta>()
+        .await?
+        .ok_or_else(|| crate::route_engine::invalid("caddy.node_missing"))
+}
+
+async fn node_ssh(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<Ssh> {
+    let raw = crate::firewall_swamp::ssh_input(tx, node_id)
+        .await?
+        .map_err(|_| crate::route_engine::invalid("swamp.ssh_target_unavailable"))?;
+    Ok(serde_json::from_value(raw)?)
+}
+
+async fn capture_fleet_sites(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<RouteSite>> {
+    #[derive(laravel::db::FromRow)]
+    struct NodeId {
+        id: i64,
+    }
+    let nodes = tx
+        .query("select id from nodes order by id")
+        .select_as::<NodeId>()
+        .await?;
+    let mut sites = Vec::new();
+    for node in nodes {
+        sites.extend(catalog_routes::capture(tx, node.id).await?);
+    }
+    Ok(sites)
+}
+
+async fn lan_rules_for_node(
+    tx: &mut AnyTransaction<'_>,
+    node: &NodeMeta,
+    sites: &[RouteSite],
+) -> laravel::Result<Vec<ClusterLan>> {
+    let Some(lan) = node.lan_ip.as_deref().filter(|ip| !ip.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let domains: BTreeSet<&str> = sites
+        .iter()
+        .filter(|site| site.node_id == node.id)
+        .map(|site| site.domain.as_str())
+        .collect();
+    let mut tuples: BTreeMap<String, ClusterLan> = BTreeMap::new();
+    for site in sites {
+        if site.node_id == node.id
+            || !domains.contains(site.domain.as_str())
+            || !site.upstreams.iter().any(|u| upstream_host(u) == Some(lan))
+        {
+            continue;
+        }
+        let router_lan = tx
+            .query("select lan_ip from nodes where id=?")
+            .bind(site.node_id)
+            .scalar::<String>()
+            .await?;
+        let Some(source) = router_lan
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        else {
+            return Err(laravel::abort_with(409, "route.lan_unreachable"));
+        };
+        tuples.insert(
+            source.to_string(),
+            ClusterLan {
+                port: 443,
+                protocol: "tcp".into(),
+                source,
+            },
+        );
+    }
+    Ok(tuples.into_values().collect())
+}
+
+fn upstream_host(upstream: &str) -> Option<&str> {
+    let rest = upstream
+        .strip_prefix("https://")
+        .or_else(|| upstream.strip_prefix("http://"))
+        .unwrap_or(upstream);
+    let authority = rest.split('/').next()?;
+    Some(authority.split(':').next().unwrap_or(authority))
+}
 
 /// The capture inputs available before the Instance writer opens. The
 /// contribution RPC runs before this value is handed to transaction admission.
@@ -367,6 +1071,8 @@ pub(crate) struct RouteRenders {
     pub(crate) previous: serde_json::Value,
     pub(crate) proposed: serde_json::Value,
     pub(crate) leaf: RouteLeaf,
+    pub(crate) before_scopes: Vec<String>,
+    pub(crate) after_scopes: Vec<String>,
 }
 
 #[allow(dead_code, reason = "The Conn aliases consume these catalog renders")]
@@ -429,6 +1135,13 @@ pub(crate) async fn renders(
     let catalog =
         StoredCatalog::capture_with_contributions(tx, node, config, contributions).await?;
     let previous = catalog.render_stored()?;
+    let mut before_scopes: Vec<String> = catalog
+        .routes()
+        .iter()
+        .filter_map(|site| site.leaf_scope().map(str::to_owned))
+        .collect();
+    before_scopes.sort();
+    before_scopes.dedup();
     let mut sites = catalog.routes().to_vec();
     if let Some(previous) = sites
         .iter_mut()
@@ -438,11 +1151,19 @@ pub(crate) async fn renders(
     } else {
         sites.push(site);
     }
+    let mut after_scopes: Vec<String> = sites
+        .iter()
+        .filter_map(|site| site.leaf_scope().map(str::to_owned))
+        .collect();
+    after_scopes.sort();
+    after_scopes.dedup();
     let proposed = catalog.render(&sites, &catalog.certificates)?;
     Ok(Some(RouteRenders {
         previous,
         proposed,
         leaf,
+        before_scopes,
+        after_scopes,
     }))
 }
 
@@ -481,13 +1202,13 @@ impl RouteRenders {
                 caddy: serde_json::from_value(self.previous)?,
                 pools: pools.clone(),
                 dns: None,
-                certificate_scopes: Vec::new(),
+                certificate_scopes: self.before_scopes,
             },
             after: Snapshot {
                 caddy: serde_json::from_value(self.proposed)?,
                 pools,
                 dns: None,
-                certificate_scopes: Vec::new(),
+                certificate_scopes: self.after_scopes,
             },
             previous_leaf: None,
             leaf: self.leaf,

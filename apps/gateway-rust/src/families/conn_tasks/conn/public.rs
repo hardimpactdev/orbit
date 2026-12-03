@@ -1,9 +1,10 @@
 mod cancel;
 mod cancel_create;
 mod cleanup;
-mod complete_alias;
+pub(crate) mod complete_alias;
+pub(crate) mod create_alias;
 mod held_session;
-mod launch;
+pub(crate) mod launch;
 mod pairing;
 mod provider;
 
@@ -15,6 +16,14 @@ use crate::activity_http::{Answer, NodeRow, allows_serving, error, gateway_db};
 pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::Routing) {
     routing.api(|route| {
         route.post("/v1/conn/operations/{operation}/cancel", cancel::cancel);
+        route.post(
+            "/v1/conn/projects/{project}/instances",
+            create_alias::create,
+        );
+        route.post(
+            "/v1/conn/instances/{instance_id}/complete",
+            complete_alias::complete,
+        );
         route.post("/v1/conn/launches", launch::create);
         route.post(
             "/v1/conn/launches/{operation_id}/cancel",

@@ -5,23 +5,44 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\MachineSoftware\CurrentRecipe;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Node;
+use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'agent-instructions-digest' || $command === 'refresh-agent-instructions') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Project ID is required.');
+        }
+
+        $project = Project::query()->findOrFail($id);
+        if ($command === 'refresh-agent-instructions') {
+            RefreshDefaultAgentInstructions::dispatch($project->id)->beforeCommit();
+            echo json_encode(['dispatched' => true], JSON_THROW_ON_ERROR);
+            exit(0);
+        }
+
+        echo json_encode(['digest' => RefreshDefaultAgentInstructions::wanted($project)], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'node-work-waits') {
         $nodes = json_decode($argv[2] ?? '', true, flags: JSON_THROW_ON_ERROR);
@@ -165,6 +186,22 @@ try {
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
+        $environment['ORBIT_AGENT_DELIVERY'] = config()->string('orbit.agent.delivery');
+        $environment['ORBIT_GATEWAY_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+        $environment['ORBIT_GATEWAY_WEB'] = config()->string('orbit.gateway_web');
+        $environment['ORBIT_WEBSOCKET_PORT'] = (string) config()->integer('orbit.websocket.port', 8081);
+        $environment['ORBIT_INSTANCES_MAILPIT_PROCESS'] = (string) config('instances.mailpit.process', '');
+        $environment['ORBIT_INSTANCES_MAILPIT_PORT'] = (string) config('instances.mailpit.port', '');
+        $environment['ORBIT_GIT_CHECKOUT_PROTOCOLS'] = implode(',', config()->array('orbit.git.checkout_protocols', ['https']));
+        $folders = $app->make(CurrentRecipe::class)->currentRecipe()->instances;
+        if ($folders !== null) {
+            $shifted = InstanceFolderPlan::for($folders, true);
+            $unshifted = InstanceFolderPlan::for($folders, false);
+            $environment['ORBIT_INSTANCE_RUNTIME_VERSION_SHIFTED'] = $shifted['runtime']['version'];
+            $environment['ORBIT_INSTANCE_AGENT_VERSION_SHIFTED'] = $shifted['agent']['version'];
+            $environment['ORBIT_INSTANCE_RUNTIME_VERSION_UNSHIFTED'] = $unshifted['runtime']['version'];
+            $environment['ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED'] = $unshifted['agent']['version'];
+        }
         $environment['APP_KEY'] = config()->string('app.key');
         $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
     }

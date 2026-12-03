@@ -72,6 +72,13 @@ pub(crate) enum Operation {
     Conn {
         input: conn::Request,
     },
+    ConnAliasCreate {
+        project_id: i64,
+        body: Vec<u8>,
+    },
+    ConnAliasComplete {
+        instance_id: i64,
+    },
     ProjectMergeEvidence {
         project: i64,
         number: i64,
@@ -120,6 +127,11 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .timeout(Duration::from_secs(
             if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
                 120
+            } else if matches!(
+                request.operation,
+                Operation::ConnAliasCreate { .. } | Operation::ConnAliasComplete { .. }
+            ) {
+                14
             } else {
                 8
             },
@@ -294,6 +306,25 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ConnAliasCreate { project_id, body } => {
+                crate::families::conn_tasks::conn::public::create_alias::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    project_id,
+                    body,
+                )
+                .await
+            }
+            Operation::ConnAliasComplete { instance_id } => {
+                crate::families::conn_tasks::conn::public::complete_alias::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    instance_id,
+                )
+                .await
+            }
             Operation::ProjectMergeEvidence {
                 project,
                 number,
@@ -371,7 +402,16 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
         }
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|err| {
+            crate::public_http::report_failure(
+                &request.request_id,
+                "credential_admission",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("operation.admission_unavailable"),
+                Some(&err),
+            );
+            unavailable()
+        })
     } else {
         invalid()
     };

@@ -266,10 +266,10 @@ mod tests {
     }
 }
 
-#[derive(serde::Deserialize, Serialize)]
+#[derive(Clone, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hostname {
-    name: String,
+    pub(crate) name: String,
     address: String,
 }
 
