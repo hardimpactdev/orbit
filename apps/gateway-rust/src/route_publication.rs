@@ -1,6 +1,7 @@
 //! Shared Route publication checks for Gateway admissions.
 pub mod caddy;
 pub mod catalog;
+mod catalog_app;
 mod catalog_proxy;
 mod catalog_routes;
 mod catalog_tracking;

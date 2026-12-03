@@ -29,6 +29,23 @@ pub async fn project(
     route: i64,
     instance: i64,
 ) -> laravel::Result<Option<RouteSite>> {
+    checkout(tx, route, instance, true).await
+}
+
+pub(super) async fn placed(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    instance: i64,
+) -> laravel::Result<Option<RouteSite>> {
+    checkout(tx, route, instance, false).await
+}
+
+async fn checkout(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    instance: i64,
+    standalone: bool,
+) -> laravel::Result<Option<RouteSite>> {
     let row = tx
         .query(
             "select r.id as route, i.id as instance, i.node_id as node, r.domain,
@@ -40,8 +57,9 @@ pub async fn project(
          join nodes n on n.id=i.node_id
          left join websocket_app_targets wa on wa.route_id=r.id
          left join websocket_apps app on app.id=wa.websocket_app_id
-         where r.id=? and i.id=? and r.kind='app' and r.publication='private'
-           and r.cluster_id is null and r.node_id=n.id and n.cluster_id is null
+         where r.id=? and i.id=? and r.kind='app'
+           and (not ? or (r.publication='private' and r.cluster_id is null
+               and r.node_id=n.id and n.cluster_id is null))
            and exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-dev')
            and not exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-prod')
            and not exists (select 1 from instance_runtimes runtime where runtime.instance_id=i.id)
@@ -49,6 +67,7 @@ pub async fn project(
         )
         .bind(route)
         .bind(instance)
+        .bind(standalone)
         .select_one_as::<Checkout>()
         .await?;
     row.map(material).transpose()
@@ -153,10 +172,10 @@ mod tests {
                 "create table routes (id integer primary key,node_id integer,domain text,kind text,publication text,cluster_id integer,web_root text, status text, sites_published integer, transition_node_id integer, transition_cluster_id integer, replaces_route_id integer, replaced_by_route_id integer, replacement_step text)",
                 "create table route_targets (route_id integer,instance_id integer,position integer,id integer)",
                 "create table projects (id integer,root text)",
-                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer,status text)",
-                "create table nodes (id integer,cluster_id integer)",
+                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer,status text,clone_candidate_id integer,clone_completed_at text)",
+                "create table nodes (id integer,cluster_id integer,status text,lan_ip text,wireguard_ip text)",
                 "create table node_roles (node_id integer,role text,id integer,status text,cluster_id integer,failed_step text,error_code text)",
-                "create table instance_runtimes (instance_id integer)",
+                "create table instance_runtimes (instance_id integer, clone_source_instance_id integer)",
                 "create table websocket_app_targets (id integer,route_id integer,websocket_app_id integer)",
                 "create table websocket_apps (id integer,key text,app_id text)",
                 "create table settings (key text,scope_type text,scope_id integer,value text)",
@@ -165,8 +184,10 @@ mod tests {
                 "insert into routes values (6,2,'secondary.test','app','private',null,'docs/public','active',1,null,null,null,null,null)",
                 "insert into route_targets values (6,4,0,1)",
                 "insert into projects values (1,'public')",
-                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null,'active')",
-                "insert into nodes values (2,null)",
+                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null,'active',null,null)",
+                "create table clusters (id integer,state text)",
+                "insert into clusters values (1,'active')",
+                "insert into nodes values (2,null,'active','192.0.2.2','10.44.0.2'), (9,1,'active','192.0.2.9','10.44.0.9')",
                 "insert into node_roles values (2,'app-dev',1,'active',null,null,null)",
             ] {
                 db.query(sql).statement().await?;
@@ -201,6 +222,15 @@ mod tests {
             assert!(bytes.contains("root * /srv/checkout/current/docs/public"));
             assert!(bytes.contains(&format!("php_fastcgi unix/{socket}")));
             assert!(bytes.contains("resolve_root_symlink"));
+            tx.query("update routes set node_id=null,cluster_id=1 where id=6")
+                .statement().await?;
+            tx.query("insert into node_roles values (9,'router',2,'active',1,null,null)")
+                .statement().await?;
+            let router = crate::route_publication::catalog_routes::capture(&mut tx, 9).await?;
+            assert_eq!(router.len(), 1);
+            assert_eq!(router[0].scope, "route-6-router");
+            assert_eq!(router[0].upstreams, ["192.0.2.2"]);
+
             tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
             assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())

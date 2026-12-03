@@ -48,7 +48,8 @@ pub(super) async fn capture(
             .scalar::<i64>()
             .await?;
         if standalone.is_none() {
-            return Err(invalid("caddy.route_catalog_unavailable"));
+            sites.extend(super::catalog_app::capture(tx, route, node_id).await?);
+            continue;
         }
         let targets = tx.query(
             "select t.instance_id,i.status from route_targets t join instances i on i.id=t.instance_id
