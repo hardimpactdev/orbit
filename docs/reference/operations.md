@@ -153,6 +153,8 @@ Start endpoints validate access, idempotency, and input, commit a `queued` Opera
 | `validation.failed` | 422 | Malformed `Idempotency-Key` or invalid input |
 | `operation.target_busy` | 409 | Another open Operation holds the target (`details.operation_id` / `operation_ids`) |
 
+For Operation routes served by the public Rust listener, send request fields as a JSON object. Routes that accept form fields also support URL-encoded bodies. Multipart requests and unreadable bodies return HTTP 422 with `validation.failed` before admission. This also applies when PHP has already consumed a multipart body.
+
 ### Retry a start with a key
 
 When a development Gateway switches a family between PHP and Rust, Operations admitted before the switch keep their execution owner and target holds. A keyed retry still returns the original Operation.
