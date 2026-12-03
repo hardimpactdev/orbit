@@ -295,6 +295,10 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             "/api/v1/metrics" | "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         ))
         || (request.method() == laravel::axum::http::Method::DELETE && path == "/api/v1/metrics")
+        || (request.method() == laravel::axum::http::Method::PUT
+            && path
+                .strip_prefix("/api/v1/metrics/exporters/")
+                .is_some_and(|node| !node.is_empty() && !node.contains('/')))
         || (matches!(
             *request.method(),
             laravel::axum::http::Method::POST | laravel::axum::http::Method::DELETE

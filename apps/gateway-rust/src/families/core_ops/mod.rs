@@ -53,6 +53,10 @@ pub(crate) fn register(routing: &mut Routing) {
         route.get("/v1/firewall-rules", firewall_list::list);
         route.post("/v1/metrics", metrics_http::enable);
         route.delete("/v1/metrics", metrics_http::disable);
+        route.put(
+            "/v1/metrics/exporters/{node}",
+            metrics_http::enable_exporter,
+        );
         route.post(
             "/v1/metrics/credentials/reset",
             metrics_credentials_http::reset,

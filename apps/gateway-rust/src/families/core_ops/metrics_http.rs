@@ -3,14 +3,14 @@ use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
-    extract::ConnectInfo,
+    extract::{ConnectInfo, Path},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
 
 use super::analytics_admission::publication;
-use super::metrics_admission::{admit_disable, admit_enable, role_input};
+use super::metrics_admission::{admit_disable, admit_enable, admit_exporter, role_input};
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
     credential_admission::{self, Operation, Request},
@@ -19,6 +19,7 @@ use crate::{
 
 const DISABLE: &str = "metrics:disable";
 const ENABLE: &str = "metrics:enable";
+const EXPORTER_ENABLE: &str = "metrics:exporter:enable";
 
 pub(super) async fn enable(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -364,6 +365,189 @@ async fn prepare_disable(
                 dns,
             },
         },
+    })
+    .await
+    .unwrap_or_else(unavailable))
+}
+
+pub(super) async fn enable_exporter(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<String>,
+    uri: Uri,
+    mut headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    headers.remove("x-orbit-ingress-peer");
+    let id = activity_http::request_id(&headers);
+    laravel::task::spawn(run_exporter(
+        EXPORTER_ENABLE,
+        Method::PUT,
+        true,
+        peer,
+        node,
+        uri,
+        headers,
+        bytes,
+        id.clone(),
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        activity_http::gateway_response(
+            EXPORTER_ENABLE,
+            &id,
+            Err(std::io::Error::other("Metrics exporter admission task failed").into()),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_exporter(
+    command: &'static str,
+    method: Method,
+    enabled: bool,
+    peer: SocketAddr,
+    selector: String,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+    id: String,
+) -> Response {
+    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let audit =
+        match CommandAudit::start_for(command, &id, peer, &method, &uri, &input.fields).await {
+            Ok(audit) => audit,
+            Err(error) => return activity_http::gateway_response(command, &id, Err(error)),
+        };
+    let mut target_node = None;
+    let (status, body, _) = match prepare_exporter(
+        enabled,
+        peer,
+        &selector,
+        &headers,
+        &input.bytes,
+        &id,
+        &mut target_node,
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(cause) => {
+            public_http::report_failure(
+                &id,
+                command,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("gateway.unhandled"),
+                Some(&cause),
+            );
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
+        }
+    };
+    if audit
+        .finish(target_node, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
+        tracing::error!("Metrics exporter Activity completion failed");
+    }
+    activity_http::respond(status, &id, body)
+}
+
+async fn prepare_exporter(
+    enabled: bool,
+    peer: SocketAddr,
+    selector: &str,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    request_id: &str,
+    target_node: &mut Option<i64>,
+) -> laravel::Result<Answer> {
+    let consumer = match activity_http::active_peer(peer).await? {
+        Ok(consumer) => consumer,
+        Err(answer) => return Ok(answer),
+    };
+    let missing = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        )
+    };
+    if selector.is_empty() || !selector.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(missing());
+    }
+    let Ok(node_id) = selector.parse::<i64>() else {
+        return Ok(missing());
+    };
+    let db = gateway_db()?;
+    let node = {
+        let mut tx = db.begin().await?;
+        role_input::load_node(&mut tx, node_id).await?
+    };
+    let Some(node) = node else {
+        return Ok(missing());
+    };
+    *target_node = Some(node.id);
+    if let Some(answer) = activity_http::gateway_access(&consumer).await? {
+        return Ok(answer);
+    }
+    let replay = match public_http::operation_identity(headers, bytes, &json!({"node": node.id})) {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(answer),
+    };
+    let kind = if enabled {
+        admit_exporter::ENABLE_KIND
+    } else {
+        admit_exporter::DISABLE_KIND
+    };
+    if let Some(identity) = &replay {
+        let mut tx = db.begin().await?;
+        if let Some(answer) =
+            public_http::operation_replay_receipt(&mut tx, kind, identity, request_id).await?
+        {
+            return Ok(answer);
+        }
+    }
+    {
+        let mut tx = db.begin().await?;
+        if let Some(denied) = admit_exporter::check_eligibility(&mut tx, &node, enabled).await? {
+            return Ok(denied);
+        }
+    }
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics.gateway_unavailable",
+            "The Gateway could not reach the handler for this family.",
+            json!({}),
+        )
+    };
+    let caddy = if admit_exporter::needs_caddy_contributions(node.id).await? {
+        let mut nodes = std::collections::BTreeSet::new();
+        nodes.insert(node.id);
+        let Ok(map) = publication::contributions_from_worker(request_id, consumer.id, nodes).await
+        else {
+            return Ok(unavailable());
+        };
+        map.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let payload = admit_exporter::Request {
+        node_id: node.id,
+        caddy,
+    };
+    let operation = Operation::MetricsExporterEnable { payload };
+    Ok(credential_admission::send(&Request {
+        request_id: request_id.to_owned(),
+        caller: consumer.id,
+        replay,
+        operation,
     })
     .await
     .unwrap_or_else(unavailable))

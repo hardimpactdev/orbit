@@ -222,7 +222,7 @@ fn guard_target(name: &str, address: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-fn render_prometheus(
+pub(crate) fn render_prometheus(
     targets: &[Target],
     services: &[ServiceMetricsNode],
     gateway_address: Option<&str>,

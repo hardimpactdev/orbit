@@ -101,6 +101,9 @@ final readonly class RouteRustFamily
             'metrics:enable' => ['metrics', 'metrics.enable'],
             'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
         ],
+        'PUT' => [
+            'metrics:exporter:enable' => ['metrics', 'metrics.exporter_enable'],
+        ],
         'DELETE' => [
             'metrics:disable' => ['metrics', 'metrics.disable'],
         ],
