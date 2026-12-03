@@ -170,7 +170,7 @@ The Gateway's own `.env` file and local contributor tooling variables are comple
 
 The PHP Index candidate uses `ORBIT_RUST_RECEIPT_PLANS` on the Gateway. Its guest build runs under the workspace account with the admitted PATH and home.
 
-Add `instance.finalize` to `ORBIT_RUST_RECEIPT_PLANS` to enable the candidate for eligible Conn reservations that take the default branch rename. Admission checks worker and executor capability before binding the operation.
+When `ORBIT_RUST_RECEIPT_PLANS` includes `instance.finalize`, the Gateway checks worker and executor capability before selecting Rust for an eligible Conn reservation's default branch rename.
 
 The Gateway's development worker settings belong to its own environment file. See [Gateway Rust development sockets](/reference/gateway-environment#rust-development-sockets). The Route, engine, and WebSocket socket settings select their respective development listeners. [WebSocket registry admission](/reference/websocket-apps#rust-development-admission)
 
