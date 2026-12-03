@@ -37,8 +37,8 @@ final readonly class InstanceImage
      * The C toolchain that the pinned Rust in the runtime folder links with (docs/reference/development-containers.md#the-rust-toolchain): `gcc` is the `cc`
      * that rustc calls as its linker and that C build scripts compile with (`ring`, `libsqlite3-sys`, `pcre2-sys`), `libc6-dev` holds the C
      * library's headers and start files, and `binutils` holds `ld` and `ar`. `pkg-config` is not here: the Rust Gateway builds
-     * without it, as those crates compile their own bundled C. An existing default installs them with `bin/install-build-toolchain`, which a development deploy step runs
-     * (docs/reference/development-containers.md#a-default-that-already-runs), and a test holds that script to this list.
+     * without it, as those crates compile their own bundled C. An existing default installs them with the program `install-build-toolchain` of the runtime folder, which a development deploy step runs
+     * (docs/reference/development-containers.md#a-default-that-already-runs); InstanceFolderPlan builds that program from this list.
      */
     public const array BuildPackages = ['gcc', 'libc6-dev', 'binutils'];
 
