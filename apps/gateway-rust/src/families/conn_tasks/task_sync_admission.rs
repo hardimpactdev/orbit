@@ -532,7 +532,7 @@ fn github_origin(origin: &str) -> Option<String> {
     Some(format!("https://github.com/{owner}/{name}.git"))
 }
 
-fn valid_branch(branch: &str) -> bool {
+pub(crate) fn valid_branch(branch: &str) -> bool {
     branch.len() <= 255
         && !branch.is_empty()
         && branch != "HEAD"
