@@ -318,6 +318,10 @@ inputs = [
   ".node-version",
   "apps/agent/**",
   "apps/gateway/extensions/*/agent/**",
+  # The agent jobs build with the Rust version that the recipe pins; bin/rust-pin reads it through tools/check_rust_pins.py.
+  "apps/gateway/resources/machine-software/core.yaml",
+  "bin/rust-pin",
+  "tools/check_rust_pins.py",
   "!**/*.md",
   "!**/*.mdx",
 ]
