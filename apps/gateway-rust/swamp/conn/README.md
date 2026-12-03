@@ -26,6 +26,12 @@ The paired runner also checks the SQLite attempt fence. It exercises wrong-run r
 
 Run [paired/run-nested](paired/run-nested) with the locked main test binary to stage and clean up the paired contracts. Run [gateway-parity/run](gateway-parity/run) with the candidate serving binary and PHP commit to exercise the candidate Gateway's private settlement. The second fixture drives all four PHP admissions through the Unix listener and a loopback provider. It verifies the durable domain results, encrypted receipt retirement, and absence of duplicate provider calls on replay. The workflow ends the fixture processes and removes its database, socket and staging directory.
 
+## Core Operation cancellation
+
+Run `operation-cancel/run-proof REVISION DEBUG_BINARY` from this directory. The launcher restarts Swamp serve on `nested-gateway` and stages the committed PHP Gateway and Rust binary in a disposable directory. The workflow sends three requests to `POST /api/v1/operations/{operation}/cancel` on each of two freshly migrated databases. One leg runs PHP. The other forwards the same requests through the configured Rust socket and checks the listener trace.
+
+The requester has access only to another Node. The pair compares the disabled refusal, a queued pairing cancellation and a repeated terminal cancel, including the response, persisted Operation, one Activity per request and record events on the Operation and fleet channels. It compares PHP broadcast events with the committed Rust broadcast outbox before Reverb delivery. [Paired run](operation-cancel/evidence.json)
+
 ## Public Gateway provider pair
 
 Run `gateway-parity/run-public-pair STOCK_COMMIT CANDIDATE_COMMIT CANDIDATE_BINARY` from this directory. The runner stages both committed Gateway trees with matching dependencies on `nested-gateway`. Swamp runs as `orbit` and starts a temporary, token-authenticated Swamp serve and a labeled worker for stock PHP. The candidate runs with a separate Gateway database and the dedicated `ORBIT_RUST_CONN_OPERATIONS_SOCKET` listener. The runner reserves loopback TCP port 443 for the stock Gateway's Swamp client and uses a private mount namespace for temporary files.

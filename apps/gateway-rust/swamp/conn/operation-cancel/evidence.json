@@ -1,0 +1,24 @@
+{
+  "candidate": "579d5d9d1b50c7b9c16bd2425508421a01332a36",
+  "endpoint": "POST /api/v1/operations/{operation}/cancel",
+  "workflow": "core-cancel-pair",
+  "pre_fix_php": {
+    "run_id": "e2a7c7b6-1217-433b-b009-d3aadabdce7b",
+    "status": "failed"
+  },
+  "pre_fix_rust": {
+    "run_id": "ec1cc361-f82f-4e15-9d85-7137299836bf",
+    "status": "failed"
+  },
+  "fixed_pair": {
+    "run_id": "2165ede7-f705-4090-8a27-b5c19e53d6df",
+    "status": "succeeded"
+  },
+  "http_statuses": [
+    409,
+    200,
+    200
+  ],
+  "activities_per_request": 1,
+  "observed": "PHP record broadcasts and Rust broadcast outbox before Reverb delivery"
+}

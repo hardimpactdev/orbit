@@ -190,7 +190,7 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 `POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation.
 
-It needs access to the Operation's serving Node, or being the Node that requested a Conn Operation, an `instance.create` or an `instance.complete` it admitted (or of a clone whose create it admitted), with access to any Node. A removal (`instance.destroy`) and a reservation's finalize are cancelled only with access to the serving Node. The answer is the compact record of a read: `input` keeps its scalars and `steps` lists the recorded steps.
+A caller with access to the Operation's serving Node can cancel it. While Conn is enabled, a caller with access to any Node can also cancel a Conn Operation it requested, an `instance.create` it admitted, or an `instance.complete` it admitted or whose clone it created. A removal (`instance.destroy`) and a reservation's finalize are cancelled only with access to the serving Node. The answer is the compact record of a read: `input` keeps its scalars and `steps` lists the recorded steps.
 
 Two special rules protect data integrity:
 
