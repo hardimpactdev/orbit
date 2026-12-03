@@ -93,6 +93,14 @@ php -r '
     }
 ' >"$base/seed.log" 2>&1
 php "$base/metrics-fixture.php" seed "$base" >>"$base/seed.log" 2>&1
+if [[ -f $base/reverb.sh ]]; then
+    bash "$base/reverb.sh" "$base"
+    if [[ $owner == rust ]]; then
+        printf 'APP_KEY=%s\n' "$APP_KEY" > .env
+        export ORBIT_RUST_DIRECT_BROADCAST=true
+        export ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+    fi
+fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222
     php -r '
@@ -121,6 +129,7 @@ if [[ $owner == rust ]]; then
         "$base/worker" serve >"$base/rust-http.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    progress_pid=$!
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .1; done' _ "$base/consumer.log"
 fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
@@ -129,7 +138,23 @@ if [[ $owner == rust ]]; then
     timeout 15 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.2:18432/up; do sleep .3; done'
 fi
 php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 -v >"$base/queue.log" 2>&1 &
+if [[ $owner == stock-php ]]; then
+    progress_pid=$!
+fi
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/cert.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"
+if [[ -f $base/reverb-subscriber.php ]]; then
+    php "$base/reverb-subscriber.php" "$base" >"$base/reverb-subscriber.log" 2>&1 &
+    subscriber=$!
+    for _ in {1..100}; do
+        [[ ! -e $base/subscribed-private-orbit ]] || break
+        kill -0 "$subscriber"
+        sleep .1
+    done
+    test -e "$base/subscribed-private-orbit"
+    # Subscribe to the Operation after admission and before releasing its worker.
+    kill -STOP "$progress_pid"
+    printf '%s\n' "$progress_pid" >"$base/progress.pid"
+fi
 if ! php "$base/metrics-fixture.php" observe "$base" "$owner"; then
     python3 - "$DB_DATABASE" >"$base/state-diagnostic.log" <<'PYTHON'
 import sqlite3

@@ -40,6 +40,14 @@ for item in adapter launch.sh runtime.sh; do stage "$here/$item" "$item"; done
 stage "$here/../metrics-fixture.php" metrics-fixture.php
 spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+if [[ ${ORBIT_PROVE_REVERB:-0} == 1 ]]; then
+    stage "$here/reverb.sh" reverb.sh
+    stage "$here/../reverb-subscriber.php" reverb-subscriber.php
+    stage "$spike/swamp/dashboard-routing/stage-reverb" stage-reverb
+    git show "$candidate:swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" \
+        | remote sh -ec 'umask 077; cat >"$1/bundle/broadcast-projector.php"' _ "$base"
+    remote bash "$base/bundle/stage-reverb" "$base/bundle" > /dev/null
+fi
 stage "$worker" worker
 if [[ -n ${SWAMP_VAULT_PROBE_EXE:-} ]]; then
     stage "$SWAMP_VAULT_PROBE_EXE" vault-probe
