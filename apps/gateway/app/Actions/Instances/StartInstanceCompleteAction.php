@@ -10,11 +10,13 @@ use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceCompleteServices;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Route;
@@ -88,6 +90,14 @@ final readonly class StartInstanceCompleteAction
 
         if ($publicRetry && ($rust = app(RustInstanceAdmission::class)->complete($instance, $runtime, $create, $input, $caller, $requestId)) !== null) {
             return $rust;
+        }
+
+        if (! $publicRetry && ($services = app(RustInstanceCompleteServices::class)->qualify($instance, $runtime, $create, $input, $caller)) !== null) {
+            $operation = $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
+                lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+            app(RustReceiptPlan::class)->bind($operation, $services);
+
+            return $operation;
         }
 
         return $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,

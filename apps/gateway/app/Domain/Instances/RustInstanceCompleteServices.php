@@ -1,0 +1,459 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Instances;
+
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
+use App\Models\Operation;
+
+/** Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process. */
+final readonly class RustInstanceCompleteServices
+{
+    private const string Mark = '/var/lib/orbit/workspace-checkout';
+
+    private const string PrivateStore = '/var/lib/orbit/vite-plus-home/js_runtime';
+
+    private const string Runtime = '/opt/orbit-runtime/current';
+
+    private const string UnitRoot = '/etc/systemd/system';
+
+    private const string ProcessRoot = '/etc/orbit/processes';
+
+    private const int InventoryLimit = 192;
+
+    public function __construct(private RustReceiptPlan $receipts) {}
+
+    /** @param array<string, mixed> $input
+     * @return array<string,array<string,mixed>>|null
+     */
+    public function qualify(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller): ?array
+    {
+        $node = $runtime->node_id;
+        $plan = $input['direct_provisioning'];
+        $container = $plan['container'];
+        $processes = $container['processes'] ?? [];
+        if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true)
+            || $caller !== 'node:'.$node || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
+            || $create->node_id !== $node || $instance->node_id !== $node || ! $instance->placedOnAppDev()
+            || $runtime->power_state !== InstanceRuntimePowerState::Running || $runtime->incus_project !== 'orbit-instances'
+            || $runtime->container_name !== 'instance-'.$instance->id || $runtime->fleet_start_pending || NestedFleetIntent::cloneKeepsFleet($instance, $runtime)
+            || $input['route_id'] !== null || isset($input['route_create']) || isset($create->state['conn_launch_owner'])
+            || $instance->routes()->exists() || ($plan['database'] ?? null) !== null || ($plan['server_database'] ?? null) !== null
+            || ($plan['server_valkey'] ?? null) !== null
+            || $create->status->value !== 'succeeded' || ($create->state['swamp_run_id'] ?? null) !== 'engine-'.$create->id
+            || ($create->result['services'] ?? null) === 'seed' || ($container['units'] ?? null) !== []
+            || ($container['web_config'] ?? null) !== null
+            || ($container['php'] ?? null) !== null || ($container['php_cli_ini'] ?? null) !== null
+            || ($container['workspace_ids'] ?? null) !== ['group' => InstanceHostIntent::AppGid, 'writer' => InstanceHostIntent::AppUid]
+            || ! is_array($processes) || count($processes) !== 1 || ! is_array($process = $processes[0] ?? null)
+            || ! $this->supportedProcess($process) || ! self::path($workspace = $container['workspace'] ?? null)
+            || ! $this->receipts->available('instance.complete', $node,
+                ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
+                ['file.read.guest_entries', 'file.stat.guest_metadata', 'file.ensure.guest_metadata', 'systemd.manager.ensure_force_at',
+                    'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at'])) {
+            return null;
+        }
+        $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
+        $unit = $process['name'];
+        $unitPath = self::UnitRoot.'/'.$unit;
+        $agent = [...$at, 'user' => 'agent'];
+        $requests = [
+            'mark' => ['file.read', ['at' => $at, 'path' => self::Mark, 'content' => ['offset' => 0, 'length' => 4096]]],
+            'agent' => ['account.read', ['at' => $at, 'user' => 'agent']],
+            'app' => ['account.read', ['at' => $at, 'user' => InstanceHostIntent::AppUser]],
+            'old' => ['account.read', ['at' => $at, 'user' => 'orbit']],
+            'git' => ['git.config.read', ['at' => $agent, 'key' => 'user.name']],
+            'groups' => ['file.read', ['at' => $at, 'path' => '/etc/group', 'content' => ['offset' => 0, 'length' => 4096]]],
+            'nested' => $this->entries($at, '/etc/orbit/apparmor-off'),
+            'units' => $this->entries($at, self::UnitRoot),
+            'processes' => $this->entries($at, self::ProcessRoot),
+            'php-cli' => $this->entries($at, '/etc/orbit/php/php-cli.ini'),
+            'unit' => ['file.read', ['at' => $at, 'path' => $unitPath]],
+            'store' => $this->entries($at, self::PrivateStore),
+            'node' => $this->entries($at, self::PrivateStore.'/node'),
+            'runtime' => $this->entries($at, self::Runtime),
+        ];
+        $observed = $this->receipts->read($node, $requests);
+        if ($observed === null || ! $this->currentAccount($observed)
+            || ($observed['nested']['state'] ?? null) !== 'absent'
+            || ($observed['git']['present'] ?? null) !== true
+            || ($observed['php-cli']['state'] ?? null) !== 'absent'
+            || ($observed['unit']['state'] ?? null) !== 'absent'
+            || ! is_string($mark = $this->content($observed['mark']))
+            || (json_decode($mark, true)['instance_id'] ?? null) !== $input['instance_id']
+            || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)
+            || ! $this->preparedStore($node, $at, $observed)
+            || ! $this->currentUnits($node, $at, $observed)) {
+            return null;
+        }
+        $workspaceChanges = $this->workspace($node, $at, $workspace);
+        if ($workspaceChanges === null) {
+            return null;
+        }
+        $helper = app(CloneStage::class)->payload($container, 'orbit')['bundle']['node'];
+        $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
+        $file = static fn (string $path, string $text, string $mode): array => [
+            'action' => 'file.ensure', 'input' => ['at' => $at, 'state' => 'file', 'path' => $path,
+                'content' => ['blob' => ['content' => $text]], 'owner' => [...$owner, 'mode' => $mode]],
+        ];
+        $unitRequest = ['at' => $at, 'unit' => $unit, 'budget_ms' => 2000];
+
+        return [
+            'node-helper' => $file('/usr/local/libexec/orbit-instance-node-runtime.py', $helper, '0755'),
+            ...$workspaceChanges,
+            'write-unit' => $file($unitPath, $process['content'], '0644'),
+            'reload-manager' => ['action' => 'systemd.manager.ensure', 'input' => ['at' => $at, 'force' => true, 'budget_ms' => 2000]],
+            'start-unit' => ['action' => 'systemd.unit.ensure', 'input' => [...$unitRequest, 'strict' => true, 'enabled' => true, 'state' => 'running']],
+            'check-mark' => ['action' => 'file.read', 'input' => ['at' => $at, 'path' => self::Mark], 'expect' => ['sha256' => $markDigest]],
+            'check-git' => ['action' => 'git.config.read', 'input' => $requests['git'][1], 'expect' => ['present' => true]],
+            'check-unit' => ['action' => 'systemd.unit.read', 'input' => $unitRequest, 'expect' => ['load_state' => 'loaded', 'active_state' => 'active']],
+        ];
+    }
+
+    /** @param array<string,mixed> $process */
+    private function supportedProcess(array $process): bool
+    {
+        return is_string($process['name'] ?? null)
+            && preg_match('/\Aorbit-process-[a-zA-Z0-9._-]{1,140}[.]service\z/', $process['name']) === 1
+            && is_int($process['id'] ?? null) && ($process['desired'] ?? 'running') === 'running'
+            && ($process['environment'] ?? null) === null && is_string($process['content'] ?? null)
+            && preg_match_all('/^ExecStart=/m', $process['content']) === 1
+            && preg_match('~^ExecStart="/usr/bin/sleep" "infinity"$~m', $process['content']) === 1
+            && ! str_contains($process['content'], 'EnvironmentFile=');
+    }
+
+    /** @param array<string,mixed> $observed */
+    private function currentAccount(array $observed): bool
+    {
+        $groups = $this->content($observed['groups']);
+        if ($groups === null || ($observed['old']['state'] ?? null) !== 'absent'
+            || ($observed['app']['uid'] ?? null) !== InstanceHostIntent::AppUid
+            || ($observed['app']['gid'] ?? null) !== InstanceHostIntent::AppGid
+            || ($observed['agent']['uid'] ?? null) !== InstanceHostIntent::AgentUid) {
+            return false;
+        }
+        $agentMember = false;
+        foreach (explode("\n", $groups) as $line) {
+            $fields = explode(':', $line);
+            if (count($fields) !== 4) {
+                continue;
+            }
+            [$name, , $gid, $members] = $fields;
+            if ($name === 'work' || $gid === '1000') {
+                return false;
+            }
+            $agentMember = $agentMember || ($name === 'www-data' && in_array('agent', explode(',', $members), true));
+        }
+
+        return $agentMember;
+    }
+
+    /** @param array<string,mixed> $at
+     * @param array<string,mixed> $observed
+     */
+    private function currentUnits(int $node, array $at, array $observed): bool
+    {
+        $units = $this->names($observed['units']);
+        $processes = $this->names($observed['processes'], allowAbsent: true);
+        if ($units === null || $processes !== []) {
+            return false;
+        }
+        if (! $this->accountUnitFiles($node, $at, self::UnitRoot, $units)) {
+            return false;
+        }
+        $requests = [];
+        foreach ($units as $unit) {
+            if (str_starts_with($unit, 'orbit-process-')) {
+                return false;
+            }
+            if (preg_match('/\Aorbit-[a-zA-Z0-9@_.:-]{1,140}[.](service|timer|socket)\z/', $unit) === 1) {
+                $requests[$unit] = ['systemd.unit.read', ['at' => $at, 'unit' => $unit, 'budget_ms' => 1500]];
+            }
+        }
+        if ($requests === []) {
+            return true;
+        }
+        $answers = $this->receipts->read($node, $requests);
+        if ($answers === null) {
+            return false;
+        }
+        foreach ($answers as $answer) {
+            if (($answer['unit_file_state'] ?? null) === 'enabled' && ($answer['active_state'] ?? null) !== 'active') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** @param array<string,mixed> $at
+     * @param list<string> $names
+     */
+    private function accountUnitFiles(int $node, array $at, string $root, array $names): bool
+    {
+        $paths = array_map(static fn (string $name): string => $root.'/'.$name, $names);
+        $visited = 0;
+        while ($paths !== []) {
+            $visited += count($paths);
+            if ($visited > self::InventoryLimit) {
+                return false;
+            }
+            $requests = [];
+            foreach ($paths as $path) {
+                $requests[$path] = $this->entries($at, $path);
+            }
+            $listings = $this->receipts->read($node, $requests);
+            if ($listings === null) {
+                return false;
+            }
+            $paths = [];
+            $files = [];
+            foreach ($listings as $path => $listing) {
+                if (($listing['type'] ?? null) === 'file') {
+                    $files[$path] = ['file.read', ['at' => $at, 'path' => $path, 'content' => ['offset' => 0, 'length' => 4096]]];
+                } elseif (($listing['type'] ?? null) === 'directory') {
+                    $children = $this->names($listing);
+                    if ($children === null) {
+                        return false;
+                    }
+                    foreach ($children as $child) {
+                        $paths[] = $path.'/'.$child;
+                    }
+                }
+            }
+            $texts = $files === [] ? [] : $this->receipts->read($node, $files);
+            if ($texts === null) {
+                return false;
+            }
+            foreach ($texts as $text) {
+                $body = $this->content($text);
+                if ($body === null || preg_match('~^(?:User=orbit|Group=(?:orbit|work))$|/home/orbit~m', $body)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /** @param array<string,mixed> $at
+     * @param array<string,mixed> $observed
+     */
+    private function preparedStore(int $node, array $at, array $observed): bool
+    {
+        $store = $this->names($observed['store']);
+        $versions = $this->names($observed['node']);
+        if ($store === null || ! in_array('node', $store, true) || $versions === null) {
+            return false;
+        }
+        $runtime = self::Runtime;
+        if (($observed['runtime']['type'] ?? null) === 'symlink') {
+            $target = $observed['runtime']['listing']['target'] ?? null;
+            if (! is_string($target)) {
+                return false;
+            }
+            $runtime = str_starts_with($target, '/') ? $target : dirname($runtime).'/'.$target;
+        } elseif (($observed['runtime']['type'] ?? null) !== 'directory') {
+            return false;
+        }
+        if (! self::path($runtime) || ! str_starts_with($runtime, '/opt/orbit-runtime/')) {
+            return false;
+        }
+        $shared = $runtime.'/vite-plus-home/js_runtime/node';
+        $inventory = $this->receipts->read($node, ['versions' => $this->entries($at, $shared)]);
+        $sharedVersions = $inventory === null ? null : $this->names($inventory['versions']);
+        if ($sharedVersions === null) {
+            return false;
+        }
+        $requests = [];
+        foreach ($sharedVersions as $version) {
+            if (preg_match('/\A[0-9]+[.][0-9]+[.][0-9]+\z/', $version) === 1) {
+                $requests[$version] = ['file.stat', ['at' => $at, 'path' => $shared.'/'.$version.'/bin/node', 'revision' => true]];
+            }
+        }
+        if ($requests === []) {
+            return true;
+        }
+        $versionsWithBinaries = $this->receipts->read($node, $requests);
+        if ($versionsWithBinaries === null) {
+            return false;
+        }
+        $requests = [];
+        foreach ($versionsWithBinaries as $version => $versionBin) {
+            if (($versionBin['kind'] ?? null) === 'symlink') {
+                return false;
+            }
+            if (($versionBin['kind'] ?? null) === 'file') {
+                if (! in_array($version, $versions, true)) {
+                    return false;
+                }
+                $requests[$version] = $this->entries($at, self::PrivateStore.'/node/'.$version);
+            }
+        }
+        if ($requests === []) {
+            return true;
+        }
+        $locals = $this->receipts->read($node, $requests);
+
+        return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
+    }
+
+    /** @param array<string,mixed> $at
+     * @return array<string,array<string,mixed>>|null
+     */
+    private function workspace(int $node, array $at, string $workspace): ?array
+    {
+        $frontier = [$workspace => [false, []]];
+        $changes = [];
+        $changedInodes = [];
+        $visited = 0;
+        while ($frontier !== []) {
+            $visited += count($frontier);
+            if ($visited > self::InventoryLimit) {
+                return null;
+            }
+            $requests = [];
+            foreach ($frontier as $path => $_) {
+                $requests[$path] = $this->stat($at, $path);
+            }
+            $stats = $this->receipts->read($node, $requests);
+            if ($stats === null || ($visited === 1 && ($stats[$workspace]['kind'] ?? null) !== 'directory')) {
+                return null;
+            }
+            $dirs = [];
+            foreach ($stats as $path => $stat) {
+                if (($stat['status'] ?? null) === 'absent') {
+                    continue;
+                }
+                [$runtime, $candidates] = $frontier[$path];
+                $kind = $stat['kind'] ?? null;
+                if ($kind === 'directory') {
+                    $dirs[$path] = $this->entries($at, $path);
+                    $runtime = $runtime || in_array([], $candidates, true);
+                    $frontier[$path] = [$runtime, array_values(array_filter($candidates))];
+                }
+                $bits = $stat['metadata']['mode'] ?? null;
+                $uid = $stat['metadata']['uid'] ?? null;
+                $links = $stat['metadata']['links'] ?? null;
+                if (! is_string($bits) || preg_match('/\A[0-7]{4}\z/', $bits) !== 1 || ! is_int($uid) || ! is_int($links)) {
+                    return null;
+                }
+                $mode = octdec($bits);
+                $give = ($runtime ? $uid !== InstanceHostIntent::AppUid : $uid === InstanceHostIntent::AppUid)
+                    && ($kind === 'directory' || $links === 1);
+                $owner = $runtime ? InstanceHostIntent::AppUid : InstanceHostIntent::AgentUid;
+                $desired = $mode;
+                if ($give && ! $runtime && $kind === 'file') {
+                    $desired &= ~06000;
+                }
+                if ($kind === 'directory') {
+                    $desired |= 0070;
+                } elseif ($kind === 'file' && ($mode & 0060) !== 0060) {
+                    $desired |= 0060 | (($mode & 0111) !== 0 ? 0010 : 0);
+                }
+                if ($give || $desired !== $mode) {
+                    $revision = $stat['metadata']['revision'] ?? null;
+                    if (! is_array($revision) || ! is_int($revision['device'] ?? null) || ! is_int($revision['inode'] ?? null)) {
+                        return null;
+                    }
+                    $inode = $revision['device'].':'.$revision['inode'];
+                    if (isset($changedInodes[$inode])) {
+                        continue;
+                    }
+                    $changedInodes[$inode] = true;
+                    $changes['workspace-'.count($changes)] = ['action' => 'file.ensure', 'input' => [
+                        'at' => $at, 'state' => 'metadata', 'path' => $path,
+                        'from_revision' => $revision,
+                        ...($give ? ['uid' => $owner] : []),
+                        ...(in_array($kind, ['directory', 'file'], true) ? ['mode' => sprintf('%04o', $desired)] : []),
+                    ]];
+                }
+            }
+            $listings = $dirs === [] ? [] : $this->receipts->read($node, $dirs);
+            if ($listings === null) {
+                return null;
+            }
+            $next = [];
+            foreach ($listings as $path => $listing) {
+                $names = $this->names($listing);
+                if ($names === null) {
+                    return null;
+                }
+                [$runtime, $candidates] = $frontier[$path];
+                // An artisan file starts the local Laravel rules. A link at that name never does.
+                if (in_array('artisan', $names, true)) {
+                    $artisan = $this->receipts->read($node, ['artisan' => $this->stat($at, $path.'/artisan')]);
+                    if ($artisan === null) {
+                        return null;
+                    }
+                    if (($artisan['artisan']['kind'] ?? null) === 'file') {
+                        $candidates = [...$candidates, ['storage'], ['bootstrap', 'cache']];
+                    }
+                }
+                foreach ($names as $name) {
+                    $rest = [];
+                    foreach ($candidates as $candidate) {
+                        if ($candidate[0] === $name) {
+                            $rest[] = array_slice($candidate, 1);
+                        }
+                    }
+                    $next[$path.'/'.$name] = [$runtime, $rest];
+                }
+            }
+            $frontier = $next;
+        }
+
+        return $changes;
+    }
+
+    /** @param array<string,mixed> $at */
+    private function entries(array $at, string $path): array
+    {
+        return ['file.read', ['at' => $at, 'path' => $path, 'entries' => ['limit' => 64]]];
+    }
+
+    /** @param array<string,mixed> $at */
+    private function stat(array $at, string $path): array
+    {
+        return ['file.stat', ['at' => $at, 'path' => $path, 'revision' => true, 'metadata' => true]];
+    }
+
+    /** @param array<string,mixed> $reply
+     * @return list<string>|null
+     */
+    private function names(array $reply, bool $allowAbsent = false): ?array
+    {
+        if ($allowAbsent && ($reply['state'] ?? null) === 'absent') {
+            return [];
+        }
+        $names = $reply['listing']['names'] ?? null;
+        if (($reply['type'] ?? null) !== 'directory' || ($reply['listing']['truncated'] ?? null) !== false || ! is_array($names)
+            || ! array_all($names, fn (mixed $name): bool => is_string($name) && $name !== ''
+                && ! in_array($name, ['.', '..'], true) && ! str_contains($name, '/') && ! preg_match('/[[:cntrl:]]/', $name))) {
+            return null;
+        }
+
+        return $names;
+    }
+
+    /** @param array<string,mixed> $reply */
+    private function content(array $reply): ?string
+    {
+        $raw = $reply['content']['base64'] ?? null;
+        if (! is_string($raw) || ($reply['size'] ?? 4097) > 4096) {
+            return null;
+        }
+        $bytes = base64_decode($raw, true);
+
+        return $bytes === false ? null : $bytes;
+    }
+
+    private static function path(mixed $path): bool
+    {
+        return is_string($path) && preg_match('~\A/(?:[^/\x00\r\n]+/)*[^/\x00\r\n]+\z~', $path) === 1
+            && ! in_array('.', explode('/', $path), true) && ! in_array('..', explode('/', $path), true);
+    }
+}

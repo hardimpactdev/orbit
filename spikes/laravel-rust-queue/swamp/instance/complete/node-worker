@@ -28,13 +28,15 @@ if [[ -f $base/bus-port ]]; then
     install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
     printf '2\n' > /etc/orbit/executor/node
     printf '16\n' > /etc/orbit/executor/restore-threads
-    printf 'host\nincus\ninstance\n' > /etc/orbit/executor/enabled
+    printf 'host\nincus\ninstance\ngit\n' > /etc/orbit/executor/enabled
     printf '{"url":"nats://10.45.0.1:%s"}\n' "$bus_port" > /etc/orbit/executor/nats.json
     (
         for _ in {1..600}; do
             if [[ -s $base/signing.pub ]]; then
                 install -m 644 "$base/signing.pub" /etc/orbit/executor/gateway.pub
-                exec /usr/local/bin/orbit-agent execute serve
+                agent=/usr/local/bin/orbit-agent
+                if [[ -x $base/proof-agent ]]; then agent="$base/proof-agent"; fi
+                exec "$agent" execute serve
             fi
             sleep .25
         done

@@ -110,9 +110,11 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
     $runtime = $clone->runtime;
     $composed = str_starts_with($action, 'composed-');
     $settled = $action === 'composed-outcome';
+    $composedRust = $composed && is_file($base.'/composed-rust');
+    $cloneStates = $settled ? ['active'] : ($composedRust ? ['source_resolved', 'active'] : ['source_resolved']);
     if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
         || $create->target_id !== $cloneId || (! $composed && ($create->result['services'] ?? null) !== 'seed')
-        || ! is_int($childId) || $clone->status->value !== ($settled ? 'active' : 'source_resolved')
+        || ! is_int($childId) || ! in_array($clone->status->value, $cloneStates, true)
         || $runtime === null || $runtime->clone_source_instance_id !== $admission['default_instance_id']
         || $runtime->power_state->value !== 'running' || $runtime->incus_project !== 'orbit-instances'
         || $runtime->t3_port === null || $runtime->fleet_start_pending) {
@@ -121,12 +123,19 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
 
     $child = Operation::query()->findOrFail($childId);
     $queued = in_array($action, ['queued-completion', 'composed-ready'], true);
+    $rustPlan = data_get($child->state, 'engine.receipt_plan.kind') === 'instance.complete'
+        && data_get($child->state, 'engine.owner') === 'rust';
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $childId)->orderBy('id')->get();
+    $status = $child->status->value;
+    $statusAllowed = $composedRust && $queued
+        ? in_array($status, ['queued', 'running', 'succeeded'], true)
+        : $status === ($settled ? 'succeeded' : ($queued ? 'queued' : 'cancelled'));
+    $expectLock = in_array($status, ['queued', 'running'], true) ? 'instance:'.$cloneId : null;
     if ($child->kind !== 'instance.complete' || $child->target_id !== $cloneId
         || $child->node_id !== $create->node_id || ($child->input['create_operation_id'] ?? null) !== $create->id
-        || $child->status->value !== ($settled ? 'succeeded' : ($queued ? 'queued' : 'cancelled'))
-        || (! $settled && ($child->state['swamp_run_id'] ?? null) !== null)
-        || $child->lock_key !== ($queued ? 'instance:'.$cloneId : null)
-        || DB::table('operation_engine_steps')->where('operation_id', $childId)->exists()) {
+        || ! $statusAllowed || $child->lock_key !== $expectLock || $composedRust !== $rustPlan
+        || (! $composedRust && ((! $settled && ($child->state['swamp_run_id'] ?? null) !== null) || $steps->isNotEmpty()))) {
+        fwrite(STDERR, 'Completion fixture did not bind the selected owner or expected runtime state.'."\n");
         exit(3);
     }
     if ($composed) {
@@ -140,11 +149,19 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
             || ! is_string($member['content'] ?? null) || ! str_contains($member['content'], '/usr/bin/sleep')
             || ($settled && ($process->status->value !== 'active' || $clone->first_setup_pending
                 || ($child->result['ready'] ?? false) !== true
-                || preg_match('/\A[a-f0-9-]{36}\z/', (string) ($child->state['swamp_run_id'] ?? '')) !== 1))) {
+                || ($composedRust ? ($child->state['swamp_run_id'] ?? null) !== 'engine-'.$childId
+                    : preg_match('/\A[a-f0-9-]{36}\z/', (string) ($child->state['swamp_run_id'] ?? '')) !== 1)))) {
+            exit(3);
+        }
+        $signed = $steps->filter(static fn (object $step): bool => $step->first_order_expires_ms !== null);
+        if ($composedRust && $settled && ($steps->contains(static fn (object $step): bool => $step->status !== 'done')
+            || array_diff(['write-unit', 'reload-manager', 'start-unit'], $signed->pluck('name')->all()) !== []
+            || data_get($child->state, 'engine.receipt_outcome.status') !== 'succeeded')) {
             exit(3);
         }
         echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,
-            'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null],
+            'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null,
+            'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count()],
             JSON_THROW_ON_ERROR);
         exit;
     }

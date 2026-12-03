@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|finalize-php)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|finalize-php)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -158,7 +158,7 @@ if [[ $mode != check ]]; then
     done
     node sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$node_base" < "$here/git-origin"
 fi
-if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
     bus_port=$((20000 + 16#${fixture:0:4} % 10000))
     broker=${MIG_COMPLETE_NATS:-/home/agent/.cache/orbit-instance-proof/nats-server}
     [[ -x $broker ]]
@@ -169,10 +169,16 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == final
     done
     orbit sh -ec 'umask 077; cat > "$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway_base" < "$broker"
     orbit sh -ec 'umask 077; cat > "$1/node-bus"' _ "$gateway_base" < "$here/node-bus"
-    if [[ $mode == r5-rust ]]; then
-        rust_worker=${MIG_COMPLETE_RUST:?Provide a tracked Rust Gateway binary for the R5 Rust leg.}
+    if [[ $mode == *-rust ]]; then
+        rust_worker=${MIG_COMPLETE_RUST:?Provide a tracked Rust Gateway binary.}
         [[ -x $rust_worker ]]
         orbit sh -ec 'umask 077; cat > "$1/rust-worker"; chmod 700 "$1/rust-worker"' _ "$gateway_base" < "$rust_worker"
+    fi
+    if [[ $mode == composed-rust ]]; then
+        agent_binary=${MIG_COMPLETE_AGENT:?Provide an executor binary with the Complete capabilities.}
+        [[ -x $agent_binary ]]
+        node sh -ec 'umask 077; cat > "$1/proof-agent"; chmod 700 "$1/proof-agent"' _ "$node_base" < "$agent_binary"
+        orbit touch "$gateway_base/composed-rust"
     fi
 fi
 node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
@@ -254,7 +260,7 @@ orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 
     timeout -k 5 90 "$gateway_base/default-runtime" "$gateway_base" provision
 gateway systemd-run --quiet --uid=orbit --unit="$ssh_relay_unit" --property=RuntimeMaxSec=22min \
     /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
-if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
     gateway systemd-run --quiet --uid=orbit --unit="$bus_unit" --property=RuntimeMaxSec=22min \
         /usr/bin/python3 "$gateway_base/node-bus" outer "$gateway_base" "$bus_port"
 fi
@@ -268,7 +274,7 @@ done
 [[ $(orbit cat "$gateway_base/stage") == ready ]]
 pid=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
 [[ $pid =~ ^[1-9][0-9]*$ ]]
-if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
     orbit cat "$gateway_base/signing.pub" |
         node sh -ec 'umask 077; cat > "$1/signing.pending"; mv "$1/signing.pending" "$1/signing.pub"' _ "$node_base"
 fi
@@ -280,7 +286,7 @@ create=$(run_phase create)
 deploy=$(run_phase deploy)
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
-if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
     if node ss -ltn 'sport = :3800' | grep -q ':3800' ||
         node incus list --project orbit-instances --format json |
             jq -e 'any(.[].expanded_devices[]?; .type == "proxy" and (.listen // "" | endswith(":3800")))' >/dev/null; then
@@ -309,7 +315,7 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-php || $mode == final
         ' <<<"$finalized")
         exit
     fi
-    if [[ $mode == composed-php ]]; then
+    if [[ $mode == composed-* ]]; then
         run_phase composed-definition
         run_phase clone >&2
         before=$(node_facts)

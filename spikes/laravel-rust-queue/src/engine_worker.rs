@@ -64,6 +64,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "schedule.first-timer-enable",
         crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
         crate::families::instance_fleet::complete::PLAN,
+        crate::families::instance_fleet::complete::SERVICES_PLAN,
         crate::families::instance_fleet::instance_destroy::PLAN,
         crate::families::instance_fleet::instance_fleet_worker::PLAN,
         crate::families::instance_fleet::instance_php_index::PLAN,

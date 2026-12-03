@@ -1,10 +1,28 @@
-//! R5 worker for a public completion whose admitted clone has no remaining Node work.
+//! Complete the admitted clone through R5 or the bounded signed service graph.
 use serde_json::{Value, json};
 
 use super::{claim, end, gateway_db, incompatible, load};
+use crate::{engine, families::receipt_plan};
 
 pub(super) const KIND: &str = "instance.complete";
 pub(crate) const PLAN: &str = "instance.complete.r5";
+pub(crate) const SERVICES_PLAN: &str = "instance.complete.r1";
+
+async fn services_plan(id: i64) -> laravel::Result<bool> {
+    let rows = gateway_db()?
+        .query("select count(*) from operations where id=? and kind=? and target_type='instance'
+            and operation_version=1 and json_extract(state,'$.engine.receipt_plan.kind')=?")
+        .bind(id).bind(KIND).bind(KIND).scalar::<i64>().await?;
+    Ok(rows == Some(1))
+}
+
+pub(super) async fn receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, _)) = engine::receipt_step(&line)? else { return Ok(()) };
+    if services_plan(id).await? {
+        receipt_plan::on_receipt(node, line).await?;
+    }
+    Ok(())
+}
 
 fn create_id(input: &Value, target: i64) -> Option<i64> {
     let plan = &input["direct_provisioning"];
@@ -22,6 +40,9 @@ fn create_id(input: &Value, target: i64) -> Option<i64> {
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
+    if services_plan(id).await? {
+        return receipt_plan::advance(id, deadline).await;
+    }
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     let Some((row, input, mut state)) = load(&mut tx, id, KIND, PLAN).await? else {
