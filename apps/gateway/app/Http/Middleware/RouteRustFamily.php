@@ -151,12 +151,28 @@ final readonly class RouteRustFamily
     private function forwardTimeout(Request $request): float
     {
         // Each Swamp CLI call can spend 15 seconds connecting and 30 waiting for a response.
+        // Process upgrade resolves release metadata over GitHub within a 45-second listener deadline.
         return $this->deadline->cap(match ($request->route()?->getName()) {
             'schedule:create', 'schedule:enable', 'schedule:run' => 230,
             'schedule:destroy' => 185,
             'schedule:disable' => 100,
+            'process:upgrade' => 46,
             default => 15,
         });
+    }
+
+    private function isMultipartFormData(Request $request): bool
+    {
+        foreach ($request->headers->all('Content-Type') as $value) {
+            if (! is_string($value)) {
+                continue;
+            }
+            if (strtolower(trim(explode(';', $value, 2)[0])) === 'multipart/form-data') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function passThrough(Request $request, string $family, string $socket): Response
@@ -167,6 +183,15 @@ final readonly class RouteRustFamily
         foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
             if ($request->headers->has($name)) {
                 $headers[$name] = $request->headers->all($name);
+            }
+        }
+
+        $body = $request->getContent();
+        if ($request->routeIs('process:create') && $this->isMultipartFormData($request)) {
+            $post = $request->post();
+            if ($post !== []) {
+                $body = http_build_query($post, '', '&', PHP_QUERY_RFC3986);
+                $headers['Content-Type'] = ['application/x-www-form-urlencoded'];
             }
         }
 
@@ -187,7 +212,7 @@ final readonly class RouteRustFamily
                         $connectionError = $stats->getHandlerErrorData();
                     },
                     'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
-                    'body' => $request->getContent(),
+                    'body' => $body,
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.

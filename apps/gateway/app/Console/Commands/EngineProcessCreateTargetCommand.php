@@ -34,6 +34,9 @@ use App\Models\Node;
 use App\Models\Process;
 use App\Support\ValidatedData;
 use Illuminate\Console\Command;
+use Illuminate\Foundation\Http\Middleware\ConvertEmptyStringsToNull;
+use Illuminate\Foundation\Http\Middleware\TrimStrings;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use JsonException;
@@ -62,21 +65,63 @@ final class EngineProcessCreateTargetCommand extends Command
         if (! is_string($raw) || trim($raw) === '') {
             return self::INVALID;
         }
+
+        $outcome = $this->evaluate(
+            $raw,
+            $specifications,
+            $targets,
+            $runtime,
+            $records,
+            $admission,
+            $lifecycle,
+            $receipts,
+            $systemd,
+            $sshUsers,
+            $containerChange,
+            $direct,
+        );
+        if ($outcome === null) {
+            return self::INVALID;
+        }
+
+        $this->line(json_encode($outcome, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+
+        return self::SUCCESS;
+    }
+
+    /** @return array{status: int, body: mixed}|null */
+    public function evaluate(
+        string $raw,
+        ProcessSpecification $specifications,
+        ProcessTargetResolver $targets,
+        ProcessRuntimeManager $runtime,
+        RecordProcessIntentAction $records,
+        ProcessOperationAdmission $admission,
+        RustProcessLifecycle $lifecycle,
+        RustReceiptPlan $receipts,
+        SystemdProcessRenderer $systemd,
+        SshProcessUserResolver $sshUsers,
+        ContainerProcessChange $containerChange,
+        DirectOperation $direct,
+    ): ?array {
         try {
             $envelope = ValidatedData::object(json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
             $bodyRaw = ValidatedData::string($envelope['raw_body'] ?? '');
             $contentType = ValidatedData::nullableString($envelope['content_type'] ?? null) ?? 'application/json';
+            $queryString = ValidatedData::nullableString($envelope['query_string'] ?? null) ?? '';
             $callerId = is_int($envelope['caller_node_id'] ?? null) ? $envelope['caller_node_id'] : null;
             $resolvedTargetId = is_int($envelope['resolved_target_id'] ?? null) ? $envelope['resolved_target_id'] : null;
         } catch (JsonException|\UnexpectedValueException) {
-            return self::INVALID;
+            return null;
         }
 
-        $request = StoreProcessRequest::create('/api/v1/processes', 'POST', server: [
+        $request = StoreProcessRequest::create('/api/v1/processes', 'POST', parameters: self::parseFormBody($contentType, $bodyRaw), server: [
             'CONTENT_TYPE' => $contentType,
             'HTTP_ACCEPT' => 'application/json',
         ], content: $bodyRaw);
+        self::applyQueryString($request, '/api/v1/processes', $queryString);
         $request->setContainer(app());
+        self::normalizeInput($request);
         if ($resolvedTargetId !== null) {
             $request->merge(['target_id' => $resolvedTargetId]);
         }
@@ -108,9 +153,8 @@ final class EngineProcessCreateTargetCommand extends Command
                 $containerChange,
                 $direct,
             );
-            $this->line(json_encode(['status' => 200, 'body' => $result], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
 
-            return self::SUCCESS;
+            return ['status' => 200, 'body' => $result];
         } catch (ValidationException $exception) {
             $response = ApiErrorResponse::make(
                 $request,
@@ -123,9 +167,41 @@ final class EngineProcessCreateTargetCommand extends Command
             $response = $exception->render($request);
         }
 
-        $this->line(json_encode(['status' => $response->getStatusCode(), 'body' => $response->getData()], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        return ['status' => $response->getStatusCode(), 'body' => $response->getData()];
+    }
 
-        return self::SUCCESS;
+    /** @return array<int|string, mixed> */
+    private static function parseFormBody(string $contentType, string $bodyRaw): array
+    {
+        $mediaType = strtolower(trim(explode(';', $contentType, 2)[0]));
+        if ($mediaType !== 'application/x-www-form-urlencoded' || $bodyRaw === '') {
+            return [];
+        }
+
+        $parameters = [];
+        parse_str($bodyRaw, $parameters);
+
+        return $parameters;
+    }
+
+    private static function applyQueryString(Request $request, string $path, string $queryString): void
+    {
+        $trimmed = ltrim($queryString, '?');
+        if ($trimmed === '') {
+            return;
+        }
+
+        $query = [];
+        parse_str($trimmed, $query);
+        $request->query->replace($query);
+        $request->server->set('QUERY_STRING', $trimmed);
+        $request->server->set('REQUEST_URI', $path.'?'.$trimmed);
+    }
+
+    private static function normalizeInput(Request $request): void
+    {
+        app(TrimStrings::class)->handle($request, static fn (Request $next): Request => $next);
+        app(ConvertEmptyStringsToNull::class)->handle($request, static fn (Request $next): Request => $next);
     }
 
     /** @return array<string, mixed> */

@@ -115,7 +115,6 @@ async fn control_rejects_multipart_even_when_php_has_consumed_the_body() {
         ("POST", format!("{schedule}/disable")),
         ("POST", format!("{schedule}/run")),
         ("DELETE", schedule.to_owned()),
-        ("POST", "/api/v1/processes".to_owned()),
         ("PATCH", "/api/v1/processes/4".to_owned()),
         ("POST", "/api/v1/processes/4/stop".to_owned()),
         (
@@ -148,11 +147,173 @@ async fn control_rejects_multipart_even_when_php_has_consumed_the_body() {
             assert_eq!(count, 1, "{method} {path}");
         }
     }
+
+    // Process creation still rejects an empty/lost multipart body.
+    let id = uuid::Uuid::new_v4();
+    let mut client = gateway.connect().await;
+    client.write_all(format!(
+        "POST /api/v1/processes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: Multipart/Form-Data; boundary=fields\r\nContent-Length: 0\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {id}\r\nConnection: close\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 422"),
+        "POST /api/v1/processes: {reply}"
+    );
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert!(body["error"]["details"]["body"].is_array());
+
     let count: i64 = sqlx::query_scalar("select count(*) from operations")
         .fetch_one(&mut gateway.db)
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn process_update_forwards_query_string_to_target_qualifier() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1, 'gateway', 'active');
+         CREATE TABLE instances (id INTEGER PRIMARY KEY, node_id INTEGER);
+         CREATE TABLE processes (id INTEGER PRIMARY KEY, owner_type TEXT, owner_id INTEGER, name TEXT);
+         INSERT INTO processes VALUES (4, 'App\\Models\\Node', 1, 'worker');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+
+    let id = uuid::Uuid::new_v4();
+    let mut client = gateway.connect().await;
+    client.write_all(format!(
+        "PATCH /api/v1/processes/4?keep_alive=0&restart_policy=always HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {id}\r\nConnection: close\r\n\r\n{{}}"
+    ).as_bytes()).await.unwrap();
+
+    let (mut req_stream, _) = tokio::time::timeout(Duration::from_secs(3), worker.accept())
+        .await
+        .expect("update handler contacted target qualifier")
+        .unwrap();
+    let mut worker_req = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), req_stream.read(&mut worker_req))
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&worker_req[..n]);
+    assert!(
+        raw.starts_with("POST /engine/process/update-target HTTP/1.1"),
+        "{raw}"
+    );
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["process_id"], 4);
+    assert_eq!(
+        payload["query_string"],
+        "keep_alive=0&restart_policy=always"
+    );
+
+    let refusal = r#"{"error":{"code":"validation.failed","message":"The request data is invalid.","details":{"keep_alive":["invalid"]}}}"#;
+    let _ = req_stream
+        .write_all(
+            format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{refusal}",
+                refusal.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 422"), "{reply}");
+}
+
+#[tokio::test]
+async fn process_create_decodes_multipart_form_fields_and_forwards_urlencoded() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1, 'gateway', 'active');
+         CREATE TABLE instances (id INTEGER PRIMARY KEY, node_id INTEGER);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+
+    let id = uuid::Uuid::new_v4();
+    let multipart = concat!(
+        "--orbitfields\r\n",
+        "Content-Disposition: form-data; name=\"target_type\"\r\n\r\n",
+        "node\r\n",
+        "--orbitfields\r\n",
+        "Content-Disposition: form-data; name=\"target_id\"\r\n\r\n",
+        "1\r\n",
+        "--orbitfields\r\n",
+        "Content-Disposition: form-data; name=\"name\"\r\n\r\n",
+        "worker\r\n",
+        "--orbitfields\r\n",
+        "Content-Disposition: form-data; name=\"runtime\"\r\n\r\n",
+        "systemd\r\n",
+        "--orbitfields\r\n",
+        "Content-Disposition: form-data; name=\"command[]\"\r\n\r\n",
+        "/bin/true\r\n",
+        "--orbitfields--\r\n",
+    );
+    let mut client = gateway.connect().await;
+    client.write_all(format!(
+        "POST /api/v1/processes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=orbitfields\r\nContent-Length: {}\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {id}\r\nConnection: close\r\n\r\n{multipart}",
+        multipart.len()
+    ).as_bytes()).await.unwrap();
+
+    let (mut req_stream, _) = tokio::time::timeout(Duration::from_secs(3), worker.accept())
+        .await
+        .expect("create handler contacted target qualifier")
+        .unwrap();
+    let mut worker_req = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(3), req_stream.read(&mut worker_req))
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&worker_req[..n]);
+    assert!(
+        raw.starts_with("POST /engine/process/create-target HTTP/1.1"),
+        "{raw}"
+    );
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["content_type"], "application/x-www-form-urlencoded");
+    assert_eq!(
+        payload["raw_body"],
+        "target_type=node&target_id=1&name=worker&runtime=systemd&command%5B%5D=%2Fbin%2Ftrue"
+    );
+
+    let refusal =
+        r#"{"error":{"code":"process.target_unavailable","message":"stop","details":{}}}"#;
+    let _ = req_stream
+        .write_all(
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{refusal}",
+                refusal.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+
+    let props: String =
+        sqlx::query_scalar("select properties from activity_log where request_id=?")
+            .bind(id.to_string())
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap();
+    let props: serde_json::Value = serde_json::from_str(&props).unwrap();
+    assert_eq!(props["input"]["name"], "worker");
+    assert_eq!(props["input"]["target_type"], "node");
 }
 
 #[tokio::test]

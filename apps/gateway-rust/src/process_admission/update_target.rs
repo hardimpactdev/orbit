@@ -17,6 +17,8 @@ pub(crate) struct Query {
     pub(crate) process_id: i64,
     pub(crate) raw_body: String,
     pub(crate) content_type: String,
+    #[serde(default)]
+    pub(crate) query_string: String,
     pub(crate) caller_node_id: i64,
 }
 
@@ -54,12 +56,14 @@ pub(crate) async fn fetch(
     process_id: i64,
     raw_body: &str,
     content_type: &str,
+    query_string: &str,
     caller_node_id: i64,
 ) -> Result<Target, Answer> {
     let query = Query {
         process_id,
         raw_body: raw_body.to_owned(),
         content_type: content_type.to_owned(),
+        query_string: query_string.to_owned(),
         caller_node_id,
     };
     let reply = crate::credential_admission::post(PATH, &query, Duration::from_secs(16))

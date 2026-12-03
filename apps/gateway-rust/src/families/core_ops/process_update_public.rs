@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use laravel::axum::{
     body::Bytes,
     extract::{ConnectInfo, OriginalUri, Path},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -64,19 +64,20 @@ pub(super) async fn public_update(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &raw_id, &headers, &input, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "process:update",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
+    let (status, body, _) =
+        match public_admit(peer, &raw_id, &uri, &headers, &input, &request).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "process:update",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
     if audit.finish(None, status.as_u16(), &body).await.is_err() {
         tracing::error!("Process update Activity completion failed");
     }
@@ -86,6 +87,7 @@ pub(super) async fn public_update(
 async fn public_admit(
     peer: SocketAddr,
     raw_id: &str,
+    uri: &Uri,
     headers: &HeaderMap,
     input: &PublicInput,
     request: &str,
@@ -127,10 +129,14 @@ async fn public_admit(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/json");
-    let target = match update_target::fetch(process_id, raw_body, content_type, caller.id).await {
-        Ok(target) => target,
-        Err(answer) => return Ok(answer),
-    };
+    let query_string = uri.query().unwrap_or_default();
+    let target =
+        match update_target::fetch(process_id, raw_body, content_type, query_string, caller.id)
+            .await
+        {
+            Ok(target) => target,
+            Err(answer) => return Ok(answer),
+        };
     let key = identity
         .as_ref()
         .map(|value| (value.key.as_str(), value.fingerprint.as_str()));

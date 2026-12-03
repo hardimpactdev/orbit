@@ -1,11 +1,12 @@
 //! Public Process creation across Rust receipt plans and Swamp workflows.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
     extract::{ConnectInfo, OriginalUri},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header::CONTENT_TYPE},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -43,7 +44,24 @@ pub(super) async fn public_create(
             json!({}),
         )
     };
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let (normalized_multipart, multipart_error) = if is_multipart_form_data(&headers) {
+        match decode_multipart_form(&headers, &bytes) {
+            Ok(encoded) => (Some(encoded), None),
+            Err(answer) => (None, Some(answer)),
+        }
+    } else {
+        (None, None)
+    };
+    let input = if let Some(encoded) = &normalized_multipart {
+        let mut synthetic = headers.clone();
+        synthetic.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        PublicInput::from_http(&synthetic, &uri, Bytes::from(encoded.clone()))
+    } else {
+        PublicInput::from_http(&headers, &uri, bytes)
+    };
     let audit =
         match CommandAudit::start("process:create", &request, peer, &uri, &input.fields).await {
             Ok(audit) => audit,
@@ -58,7 +76,17 @@ pub(super) async fn public_create(
                 return respond(status, &request, internal().1);
             }
         };
-    let (status, body, _) = match public_admit(peer, &headers, &input, &request).await {
+    let (status, body, _) = match public_admit(
+        peer,
+        &uri,
+        &headers,
+        &input,
+        normalized_multipart.as_deref(),
+        multipart_error,
+        &request,
+    )
+    .await
+    {
         Ok(answer) => answer,
         Err(failure) => {
             public_http::report_failure(
@@ -79,15 +107,18 @@ pub(super) async fn public_create(
 
 async fn public_admit(
     peer: SocketAddr,
+    uri: &Uri,
     headers: &HeaderMap,
     input: &PublicInput,
+    normalized_multipart: Option<&str>,
+    multipart_error: Option<Answer>,
     request: &str,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
-    if let Err(answer) = super::reject_multipart(headers) {
+    if let Some(answer) = multipart_error {
         return Ok(answer);
     }
     let identity = match public_http::operation_identity(headers, &input.bytes, &json!({})) {
@@ -114,16 +145,30 @@ async fn public_admit(
     }
     tx.commit().await?;
 
-    let raw_body = std::str::from_utf8(&input.bytes).unwrap_or_default();
-    let content_type = headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/json");
-    let target =
-        match create_target::fetch(raw_body, content_type, caller.id, resolved_target_id).await {
-            Ok(target) => target,
-            Err(answer) => return Ok(answer),
-        };
+    let (raw_body, content_type) = if let Some(encoded) = normalized_multipart {
+        (encoded, "application/x-www-form-urlencoded")
+    } else {
+        (
+            std::str::from_utf8(&input.bytes).unwrap_or_default(),
+            headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/json"),
+        )
+    };
+    let query_string = uri.query().unwrap_or_default();
+    let target = match create_target::fetch(
+        raw_body,
+        content_type,
+        query_string,
+        caller.id,
+        resolved_target_id,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(answer) => return Ok(answer),
+    };
 
     let key = identity
         .as_ref()
@@ -352,6 +397,231 @@ fn accepted(data: Value, request: &str) -> Answer {
     )
 }
 
+fn is_multipart_form_data(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_TYPE).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|media| media.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+    })
+}
+
+fn invalid_multipart() -> Answer {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+        "The request data is invalid.",
+        json!({"body": ["The multipart request body is empty or invalid."]}),
+    )
+}
+
+fn decode_multipart_form(headers: &HeaderMap, bytes: &[u8]) -> Result<String, Answer> {
+    let Some(boundary) = extract_boundary(headers) else {
+        return Err(invalid_multipart());
+    };
+    if bytes.is_empty() {
+        return Err(invalid_multipart());
+    }
+
+    let delimiter = format!("--{boundary}");
+    let delim = delimiter.as_bytes();
+    let mut rest = if let Some(after) = bytes.strip_prefix(delim) {
+        after
+    } else if let Some(pos) = find_next_delimiter(bytes, delim) {
+        let after_nl = strip_leading_newline(&bytes[pos..]).ok_or_else(invalid_multipart)?;
+        after_nl.strip_prefix(delim).ok_or_else(invalid_multipart)?
+    } else {
+        return Err(invalid_multipart());
+    };
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    loop {
+        if rest.starts_with(b"--") {
+            break;
+        }
+        rest = strip_leading_newline(rest).ok_or_else(invalid_multipart)?;
+        let Some(next_delim) = find_next_delimiter(rest, delim) else {
+            return Err(invalid_multipart());
+        };
+        let part = &rest[..next_delim];
+        let (part_headers, part_body) = split_part_headers(part).ok_or_else(invalid_multipart)?;
+        if let Some(field_name) = parse_form_field_name(part_headers)? {
+            if pairs.len() >= crate::read_audit::MAX_INPUT_VARS {
+                return Err(invalid_multipart());
+            }
+            let value = std::str::from_utf8(part_body)
+                .map_err(|_| invalid_multipart())?
+                .to_owned();
+            pairs.push((field_name, value));
+        }
+        let after_nl = strip_leading_newline(&rest[next_delim..]).ok_or_else(invalid_multipart)?;
+        rest = after_nl.strip_prefix(delim).ok_or_else(invalid_multipart)?;
+    }
+
+    let mut encoded = String::new();
+    for (index, (name, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            encoded.push('&');
+        }
+        percent_encode_into(&mut encoded, name);
+        encoded.push('=');
+        percent_encode_into(&mut encoded, value);
+    }
+    Ok(encoded)
+}
+
+fn extract_boundary(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(CONTENT_TYPE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let mut segments = split_semicolon_params(raw);
+        let media = segments.next()?.trim();
+        if !media.eq_ignore_ascii_case("multipart/form-data") {
+            continue;
+        }
+        for param in segments {
+            let Some((key, val)) = param.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("boundary") {
+                let boundary = unquote_param(val.trim());
+                if !boundary.is_empty() {
+                    return Some(boundary);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_leading_newline(bytes: &[u8]) -> Option<&[u8]> {
+    bytes
+        .strip_prefix(b"\r\n")
+        .or_else(|| bytes.strip_prefix(b"\n"))
+}
+
+fn find_next_delimiter(haystack: &[u8], delim: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(b"\r\n") && haystack[i + 2..].starts_with(delim) {
+            return Some(i);
+        }
+        if haystack[i] == b'\n' && haystack[i + 1..].starts_with(delim) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_part_headers(part: &[u8]) -> Option<(&str, &[u8])> {
+    if let Some(pos) = part.windows(4).position(|window| window == b"\r\n\r\n") {
+        let headers = std::str::from_utf8(&part[..pos]).ok()?;
+        return Some((headers, &part[pos + 4..]));
+    }
+    if let Some(pos) = part.windows(2).position(|window| window == b"\n\n") {
+        let headers = std::str::from_utf8(&part[..pos]).ok()?;
+        return Some((headers, &part[pos + 2..]));
+    }
+    None
+}
+
+fn parse_form_field_name(headers: &str) -> Result<Option<String>, Answer> {
+    for line in headers.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some((header_name, header_value)) = line.split_once(':') else {
+            continue;
+        };
+        if !header_name
+            .trim()
+            .eq_ignore_ascii_case("content-disposition")
+        {
+            continue;
+        }
+        let mut segments = split_semicolon_params(header_value);
+        let Some(disposition) = segments.next() else {
+            return Err(invalid_multipart());
+        };
+        if !disposition.trim().eq_ignore_ascii_case("form-data") {
+            return Ok(None);
+        }
+        let mut field_name = None;
+        let mut is_file = false;
+        for param in segments {
+            let Some((key, val)) = param.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("name") {
+                field_name = Some(unquote_param(val.trim()));
+            } else if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*")
+            {
+                is_file = true;
+            }
+        }
+        if is_file {
+            return Ok(None);
+        }
+        return Ok(field_name.filter(|name| !name.is_empty()));
+    }
+    Ok(None)
+}
+
+fn split_semicolon_params(input: &str) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts.into_iter()
+}
+
+fn unquote_param(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn percent_encode_into(out: &mut String, input: &str) {
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +648,55 @@ mod tests {
         assert_eq!(steps[4].spec["input"]["final_stop"], true);
         assert_eq!(steps[5].name, "verify-unit");
         assert_eq!(steps[5].spec["expect"]["active_state"], "inactive");
+    }
+
+    #[test]
+    fn decodes_valid_multipart_form_fields_into_urlencoded() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(r#"Multipart/Form-Data; boundary="orbit-fields""#),
+        );
+        let body = concat!(
+            "--orbit-fields\r\n",
+            "Content-Disposition: form-data; name=\"target_type\"\r\n\r\n",
+            "node\r\n",
+            "--orbit-fields\r\n",
+            "Content-Disposition: form-data; name=\"target_id\"\r\n\r\n",
+            "1\r\n",
+            "--orbit-fields\r\n",
+            "Content-Disposition: form-data; name=\"command[]\"\r\n\r\n",
+            "/bin/true\r\n",
+            "--orbit-fields\r\n",
+            "Content-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "ignored-file\r\n",
+            "--orbit-fields--\r\n",
+        );
+
+        let encoded = decode_multipart_form(&headers, body.as_bytes()).unwrap();
+        assert_eq!(
+            encoded,
+            "target_type=node&target_id=1&command%5B%5D=%2Fbin%2Ftrue"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_unterminated_multipart_bodies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=fields"),
+        );
+
+        let empty = decode_multipart_form(&headers, b"").unwrap_err();
+        assert_eq!(empty.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let truncated = decode_multipart_form(
+            &headers,
+            b"--fields\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nworker\r\n",
+        )
+        .unwrap_err();
+        assert_eq!(truncated.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
