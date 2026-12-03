@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::activity_http::{self, Answer};
+use crate::families::core_ops::vault_public;
 use crate::families::database::{public_sql, server_close, user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
@@ -49,9 +50,18 @@ pub(crate) enum Operation {
         input: user_create::Input,
     },
     #[serde(rename = "database_server_close")]
-    ServerClose { slug: String, server: i64 },
+    ServerClose {
+        slug: String,
+        server: i64,
+    },
     #[serde(rename = "database_server_destroy")]
-    ServerDestroy { slug: String, server: i64 },
+    ServerDestroy {
+        slug: String,
+        server: i64,
+    },
+    Vault {
+        input: vault_public::Admission,
+    },
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
@@ -163,6 +173,10 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     slug,
                 )
                 .await
+            }
+            Operation::Vault { input } => {
+                vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

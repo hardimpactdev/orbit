@@ -61,12 +61,17 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
+            'vault:sync' => ['vault', 'vault.sync'],
         ],
         'PATCH' => [
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
+            'vault:destroy' => ['vault', 'vault.teardown'],
+        ],
+        'PUT' => [
+            'vault:setup' => ['vault', 'vault.setup'],
         ],
     ];
 

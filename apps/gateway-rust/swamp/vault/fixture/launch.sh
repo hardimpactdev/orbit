@@ -8,23 +8,21 @@ export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config"
 export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 DENO_DIR="$base/swamp/deno-cache"
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR"
-if [[ $owner == stock-php ]]; then
-    cd "$base/repo"
-    swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
-    cp -a "$base/stock-swamp/"{workflows,extensions} .
-    mkdir -p "$SWAMP_HOME" grants
-    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
-    "$SWAMP_HOME/deno/deno" cache extensions/behaviors/operations/vault-sync/mod.ts >"$base/deno.log" 2>&1
-    swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
-    cp "$base/grants/"*.yaml grants/
-    for pair in serve-driver:user:nckrtl user-run:user:orbit-gateway user-read:user:orbit-gateway-read worker-access:worker:vaultproof; do
-        name=${pair%%:*}
-        principal=${pair#*:}
-        swamp access token mint "$name" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
-        swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
-    done
-    swamp worker token create vault-proof-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
-fi
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+cp -a "$base/stock-swamp/"{workflows,extensions} .
+mkdir -p "$SWAMP_HOME" grants
+cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+"$SWAMP_HOME/deno/deno" cache extensions/behaviors/operations/vault-sync/mod.ts >"$base/deno.log" 2>&1
+swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
+cp "$base/grants/"*.yaml grants/
+for pair in serve-driver:user:nckrtl user-run:user:orbit-gateway user-read:user:orbit-gateway-read worker-access:worker:vaultproof; do
+    name=${pair%%:*}
+    principal=${pair#*:}
+    swamp access token mint "$name" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
+    swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
+done
+swamp worker token create vault-proof-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 
 timeout --kill-after=5 600 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
 set -Eeuo pipefail

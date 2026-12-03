@@ -12,6 +12,8 @@ mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
+mod vault_catalog;
+pub(crate) mod vault_public;
 mod vault_retention;
 pub(crate) mod websocket_admission;
 
@@ -84,7 +86,9 @@ pub(crate) fn register_analytics_disable(routing: &mut Routing) {
 
 pub(crate) fn register_vault(routing: &mut Routing) {
     routing.api(|route| {
-        route.delete("/v1/vault", vault_retention::retain);
+        route.put("/v1/vault", vault_public::dispatch);
+        route.post("/v1/vault/sync", vault_public::dispatch);
+        route.delete("/v1/vault", vault_public::dispatch);
     });
 }
 

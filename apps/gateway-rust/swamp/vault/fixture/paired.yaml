@@ -55,16 +55,9 @@ jobs:
               assert leg["edited_existing_cipher"] is True and leg["deleted_existing_cipher"] is True
               assert leg["replaced_trashed_cipher"] is True and leg["adopted_kept_marker"] is True
               assert leg["released"] is True
-              if owner == "stock-php":
-                  assert leg["fault_runs"] == []
-              else:
-                  assert set(leg["fault_runs"]) == {"setup", "sync"}
-                  assert all(run.startswith("engine-") for run in leg["fault_runs"].values())
+              assert leg["multi_item_reconciliation"] and leg["teardown_deleted"] and leg["teardown_retained"]
               for run in (leg["setup_run"], leg["sync_run"], leg["edit_run"], leg["replace_run"], leg["adopt_run"], leg["delete_run"]):
-                  if owner == "stock-php":
-                      UUID(run)
-                  else:
-                      assert run.startswith("engine-")
+                  UUID(run)
           print("paired observations verified" if len(owners) == 2 else "stock observation verified")
           PYTHON
   - name: verify-observations

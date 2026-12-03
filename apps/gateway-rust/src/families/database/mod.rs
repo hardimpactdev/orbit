@@ -101,6 +101,8 @@ async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::De
         .transpose()
 }
 
+pub(crate) use create::object;
+
 #[cfg(test)]
 mod tests {
     #[test]

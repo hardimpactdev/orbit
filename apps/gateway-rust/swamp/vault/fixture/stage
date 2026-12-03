@@ -54,7 +54,7 @@ if [[ $mode == pair ]]; then
     remote chmod 700 "$base/bundle/worker" "$base/bundle/nats"
     git archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/rust"
 fi
-git archive "$stock" swamp/workflows/workflow-operation-vault-{setup,sync}.yaml swamp/extensions/behaviors/operations/vault-sync     | remote tar -xf - --strip-components=1 -C "$base/bundle/stock-swamp"
+git archive "$stock" swamp/workflows/workflow-operation-vault-{setup,sync,teardown}.yaml swamp/extensions/behaviors/operations/vault-sync     | remote tar -xf - --strip-components=1 -C "$base/bundle/stock-swamp"
 
 grants=$(mktemp -d)
 trap 'rm -rf -- "$grants"; cleanup' EXIT

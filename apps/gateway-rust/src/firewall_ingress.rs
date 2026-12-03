@@ -118,6 +118,10 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                             .await,
                     )
                 };
+                if !forward_peer {
+                    app.scope(async || laravel::task::spawn(crate::families::core_ops::vault_public::drain_copies()))
+                        .await;
+                }
                 if !forward_peer && crate::broadcast_stage::enabled() {
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;
@@ -257,7 +261,15 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .path()
             .strip_prefix("/api/v1/database-servers/")
             .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
-    if !public_write && !public_websocket && !public_database_user && !public_database_server {
+    let public_vault = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && matches!(
+            (request.method(), path),
+            (
+                &axum::http::Method::PUT | &axum::http::Method::DELETE,
+                "/api/v1/vault"
+            ) | (&axum::http::Method::POST, "/api/v1/vault/sync")
+        );
+    if !public_write && !public_websocket && !public_database_user && !public_database_server && !public_vault {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

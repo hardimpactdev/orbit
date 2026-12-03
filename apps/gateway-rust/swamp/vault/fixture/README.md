@@ -12,9 +12,9 @@ Stage the `vaultwarden` executable and `libmariadb.so.3` from the Linux AMD64 `v
 
 ## Gateway proof
 
-`paired.yaml` runs `vault.setup` and `vault.sync` through ordinary Gateway requests in separate stock and Rust fixtures. It uses the pinned Bitwarden CLI to check the private collection independently. The setup probe must be absent before sync starts. Sync verifies the Database item against its Gateway ledger and fixture credentials after create, edit, trashed-item replacement, marker adoption, and delete. The Rust leg also injects one failed CLI create before setup and one before sync. Each failure must settle, leave the collection unchanged, release the fence, and allow the ordinary request to succeed on retry.
+`paired.yaml` runs setup, sync and teardown through the public routes in separate stock and Rust fixtures. It uses the pinned Bitwarden CLI to check the private collection independently. The setup probe must be absent before sync starts. Sync verifies the Database item against its Gateway ledger and fixture credentials after create, edit, trashed-item replacement, marker adoption and delete. The fixture also drives multi-item reconciliation and both teardown forms over MCP.
 
-`stage` uses an asset directory with `vaultwarden-bin`, `libmariadb.so.3`, `bitwarden/node_modules`, and the checksum-verified `nats-server-v2.15.2-linux-amd64.tar.gz`. It archives both Gateway revisions and starts each fixture inside its own namespace. The candidate worker must advertise `vault.setup.r1` and `vault.sync.r1` for the same SQLite store.
+`stage` uses an asset directory with `vaultwarden-bin`, `libmariadb.so.3`, `bitwarden/node_modules`, and the checksum-verified `nats-server-v2.15.2-linux-amd64.tar.gz`. It archives both Gateway revisions and starts each fixture inside its own namespace. The candidate serves PHP, a keyless Rust listener and a private Rust worker backed by the same SQLite store.
 
 ```bash
 ./stage <stock-commit> <candidate-commit> <rust-worker-binary> <asset-directory>
@@ -22,3 +22,4 @@ Stage the `vaultwarden` executable and `libmariadb.so.3` from the Linux AMD64 `v
 ```
 
 The stock-only run records baseline evidence. Both modes remove the namespaces and all staged files after a successful or failed run.
+
