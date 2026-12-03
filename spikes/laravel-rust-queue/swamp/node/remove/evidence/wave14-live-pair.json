@@ -1,0 +1,72 @@
+{
+  "artifact_sha256": {
+    "executor": "0a7c8866b362ce1f186c8655ee3a6af3e2220808d02847ef8b8a0f96d5cf0fd5",
+    "rust_worker": "e7caccce51f484e8b786234e383d6d3231f65e1b0e74c01c5c50da8109a2ba63"
+  },
+  "assertion": {
+    "expected": "Both owners return the same offline removal result and replay before and after deletion. Hub peer membership, peer file and DNS observations match the admitted state.",
+    "job": "compare",
+    "observed": "passed",
+    "step": "parity"
+  },
+  "base_commit": "2e411d3b60fe26645c056d97708021737d9dbad6",
+  "expected_signed_exchanges": {
+    "rust": {
+      "orders": 5,
+      "reads": 22,
+      "receipts": 5
+    },
+    "stock_php": {
+      "orders": 0,
+      "reads": 0,
+      "receipts": 0
+    }
+  },
+  "final_disk_use_percent": {
+    "nested_pool": 57,
+    "workspace": 47
+  },
+  "public_results_equal": true,
+  "run_id": "10161400-87eb-4f6e-8169-7c5f198281e2",
+  "rust": {
+    "hold_released": true,
+    "independent_effects": true,
+    "no_departing_node_access": true,
+    "receipt_bindings_verified": true,
+    "replay_after_deletion": true,
+    "replay_same_operation": true,
+    "signed_orders": 5,
+    "signed_reads": 22,
+    "signed_receipts": 5,
+    "status": "succeeded",
+    "terminal_ms": 7363
+  },
+  "scenario_id": "node-remove-offline-roleless-peer",
+  "secrets_recorded": false,
+  "source_commit": "440fcef6d2ec0cf8da93cf929b996665baddcbeb",
+  "stock_php": {
+    "hold_released": true,
+    "independent_effects": true,
+    "native_job": "remove",
+    "native_run_id": "67b03393-68e7-40d1-9299-9d0e6bd0d5ad",
+    "native_step": "Confirm Node removal",
+    "no_departing_node_access": true,
+    "replay_after_deletion": true,
+    "replay_same_operation": true,
+    "signed_orders": 0,
+    "signed_reads": 0,
+    "signed_receipts": 0,
+    "status": "succeeded",
+    "terminal_ms": 21066
+  },
+  "teardown": {
+    "fixture_cgroups_left": 0,
+    "fixture_roots_left": 0,
+    "host_lock": "wave12-nested-gateway.lock",
+    "job": "cleanup",
+    "observed": "passed",
+    "step": "zero leftovers"
+  },
+  "verified_at": "2026-12-03T02:18:18Z",
+  "workflow": "spikes/laravel-rust-queue/swamp/node/remove/paired.yaml"
+}

@@ -243,15 +243,11 @@
       ]
     },
     "node.remove": {
-      "blockers": [
-        "The candidate now carries a guarded peer revision and desired ListenPort and FwMark. Focused executor tests exercise drift repair, readback and replay. Live Hub qualification is pending.",
-        "The removal graph must bind the guarded Hub configuration and peer-file changes and authoritative DNS observations on a disposable Hub.",
-        "Direct PHP admission, durable receipt-bound worker, stock terminal projection, and a live paired proof with verified teardown remain pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "eda07ed880c16375051f69160fc19ea0f93f0f75",
+        "blob_sha": "c7f07df748cba03e773771a992cd45345c23975a",
         "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove-review.md",
         "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove.mmd",
         "revision": "R2",
@@ -260,19 +256,19 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "8615406451619ac707d7cf379aa5458bff74df82",
+        "commit": "440fcef6d2ec0cf8da93cf929b996665baddcbeb",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/remove.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.remove",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-remove-offline-roleless-peer",
@@ -283,6 +279,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/remove/proof.yaml"
+        },
+        {
+          "case_id": "node-remove-offline-roleless-peer",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/remove/evidence/wave14-live-pair.json",
+          "notes": "The live stock PHP and Rust pair matched the offline result, replay before and after deletion, independent Hub effects, and retained neighbor state. All fixture roots and cgroups were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "10161400-87eb-4f6e-8169-7c5f198281e2",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:18:18Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/remove/paired.yaml"
         }
       ]
     },
@@ -723,5 +729,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T23:49:26Z"
+  "updated_at": "2026-12-03T02:18:18Z"
 }
