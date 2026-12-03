@@ -38,6 +38,11 @@ import sqlite3, sys
 with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
     for row in db.execute("SELECT kind, status, error_code, failed_step, current_step FROM operations"):
         print(row, file=sys.stderr)
+    for (detail,) in db.execute("SELECT json_extract(state,'$.native_failure.detail') FROM operations WHERE kind='tasks.publish'"):
+        for finding in ("the copy has no .env file", "no pull request text", "the copy check read another range",
+                        "tasks.publish_secret_unchecked", "permissions", "could not resolve", "unavailable"):
+            if finding in (detail or ""):
+                print("publication detail:", finding, file=sys.stderr)
     for row in db.execute("SELECT name, status, sends, error_code FROM operation_engine_steps"):
         print(row, file=sys.stderr)
 PY
@@ -52,7 +57,17 @@ PY
 )
             if [[ -n $native ]]; then
                 swamp workflow history logs "$native" --repo-dir "$base/repo" --json >"$base/native-history.json" 2>/dev/null || true
-                grep -oE 'ansible-playbook|UNREACHABLE|Permission denied|Invalid permissions|missing asset|No such file or directory|tasks\.[a-z_]+|unsupported [a-z_]+' "$base/native-history.json" | sort -u >&2 || true
+                grep -oE 'ansible-playbook|UNREACHABLE|Permission denied|Invalid permissions|missing asset|No such file or directory|tasks\.[a-z_]+|unsupported [a-z_]+|the copy has no \.env file|no pull request text|the copy check read another range' "$base/native-history.json" | sort -u >&2 || true
+                python3 - "$base/repo" "$native" <<'PY_STATUS'
+from pathlib import Path
+import sys
+import yaml
+p = next(Path(sys.argv[1]).rglob("workflow-run-" + sys.argv[2] + ".yaml"), None)
+if p is not None:
+    run = yaml.safe_load(p.read_text())
+    for i, job in enumerate(run["jobs"]):
+        print("job", i, job["status"], [step["status"] for step in job["steps"]], file=sys.stderr)
+PY_STATUS
             fi
         fi
     fi
