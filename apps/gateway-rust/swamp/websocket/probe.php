@@ -213,7 +213,7 @@ received($original, 'before');
     'sync' => ['POST', 'websocket-sync', ['json' => (object) []]],
     'app_create' => ['POST', 'websocket-apps', ['json' => ['name' => 'added-'.$name]]],
     'app_destroy' => ['DELETE', 'websocket-apps/'.$name, []],
-    'app_rotate' => ['POST', 'websocket-apps/'.$name.'/rotate', []],
+    'app_rotate' => ['POST', 'websocket-apps/'.$name.'/rotate', ['json' => (object) []]],
 };
 $options['headers'] = ['Idempotency-Key' => $name];
 $command = 'websocket:'.str_replace('_', ':', $operation);
