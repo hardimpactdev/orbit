@@ -39,6 +39,7 @@ mod gateway_sqlite_write;
 mod mcp;
 mod operation_show;
 mod php_json;
+mod public_http;
 mod read_audit;
 mod record_broadcast;
 mod route_create;

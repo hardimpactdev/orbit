@@ -17,19 +17,17 @@
 
 use std::net::SocketAddr;
 
-use laravel::axum::Extension;
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::activity_http::{Answer, error, request_id, respond};
+use crate::activity_http::{Answer, error};
 use crate::engine::{self, WRITER};
 #[cfg(test)]
 use crate::firewall::fingerprint_for;
 use crate::firewall::{self, Admission, Created, Kind};
-use crate::firewall_ingress::PhpIngress;
 
 /// The validated selection: RemoveFirewallRuleRequest::filters().
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,14 +50,11 @@ pub struct RuleRow {
 pub async fn remove(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    ingress: Option<Extension<PhpIngress>>,
+    uri: laravel::axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request_id = request_id(&headers);
-    let key = firewall::IdempotencyKey::from_http(&headers, ingress);
-    let (status, body) = admitted(peer, &node, &body, key, &request_id).await;
-    respond(status, &request_id, body)
+    firewall::http(Kind::Remove, peer, node, uri, headers, body).await
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
@@ -151,14 +146,14 @@ async fn admit(
         }
     };
     let mut input = intent(&rule, target.id, prelude.consumer, retain);
-    let workflow =
-        match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), target.id, &mut input) {
-            Ok(workflow) => workflow,
-            Err(answer) => {
-                tx.rollback().await?;
-                return Ok((answer, None));
-            }
-        };
+    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, target.id, &mut input).await?
+    {
+        Ok(workflow) => workflow,
+        Err(answer) => {
+            tx.rollback().await?;
+            return Ok((answer, None));
+        }
+    };
     let lock_key = format!("node_firewall:{}", target.id);
     let id = match firewall::create_operation(
         &mut tx,
@@ -194,7 +189,7 @@ async fn admit(
         .bind(rule.id)
         .statement()
         .await?;
-    crate::firewall_swamp::start(&mut tx, id, target.id, workflow.as_deref()).await?;
+    crate::firewall_swamp::start(&mut tx, id, target.id, workflow).await?;
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((

@@ -16,8 +16,10 @@ cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp/ssh/models/. exten
 cp "$B/php/swamp/workflows/workflow-operation-firewall-direct.yaml" workflows/
 printf 'trustedCollectives: [swamp, nckrtl]\n' >> .swamp.yaml
 swamp access token mint gateway --principal user:legacy-fixture --duration 1h --json >/dev/null
-swamp access token reveal gateway --yes --json | jq -er '.token // .credential // .value' >"$D/keys/gateway-token"
-swamp worker token create worker --duration 1h --json | jq -er '.token' >"$D/keys/enroll-token"
+swamp access token reveal gateway --yes --json |
+    python3 -c 'import json, sys; data = json.load(sys.stdin); print(next(data[k] for k in ("token", "credential", "value") if data.get(k)))' >"$D/keys/gateway-token"
+swamp worker token create worker --duration 1h --json |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])' >"$D/keys/enroll-token"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit -addext 'subjectAltName=DNS:swamp.orbit' -keyout "$D/keys/swamp-key" -out "$D/keys/swamp-cert" 2>/dev/null
 setsid swamp serve --repo-dir "$PWD" --host 127.0.0.1 --port 19090 --no-schedule --remote-only --auth-mode token --admins user:legacy-fixture --trusted-hosts swamp.orbit --trust-proxy </dev/null >"$D/serve.log" 2>&1 &
 for _ in {1..120}; do curl -fsS --noproxy '*' http://127.0.0.1:19090/ready >/dev/null 2>&1 && break; sleep .25; done

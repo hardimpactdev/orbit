@@ -57,6 +57,8 @@ case $action in
     init)
         php artisan migrate --force --path=database/migrations/2027_04_02_000000_create_rust_firewall_notices.php
         php artisan migrate --force --path=database/migrations/2027_04_02_000001_create_rust_firewall_starts.php
+        php artisan migrate --force --path=database/migrations/2027_04_02_000001_create_rust_task_cancel_effects.php
+        php artisan migrate --force --path=database/migrations/2027_04_03_000100_create_rust_cluster_router_unset_notices.php
         php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
         echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
         launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
@@ -82,7 +84,7 @@ case $action in
     rust-process) ORBIT_RUST_HOST_CONTROL=true "$B/routing/start" "$D" "$B" php;;
     fault-ingress)
         fault_socket="$R/lost-start.sock"
-        launch fault-ingress env SPIKE_FAULT=start-publish-lost SPIKE_FIREWALL_SOCKET="$fault_socket" "$B/rust-gateway" serve
+        launch fault-ingress env -u APP_KEY -u APP_PREVIOUS_KEYS SPIKE_FAULT=start-publish-lost ORBIT_RUST_LISTEN_SOCKET="$fault_socket" "$B/rust-gateway" serve
         for _ in {1..100}; do test -S "$fault_socket" && break; sleep .1; done
         test -S "$fault_socket"
         WORKER_PROOF_FIREWALL_SOCKET="$fault_socket" "$B/routing/start" "$D" "$B" rust

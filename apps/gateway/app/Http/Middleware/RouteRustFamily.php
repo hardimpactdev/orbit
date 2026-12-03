@@ -27,7 +27,7 @@ use App\Http\Requests\Routes\StoreRouteRequest;
 use App\Http\Requests\Routes\UpdateRouteRequest;
 use App\Http\Requests\Schedules\EmptyScheduleRequest;
 use App\Http\Responses\ApiErrorResponse;
-use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Infrastructure\Http\PassThroughCurlFactory;
 use App\Infrastructure\Processes\CommandDeadline;
 use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
@@ -37,7 +37,11 @@ use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
+use GuzzleHttp\Exception\ConnectTimeoutException;
+use GuzzleHttp\Handler\CurlHandler;
+use GuzzleHttp\TransferStats;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Http;
@@ -48,6 +52,70 @@ use Symfony\Component\HttpFoundation\Response;
 final readonly class RouteRustFamily
 {
     public function __construct(private CommandDeadline $deadline) {}
+
+    private const array PUBLIC_OPERATIONS = [
+        'POST' => [
+            'firewall:allow' => ['firewall', 'firewall.allow'],
+            'firewall:deny' => ['firewall', 'firewall.deny'],
+            'firewall:remove' => ['firewall', 'firewall.remove'],
+        ],
+    ];
+
+    /** @return array{family: string, socket: string}|null */
+    public static function publicBackend(Request $request): ?array
+    {
+        $route = $request->route();
+        $name = $route instanceof Route ? $route->getName() : null;
+        $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name] ?? null);
+        if ($capability === null || RustGatewayRouting::excludes($capability[1])) {
+            return null;
+        }
+
+        $family = $capability[0];
+        $socket = RustGatewayRouting::socket($family);
+
+        return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
+    }
+
+    public function passThrough(Request $request, string $family, string $socket): Response
+    {
+        $request->attributes->set('orbit.public_passthrough', true);
+        $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
+        foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
+            if ($request->headers->has($name)) {
+                $headers[$name] = $request->headers->all($name);
+            }
+        }
+
+        $connectionError = null;
+        $target = $request->getRequestUri();
+        try {
+            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
+                ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
+                ->withOptions([
+                    'expect' => false,
+                    'proxy' => '',
+                    'on_stats' => static function (TransferStats $stats) use (&$connectionError): void {
+                        $connectionError = $stats->getHandlerErrorData();
+                    },
+                    'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
+                    'body' => $request->getContent(),
+                ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
+        } catch (ConnectionException|RequestException $exception) {
+            // These failures occur before the request can reach Rust.
+            $request->attributes->set('orbit.audit_connect_failure', $connectionError === 7
+                || $exception->getPrevious() instanceof ConnectTimeoutException);
+            $code = $family.'.gateway_unavailable';
+            $request->attributes->set('orbit.error_code', $code);
+
+            return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
+        }
+
+        return response($upstream->body(), $upstream->status(), array_intersect_key(
+            array_change_key_case($upstream->headers()),
+            array_fill_keys(['content-type', 'x-orbit-request-id', 'location', 'retry-after', 'cache-control'], true),
+        ));
+    }
 
     /** @param Closure(Request): Response $next */
     public function handle(Request $request, Closure $next, string $family): Response
@@ -243,10 +311,6 @@ final readonly class RouteRustFamily
                 return ApiErrorResponse::make($request, 'route.rust_scope_unsupported', 'This Route is outside the configured Rust handler scope.', [], 422);
             }
             $body = json_encode($plan, JSON_THROW_ON_ERROR);
-        } elseif ($family === 'firewall' && ! $request->isMethodSafe()) {
-            $query = $request->server->getString('QUERY_STRING');
-            // Firewall writes consume parsed FormRequest input. Retry identity uses the public request below.
-            $body = json_encode((object) $request->all(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
         } else {
             $query = $request->server->getString('QUERY_STRING');
             $body = $request->getContent();
@@ -258,10 +322,6 @@ final readonly class RouteRustFamily
             'X-Orbit-Request-Id' => $request->attributes->getString('orbit.request_id'),
         ];
         $start = StartsOperation::forRoute($route);
-        $node = $route->parameter('node');
-        if ($family === 'firewall' && $node instanceof Node && $start !== null && config()->string('orbit.rust_engine_socket') !== '') {
-            $headers['X-Orbit-Firewall-Swamp'] = RustFirewallStarts::context($node, $start->kind);
-        }
         if ($start?->keyed) {
             $identity = HandleOperationIdempotency::identity($request, $route, $start);
             if ($identity !== null) {

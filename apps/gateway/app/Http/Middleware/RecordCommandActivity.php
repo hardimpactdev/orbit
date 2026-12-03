@@ -19,6 +19,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Processes\ProcessOperationException;
 use App\Domain\Routes\RouteDomain;
 use App\Domain\Schedules\ScheduleTargetType;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitBranchName;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tools\ToolOperationException;
@@ -101,6 +102,33 @@ final readonly class RecordCommandActivity
         if ($route instanceof Route) {
             ActivityBroadcaster::deferRoutedFirewallBroadcasts($route->getName() ?? '');
         }
+        $backend = RouteRustFamily::publicBackend($request);
+        if ($backend !== null) {
+            try {
+                $response = app(RouteRustFamily::class)->passThrough($request, $backend['family'], $backend['socket']);
+            } catch (ResourceOperationException $exception) {
+                // A spent command deadline refuses the request before the socket dispatch.
+                $this->fail($this->start($request), $request, $exception, $startedAt);
+
+                throw $exception;
+            }
+
+            if ($request->attributes->getBoolean('orbit.audit_connect_failure')) {
+                $activity = $this->start($request);
+                $route = $request->route();
+                $selector = $route instanceof Route ? $route->parameter('node') : null;
+                if ($route instanceof Route && $activity->caller_node_id !== null && is_string($selector) && ctype_digit($selector)) {
+                    $node = Node::query()->find($selector);
+                    if ($node instanceof Node) {
+                        $route->setParameter('node', $node);
+                    }
+                }
+                $this->complete($activity, $request, $response, $startedAt);
+            }
+
+            return $response;
+        }
+
         $activity = $this->start($request);
         // A persisted `running` row is ended at shutdown if a fatal error stops the request first.
         $shutdown = $activity->exists ? ActivityShutdownFinalizer::arm($activity) : null;

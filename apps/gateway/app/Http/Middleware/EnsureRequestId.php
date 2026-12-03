@@ -28,7 +28,9 @@ final class EnsureRequestId
 
         try {
             $response = $next($request);
-            $response->headers->set('X-Orbit-Request-Id', $requestId);
+            if (! $request->attributes->getBoolean('orbit.public_passthrough') || ! $response->headers->has('X-Orbit-Request-Id')) {
+                $response->headers->set('X-Orbit-Request-Id', $requestId);
+            }
 
             if ($response instanceof StreamedResponse) {
                 RequestLogContext::retainForStream($response, $requestId);

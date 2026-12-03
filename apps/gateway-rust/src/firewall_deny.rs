@@ -14,28 +14,23 @@
 
 use std::net::SocketAddr;
 
-use laravel::axum::Extension;
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::Value;
 
-use crate::activity_http::{Answer, error, request_id, respond};
+use crate::activity_http::{Answer, error};
 use crate::firewall::{self, Admission, Kind};
-use crate::firewall_ingress::PhpIngress;
 
 pub async fn deny(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    ingress: Option<Extension<PhpIngress>>,
+    uri: laravel::axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request_id = request_id(&headers);
-    let key = firewall::IdempotencyKey::from_http(&headers, ingress);
-    let (status, body) = admitted(peer, &node, &body, key, &request_id).await;
-    respond(status, &request_id, body)
+    firewall::http(Kind::Deny, peer, node, uri, headers, body).await
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.

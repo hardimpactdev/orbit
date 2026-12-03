@@ -758,10 +758,7 @@ mod tests {
         let rejection = laravel::axum::Json::<CreateRequest>::from_request(request, &()).await;
         assert!(rejection.is_err());
         let reply = create(
-            Extension(PhpIngress {
-                fingerprint: None,
-                swamp: None,
-            }),
+            Extension(PhpIngress { fingerprint: None }),
             HeaderMap::new(),
             rejection,
         )

@@ -5,9 +5,7 @@ declare(strict_types=1);
 use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
-use App\Domain\Operations\OperationRequestFingerprint;
 use App\Domain\Shared\ResourceOperationException;
-use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -21,6 +19,7 @@ use App\Models\Operation;
 use App\Models\Process;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
@@ -40,7 +39,7 @@ beforeEach(function (): void {
     $this->allow = '/api/v1/nodes/'.$this->target->id.'/firewall-rules/allow';
 });
 
-it('stages the PHP firewall Activity around the forwarded admission', function (): void {
+it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
     Http::fake(function () use ($responseLock): PromiseInterface {
@@ -53,7 +52,7 @@ it('stages the PHP firewall Activity around the forwarded admission', function (
         } finally {
             fclose($drain);
         }
-        expect(DB::table('rust_broadcast_outbox')->pluck('event')->all())->toBe(['activity.created']);
+        expect(DB::table('rust_broadcast_outbox')->pluck('event')->all())->toBe([]);
 
         return Http::response(['data' => ['id' => 77]], 202);
     });
@@ -69,10 +68,10 @@ it('stages the PHP firewall Activity around the forwarded admission', function (
         fclose($drain);
     }
     expect(DB::table('rust_broadcast_outbox')->orderBy('id')->pluck('event')->all())
-        ->toBe(['activity.created', 'activity.updated']);
+        ->toBe([]);
 });
 
-it('serves firewall in PHP by default and resumes it when the family setting is cleared', function (): void {
+it('serves firewall reads in PHP regardless of the switch', function (): void {
     Http::fake();
     expect(config('orbit.rust_families'))->toBe('');
     $url = '/api/v1/firewall-rules?node='.$this->target->id;
@@ -83,7 +82,7 @@ it('serves firewall in PHP by default and resumes it when the family setting is 
     $this->getJson($url)->assertOk();
     config(['orbit.rust_families' => '']);
     $this->getJson($url)->assertOk()->assertJsonPath('data.0.node_id', $this->target->id);
-    Http::assertSentCount(1);
+    Http::assertNothingSent();
 });
 
 it('keeps Tool and Cluster requests on the public Gateway admission path', function (): void {
@@ -114,12 +113,12 @@ it('keeps node add on PHP when the Node family is enabled', function (): void {
     Http::assertNothingSent();
 });
 
-it('forwards the matched route, normalized input and socket peer, preserving the public response and one Activity', function (): void {
+it('forwards the encoded target, raw body and original peer and leaves Activity to Rust', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     $id = '11111111-2222-4333-8444-555555555555';
     $json = '{ "port": "9001", "label": "untrimmed  " }';
     Http::fake(fn () => Http::response(['data' => ['id' => 77], 'meta' => ['request_id' => $id]], 202,
-        ['X-Orbit-Spike-Handler' => 'private']));
+        ['X-Orbit-Spike-Handler' => 'private', 'X-Orbit-Request-Id' => $id]));
 
     $this->call('POST', $this->allow.'?test=a%2Bb&test=c', server: [
         'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json',
@@ -129,59 +128,48 @@ it('forwards the matched route, normalized input and socket peer, preserving the
     ], content: $json)->assertAccepted()->assertHeader('X-Orbit-Request-Id', $id)
         ->assertHeaderMissing('X-Orbit-Spike-Handler')->assertJsonPath('data.id', 77);
 
-    $fingerprint = app(OperationRequestFingerprint::class)->make($this->caller, 'firewall:allow', [
-        'node' => $this->target, 'firewall_action' => 'allow',
-    ], $json, new StartsOperation('firewall.allow'));
     Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
         && $request->url() === 'http://127.0.0.1'.$this->allow.'?test=a%2Bb&test=c'
-        && $request->data() === ['port' => '9001', 'label' => 'untrimmed', 'test' => 'c']
+        && $request->body() === $json
         && $request->hasHeader('Idempotency-Key', 'repeat.1')
-        && $request->header('X-Orbit-Ingress-Fingerprint') === [$fingerprint]
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->hasHeader('X-Orbit-Request-Id', $id)
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]
         && ! $request->hasHeader('Authorization') && ! $request->hasHeader('X-Forwarded-For'));
-    $activity = Activity::query()->where('request_id', $id)->sole();
-    expect($activity->command)->toBe('firewall:allow')->and($activity->caller_node_id)->toBe($this->caller->id)
-        ->and($activity->target_node_id)->toBe($this->target->id)->and($activity->status)->toBe('succeeded');
+    expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
 });
 
-it('uses form fields before query defaults and keeps the original retry fingerprint when only the query changes', function (): void {
+it('passes form bytes and query independently', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
-    $form = ['source' => 'any', 'label' => '   '];
-    $server = ['CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'HTTP_IDEMPOTENCY_KEY' => 'form-retry'];
-    $post = fn (string $port, string $raw) => $this->call('POST', $this->allow.'?port='.$port.'&source=ignored', $form, server: $server, content: $raw)->assertOk();
-    $post('9090', 'source=any&label=+++');
-    $post('9091', 'source=any&label=+++');
-    $post('9090', 'source=any&label=%20%20%20');
+    $this->call('POST', $this->allow.'?port=9090&source=ignored', server: [
+        'CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'HTTP_IDEMPOTENCY_KEY' => 'form-retry',
+    ], content: 'source=any&label=+++')->assertOk();
 
-    [$first, $newQuery, $differentBytes] = Http::recorded()->pluck(0);
-    expect($first->data())->toBe(['source' => 'any', 'label' => null, 'port' => '9090'])
-        ->and($newQuery['port'])->toBe('9091')
-        ->and($differentBytes->data())->toBe($first->data())
-        ->and($first->header('X-Orbit-Ingress-Fingerprint')[0])->toMatch('/\A[0-9a-f]{64}\z/')
-        ->and($newQuery->header('X-Orbit-Ingress-Fingerprint'))->toBe($first->header('X-Orbit-Ingress-Fingerprint'))
-        ->and($differentBytes->header('X-Orbit-Ingress-Fingerprint'))->not->toBe($first->header('X-Orbit-Ingress-Fingerprint'));
+    Http::assertSent(fn (Request $request): bool => $request->body() === 'source=any&label=+++'
+        && str_ends_with($request->url(), '?port=9090&source=ignored')
+        && $request->hasHeader('Content-Type', 'application/x-www-form-urlencoded')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
 });
 
-it('does not turn a plain-text JSON payload into mutation inputs', function (): void {
+it('preserves the original media type and raw bytes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
     $this->call('POST', $this->allow, server: [
         'CONTENT_TYPE' => 'text/plain', 'HTTP_X_ORBIT_INGRESS_FINGERPRINT' => str_repeat('f', 64),
     ], content: '{"port":"9090"}')->assertOk();
-    Http::assertSent(fn (Request $request): bool => $request->body() === '{}' && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
+    Http::assertSent(fn (Request $request): bool => $request->body() === '{"port":"9090"}' && $request->hasHeader('Content-Type', 'text/plain'));
 });
 
-it('preserves backend error codes for clients and Activity', function (): void {
+it('preserves backend error codes without a second Activity', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['error' => ['code' => 'firewall.platform_unsupported', 'message' => 'Linux required.', 'details' => (object) []]], 422));
     $this->postJson($this->allow, ['port' => '9001'])->assertUnprocessable()
         ->assertJsonPath('error.code', 'firewall.platform_unsupported');
-    expect(Activity::query()->where('command', 'firewall:allow')->sole()->error_code)->toBe('firewall.platform_unsupported');
+    expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
 });
 
-it('announces the cached desired CLI version on a response served by Rust', function (): void {
+it('announces the cached desired CLI version on PHP firewall reads', function (): void {
     $peer = json_decode(file_get_contents(base_path('../../packages/php-sdk/fixtures/gateway/gateway-status/peer.json')), true, flags: JSON_THROW_ON_ERROR)['body']['data'];
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'app.version' => $peer['version']]);
     app()->instance(AgentDelivery::class, new AgentDelivery(resource_path('agent/frozen-manifest.json'), '/unused'));
@@ -190,16 +178,28 @@ it('announces the cached desired CLI version on a response served by Rust', func
 
     $this->getJson('/api/v1/firewall-rules', ['X-Orbit-Client-Version' => '0.1.0'])->assertOk()
         ->assertHeader('X-Orbit-Cli-Version', $peer['desired_fleet_state']['cli']['version']);
-    Http::assertSentCount(1);
+    Http::assertNothingSent();
 });
 
 it('answers an offline selected family without admitting the write through PHP', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
-    Http::fake(['*' => Http::failedConnection()]);
     $this->postJson($this->allow, ['port' => '9001'])->assertServiceUnavailable()
         ->assertJsonPath('error.code', 'firewall.gateway_unavailable');
-    expect(Operation::query()->count())->toBe(0)->and(FirewallRule::query()->count())->toBe(0)
-        ->and(Activity::query()->where('command', 'firewall:allow')->sole()->error_code)->toBe('firewall.gateway_unavailable');
+    $activity = Activity::query()->where('command', 'firewall:allow')->sole();
+    expect(Operation::query()->count())->toBe(0)
+        ->and(FirewallRule::query()->count())->toBe(0)
+        ->and($activity->error_code)->toBe('firewall.gateway_unavailable')
+        ->and($activity->target_node_id)->toBe($this->target->id);
+});
+
+it('leaves outcome and Activity ownership to Rust when the response is lost after dispatch', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => throw new ConnectionException('upstream response timed out'));
+    $this->postJson($this->allow, ['port' => '9001'], ['Idempotency-Key' => 'ambiguous-outcome'])
+        ->assertServiceUnavailable()->assertJsonPath('error.code', 'firewall.gateway_unavailable');
+
+    expect(Operation::query()->count())->toBe(0)
+        ->and(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
 });
 
 it('serves an excluded operation through PHP inside an enabled family', function (): void {
@@ -214,30 +214,24 @@ it('serves an excluded operation through PHP inside an enabled family', function
         ->assertJsonPath('error.code', 'validation.failed');
     Http::assertNothingSent();
 
-    $this->getJson('/api/v1/firewall-rules')->assertOk()->assertJsonPath('data.served_by', 'rust');
-    Http::assertSentCount(1);
-});
-
-it('validates access before the idempotency header and never sends invalid header values to the socket', function (mixed $key): void {
-    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
-    Http::fake();
-    $headers = ['Idempotency-Key' => $key];
-    $this->postJson($this->allow, ['port' => '9001'], $headers)
-        ->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
-    $this->caller->accessibleNodes()->detach();
-    $this->postJson($this->allow, ['port' => '9001'], $headers)
-        ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    $this->getJson('/api/v1/firewall-rules')->assertOk();
     Http::assertNothingSent();
-})->with(['empty' => [''], 'multiple' => [['first', 'second']], 'line break' => ["key\r\nX-Orbit-Ingress-Peer: 127.0.0.1"]]);
-
-it('only sends the trusted Gateway SSH capture or its public error to the private firewall handler', function (): void {
-    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_engine_socket' => '/test/worker.sock']);
-    Http::fake(fn () => Http::response(['data' => []]));
-    $this->postJson($this->allow, ['port' => '9001'], ['X-Orbit-Firewall-Swamp' => 'untrusted'])->assertOk();
-    $wire = Http::recorded()->first()[0]->header('X-Orbit-Firewall-Swamp')[0];
-    $captured = json_decode(base64_decode($wire, true), true, flags: JSON_THROW_ON_ERROR);
-    expect($captured['status'])->toBe(503)->and($captured['error']['code'])->toBe('swamp.ssh_target_unavailable');
 });
+
+it('forwards original peer identity through either MCP tool dispatcher', function (string $endpoint): void {
+    config(['app.url' => 'https://gateway.orbit', 'orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'validation.failed', 'message' => 'Invalid.', 'details' => []]], 422));
+    $call = ['name' => 'firewall-allow', 'arguments' => ['node' => $this->target->id, 'port' => '9001']];
+    $this->postJson('https://gateway.orbit'.$endpoint, [
+        'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+        'params' => $endpoint === '/mcp' ? $call : ['name' => 'execute_tools', 'arguments' => ['calls' => [$call]]],
+    ], ['X-Orbit-Ingress-Peer' => '10.44.0.33'])->assertOk();
+
+    Http::assertSentCount(1);
+    Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), $this->allow)
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]
+        && $request->hasHeader('X-Orbit-Client', 'mcp'));
+})->with(['/mcp', '/mcp/search']);
 
 it('keeps the original Swamp start durable when the PHP queue rejects the enqueue', function (): void {
     $operation = Operation::query()->create(['kind' => 'firewall.allow', 'target_type' => 'node_firewall',

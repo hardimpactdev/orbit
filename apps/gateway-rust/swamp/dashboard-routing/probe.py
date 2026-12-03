@@ -37,8 +37,12 @@ def api(path, body=None):
     return int(status), json.loads(raw)
 
 def admit():
+    before = db.execute("select count(*) from activity_log where command=?", ('firewall:'+action,)).fetchone()[0]
     code, response = api('/nodes/2/firewall-rules/'+action, {'port':'8443','source':'any','protocol':'tcp'})
     check(code in (200, 202), (code, response))
+    activity = db.execute("select request_id, caller_ip, status from activity_log where command=? order by id desc limit 1", ('firewall:'+action,)).fetchone()
+    after = db.execute("select count(*) from activity_log where command=?", ('firewall:'+action,)).fetchone()[0]
+    check(after == before + 1 and activity == (response['meta']['request_id'], peer, 'succeeded'), activity)
     return {'http':code, **{k:response['data'][k] for k in ('id','kind','status','sequence','poll_after_seconds')}}
 
 def poll(query=''):
