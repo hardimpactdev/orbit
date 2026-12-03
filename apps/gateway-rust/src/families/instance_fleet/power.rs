@@ -125,6 +125,15 @@ impl Binding {
     }
 }
 
+pub(crate) fn matches_power_intent(input: &Value, instance: i64, node: i64, wake: bool) -> bool {
+    let key = if wake { "rust_wake" } else { "rust_sleep" };
+    serde_json::from_value::<Binding>(input[key].clone()).is_ok_and(|binding| {
+        binding.valid() && binding.instance_id == instance && binding.node_id == node
+    }) && input["signed_power"] == true
+        && input["route"] == true
+        && (!wake || input["web"]["ready_seconds"] == 30)
+}
+
 /// The private worker checks the schema and the owning Node's NATS report while PHP holds the admission lock.
 pub(super) async fn admit(
     ingress: Option<Extension<crate::firewall_ingress::PhpIngress>>,
