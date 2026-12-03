@@ -3,10 +3,17 @@
 declare(strict_types=1);
 
 use App\Actions\Operations\ExpireOperationAction;
+use App\Data\Instances\InstanceData;
+use App\Domain\Nodes\RoleName;
+use App\Domain\WebSocket\WebSocketRegistry;
 use App\Domain\WireGuard\VpnSettings;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\WebSocket\NativeWebSocketCredentialManager;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Activity;
+use App\Models\DatabaseConnection;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeFact;
@@ -14,7 +21,9 @@ use App\Models\Process;
 use App\Models\Route;
 use App\Models\Operation;
 use App\Models\Project;
+use App\Models\WebSocketRuntime;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Str;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -26,6 +35,7 @@ set_exception_handler(static function (Throwable $exception): never {
 $base = getenv('PROOF_BASE');
 $data = $base.'/runtime-state/data';
 $scenario = getenv('PROOF_SCENARIO');
+$registration = in_array($scenario, ['register', 'register-sync'], true);
 
 function requireFact(bool $condition, string $label): void
 {
@@ -33,6 +43,92 @@ function requireFact(bool $condition, string $label): void
         fwrite(STDERR, 'Fixture check failed: '.$label."\n");
         exit(1);
     }
+}
+
+/** @param array<string, mixed> $expected
+ * @return array<string, bool|string>
+ */
+function instanceRecord(string $data, Operation $operation, string $event, array $expected): array
+{
+    $records = [];
+    $frames = [];
+    $rustOwned = data_get($operation->state, 'engine.owner') === 'rust';
+    $capture = $data.'/capture/frames.jsonl';
+    $publisherLog = dirname($data).'/rust-worker.log';
+    $trace = 'record-broadcast rust '.json_encode(['orbit', $event, $operation->target_id, null], JSON_THROW_ON_ERROR);
+    $sends = 0;
+    for ($attempt = 0; $attempt < 50; $attempt++) {
+        $frames = is_file($capture) ? array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES),
+        ) : [];
+        $records = array_values(array_filter($frames, static fn (array $frame): bool =>
+            $frame['event'] === $event && $frame['channel'] === 'private-orbit'));
+        $terminalPositions = [];
+        foreach ($frames as $index => $frame) {
+            if ($frame['event'] === 'operation.updated' && $frame['channel'] === 'private-orbit') {
+                $notice = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
+                if ($notice['id'] === $operation->id && $notice['status'] === 'succeeded') {
+                    $terminalPositions[] = $index;
+                }
+            }
+        }
+        if ($rustOwned) {
+            $sends = substr_count(file_get_contents($publisherLog), $trace);
+        }
+        if ($records !== [] && $terminalPositions !== [] && (! $rustOwned || $sends > 0)) {
+            break;
+        }
+        usleep(100_000);
+    }
+    requireFact(count($records) === 1, 'Instance record count differs');
+    $record = json_decode($records[0]['data'], true, flags: JSON_THROW_ON_ERROR);
+    requireFact(array_keys($record) === ['type', 'id', 'at', 'data'] && $record['type'] === $event
+        && $record['id'] === $operation->target_id && $record['data'] === $expected, 'Instance record payload differs');
+    $position = array_search($records[0], $frames, true);
+    requireFact(count($terminalPositions) === 1 && $position !== false
+        && ($event === 'instance.deleted' ? $position < $terminalPositions[0] : $position > $terminalPositions[0]),
+        'Instance record order differs');
+    if ($rustOwned) {
+        $started = array_filter($frames, static function (array $frame) use ($operation): bool {
+            if ($frame['event'] !== 'operation.updated' || $frame['channel'] !== 'private-orbit') {
+                return false;
+            }
+            $data = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
+
+            return $data['id'] === $operation->id && $data['kind'] === $operation->kind && $data['status'] === 'running';
+        });
+        requireFact(count($started) === 1, 'Rust running event count differs');
+        requireFact($sends === 1, 'Rust Instance record publisher differs');
+    }
+
+    return ['instance_record_reverb_parity' => true, 'instance_record_order_matches' => true, 'rust_published_instance_record' => $rustOwned,
+        'instance_record_snapshot_sha256' => hash('sha256', json_encode($record['data'], JSON_THROW_ON_ERROR))];
+}
+
+if ($argv[1] === 'websocket') {
+    $node = Node::query()->where('name', 'gateway')->sole();
+    $node->update(['wireguard_ip' => '127.0.0.4']);
+    Node::query()->where('name', 'fixture')->sole()->accessibleNodes()->syncWithoutDetaching([$node->id]);
+    $node->roles()->firstOrCreate(['role' => RoleName::WebSocket], ['status' => 'active']);
+    DatabaseConnection::query()->create(['slug' => 'register-valkey', 'driver' => 'redis',
+        'node_id' => $node->id, 'host' => '127.0.0.1', 'port' => 16379]);
+    $manager = app(NativeWebSocketCredentialManager::class);
+    $manager->ensure($node);
+    $version = app(WebSocketRegistry::class)->version();
+    WebSocketRuntime::query()->where('node_id', $node->id)->firstOrFail()->update([
+        'state' => 'serving', 'boot_id' => (string) Str::uuid(), 'reported_at' => now(),
+        'epoch' => $version['epoch'], 'applied_revision' => max(1, $version['revision']),
+    ]);
+    app(WebSocketDnsTarget::class)->markServing($node->id);
+    $tenant = $manager->current();
+    requireFact($tenant !== null, 'registration WebSocket tenant unavailable');
+    umask(0077);
+    file_put_contents($data.'/websocket.json', json_encode(
+        ['id' => $tenant->appId, 'key' => $tenant->appKey, 'secret' => $tenant->appSecret],
+        JSON_THROW_ON_ERROR,
+    ));
+    exit;
 }
 
 if ($argv[1] === 'seed') {
@@ -60,15 +156,15 @@ if ($argv[1] === 'seed') {
     }
     $project = Project::query()->create([
         'name' => 'Fixture', 'slug' => 'fixture', 'type' => 'node-package',
-        'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => $scenario === 'register' ? '.' : 'public',
+        'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => $registration ? '.' : 'public',
     ]);
     $instance = Instance::query()->create([
         'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default',
         'checkout_path' => getenv('PROOF_CHECKOUT'), 'status' => 'active', 'source_layout' => 'checkout',
-        'root' => $scenario === 'register' ? '.' : 'public', 'branch' => 'main', 'starting_commit' => trim(file_get_contents($data.'/head')),
+        'root' => $registration ? '.' : 'public', 'branch' => 'main', 'starting_commit' => trim(file_get_contents($data.'/head')),
     ]);
     requireFact($instance->id === 1, 'fixture instance ID');
-    if ($scenario === 'register') {
+    if ($registration) {
         $path = $instance->checkout_path;
         $instance->update(['status' => 'reserved', 'registration_request_id' => 'proof-reservation',
             'first_setup_pending' => true]);
@@ -76,7 +172,7 @@ if ($argv[1] === 'seed') {
             'top_level' => $path, 'application' => $path, 'common_dir' => $path.'/.git',
             'linked' => false, 'worktrees' => [$path], 'origin' => $project->repositoryUrl(),
             'head' => $instance->starting_commit, 'branch' => 'main', 'owner' => 'orbit',
-            'env' => ['kind' => 'regular', 'owner' => 'orbit', 'mode' => '0644'],
+            'env' => ['kind' => 'regular', 'owner' => 'orbit', 'mode' => $scenario === 'register-sync' ? '0600' : '0644'],
         ];
         NodeFact::query()->create([
             'node_id' => $node->id, 'kind' => 'checkout', 'subject' => $path,
@@ -91,6 +187,18 @@ if ($argv[1] === 'seed') {
 }
 
 $response = json_decode(file_get_contents($data.'/http.json'), true, 512, JSON_THROW_ON_ERROR);
+if ($scenario === 'register-sync' && $argv[1] === 'observe') {
+    $instance = Instance::query()->sole();
+    requireFact($response['data']['id'] === $instance->id && $instance->registration_request_id === 'proof-reservation', 'reservation changed');
+    requireFact($instance->status->value === 'active' && ! $instance->first_setup_pending
+        && $instance->starting_commit === trim(file_get_contents($data.'/head')), 'activation state differs');
+    requireFact(Operation::query()->count() === 0, 'synchronous registration created an Operation');
+    requireFact(Activity::query()->where('request_id', $response['meta']['request_id'])->count() === 1, 'registration Activity count differs');
+    requireFact(Route::query()->count() === 0 && Process::query()->count() === 0, 'registration created a Route or Process');
+    echo json_encode(['http_status' => 201, 'synchronous_activation' => true, 'instance_id' => $instance->id,
+        'operations' => 0, 'activities' => 1], JSON_THROW_ON_ERROR)."\n";
+    exit;
+}
 $id = $response['data']['id'];
 $operation = Operation::query()->findOrFail($id);
 if ($argv[1] === 'poll') {
@@ -128,7 +236,11 @@ if ($argv[1] === 'diagnostic') {
 requireFact(in_array($argv[1], ['observe', 'observe-rust', 'replay'], true), 'unknown observation');
 $kind = $scenario === 'peer_dns' ? 'fleet.peer_dns' : 'instance.'.$scenario;
 requireFact($operation->kind === $kind && $operation->target_id === 1, 'wrong Operation');
-requireFact(Operation::query()->count() === 1, 'expected one Operation');
+$operations = Operation::query();
+if ($registration || $scenario === 'unregister') {
+    $operations->where('kind', $kind);
+}
+requireFact($operations->count() === 1, 'expected one Operation');
 $observed = [
     'http_status' => 202,
     'succeeded' => $operation->status->value === 'succeeded',
@@ -213,6 +325,24 @@ if ($scenario === 'peer_dns') {
     $instance = Instance::query()->findOrFail(1);
     requireFact(Instance::query()->count() === 1 && $instance->registration_request_id === 'proof-reservation', 'reservation changed');
     $commit = trim(file_get_contents($data.'/head'));
+    if (is_file($data.'/mcp-replay.json')) {
+        $rpc = json_decode(file_get_contents($data.'/mcp-replay.json'), true, flags: JSON_THROW_ON_ERROR);
+        requireFact($rpc['id'] === 1 && ($rpc['result']['isError'] ?? false) === false, 'MCP replay failed');
+        $replay = json_decode($rpc['result']['content'][0]['text'], true, flags: JSON_THROW_ON_ERROR);
+        requireFact(($replay['poll']['tool'] ?? null) === 'operation-show'
+            && ($replay['operation']['id'] ?? null) === $operation->id
+            && ($replay['operation']['kind'] ?? null) === 'instance.register'
+            && ($replay['operation']['status'] ?? null) === 'succeeded'
+            && $operations->count() === 1, 'MCP replay changed the admitted Operation');
+        $httpRequest = $response['meta']['request_id'];
+        $mcpRequest = $replay['meta']['request_id'];
+        requireFact($httpRequest !== $mcpRequest
+            && Activity::query()->where('request_id', $httpRequest)->count() === 1
+            && Activity::query()->where('request_id', $mcpRequest)->count() === 1, 'registration Activity count differs');
+        $observed['mcp_replayed_http_operation'] = true;
+        $observed['one_activity_per_request'] = true;
+    }
+    $observed += instanceRecord($data, $operation, 'instance.updated', InstanceData::fromModel($instance)->toArray());
     $observed += [
         'same_reserved_instance' => true,
         'registered' => ($operation->result['registered'] ?? false) === true,
@@ -232,6 +362,7 @@ if ($scenario === 'peer_dns') {
         && $public['data']['status'] === 'succeeded' && $public['data']['result']['removed'] === true, 'public operation result disagreed');
     requireFact(($operation->result['removed'] ?? false) === true, 'missing removal result');
     requireFact(! Instance::query()->whereKey(1)->exists(), 'instance still present');
+    $observed += instanceRecord($data, $operation, 'instance.deleted', ['id' => 1]);
     $observed += [
         'public_operation_correct' => true,
         'public_instance_missing' => true,

@@ -8,6 +8,7 @@ use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceLifecycleInput;
+use App\Domain\Instances\InstanceRecordBroadcaster;
 use App\Domain\Instances\InstanceRemovalStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\DatabaseConnection;
@@ -24,14 +25,17 @@ use Illuminate\Support\Facades\DB;
 /** Projects the admitted record set after the bound native DAG succeeds. */
 final readonly class ProjectDirectInstanceDestroyAction
 {
-    public function __construct(private RecordEventBroadcaster $broadcaster) {}
+    public function __construct(
+        private RecordEventBroadcaster $broadcaster,
+        private InstanceRecordBroadcaster $instanceBroadcasts,
+    ) {}
 
     /** @param array<string,mixed> $input
      * @param  array<string,mixed>  $result
      */
-    public function execute(array $input, array $result): InstanceRemoval
+    public function execute(array $input, array $result, bool $rustOwned = false): InstanceRemoval
     {
-        return DB::transaction(function () use ($input): InstanceRemoval {
+        return DB::transaction(function () use ($input, $rustOwned): InstanceRemoval {
             $removal = InstanceRemoval::query()->lockForUpdate()->findOrFail(ValidatedData::string($input['removal_id']));
             if ($removal->status === InstanceRemovalStatus::Completed) {
                 return $removal->load('members');
@@ -78,7 +82,7 @@ final readonly class ProjectDirectInstanceDestroyAction
                 }
                 $instance->delete();
                 $member->update(['row_deleted_at' => now()]);
-                $this->deleted(RecordEventType::InstanceDeleted, $member->instance_id);
+                $this->instanceBroadcasts->deleted($member->instance_id, $rustOwned);
             }
             foreach ($processIds as $id) {
                 $this->deleted(RecordEventType::ProcessDeleted, $id);

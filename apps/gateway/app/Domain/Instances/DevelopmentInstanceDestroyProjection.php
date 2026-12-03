@@ -199,7 +199,8 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
     private function removed(Operation $operation, array $result): void
     {
         app(TaskLifecycle::class)->destroyed($operation->target_id);
-        app(ProjectDirectInstanceDestroyAction::class)->execute(app(InstanceDestroySourceInspection::class)->executable($operation->input), $result);
+        app(ProjectDirectInstanceDestroyAction::class)->execute(app(InstanceDestroySourceInspection::class)->executable($operation->input), $result,
+            rustOwned: data_get($operation->state, 'engine.owner') === 'rust');
     }
 
     private function failed(Operation $operation, string $code, InstanceRemovalStep $step): void

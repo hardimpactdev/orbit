@@ -3,10 +3,7 @@ use laravel::{
     axum::{Extension, Json, http::StatusCode},
     db::{AnyTransaction, FromRow},
 };
-use orbit_nats::{
-    ids::Nonce,
-    machine::{NodeCapabilities, PowerCheck},
-};
+use orbit_nats::{ids::Nonce, machine::PowerCheck};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -128,6 +125,15 @@ impl Binding {
     }
 }
 
+pub(crate) fn matches_power_intent(input: &Value, instance: i64, node: i64, wake: bool) -> bool {
+    let key = if wake { "rust_wake" } else { "rust_sleep" };
+    serde_json::from_value::<Binding>(input[key].clone()).is_ok_and(|binding| {
+        binding.valid() && binding.instance_id == instance && binding.node_id == node
+    }) && input["signed_power"] == true
+        && input["route"] == true
+        && (!wake || input["web"]["ready_seconds"] == 30)
+}
+
 /// The private worker checks the schema and the owning Node's NATS report while PHP holds the admission lock.
 pub(super) async fn admit(
     ingress: Option<Extension<crate::firewall_ingress::PhpIngress>>,
@@ -147,22 +153,15 @@ pub(super) async fn preflight(
     if !binding.valid() {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let report = engine::node_report(binding.node_id).await?;
-        if !serde_json::from_value::<NodeCapabilities>(report)
-            .is_ok_and(|report| report.actions.iter().any(|action| action == power.step()))
-        {
-            return Ok(false);
-        }
-        // The Node advertises its capabilities before it has an ORDERS consumer.
-        engine::ensure_node(binding.node_id).await?;
-        Ok::<bool, laravel::Error>(true)
-    })
+    match crate::families::instance::admission::signed_power_available(
+        binding.node_id,
+        power.step(),
+    )
     .await
     {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT,
-        Ok(Ok(false)) => StatusCode::PRECONDITION_FAILED,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::PRECONDITION_FAILED,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 

@@ -776,6 +776,7 @@ fn main() -> ExitCode {
                 });
                 families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
+                families::conn_tasks::register_conn_worker(routing);
                 return;
             }
             if managed_gateway {

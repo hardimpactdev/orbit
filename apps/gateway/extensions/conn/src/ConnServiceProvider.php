@@ -38,6 +38,7 @@ use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnNodeAccessRemoval;
 use Orbit\Extensions\Conn\Domain\ConnNodeRemoval;
+use Orbit\Extensions\Conn\Domain\ConnProviderStarts;
 use Orbit\Extensions\Conn\Domain\ConnReservations;
 use Orbit\Extensions\Conn\Domain\ConnServerLifetimes;
 use Orbit\Extensions\Conn\Domain\ConnThreadIndex;
@@ -118,6 +119,8 @@ final class ConnServiceProvider extends ExtensionServiceProvider
         $this->callAfterResolving(Schedule::class, static function (Schedule $schedule): void {
             GatewaySchedule::command($schedule, 'conn:environments:renew', uniqueFor: 3000, overlapMinutes: 50)->hourly()
                 ->when(static fn (): bool => app(ExtensionStore::class)->enabled('conn'));
+            $schedule->call(static fn () => app(ConnProviderStarts::class)->dispatch())
+                ->name('conn:provider-starts')->everyFiveSeconds()->withoutOverlapping(1);
             // Owed revokes and cleanups that no Operation end or wake will admit, such as a failed one, start again (/reference/conn#owed-work).
             GatewaySchedule::command($schedule, 'conn:owed-work:advance', uniqueFor: 240, overlapMinutes: 4)->everyFiveMinutes()
                 ->when(static fn (): bool => app(ExtensionStore::class)->enabled('conn'));

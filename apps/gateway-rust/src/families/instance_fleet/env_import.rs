@@ -1,12 +1,13 @@
 //! Read a development checkout's environment through owner-guarded sealed ranges.
 use std::time::Duration;
 
-use orbit_nats::machine::{NodeCapabilities, Outcome};
+use orbit_nats::machine::Outcome;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{claim, end, gateway_db, incompatible, load};
-use crate::engine::{node_report, now_ms, request_read};
+use crate::engine::{now_ms, request_read};
+use crate::families::instance::admission::environment_import_available;
 
 const KIND: &str = "instance.env_import";
 const PLAN: &str = "instance.env_import.host";
@@ -73,16 +74,7 @@ async fn read(
     user: &str,
     recipient: &str,
 ) -> laravel::Result<Value> {
-    let report: NodeCapabilities =
-        serde_json::from_value(node_report(node).await?).map_err(|_| incompatible())?;
-    if !["account.read", "file.read"].iter().all(|action| {
-        report.node_targets.iter().any(|name| name == action)
-            && report.actions.iter().any(|name| name == action)
-    }) || !report
-        .features
-        .iter()
-        .any(|name| name == "file.read_sealed_guard")
-    {
+    if !environment_import_available(node).await? {
         return Ok(failure("operation.execution_forbidden"));
     }
     let Some(Outcome::Output { stdout }) =

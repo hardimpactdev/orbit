@@ -35,6 +35,95 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut Routing) {
     });
 }
 
+// Registered only on the private engine worker socket, with its Unix peer UID check.
+pub(in crate::families::conn_tasks) fn register_worker(routing: &mut Routing) {
+    routing.routes(|router| {
+        router.post("/engine/conn/gateway-sessions-revoke", admitted_cleanup);
+        router.post("/engine/conn/pairing-create", admitted_pairing);
+        router.post("/engine/conn/pairing-revoke", admitted_revocation);
+        router.post("/engine/conn/terminal-attempt", worker_terminal);
+        router.post("/engine/conn/retire-attempts", worker_retire);
+    });
+}
+
+async fn worker_terminal(input: Body<AttemptOwner>) -> Response {
+    let owner = body(input)?;
+    attempt::terminal(owner.operation_id, &owner.run)
+        .await
+        .map(Json)
+}
+
+async fn worker_retire(input: Body<AttemptOwner>) -> Result<StatusCode, StatusCode> {
+    let owner = body(input)?;
+    attempt::retire(owner.operation_id, &owner.run).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admitted_cleanup(input: Body<AttemptOwner>) -> Response {
+    let owner = body(input)?;
+    let db = crate::activity_http::gateway_db().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let request = db.query("select json_object(
+        'operation_id', id, 'run', json_extract(state,'$.swamp_run_id'),
+        'server', json_object('url', json_extract(input,'$.intent.url'),
+            'admin_session', json_extract(state,'$.engine.conn_admin_snapshot')),
+        'labels', json_extract(input,'$.intent.labels'), 'revision', json_extract(input,'$.intent.revision'))
+        from operations where id = ? and kind = 'conn.gateway_sessions_revoke'
+        and json_extract(state,'$.engine.conn_public_admission') = 1
+        and json_extract(state,'$.swamp_run_id') = ?")
+        .bind(owner.operation_id).bind(&owner.run).scalar::<String>().await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::CONFLICT)?;
+    execute_cleanup(provider_request(&request)?).await
+}
+
+async fn admitted_pairing(input: Body<AttemptOwner>) -> Response {
+    let owner = body(input)?;
+    let db = crate::activity_http::gateway_db().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let request = db.query("select json_object(
+        'run', json_extract(state,'$.swamp_run_id'),
+        'owner', json_object('operation_id', id, 'environment_id', json_extract(input,'$.conn_environment_id'),
+            'pairing_id', target_id, 'caller_node_id', json_extract(input,'$.caller_node_id')),
+        'server', json_object('url', json_extract(input,'$.intent.url'),
+            'admin_session', json_extract(state,'$.engine.conn_admin_snapshot')),
+        'label', json_extract(input,'$.intent.label'),
+        'scopes', json_extract(input,'$.intent.request_body') -> '$.scopes',
+        'session_ttl', json_extract(json_extract(input,'$.intent.request_body'), '$.sessionTtl'))
+        from operations where id = ? and kind = 'conn.pairing_create'
+        and json_extract(state,'$.engine.conn_public_admission') = 1
+        and json_extract(state,'$.swamp_run_id') = ?")
+        .bind(owner.operation_id).bind(&owner.run).scalar::<String>().await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::CONFLICT)?;
+    issue(provider_request(&request)?, Purpose::Pairing).await
+}
+
+async fn admitted_revocation(input: Body<AttemptOwner>) -> Response {
+    let owner = body(input)?;
+    let db = crate::activity_http::gateway_db().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let request = db.query("select json_object(
+        'operation_id', id, 'run', json_extract(state,'$.swamp_run_id'),
+        'server', json_object('url', json_extract(input,'$.intent.url'),
+            'admin_session', json_extract(state,'$.engine.conn_admin_snapshot')),
+        'pairings', json_extract(input,'$.intent.pairings'), 'links', json_extract(input,'$.intent.links'))
+        from operations where id = ? and kind = 'conn.pairing_revoke'
+        and json_extract(state,'$.engine.conn_public_admission') = 1
+        and json_extract(state,'$.swamp_run_id') = ?")
+        .bind(owner.operation_id).bind(&owner.run).scalar::<String>().await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::CONFLICT)?;
+    execute_revocation(provider_request(&request)?).await
+}
+
+fn provider_request<T: serde::de::DeserializeOwned>(stored: &str) -> Result<T, StatusCode> {
+    let mut request: Value = serde_json::from_str(stored).map_err(|_| StatusCode::CONFLICT)?;
+    let secret = request["server"]["admin_session"]
+        .as_str()
+        .ok_or(StatusCode::CONFLICT)?;
+    request["server"]["admin_session"] =
+        json!(crypt::decrypt_string(secret).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?);
+    serde_json::from_value(request).map_err(|_| StatusCode::CONFLICT)
+}
+
 type Body<T> = Result<Json<T>, JsonRejection>;
 type Response = Result<Json<Value>, StatusCode>;
 
@@ -54,19 +143,14 @@ async fn terminal_attempt(
     Extension(_ingress): Extension<PhpIngress>,
     input: Body<AttemptOwner>,
 ) -> Response {
-    let input = body(input)?;
-    attempt::terminal(input.operation_id, &input.run)
-        .await
-        .map(Json)
+    worker_terminal(input).await
 }
 
 async fn retire_attempts(
     Extension(_ingress): Extension<PhpIngress>,
     input: Body<AttemptOwner>,
 ) -> Result<StatusCode, StatusCode> {
-    let input = body(input)?;
-    attempt::retire(input.operation_id, &input.run).await?;
-    Ok(StatusCode::NO_CONTENT)
+    worker_retire(input).await
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -318,7 +402,10 @@ async fn pairing_revoke(
     Extension(_ingress): Extension<PhpIngress>,
     input: Body<Revoke>,
 ) -> Response {
-    let input = body(input)?;
+    execute_revocation(body(input)?).await
+}
+
+async fn execute_revocation(input: Revoke) -> Response {
     input.server.conn()?;
     input
         .pairings
@@ -367,7 +454,10 @@ async fn gateway_sessions_revoke(
     Extension(_ingress): Extension<PhpIngress>,
     input: Body<Cleanup>,
 ) -> Response {
-    let input = body(input)?;
+    execute_cleanup(body(input)?).await
+}
+
+async fn execute_cleanup(input: Cleanup) -> Response {
     if input.revision <= 0 || input.labels != ["Orbit Gateway"] {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }

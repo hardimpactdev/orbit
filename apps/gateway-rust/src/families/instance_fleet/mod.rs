@@ -1,3 +1,4 @@
+pub(crate) use power::matches_power_intent;
 pub(crate) mod complete;
 mod env_import;
 pub(crate) mod instance_destroy;

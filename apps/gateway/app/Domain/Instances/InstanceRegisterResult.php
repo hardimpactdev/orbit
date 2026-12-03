@@ -4,9 +4,6 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
-use App\Data\Instances\InstanceData;
-use App\Domain\Broadcasting\RecordEventBroadcaster;
-use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Instances\StepLists\InstanceStepListIntent;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
@@ -36,7 +33,7 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
         'Create the Route' => 'route.create_failed',
     ];
 
-    public function __construct(private DirectOperation $direct, private RecordEventBroadcaster $broadcaster) {}
+    public function __construct(private DirectOperation $direct, private InstanceRecordBroadcaster $broadcaster) {}
 
     public function native(Operation $operation): bool
     {
@@ -131,8 +128,7 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
             } else {
                 $instance->update(['status' => InstanceState::Reserved, 'failed_step' => $step ?? 'registration', 'error_code' => $code]);
             }
-            $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $instance->id,
-                InstanceData::fromModel($instance->load(['project', 'node', 'routes.targets']))->toArray());
+            $this->broadcaster->updated($instance, data_get($operation->state, 'engine.owner') === 'rust');
 
             return $projected;
         });

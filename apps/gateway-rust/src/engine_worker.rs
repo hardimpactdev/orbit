@@ -62,6 +62,47 @@ fn settled(result: laravel::Result<()>) -> StatusCode {
     }
 }
 
+/// Qualify the key-holding worker against this listener's Gateway file.
+pub(crate) async fn supports_local_plan(plan: &str) -> bool {
+    let Some(socket) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|path| !path.is_empty())
+    else {
+        return false;
+    };
+    let Ok(store) = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite")) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .unix_socket(std::path::PathBuf::from(socket))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(reply) = client
+        .get("http://127.0.0.1/engine/local-plans")
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !reply.status().is_success() {
+        return false;
+    }
+    let Ok(bytes) = reply.bytes().await else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    body["store"]["device"].as_u64() == Some(store.dev())
+        && body["store"]["inode"].as_u64() == Some(store.ino())
+        && body["plans"]
+            .as_array()
+            .is_some_and(|plans| plans.iter().any(|entry| entry.as_str() == Some(plan)))
+}
+
 pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

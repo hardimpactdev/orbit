@@ -30,8 +30,9 @@ wait_for() {
 }
 progress register-nats
 wait_for curl -fsS http://127.0.0.1:18222/varz
+enable_rust_reverb
 launch consumer as_orbit php artisan orbit:engine-consume
-launch rust-worker as_orbit "$base/rust-gateway" engine:worker
+launch rust-worker as_orbit env "${rust_broadcast_environment[@]}" "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
 launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
 wait_for test -S "$ORBIT_RUST_SOCKET"
@@ -52,6 +53,7 @@ wait_for as_orbit php "$base/rust.php" report
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/
+subscribe_to_reverb
 body=$(printf '{"project_id":1,"source_path":"%s","setup":false}' "$checkout")
 progress register-request
 status=$(as_orbit curl --interface 127.0.0.2 --max-time 30 --silent --show-error \
@@ -68,6 +70,7 @@ poll() {
         as_orbit php "$base/rust.php" public
 }
 wait_for poll
+registration_replay 127.0.0.2 "$body"
 env_file=$guest$checkout/.env
 [[ $(stat -c '%i %u' "$env_file") == "$(cat "$state/data/env-stat")" ]]
 [[ "$env_file" -ef "$guest$checkout/.env-link" ]]
@@ -75,5 +78,5 @@ expected_group=$(chroot "$guest" getent group orbit-env | cut -d: -f3)
 [[ -n $expected_group && $(stat -c '%g %a' "$env_file") == "$expected_group 640" ]]
 sha256sum --quiet -c "$state/data/checkout.sha256"
 [[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
-as_orbit php "$base/stock.php" observe >"$base/observed.json"
+as_orbit php "$base/stock.php" observe >"$base/observed.json" 2>"$state/observe.log"
 chmod 0644 "$base/observed.json"
