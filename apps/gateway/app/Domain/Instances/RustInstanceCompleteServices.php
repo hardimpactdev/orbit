@@ -207,7 +207,7 @@ final readonly class RustInstanceCompleteServices
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
 
-        return $this->steps($at, $git, $unit, $process['id'], $content, $helper, $markDigest, $workspaceChanges, [...$storeChanges, ...$demand]);
+        return $this->steps($at, $git, $unit, ValidatedData::integer($process['id']), $content, $helper, $markDigest, $workspaceChanges, [...$storeChanges, ...$demand]);
     }
 
     /**

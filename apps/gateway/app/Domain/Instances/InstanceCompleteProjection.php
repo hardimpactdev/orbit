@@ -75,9 +75,9 @@ final readonly class InstanceCompleteProjection implements DirectOperationProjec
         if (! is_array($failure) || ! is_array($members) || count($members) !== 1) {
             return null;
         }
-        $member = $members[0];
+        $member = $members[0] ?? null;
 
-        return is_int($failure['process_id'] ?? null) && is_string($failure['unit'] ?? null)
+        return is_array($member) && is_int($failure['process_id'] ?? null) && is_string($failure['unit'] ?? null)
             && ($member['id'] ?? null) === $failure['process_id'] && ($member['name'] ?? null) === $failure['unit']
             ? $failure
             : null;
