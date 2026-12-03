@@ -3,10 +3,10 @@
   "family": "unified-integration",
   "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-03T07:52:36.793Z",
-  "commit": "102516cac1d2d6c6dc94ea5acc07898d119a46d3",
+  "reviewed_at": "2026-12-03T08:15:28.619Z",
+  "commit": "53089c94b7b2df39b0dda25785247f73239993cb",
   "blocking_findings": [],
-  "notes": "Read-only audit of all nine final migration refs, shared Rust and PHP dispatch, native workflow bindings, PHP fallback and idempotency, executor capabilities, and authoritative ledgers. Verified 129 approved, implemented and proven operations, all 25 Instance records, four hardware acceptances and the three reviews covering the four Recall fixes. The reviewer relied on the integration coordinator’s test results.",
+  "notes": "Read-only Opus spot-check approved the PR #4512 merge. It verified admission-time host-control ownership, drain and recovery by recorded Operation owner, retained Instance Destroy and Task Sync plans, PHP Node add admission, and the unchanged Instance ledger with 25 proven operations. The reviewer relied on coordinator test results.",
   "follow_up": {
     "finding": "The PHP signer catalogue dropped postgres.database.journal.clear during conflict resolution. Instance Restore already signs this action in Rust.",
     "commit": "833629541453efa280060f14973720f55ac0aa60",
@@ -26,6 +26,21 @@
       "Swamp shape lint",
       "Recall checkout fixture",
       "Prometheus ZFS alert rule tests"
-    ]
+    ],
+    "pr_4512_merge": {
+      "rust_gateway_suite": "passed",
+      "serial_gateway_tests_passed": 593,
+      "checks_passed": [
+        "PHP lint",
+        "check-operation-kinds",
+        "check-flows",
+        "git diff --check"
+      ]
+    }
+  },
+  "prior_review": {
+    "commit": "102516cac1d2d6c6dc94ea5acc07898d119a46d3",
+    "reviewed_at": "2026-12-03T07:52:36.793Z",
+    "notes": "Read-only audit of all nine final migration refs, shared Rust and PHP dispatch, native workflow bindings, PHP fallback and idempotency, executor capabilities, and authoritative ledgers. Verified 129 approved, implemented and proven operations, all 25 Instance records, four hardware acceptances and the three reviews covering the four Recall fixes. The reviewer relied on the integration coordinator’s test results."
   }
 }
