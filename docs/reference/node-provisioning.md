@@ -209,12 +209,16 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 - `software` reads all package holds in one `dpkg --get-selections` call.
 - `software` reads the Ubuntu snapshot directly over HTTPS, through no package cache.
 - `software` recovers an interrupted dpkg transaction before checking or installing packages.
-- Every `apt-get` and `dpkg` call of `software` that takes the dpkg lock runs as a systemd service of its own, which the Node stops whole at its bound, dpkg and the children it left the session with included.
-- A fetch or install gets the seconds left before its deadline, not a fixed cap. Retrieval ends 240 s before the phase's usable time so that unpacking and configuring packages always have it; apt's 30 s idle timeouts end a fetch that stalls.
-- A failed download waits 30 s and retries up to twice, and a retry starts only when its wait and 30 s of work still fit before the deadline.
-- Package unpack and configuration run locally with `--no-download`, after the download.
 - `network` uses `tasks/managed-files-check.yml` to compare file types, modes, ownership, and SHA-256 digests in one read per file group.
 - `check` uses `tasks/check-read.yml` to batch file stats, `systemctl is-active` checks, and version commands (`dpkg-query`, JS, browser, Deno) into one call per section.
+
+### Apt in the software phase
+
+Each `apt-get` and `dpkg` call of `software` that takes the dpkg lock runs as a systemd service of its own. The Node stops that service whole at its bound, so dpkg and every process it moved out of the session end with it. A later call can take the lock at once.
+
+A call gets the seconds left before its deadline, not a fixed cap. Retrieval ends 240 s before the phase's usable time, which leaves unpacking and configuring packages their time. A fetch that stalls fails on apt's 30 s idle timeouts.
+
+A failed download waits 30 s and tries again, up to twice. A retry starts only when its wait and 30 s of work still fit before the deadline. Unpacking and configuring run afterwards, locally, with `--no-download`.
 
 ### Role units at a converge
 
