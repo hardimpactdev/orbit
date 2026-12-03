@@ -90,20 +90,20 @@ mod tests {
                 "create table schedule_native_lease (id integer primary key,epoch integer,expires_at integer)",
                 "create table schedule_native_triggers (schedule_id text primary key,definition_revision text,epoch integer,enabled_after integer,cursor integer,next_due integer)",
                 "create view schedule_native_effective as select * from schedule_native_triggers",
-                "insert into schedules values ('schedule','rust_schedule_v1','active','daily')",
+                "insert into schedules values ('schedule','rust_schedule_v1','active','@daily')",
                 "insert into schedule_native_definitions values ('schedule','record',3)",
                 "insert into schedule_native_lease values (1,1,1)",
             ] {
                 db.query(sql).statement().await?;
             }
             let mut tx = db.begin().await?;
-            assert!(arm(&mut tx, "schedule", "daily").await.is_err());
+            assert!(arm(&mut tx, "schedule", "@daily").await.is_err());
             tx.query("update schedule_native_lease set expires_at=unixepoch()+3600")
                 .statement()
                 .await?;
-            arm(&mut tx, "schedule", "daily").await?;
+            arm(&mut tx, "schedule", "@daily").await?;
             tx.query("update schedule_native_triggers set cursor=31").statement().await?;
-            arm(&mut tx, "schedule", "daily").await?;
+            arm(&mut tx, "schedule", "@daily").await?;
             assert_eq!(tx.query("select cursor from schedule_native_triggers").scalar::<i64>().await?, Some(31));
             assert_eq!(tx.query("select epoch from schedule_native_triggers").scalar::<i64>().await?, Some(4));
             Ok(())
