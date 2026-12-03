@@ -97,6 +97,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:08:19.872Z",
           "workflow_path": "apps/gateway-rust/swamp/tasks/provision/routing-control.yaml"
+        },
+        {
+          "case_id": "failed-checkout-live-copy",
+          "evidence_path": "apps/gateway-rust/swamp/evidence/tasks-proof-copy-review.json",
+          "notes": "Both runtimes recorded failed_creation=true and runtime_published=false, destroyed the container, cancelled the group and cleared its binding.",
+          "php_vs_rust_parity": true,
+          "run_id": "d565ccb2-48bb-46c6-8a4f-abea768adce3",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:38:24.688Z",
+          "workflow_path": "apps/gateway-rust/swamp/tasks/cancel/live/proof.yaml"
         }
       ]
     },

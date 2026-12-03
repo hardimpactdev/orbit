@@ -1,0 +1,83 @@
+{
+  "implementation_commit": "946eff246a49ae3050a51229238c9cffa099fadb",
+  "regression_base": "fa6243e32079151d96254cc1a9efd463c74d7af0",
+  "candidate_binary_sha256": "9d1b851bcbdfe7b7f0a1616a678d7dbfdd9e053742ac9542f9f6eeb86e519b45",
+  "environment": "nested-gateway",
+  "listener": "Test launcher stripped ORBIT_EXECUTOR_SIGNING_KEY, APP_KEY and APP_PREVIOUS_KEYS from serve only. The stock credential worker retained its configuration.",
+  "paired_proofs": [
+    {
+      "workflow": "gateway-proof-pool-drain",
+      "workflow_path": "apps/gateway-rust/swamp/tasks/proof-pool-drain/proof.yaml",
+      "case": "CI-only host with two proof places and no app role",
+      "before": {
+        "run_id": "35b3a4a8-2054-4b7c-bc9e-756eae28e533",
+        "observed": "Rust returned 200 without admitting cancellation or destroy for the idle CI-hosted copy."
+      },
+      "after": {
+        "run_id": "a19e3abe-c1ab-4e05-a0d5-f1cb50c59c81",
+        "job": "parity",
+        "steps": [
+          "compare",
+          "verdict"
+        ],
+        "status": "succeeded",
+        "observed": "Idle container removed, busy warm copy and running proof retained. Rust marked only the admitted destroy dropped.",
+        "duration_ms": 60976,
+        "completed_at": "2026-12-03T23:35:51.597Z"
+      }
+    },
+    {
+      "workflow": "gateway-task-cancel-live",
+      "workflow_path": "apps/gateway-rust/swamp/tasks/cancel/live/proof.yaml",
+      "case": "Checkout-prepared owned copy with a failed registration and a stopped container",
+      "before": {
+        "run_id": "7fcb2c73-b93c-4576-9d3b-665c99583913",
+        "observed": "Rust refused discard with HTTP 409 instance.remove_refused."
+      },
+      "after": {
+        "run_id": "d565ccb2-48bb-46c6-8a4f-abea768adce3",
+        "job": "parity",
+        "steps": [
+          "compare",
+          "verdict"
+        ],
+        "status": "succeeded",
+        "observed": "Both runtimes recorded failed_creation=true and runtime_published=false, destroyed the container, cancelled the group and cleared its binding.",
+        "duration_ms": 151543,
+        "completed_at": "2026-12-03T23:38:24.688Z"
+      }
+    },
+    {
+      "workflow": "gateway-task-complete-live",
+      "workflow_path": "apps/gateway-rust/swamp/tasks/complete/live/proof.yaml",
+      "case": "Completed group without a copy, binding or removal failure",
+      "before": {
+        "run_id": "5890478f-4651-4ebf-ac5f-14183bc079a8",
+        "observed": "The subscriber received an extra task_group.updated for the no-op Rust retry."
+      },
+      "after": {
+        "run_id": "e6d47bc6-0d5b-48e2-873c-4c280b83234b",
+        "job": "parity",
+        "steps": [
+          "compare",
+          "verdict"
+        ],
+        "status": "succeeded",
+        "observed": "Both runtimes returned HTTP 200 on retry. The private-orbit subscriber received no task_group.updated for that group and observed changes to the other live fixtures.",
+        "duration_ms": 147120,
+        "completed_at": "2026-12-03T23:40:53.645Z"
+      }
+    }
+  ],
+  "approval_chain_regression": {
+    "test": "completed_work_revalidates_its_recorded_approval_without_writing",
+    "before": "approved after a newer failed reviewer turn",
+    "after": "not_approved after that turn; a valid carry still returns approved without recording another carry"
+  },
+  "cleanup": {
+    "remaining_proof_directories": 0,
+    "remaining_cancel_and_completion_fixture_groups": 0,
+    "remaining_warm_fixture_rows": 0,
+    "proof_host_role_restored": "app-dev"
+  }
+}
