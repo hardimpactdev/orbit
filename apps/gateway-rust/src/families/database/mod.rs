@@ -3,12 +3,19 @@ use laravel::routing::Routing;
 mod create;
 pub(super) mod credentials;
 mod destroy;
+mod destroy_statements;
 mod engine;
 mod import;
+mod notices;
+pub(crate) mod public_create;
+pub(crate) mod public_destroy;
+pub(crate) mod public_server_create;
 pub(crate) mod public_sql;
+pub(crate) mod public_update;
 mod read;
-mod server_close;
-mod server_create;
+pub(crate) mod server_close;
+mod server_close_public;
+pub(crate) mod server_create;
 mod server_destroy;
 mod sql_validation;
 mod update;
@@ -98,6 +105,8 @@ async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::De
         })
         .transpose()
 }
+
+pub(crate) use create::object;
 
 #[cfg(test)]
 mod tests {

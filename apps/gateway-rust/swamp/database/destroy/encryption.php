@@ -10,6 +10,7 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 foreach ([
     'APP_KEY' => config('app.key'),
     'APP_CIPHER' => config('app.cipher'),
+    'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config('swamp.ssh_public_key'),
     'APP_PREVIOUS_KEYS' => implode(',', config()->array('app.previous_keys')),
 ] as $name => $value) {
     echo 'export ', $name, '=', escapeshellarg($value ?? ''), PHP_EOL;

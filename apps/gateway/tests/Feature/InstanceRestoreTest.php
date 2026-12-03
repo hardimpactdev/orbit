@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\Certificates\SignDirectCertificatesAction;
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Instances\StartInstanceRestoreAction;
+use App\Data\Instances\InstanceData;
 use App\Domain\AgentView\AgentNodeView;
 use App\Domain\AgentView\AgentStateView;
 use App\Domain\AgentView\AgentViewFreshness;
@@ -157,6 +158,7 @@ it('republishes the same Route through the Route create plan and records the Ins
 });
 
 it('settles a Rust restore only after the TLS probe and journal clearance have completed', function (): void {
+    config(['orbit.rust_direct_broadcast' => true]);
     $operation = ($this->restore)();
     $ms = now()->getTimestampMs();
     $operation->update(['status' => 'running', 'started_at' => now(), 'state' => [
@@ -174,6 +176,7 @@ it('settles a Rust restore only after the TLS probe and journal clearance have c
 
     $projection = app(InstanceRestoreProjection::class);
     expectRestoreRefusal(fn () => $projection->applyReceipt($operation), 'operation.result_invalid');
+    $this->assertDatabaseCount('rust_broadcast_outbox', 0);
     expect($operation->fresh()->lock_key)->toBe('instance:'.$this->instance->id)
         ->and($this->route->fresh()->status)->toBe(RouteStatus::Retiring);
     OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'clear-1')->update(['status' => 'done']);
@@ -184,6 +187,10 @@ it('settles a Rust restore only after the TLS probe and journal clearance have c
         ->and($this->route->fresh()->status)->toBe(RouteStatus::Active)
         ->and($this->instance->fresh()->status)->toBe(InstanceState::Active)
         ->and($this->removal->fresh()->status)->toBe(InstanceRemovalStatus::Abandoned);
+    $notice = DB::table('rust_broadcast_outbox')->where('event', 'instance.updated')->sole();
+    expect($notice->channel)->toBe('orbit')
+        ->and(json_decode($notice->snapshot, true, flags: JSON_THROW_ON_ERROR))
+        ->toBe(InstanceData::fromModel($this->instance->refresh())->toArray());
 });
 
 it('lets the Route create sign step sign the admitted leaf of a restore', function (): void {

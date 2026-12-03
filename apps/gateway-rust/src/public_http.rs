@@ -230,6 +230,23 @@ pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
 }
 
 pub fn operation_fingerprint(caller: Option<(i64, &str)>, target: &str, bytes: &[u8]) -> String {
+    fingerprint(caller, target, bytes, false)
+}
+
+pub fn operation_fingerprint_preserving_fractions(
+    caller: Option<(i64, &str)>,
+    target: &str,
+    bytes: &[u8],
+) -> String {
+    fingerprint(caller, target, bytes, true)
+}
+
+fn fingerprint(
+    caller: Option<(i64, &str)>,
+    target: &str,
+    bytes: &[u8],
+    preserve_fractions: bool,
+) -> String {
     use sha2::Digest as _;
     let caller = caller.map_or_else(String::new, |(id, command)| {
         format!(
@@ -240,7 +257,7 @@ pub fn operation_fingerprint(caller: Option<(i64, &str)>, target: &str, bytes: &
     let identity = format!(
         r#"{{{caller}"target":{},"input":{}}}"#,
         target,
-        crate::php_json::encode(&json!(fingerprint_input(bytes))),
+        crate::php_json::encode(&json!(fingerprint_input(bytes, preserve_fractions))),
     );
     hex::encode(sha2::Sha256::digest(identity))
 }
@@ -272,7 +289,7 @@ pub async fn operation_replay(
     })
 }
 
-fn fingerprint_input(content: &[u8]) -> String {
+fn fingerprint_input(content: &[u8], preserve_fractions: bool) -> String {
     use sha2::Digest as _;
     fn canonical(value: &Value) -> Value {
         match value {
@@ -290,12 +307,73 @@ fn fingerprint_input(content: &[u8]) -> String {
         }
     }
     match crate::public_http::unique_json(content) {
+        Some(value) if preserve_fractions => {
+            crate::php_json::encode_preserving_fractions(&canonical(&value))
+        }
         Some(value) => crate::php_json::encode(&canonical(&value)),
         None => format!(
             "invalid-json:{}",
             hex::encode(sha2::Sha256::digest(content))
         ),
     }
+}
+
+pub async fn replay_operation_answer(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+    key: &str,
+    fingerprint: &str,
+    request_id: &str,
+) -> laravel::Result<Option<Answer>> {
+    match operation_replay(tx, kind, key, fingerprint).await? {
+        Ok(Some(id)) => accepted_operation(tx, id, true, request_id).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(answer) => Ok(Some(answer)),
+    }
+}
+
+pub fn required_idempotency_key(headers: &HeaderMap) -> Result<&str, Answer> {
+    idempotency_key(headers)?.ok_or_else(|| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key": ["Idempotency-Key is required."]}),
+        )
+    })
+}
+
+pub async fn accepted_operation(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    replayed: bool,
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let data = crate::firewall::operation_data(tx, id, replayed).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    ))
+}
+
+/// Stage a committed native start for the Gateway worker. The existing outbox
+/// dispatches Operation IDs, and the worker resolves the pinned workflow.
+pub async fn stage_native_start(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    state: &Value,
+) -> laravel::Result<()> {
+    tx.query("update operations set state = ? where id = ?")
+        .bind(state.to_string())
+        .bind(id)
+        .statement()
+        .await?;
+    tx.query("insert into rust_firewall_starts (operation_id) values (?)")
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 pub fn validation_error(field: &str, message: &str) -> Answer {
@@ -425,13 +503,19 @@ impl CommandAudit {
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
-        let target = self.instance.map(|(_, node)| node).or(node);
-        let subject = self.instance.map(|(instance, _)| instance).or(node);
-        let subject_type = if self.instance.is_some() {
-            Some("instance")
-        } else {
-            node.map(|_| "App\\Models\\Node")
+        let subject = match self.instance {
+            Some((instance, node)) => Some(("instance", instance, Some(node))),
+            None => node.map(|id| ("App\\Models\\Node", id, Some(id))),
         };
+        self.finish_subject(subject, status, body).await
+    }
+
+    pub async fn finish_subject(
+        self,
+        subject: Option<(&str, i64, Option<i64>)>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
         let code = if status >= 400 {
             Some(
                 body["error"]["code"]
@@ -451,9 +535,9 @@ impl CommandAudit {
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(subject_type)
-            .bind(subject)
-            .bind(target)
+            .bind(subject.map(|(model, _, _)| model))
+            .bind(subject.map(|(_, id, _)| id))
+            .bind(subject.and_then(|(_, _, node)| node))
             .bind(self.id)
             .statement()
             .await?;

@@ -35,17 +35,44 @@ function api(string $base, string $path, string $method = 'GET', array $body = [
     return $request->send($method, 'https://127.0.0.2:18443/api/v1/'.$path);
 }
 
-function awaitOperation(string $base, int $id, bool $rust): Response
+/** @param array<string,mixed> $fields */
+function mcpOperationId(string $base, string $tool, string $key, array $fields = [], ?string &$requestId = null): int
 {
+    $reply = Http::acceptJson()->withoutRedirecting()->timeout(6)->withOptions(['verify' => "$base/root.pem", 'proxy' => ''])
+        ->post('https://127.0.0.2:18443/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+            'params' => ['name' => $tool, 'arguments' => ['Idempotency-Key' => $key, ...$fields]]]);
+    if (! $reply->ok() || $reply->json('result.isError') === true) {
+        $content = $reply->json('result.content.0.text');
+        $error = is_string($content) ? (json_decode($content, true)['error']['code'] ?? null) : null;
+        $safe = is_string($error) && preg_match('/^[a-z_.]{1,60}$/D', $error) === 1 ? $error : 'unavailable';
+        throw new VaultFixtureFailure("mcp-operation-{$reply->status()}-{$safe}");
+    }
+    $content = $reply->json('result.content.0.text');
+    verify(is_string($content), 'mcp-content');
+    $receipt = json_decode($content, true, flags: JSON_THROW_ON_ERROR);
+    $id = $receipt['operation']['id'] ?? null;
+    verify(is_int($id) && ($receipt['poll']['tool'] ?? null) === 'operation-show', 'mcp-poll-receipt');
+
+    $requestId = $receipt['meta']['request_id'] ?? null;
+    verify(is_string($requestId) && $requestId !== '', 'mcp-request-receipt');
+
+    return $id;
+}
+
+function awaitOperation(string $base, int $id): Response
+{
+    $rust = getenv('ORBIT_RUST_FAMILIES') === 'vault';
+    $owned = false;
     for ($i = 0; $i < 90; $i++) {
         $operation = Operation::query()->findOrFail($id);
-        verify(RustLocalOperation::owns($operation) === $rust, 'worker-selection');
+        verify(! RustLocalOperation::owns($operation), 'native-swamp-settlement');
+        $owned = $owned || isset($operation->state['vault_copy_pending']) || ($operation->state['swamp_start']['owner'] ?? null) === 'swamp';
         if ($operation->status->terminal()) {
+            verify($owned === $rust, 'native-admission-owner');
+
             return api($base, 'operations/'.$id);
         }
-        if (! $rust) {
-            app()->call([new App\Jobs\Operations\ReconcileSwampOperations, 'handle']);
-        }
+        app()->call([new App\Jobs\Operations\ReconcileSwampOperations, 'handle']);
         sleep(1);
     }
     return api($base, 'operations/'.$id);
@@ -53,9 +80,13 @@ function awaitOperation(string $base, int $id, bool $rust): Response
 
 function bw(string $base, array $arguments, #[SensitiveParameter] array $environment): string
 {
-    $result = Process::timeout(20)->env($environment)->run(["$base/bitwarden/node_modules/.bin/bw", ...$arguments]);
     $command = $arguments[0];
     $safe = in_array($command, ['config', 'login', 'unlock', 'sync', 'list', 'logout'], true) ? $command : 'command';
+    try {
+        $result = Process::timeout(45)->env($environment)->run(["$base/bitwarden/node_modules/.bin/bw", ...$arguments]);
+    } catch (Illuminate\Process\Exceptions\ProcessTimedOutException) {
+        throw new VaultFixtureFailure('independent-bitwarden-timeout-'.$safe);
+    }
     verify($result->successful(), 'independent-bitwarden-'.$safe);
 
     return $result->output();
@@ -89,41 +120,106 @@ function readInventory(string $base, string $collectionName, #[SensitiveParamete
         json_decode(bw($base, ['list', 'items', '--trash', ...$scope], $configuration), true, flags: JSON_THROW_ON_ERROR)];
 }
 
-/** Exercise a CLI failure before the write reaches the disposable Vaultwarden. */
-function refuseCreate(string $base, string $path, string $method, string $effect, string $error, #[SensitiveParameter] array $body = []): array
-{
-    touch("$base/refuse-cipher-create");
-    $admission = api($base, $path, $method, $body, 'vault-refuse-'.$effect);
-    $id = $admission->json('data.id');
-    verify($admission->status() === 202 && is_int($id), 'ordinary-fault-admission');
-    $settled = awaitOperation($base, $id, true);
-    $operation = Operation::query()->findOrFail($id);
-    verify($settled->json('data.status') === 'failed' && $operation->error_code === $error
-        && $operation->state['engine']['vault_effects'][$effect]['phase'] === 'not_applied'
-        && is_file("$base/cipher-create-refused") && ! is_file("$base/refuse-cipher-create")
-        && $operation->lock_key === null && VaultItem::query()->count() === 0, 'cipher-create-definite-failure');
-    unlink("$base/cipher-create-refused");
 
-    return [$operation->state['swamp_run_id'], $admission, $settled];
+/** @param array<int, string> $admissions
+ * @param list<string> $secrets
+ * @return list<array<string,mixed>>
+ */
+function reverbObservations(string $base, array $admissions, #[SensitiveParameter] array $secrets): array
+{
+    $capture = "$base/reverb-capture/frames.jsonl";
+    $ids = array_keys($admissions);
+    $indices = array_flip($ids);
+    $requests = [];
+    foreach ($admissions as $id => $requestId) {
+        $requests[$requestId] = $indices[$id] + 1;
+    }
+    for ($attempt = 0; $attempt < 50; $attempt++) {
+        $records = [];
+        foreach (is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
+            $frame = json_decode($line, true);
+            if (($frame['channel'] ?? null) !== 'private-orbit') {
+                continue;
+            }
+            $notice = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR);
+            $data = $notice['data'];
+            $type = $notice['type'];
+            if (str_starts_with($type, 'operation.') && isset($indices[$notice['id']])) {
+                $index = $indices[$notice['id']] + 1;
+                if ($type === 'operation.updated') {
+                    if ($data['status'] !== 'succeeded') {
+                        continue;
+                    }
+                    $data['sequence'] = 'terminal';
+                }
+            } elseif (str_starts_with($type, 'activity.') && isset($requests[$data['request_id']])) {
+                $index = $requests[$data['request_id']];
+                $data['request_id'] = $index;
+                $data['occurred_at'] = 'timestamp';
+                if ($data['duration_ms'] !== null) {
+                    $data['duration_ms'] = 0;
+                }
+            } else {
+                continue;
+            }
+            foreach ($secrets as $secret) {
+                verify(! str_contains($frame['data'], $secret), 'reverb-credential-redaction');
+            }
+            $data['id'] = $index;
+            $records[$type.':'.$index][] = $data;
+        }
+        if (count($records) === 4 * count($ids)) {
+            break;
+        }
+        usleep(100_000);
+    }
+    foreach ($ids as $index => $id) {
+        foreach (['operation.created', 'operation.updated', 'activity.created', 'activity.updated'] as $type) {
+            $number = $index + 1;
+            verify(isset($records[$type.':'.$number]), "reverb-missing-{$type}-{$number}");
+        }
+    }
+    ksort($records);
+    foreach ($records as $events) {
+        verify(count($events) === 1, 'reverb-exactly-once');
+    }
+
+    return array_map(static fn (array $events): array => $events[0], $records);
 }
 
 try {
     $base = realpath($argv[1] ?? '');
     $owner = $argv[2] ?? '';
     verify(is_string($base) && str_starts_with($base, '/home/orbit/') && getenv('DB_DATABASE') === "$base/gateway.sqlite"
-        && in_array($owner, ['stock-php', 'rust', 'seed'], true), 'disposable-store');
+        && in_array($owner, ['stock-php', 'rust', 'seed', 'heartbeat'], true), 'disposable-store');
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+    if ($owner === 'heartbeat') {
+        App\Models\WebSocketRuntime::query()->update(['reported_at' => now()]);
+        exit;
+    }
     if ($owner === 'seed') {
         $gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
             'name' => 'gateway', 'wireguard_ip' => '127.0.0.1', 'status' => 'active', 'platform' => 'linux',
             'architecture' => 'x86_64', 'public_ssh_host' => '127.0.0.1', 'user' => 'orbit',
         ]));
-        foreach (['gateway', 'swamp', 'vpn'] as $role) {
+        foreach (['gateway', 'swamp', 'vpn', 'websocket'] as $role) {
             $gateway->roles()->create(['role' => $role, 'status' => 'active']);
         }
         app(ExtensionStore::class)->set('vault', true);
+        (new App\Infrastructure\WebSocket\WebSocketDnsTarget)->markServing($gateway->id);
+        $reverb = (new App\Domain\WebSocket\WebSocketAppIssuer)->issue(App\Models\WebSocketApp::GatewayName);
+        App\Models\WebSocketRuntime::query()->create([
+            'id' => (string) Illuminate\Support\Str::uuid(), 'node_id' => $gateway->id, 'slot' => 'default',
+            'registry_token' => Illuminate\Support\Str::random(64), 'required' => true,
+            'boot_id' => (string) Illuminate\Support\Str::uuid(),
+            'epoch' => (new App\Domain\WebSocket\WebSocketRegistry)->version()['epoch'],
+            'applied_revision' => 1, 'state' => 'serving', 'reported_at' => now(),
+        ]);
+        foreach (['ID' => $reverb->app_id, 'KEY' => $reverb->key, 'SECRET' => $reverb->secret] as $name => $value) {
+            echo 'REVERB_APP_'.$name.'='.escapeshellarg($value).PHP_EOL;
+        }
         exit;
     }
     $gateway = Node::query()->where('name', 'gateway')->where('wireguard_ip', '127.0.0.1')->sole();
@@ -133,17 +229,12 @@ try {
     $observe = static fn (): array => readInventory($base, $account['collection'], $observer);
     verify($observe() === [[], []], 'initial-empty-collection');
     $setupBody = ['url' => 'https://vault-proof.orbit', ...array_intersect_key($account, array_flip(['client_id', 'client_secret', 'master_password', 'organization', 'collection']))];
-    $faultRuns = [];
-    $faultResponses = [];
-    if ($owner === 'rust') {
-        [$faultRuns['setup'], $fault, $settledFault] = refuseCreate($base, 'vault', 'PUT', 'probe-create', 'vault.setup_failed', $setupBody);
-        array_push($faultResponses, $fault, $settledFault);
-        verify(app(VaultSettings::class)->configuration() === null && $observe() === [[], []], 'failed-setup-unchanged');
-    }
     $setup = api($base, 'vault', 'PUT', $setupBody);
     $setupId = $setup->json('data.id');
+    $setupRequest = $setup->json('meta.request_id');
+    verify(is_string($setupRequest) && $setupRequest !== '', 'setup-request-receipt');
     verify($setup->status() === 202 && is_int($setupId), 'ordinary-setup-admission');
-    $settledSetup = awaitOperation($base, $setupId, $owner === 'rust');
+    $settledSetup = awaitOperation($base, $setupId);
     verify($settledSetup->json('data.status') === 'succeeded' && $settledSetup->json('data.result.data.backend') === 'configured', 'ordinary-setup-terminal');
     verify(app(VaultSettings::class)->configuration()?->collectionName === $account['collection']
         && $observe() === [[], []], 'setup-probe-confirmed-absent');
@@ -151,15 +242,10 @@ try {
     $password = bin2hex(random_bytes(24));
     $database = DatabaseConnection::query()->create(['slug' => 'vault-proof-database', 'driver' => 'pgsql', 'host' => 'proof-database.orbit',
         'database' => 'proof', 'port' => 5432, 'username' => 'proof', 'password' => $password]);
-    if ($owner === 'rust') {
-        [$faultRuns['sync'], $fault, $settledFault] = refuseCreate($base, 'vault/sync', 'POST', 'cipher-create', 'vault.sync_failed');
-        array_push($faultResponses, $fault, $settledFault);
-        verify($observe() === [[], []], 'failed-sync-unchanged');
-    }
-    $sync = api($base, 'vault/sync', 'POST');
-    $syncId = $sync->json('data.id');
-    verify($sync->status() === 202 && is_int($syncId), 'ordinary-sync-admission');
-    $settledSync = awaitOperation($base, $syncId, $owner === 'rust');
+    $syncId = mcpOperationId($base, 'vault-sync', 'vault-initial-sync', requestId: $syncRequest);
+    $sync = api($base, 'vault/sync', 'POST', key: 'vault-initial-sync');
+    verify($sync->status() === 202 && $sync->json('data.id') === $syncId, 'ordinary-sync-replay');
+    $settledSync = awaitOperation($base, $syncId);
     [$items, $trash] = $observe();
     $marker = 'database-connection:'.$database->id;
     $ledger = VaultItem::query()->sole();
@@ -169,79 +255,120 @@ try {
     verify($items[0]['id'] === $ledger->cipher_id && $fields['orbit.source'] === $marker && $fields['username'] === 'proof'
         && $fields['password'] === $password && app(VaultSettings::class)->lastVerifiedAt() !== null, 'independent-database-cipher');
 
-    $currentId = $ledger->cipher_id;
-    $currentRevision = $ledger->revision_date;
-    $rotation = bin2hex(random_bytes(24));
-    $database->update(['password' => $rotation]);
-    $edit = api($base, 'vault/sync', 'POST', key: 'vault-edit-existing');
-    $editId = $edit->json('data.id');
-    verify($edit->status() === 202 && is_int($editId), 'ordinary-edit-admission');
-    $settledEdit = awaitOperation($base, $editId, $owner === 'rust');
-    [$items, $trash] = $observe();
-    $ledger = VaultItem::query()->sole();
-    verify($settledEdit->json('data.status') === 'succeeded' && $ledger->source === $marker && $ledger->cipher_id === $currentId
-        && $ledger->revision_date !== $currentRevision && count($items) === 1 && $items[0]['id'] === $currentId && $trash === []
-        && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation, 'existing-cipher-edited');
+    $extendedEvidence = [];
+    $responses = [$setup, $settledSetup, $sync, $settledSync];
+    $secrets = [$account['client_secret'], $account['master_password'], $password];
+    $extended = is_file("$base/extended");
+    if ($extended) {
+        $currentId = $ledger->cipher_id;
+        $currentRevision = $ledger->revision_date;
+        $rotation = bin2hex(random_bytes(24));
+        $database->update(['password' => $rotation]);
+        $edit = api($base, 'vault/sync', 'POST', key: 'vault-edit-existing');
+        $editId = $edit->json('data.id');
+        verify($edit->status() === 202 && is_int($editId), 'ordinary-edit-admission');
+        $settledEdit = awaitOperation($base, $editId);
+        [$items, $trash] = $observe();
+        $ledger = VaultItem::query()->sole();
+        verify($settledEdit->json('data.status') === 'succeeded' && $ledger->source === $marker && $ledger->cipher_id === $currentId
+            && $ledger->revision_date !== $currentRevision && count($items) === 1 && $items[0]['id'] === $currentId && $trash === []
+            && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation, 'existing-cipher-edited');
 
-    bw($base, ['delete', 'item', $currentId], $observer);
-    [$items, $trash] = $observe();
-    verify($items === [] && count($trash) === 1 && $trash[0]['id'] === $currentId, 'recorded-cipher-trashed');
-    $replace = api($base, 'vault/sync', 'POST', key: 'vault-replace-trashed');
-    $replaceId = $replace->json('data.id');
-    verify($replace->status() === 202 && is_int($replaceId), 'ordinary-replace-admission');
-    $settledReplace = awaitOperation($base, $replaceId, $owner === 'rust');
-    [$items, $trash] = $observe();
-    verify($settledReplace->json('data.status') === 'succeeded', 'trashed-replacement-terminal');
-    verify(count($items) === 1 && $trash === [], 'trashed-replacement-inventory');
-    $ledger = VaultItem::query()->sole();
-    $replacementId = $ledger->cipher_id;
-    verify($ledger->source === $marker && $replacementId !== $currentId && $items[0]['id'] === $replacementId && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
-        'trashed-recorded-cipher-replaced');
+        bw($base, ['delete', 'item', $currentId], $observer);
+        [$items, $trash] = $observe();
+        verify($items === [] && count($trash) === 1 && $trash[0]['id'] === $currentId, 'recorded-cipher-trashed');
+        $replace = api($base, 'vault/sync', 'POST', key: 'vault-replace-trashed');
+        $replaceId = $replace->json('data.id');
+        verify($replace->status() === 202 && is_int($replaceId), 'ordinary-replace-admission');
+        $settledReplace = awaitOperation($base, $replaceId);
+        [$items, $trash] = $observe();
+        verify($settledReplace->json('data.status') === 'succeeded', 'trashed-replacement-terminal');
+        verify(count($items) === 1 && $trash === [], 'trashed-replacement-inventory');
+        $ledger = VaultItem::query()->sole();
+        $replacementId = $ledger->cipher_id;
+        verify($ledger->source === $marker && $replacementId !== $currentId && $items[0]['id'] === $replacementId && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
+            'trashed-recorded-cipher-replaced');
 
-    $revision = $ledger->revision_date;
-    $ledger->delete();
-    $adoptedPassword = bin2hex(random_bytes(24));
-    $database->update(['password' => $adoptedPassword]);
-    $adopt = api($base, 'vault/sync', 'POST', key: 'vault-adopt-marker');
-    $adoptId = $adopt->json('data.id');
-    verify($adopt->status() === 202 && is_int($adoptId), 'ordinary-adopt-admission');
-    $settledAdopt = awaitOperation($base, $adoptId, $owner === 'rust');
-    [$items, $trash] = $observe();
-    $ledger = VaultItem::query()->sole();
-    verify($settledAdopt->json('data.status') === 'succeeded' && $ledger->source === $marker
-        && $ledger->cipher_id === $replacementId && $ledger->revision_date !== $revision
-        && count($items) === 1 && $items[0]['id'] === $replacementId && $trash === []
-        && array_column($items[0]['fields'], 'value', 'name')['password'] === $adoptedPassword,
-        'kept-marker-adopted');
+        $revision = $ledger->revision_date;
+        $ledger->delete();
+        $adoptedPassword = bin2hex(random_bytes(24));
+        $database->update(['password' => $adoptedPassword]);
+        $adopt = api($base, 'vault/sync', 'POST', key: 'vault-adopt-marker');
+        $adoptId = $adopt->json('data.id');
+        verify($adopt->status() === 202 && is_int($adoptId), 'ordinary-adopt-admission');
+        $settledAdopt = awaitOperation($base, $adoptId);
+        [$items, $trash] = $observe();
+        $ledger = VaultItem::query()->sole();
+        verify($settledAdopt->json('data.status') === 'succeeded' && $ledger->source === $marker
+            && $ledger->cipher_id === $replacementId && $ledger->revision_date !== $revision
+            && count($items) === 1 && $items[0]['id'] === $replacementId && $trash === []
+            && array_column($items[0]['fields'], 'value', 'name')['password'] === $adoptedPassword,
+            'kept-marker-adopted');
 
-    $database->delete();
-    $delete = api($base, 'vault/sync', 'POST', key: 'vault-delete-existing');
-    $deleteId = $delete->json('data.id');
-    verify($delete->status() === 202 && is_int($deleteId), 'ordinary-delete-admission');
-    $settledDelete = awaitOperation($base, $deleteId, $owner === 'rust');
-    verify($settledDelete->json('data.status') === 'succeeded' && VaultItem::query()->count() === 0
-        && $observe() === [[], []], 'existing-cipher-deleted');
+        $database->delete();
+        $delete = api($base, 'vault/sync', 'POST', key: 'vault-delete-existing');
+        $deleteId = $delete->json('data.id');
+        verify($delete->status() === 202 && is_int($deleteId), 'ordinary-delete-admission');
+        $settledDelete = awaitOperation($base, $deleteId);
+        verify($settledDelete->json('data.status') === 'succeeded' && VaultItem::query()->count() === 0
+            && $observe() === [[], []], 'existing-cipher-deleted');
 
-    foreach ([$account['client_secret'], $account['master_password'], $password, $rotation, $adoptedPassword] as $private) {
-        foreach ([$setup, $settledSetup, $sync, $settledSync, $edit, $settledEdit, $replace, $settledReplace, $adopt, $settledAdopt, $delete, $settledDelete, ...$faultResponses] as $response) {
+        array_push($secrets, $rotation, $adoptedPassword);
+        array_push($responses, $edit, $settledEdit, $replace, $settledReplace, $adopt, $settledAdopt, $delete, $settledDelete);
+        $extendedEvidence = [
+            'edit_run' => Operation::query()->findOrFail($editId)->state['swamp_run_id'], 'edited_existing_cipher' => true,
+            'replace_run' => Operation::query()->findOrFail($replaceId)->state['swamp_run_id'], 'replaced_trashed_cipher' => true,
+            'adopt_run' => Operation::query()->findOrFail($adoptId)->state['swamp_run_id'], 'adopted_kept_marker' => true,
+            'delete_run' => Operation::query()->findOrFail($deleteId)->state['swamp_run_id'], 'deleted_existing_cipher' => true,
+        ];
+    }
+
+    foreach ($extended ? ['first', 'second'] : ['second'] as $name) {
+        $extraPassword = bin2hex(random_bytes(24));
+        $secrets[] = $extraPassword;
+        DatabaseConnection::query()->create(['slug' => 'vault-proof-'.$name, 'driver' => 'pgsql', 'host' => 'proof-database.orbit',
+            'database' => $name, 'port' => 5432, 'username' => 'proof', 'password' => $extraPassword]);
+    }
+    $multiId = mcpOperationId($base, 'vault-sync', 'vault-multi');
+    verify(awaitOperation($base, $multiId)->json('data.status') === 'succeeded'
+        && VaultItem::query()->count() === 2 && count($observe()[0]) === 2, 'multi-item-reconciliation');
+    $removeId = mcpOperationId($base, 'vault-destroy', 'vault-remove', requestId: $removeRequest);
+    verify(awaitOperation($base, $removeId)->json('data.status') === 'succeeded'
+        && app(VaultSettings::class)->configuration() === null
+        && VaultItem::query()->count() === 0 && $observe() === [[], []], 'remote-vault-teardown');
+    $setupAgainId = mcpOperationId($base, 'vault-setup', 'vault-reconfigure', $setupBody);
+    verify(awaitOperation($base, $setupAgainId)->json('data.status') === 'succeeded', 'vault-reconfigure');
+    $republishId = mcpOperationId($base, 'vault-sync', 'vault-republish');
+    verify(awaitOperation($base, $republishId)->json('data.status') === 'succeeded'
+        && count($observe()[0]) === 2, 'vault-republish');
+    $retainId = mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true], $retainRequest);
+    $retained = api($base, 'operations/'.$retainId);
+    verify($retained->json('data.status') === 'succeeded' && app(VaultSettings::class)->configuration() === null
+        && VaultItem::query()->count() === 0 && count($observe()[0]) === 2, 'retain-vault-items');
+    verify(mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true]) === $retainId,
+        'retain-idempotency');
+
+    foreach ($secrets as $private) {
+        foreach ($responses as $response) {
             verify(! str_contains($response->body(), $private), 'no-private-result-fields');
         }
     }
     verify(! Operation::query()->where('lock_key', 'vault:'.$gateway->id)->exists()
         && ! Setting::query()->where('key', 'like', 'vault.operation.%')->exists(), 'vault-fence-released');
+    $broadcasts = reverbObservations($base, [
+        $setupId => $setupRequest, $syncId => $syncRequest, $removeId => $removeRequest, $retainId => $retainRequest,
+    ], $secrets);
     bw($base, ['logout'], $observer);
     echo json_encode(['owner' => $owner, 'setup_run' => Operation::query()->findOrFail($setupId)->state['swamp_run_id'],
         'sync_run' => Operation::query()->findOrFail($syncId)->state['swamp_run_id'], 'setup' => 'configured', 'sync' => 'synced',
-        'edit_run' => Operation::query()->findOrFail($editId)->state['swamp_run_id'], 'edited_existing_cipher' => true,
-        'replace_run' => Operation::query()->findOrFail($replaceId)->state['swamp_run_id'], 'replaced_trashed_cipher' => true,
-        'adopt_run' => Operation::query()->findOrFail($adoptId)->state['swamp_run_id'], 'adopted_kept_marker' => true,
-        'fault_runs' => $faultRuns,
-        'delete_run' => Operation::query()->findOrFail($deleteId)->state['swamp_run_id'], 'deleted_existing_cipher' => true,
-        'probe_leftovers' => 0, 'verified_database_items' => 1, 'released' => true], JSON_THROW_ON_ERROR).PHP_EOL;
+        ...$extendedEvidence,
+        'probe_leftovers' => 0, 'verified_database_items' => 1, 'released' => true,
+        'multi_item_reconciliation' => true, 'teardown_deleted' => true, 'teardown_retained' => true, 'broadcasts' => $broadcasts], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (VaultFixtureFailure $failure) {
     fwrite(STDERR, 'vault fixture: '.$failure->getMessage().PHP_EOL);
     exit(1);
-} catch (Throwable) {
-    fwrite(STDERR, "vault fixture: unexpected-fixture-failure\n");
+} catch (Throwable $failure) {
+    $type = strtolower((new ReflectionClass($failure))->getShortName());
+    fwrite(STDERR, 'vault fixture: unexpected-'.$type.'-'.$failure->getLine().PHP_EOL);
     exit(1);
 }

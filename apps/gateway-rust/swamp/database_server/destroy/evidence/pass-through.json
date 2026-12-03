@@ -1,0 +1,41 @@
+{
+  "run": "17ccc313-a384-4e94-80f2-e56cb79493e7",
+  "observed": {
+    "candidate": {
+      "container_absent": true,
+      "dependent_refused": true,
+      "http": 202,
+      "key_conflict": true,
+      "keyed_replay": true,
+      "kind": "database_server.destroy",
+      "process_absent": true,
+      "record_absent": true,
+      "result": {
+        "backend": "absent"
+      },
+      "status": "succeeded",
+      "volume_retained": true
+    },
+    "matched": true,
+    "reverb_frames_per_runtime": 6,
+    "scenario": "container",
+    "stock": {
+      "container_absent": true,
+      "dependent_refused": true,
+      "http": 202,
+      "key_conflict": true,
+      "keyed_replay": true,
+      "kind": "database_server.destroy",
+      "process_absent": true,
+      "record_absent": true,
+      "result": {
+        "backend": "absent"
+      },
+      "status": "succeeded",
+      "volume_retained": true
+    }
+  },
+  "cleanup": {
+    "leftovers": 0
+  }
+}

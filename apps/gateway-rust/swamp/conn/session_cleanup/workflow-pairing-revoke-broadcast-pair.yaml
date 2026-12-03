@@ -1,0 +1,23 @@
+id: 59d47742-3e7b-475e-80c5-bbfc6b3ccb5a
+name: gateway-conn-pairing-revoke-broadcast-parity
+version: 1
+description: Compare Conn pairing revocation admission events from PHP and the Rust Gateway on Reverb.
+jobs:
+  - name: compare
+    steps:
+      - name: capture
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: gateway-conn-pairing-revoke-broadcast-parity
+          methodName: execute
+          inputs:
+            timeout: 175000
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-conn-pairing-revoke
+      - name: verdict
+        dependsOn: [{ step: capture, condition: { type: succeeded } }]
+        task:
+          type: assert
+          expr: steps.capture.outputs.stdout.contains("conn-pairing-revoke-broadcast-parity=matched")
+          message: PHP and Rust Conn pairing revocation broadcasts differ
+          severity: high

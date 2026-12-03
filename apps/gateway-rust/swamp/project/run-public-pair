@@ -52,6 +52,7 @@ managed cp -a /home/orbit/.swamp/deno-cache "$fixture/deno-cache"
 if [[ ${4:-} == project-forge-pair ]]; then
     gh_binary=${PROJECT_PROOF_GH:-$(command -v gh)}
     stage "$gh_binary" gh 700
+    stage "$repo/apps/gateway/resources/mcp/tools.json" mcp-tools.json 600
 fi
 printf 'source_tree=%s\n' "$revision" >&2
 sha256sum "$worker" "$broker" >&2

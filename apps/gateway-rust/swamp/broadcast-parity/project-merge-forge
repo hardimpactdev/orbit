@@ -1,0 +1,57 @@
+# Source from the nested Gateway proof. Do not start a forge with an existing App identity.
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+exit(Illuminate\Support\Facades\DB::table('settings')->whereIn('key', ['github.app', 'github.app.private_key'])->exists() ? 1 : 0);
+PHP
+
+forge_pid=
+cleanup_project_merge_forge() {
+    if [[ -n $forge_pid ]]; then
+        kill "$forge_pid" 2>/dev/null || true
+        wait "$forge_pid" 2>/dev/null || true
+    fi
+    if [[ -e "$proof/forge-seeded" ]]; then
+        as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+Illuminate\Support\Facades\DB::table('settings')->whereIn('key', ['github.app', 'github.app.private_key'])->delete();
+PHP
+    fi
+}
+
+forge_umask=$(umask)
+umask 077
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Orbit-Project-Proof-CA \
+    -addext basicConstraints=critical,CA:TRUE -keyout "$proof/ca.key" -out "$proof/ca.crt" >/dev/null 2>&1
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=api.github.com \
+    -keyout "$proof/forge.key" -out "$proof/forge.csr" >/dev/null 2>&1
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'subjectAltName=DNS:api.github.com' \
+    'extendedKeyUsage=serverAuth' >"$proof/forge.ext"
+openssl x509 -req -days 1 -in "$proof/forge.csr" -CA "$proof/ca.crt" -CAkey "$proof/ca.key" \
+    -CAcreateserial -extfile "$proof/forge.ext" -out "$proof/forge.crt" >/dev/null 2>&1
+install -d -o orbit -g orbit -m 0700 "$proof/forge-ini"
+cat /etc/ssl/certs/ca-certificates.crt "$proof/ca.crt" >"$proof/forge-ca.pem"
+printf 'curl.cainfo=%s/forge-ca.pem\n' "$proof" >"$proof/forge-ini/99-forge.ini"
+chown orbit:orbit "$proof/forge-ca.pem" "$proof/forge-ini/99-forge.ini" "$proof/forge.key"
+python3 "$root/apps/gateway-rust/swamp/project/forge-fixture.py" "$proof/forge.port" \
+    --cert "$proof/forge.crt" --key "$proof/forge.key" >"$proof/forge.log" 2>&1 &
+forge_pid=$!
+timeout 5 bash -c 'until test -s "$1"; do sleep .1; done' _ "$proof/forge.port"
+forge_port=$(<"$proof/forge.port")
+umask "$forge_umask"
+touch "$proof/forge-seeded"
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" FIXTURE_FORGE_KEY="$proof/forge.key" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+app(App\Domain\GitHub\GitHubAppStore::class)->put(new App\Domain\GitHub\GitHubAppCredentials(
+    4242, 'forge', 'forge', 'nckrtl', 'organization', 'https://github.com/apps/forge',
+    file_get_contents(getenv('FIXTURE_FORGE_KEY')),
+));
+PHP

@@ -107,6 +107,8 @@ stage_file() {
 stage_file "$worker" rust-gateway 700
 stage_file "$nats" nats-server 700
 stage_file "$here/signed.py" signed.py 600
+stage_file "$here/../../broadcast-parity/subscriber.php" subscriber.php 600
+stage_file "$root/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" broadcast-projector.php 600
 stage_file "$here/stock.py" stock.py 600
 stage_file "$here/../destroy/encryption.php" encryption.php 600
 {
@@ -186,6 +188,7 @@ remote bash -ec '
     set +a
     export "SPIKE_DATABASE_RECIPIENT_$node=$recipient"
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
+    export ORBIT_RUST_BROADCAST_PROJECTOR="$stage/broadcast-projector.php" ORBIT_RUST_BROADCAST_PHP=php ORBIT_HOME="$HOME/.orbit"
     nohup env RUST_LOG=info "$stage/rust-gateway" engine:consume >"$stage/worker.log" 2>&1 </dev/null &
     echo "$!" > "$stage/worker.pid"
     for _ in {1..100}; do

@@ -25,8 +25,8 @@ READ = {"contents", "pull_requests", "checks", "metadata"}
 
 
 class Forge(ThreadingHTTPServer):
-    def __init__(self, mode):
-        super().__init__(("127.0.0.1", 0), Request)
+    def __init__(self, mode, port):
+        super().__init__(("127.0.0.1", port), Request)
         self.mode = mode
         self.tokens = {}
         self.put_received = False
@@ -202,13 +202,14 @@ class Request(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ready", type=Path)
+    parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--mode", choices=["receipt", "timeout-merged", "timeout-open"], default="receipt")
     args = parser.parse_args()
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key must be supplied together")
-    with Forge(args.mode) as server:
+    with Forge(args.mode, args.port) as server:
         if args.cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(args.cert, args.key)

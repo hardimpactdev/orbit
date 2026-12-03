@@ -345,6 +345,8 @@ Converge the swamp role on the Swamp Node before the first Gateway release that 
 
 The Gateway Rust worker uses the released Gateway checkout, web root, and agent delivery manifest when it prepares Analytics publication. It reads extension private hostnames through the Gateway registry. [Gateway engine](/reference/gateway-engine#rust-development-worker)
 
+For Rust-native execution copies, the private Gateway worker reads the current Swamp run token from the Gateway environment file. A renewed token takes effect on the next copy without restarting the worker. [Gateway engine](/reference/gateway-engine#sql-query-and-database-import)
+
 ### Caddy reloads
 
 Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `0644`) with `net.ipv4.tcp_migrate_req = 1` so the Linux kernel migrates queued connections across socket reloads instead of resetting them. The PHP SDK also retries `GET` and `HEAD` requests once after 250 ms on empty replies.

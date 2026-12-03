@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
@@ -14,13 +15,28 @@ use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'node-work-waits') {
+        $nodes = json_decode($argv[2] ?? '', true, flags: JSON_THROW_ON_ERROR);
+        if (count($argv) !== 3 || ! is_array($nodes) || ! array_is_list($nodes)
+            || $nodes === [] || array_any($nodes, static fn (mixed $node): bool => ! is_int($node) || $node < 1)) {
+            throw new RuntimeException('Admitted Node IDs are required.');
+        }
+
+        $waits = array_map(static fn (int $node): array => [
+            'node_id' => $node,
+            'holders' => NodeWorkAdmission::waitingHolders($node),
+        ], $nodes);
+        echo json_encode(['waits' => $waits], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'caddy-contributions') {
         $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);

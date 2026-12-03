@@ -55,7 +55,7 @@ it('binds a keyed fulfilled weekly routine to its worker and replays the same op
     }
 
     config(['orbit.rust_engine_socket' => $socket ?: '/fixture/worker.sock', 'orbit.engine.kinds' => ['project.routine']]);
-    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => $socket ?: '/fixture/worker.sock']);
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => ProjectWorkerProof::publicSocket()]);
     if ($socket === false) {
         $this->postJson($url, [], ['Idempotency-Key' => 'routine-offline'])
             ->assertServiceUnavailable()->assertJsonPath('error.code', 'project.gateway_unavailable');
