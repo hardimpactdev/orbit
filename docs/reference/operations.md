@@ -238,7 +238,7 @@ Native workflows live under `swamp/` and are registered per family in `direct-op
 
 ### Direct Swamp starts
 
-`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key` (`operation:<id>`), a 15-second connect timeout, and a 120-second confirmation budget.
+`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key`, a 15-second connect timeout, and a 120-second confirmation budget. The key is normally `operation:<id>`. A checked task publish that continues through the standard workflow for added docs waivers uses `operation:<id>:publish-waivers` for that second start. This lets recovery find it without matching the completed read run.
 
 Connection failures and serve `not_ready`/`draining` responses re-queue the start on `operation-starts` with exponential backoff (5, 10, 20, 40, then 65 seconds) for up to 420 seconds before failing with `swamp.start_unavailable`, `swamp.vault_sync_unavailable`, or `swamp.start_refused`. Other rejections before the run starts fail immediately with `swamp.start_refused`. If confirmation is lost after sending `workflow.run`, the Operation stays `running` with `swamp.start_uncertain`, and the reconciler looks up the exact run by workflow, identity, and `orbit_start_key` without ever resubmitting.
 
