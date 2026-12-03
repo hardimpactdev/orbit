@@ -104,12 +104,15 @@ pub(crate) async fn bind_completion(
     operation: i64,
     intent: &Value,
     budget_seconds: i64,
+    signed_executor_qualified: bool,
 ) -> laravel::Result<Option<i64>> {
     hold_publication(tx, operation, intent).await?;
     super::admission::bind_prepared(
         tx,
         operation,
-        super::admission::PreparedPlan::Complete,
+        super::admission::PreparedPlan::Complete {
+            signed_executor_qualified,
+        },
         budget_seconds,
     )
     .await?;

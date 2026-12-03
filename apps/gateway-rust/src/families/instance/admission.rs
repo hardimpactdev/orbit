@@ -181,7 +181,9 @@ pub(crate) enum PreparedPlan<'a> {
     Destroy {
         steps: &'a [crate::route_engine::Step],
     },
-    Complete,
+    Complete {
+        signed_executor_qualified: bool,
+    },
     Sleep,
     Wake,
 }
@@ -214,7 +216,7 @@ pub(crate) async fn bind_prepared(
     let kind = match plan {
         PreparedPlan::Create { .. } => "instance.create",
         PreparedPlan::Destroy { .. } => "instance.destroy",
-        PreparedPlan::Complete => "instance.complete",
+        PreparedPlan::Complete { .. } => "instance.complete",
         PreparedPlan::Sleep => "instance.sleep",
         PreparedPlan::Wake => "instance.wake",
     };
@@ -310,14 +312,17 @@ pub(crate) async fn bind_prepared(
             route_engine::bind_steps(tx, operation, steps).await?;
             worker["plan"] = json!(token);
         }
-        PreparedPlan::Complete => {
+        PreparedPlan::Complete {
+            signed_executor_qualified,
+        } => {
             if metadata.contains_key("swamp_start")
                 || input["instance_id"] != row.target_id
                 || input["node_id"] != row.node_id
             {
                 return Err(invalid());
             }
-            if row.triggered_by.as_deref() == Some(&format!("node:{}", row.node_id))
+            if signed_executor_qualified
+                && row.triggered_by.as_deref() == Some(&format!("node:{}", row.node_id))
                 && instance_fleet::complete::matches_prepared(
                     tx,
                     &input,
@@ -482,20 +487,20 @@ mod tests {
                 "create table node_access(consumer_node_id integer,serving_node_id integer)",
                 "create table settings(scope_type text,scope_id integer,key text,is_secret integer,value text)",
                 "create table instances(id integer,project_id integer,node_id integer,name text,status text,starting_commit text)",
-                "create table instance_runtimes(instance_id integer,clone_source_instance_id integer)",
+                "create table instance_runtimes(instance_id integer,clone_source_instance_id integer,node_id integer,power_state text,incus_project text,fleet_start_pending integer)",
                 "create table operations (id integer primary key, kind text, operation_version integer,
                     target_type text, target_id integer, node_id integer, parent_operation_id integer,
                     status text, started_at text, cancel_requested_at text, lock_key text, input text,
-                    triggered_by text, state text, sequence integer, updated_at text)",
+                    triggered_by text, state text, sequence integer, updated_at text, result text)",
                 "create table operation_engine_steps(operation_id integer)",
                 "create table routes(id integer,sites_published boolean)",
                 "create table route_targets(route_id integer,instance_id integer)",
                 "create table route_publication_holds(operation_id integer,node_id integer)",
                 "create table rust_firewall_starts(operation_id integer primary key)",
                 "insert into nodes values(2,'owner','active'),(3,'caller','active')",
-                "insert into node_access values(2,3)",
+                "insert into node_access values(2,3),(2,2)",
                 "insert into instances values(4,5,2,'retry','source_resolved','commit')",
-                "insert into instance_runtimes values(4,6)",
+                "insert into instance_runtimes values(4,6,2,'running','orbit-instances',0)",
                 "insert into routes values(7,0)",
                 "insert into route_targets values(7,4)",
             ] {
@@ -519,30 +524,65 @@ mod tests {
                     "database":database,"server_database":server_database,"server_valkey":null}
             });
             db.query("insert into operations values(12,'instance.complete',1,'instance',4,2,null,'queued',
-                null,null,'instance:4',?,'node:3','{}',1,null)")
+                null,null,'instance:4',?,'node:3','{}',1,null,null)")
                 .bind(retry.to_string()).statement().await?;
 
+            const QUALIFIED: PreparedPlan<'static> = PreparedPlan::Complete { signed_executor_qualified: true };
             let mut denied = db.begin().await?;
-            assert!(bind_prepared(&mut denied, 12, PreparedPlan::Complete, 120).await.is_err());
+            assert!(bind_prepared(&mut denied, 12, QUALIFIED, 120).await.is_err());
             denied.rollback().await?;
             db.query("insert into node_access values(3,2)").statement().await?;
             let mut tx = db.begin().await?;
-            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            assert!(bind_prepared(&mut tx, 12, QUALIFIED, 120).await.is_err());
             tx.query("insert into route_publication_holds values(12,2)").statement().await?;
             let mut changed = retry.clone();
             changed["direct_provisioning"]["server_database"]["server_id"] = json!(999);
             tx.query("update operations set input=? where id=12").bind(changed.to_string()).statement().await?;
-            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            assert!(bind_prepared(&mut tx, 12, QUALIFIED, 120).await.is_err());
             tx.query("update operations set input=? where id=12").bind(retry.to_string()).statement().await?;
-            bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await?;
+            bind_prepared(&mut tx, 12, QUALIFIED, 120).await?;
             assert_eq!(tx.query("select operation_id from rust_firewall_starts").scalar::<i64>().await?, Some(12));
             assert_eq!(tx.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=12")
                 .scalar::<String>().await?.as_deref(), Some("operation-instance-complete"));
             assert!(tx.query("select json_extract(state,'$.engine.owner') from operations where id=12")
                 .scalar::<Option<String>>().await?.flatten().is_none());
-            assert!(bind_prepared(&mut tx, 12, PreparedPlan::Complete, 120).await.is_err());
+            assert!(bind_prepared(&mut tx, 12, QUALIFIED, 120).await.is_err());
             tx.rollback().await?;
             assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
+            // The same owning Node and locally eligible clone must use the native
+            // workflow when engine selection or executor support did not qualify.
+            let mut seed = retry;
+            seed["route_id"] = Value::Null;
+            seed.as_object_mut().unwrap().remove("route_create");
+            seed["direct_provisioning"]["database"] = Value::Null;
+            seed["direct_provisioning"]["server_database"] = Value::Null;
+            seed["direct_provisioning"]["container"]["processes"] = json!([]);
+            let mut seed_create = create;
+            seed_create["route_id"] = Value::Null;
+            seed_create["direct_provisioning"]["database"] = Value::Null;
+            seed_create["direct_provisioning"]["server_database"] = Value::Null;
+            for signed_executor_qualified in [false, true] {
+                let mut tx = db.begin().await?;
+                tx.query("delete from route_targets").statement().await?;
+                tx.query("update operations set input=?, result=? where id=10")
+                    .bind(seed_create.to_string()).bind(r#"{"services":"seed"}"#).statement().await?;
+                tx.query("update operations set input=?, triggered_by='node:2' where id=12")
+                    .bind(seed.to_string()).statement().await?;
+                bind_prepared(&mut tx, 12, PreparedPlan::Complete { signed_executor_qualified }, 120).await?;
+                let state = tx.query("select state from operations where id=12").scalar::<String>().await?.unwrap();
+                let state: Value = serde_json::from_str(&state)?;
+                let starts = tx.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?;
+                if signed_executor_qualified {
+                    assert_eq!(state["engine"]["owner"], "rust");
+                    assert_eq!(state["swamp_run_id"], "engine-12");
+                    assert_eq!(starts, Some(0));
+                } else {
+                    assert!(state["engine"].is_null());
+                    assert_eq!(state["swamp_start"]["workflow"], "operation-instance-complete");
+                    assert_eq!(starts, Some(1));
+                }
+                tx.rollback().await?;
+            }
             Ok(())
         }).await
     }
