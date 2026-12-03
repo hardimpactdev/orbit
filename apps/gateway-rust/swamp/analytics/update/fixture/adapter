@@ -19,6 +19,9 @@ case "$action" in
                 ln -s "$bundle/$item" "$base/$item"
             done
         fi
+        if [[ $owner == rust && -f $bundle/native-candidate ]]; then
+            touch "$base/native-candidate"
+        fi
         printf 'analytics-update\n' >"$base/proof"
         if [[ -d $bundle/reverb ]]; then
             for item in reverb reverb.sh reverb-subscriber.php broadcast-projector.php; do

@@ -7,7 +7,7 @@ owner=$2
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
     -addext 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.2' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
 php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $base/native-candidate ]]; then
     cd "$base/repo"
     swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
         --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
@@ -22,6 +22,21 @@ if [[ $owner == stock-php ]]; then
         sleep 1
     done
     test -e "$base/enrolled"
+    swamp_cert="$base/cert.pem"
+    swamp_key="$base/tls.key"
+    swamp_ca="$base/cert.pem"
+    if [[ -f $base/native-candidate ]]; then
+        swamp_cert="$base/swamp-leaf.pem"
+        swamp_key="$base/swamp-leaf.key"
+        swamp_ca="$base/swamp-ca.pem"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp-proof-ca \
+            -addext 'basicConstraints=critical,CA:TRUE' -keyout "$base/swamp-ca.key" -out "$swamp_ca" >>"$base/tls.log" 2>&1
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+            -keyout "$swamp_key" -out "$base/swamp-leaf.csr" >>"$base/tls.log" 2>&1
+        printf 'subjectAltName=DNS:swamp.orbit\nextendedKeyUsage=serverAuth\n' >"$base/swamp-leaf.ext"
+        openssl x509 -req -in "$base/swamp-leaf.csr" -CA "$swamp_ca" -CAkey "$base/swamp-ca.key" -CAcreateserial \
+            -days 1 -extfile "$base/swamp-leaf.ext" -out "$swamp_cert" >>"$base/tls.log" 2>&1
+    fi
     cat >"$base/Caddyfile" <<CADDY
 {
     admin off
@@ -30,12 +45,12 @@ if [[ $owner == stock-php ]]; then
 }
 https://swamp.orbit {
     bind 127.0.0.1
-    tls $base/cert.pem $base/tls.key
+    tls $swamp_cert $swamp_key
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
     XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
-    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$swamp_ca"
     export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN
     read -r ORBIT_SWAMP_RUN_TOKEN <"$base/user-run.token"
     read -r ORBIT_SWAMP_READ_TOKEN <"$base/user-read.token"
@@ -107,10 +122,15 @@ if [[ $owner == rust ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
     export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
     export ORBIT_RUST_RECEIPT_PLANS=analytics.update
+    if [[ -f $base/native-candidate ]]; then
+        export ORBIT_RUST_RECEIPT_PLANS=''
+        export ORBIT_RUST_SWAMP_ENVIRONMENT="$base/gateway.env"
+        printf 'ORBIT_SWAMP_RUN_TOKEN=%s\n' "$ORBIT_SWAMP_RUN_TOKEN" >"$ORBIT_RUST_SWAMP_ENVIRONMENT"
+    fi
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     export ORBIT_RUST_FAMILIES=analytics ORBIT_RUST_SOCKET="$base/http.sock"
-    env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+    env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_SWAMP_READ_TOKEN -u ORBIT_RUST_SWAMP_ENVIRONMENT ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
         "$base/worker" serve >"$base/rust-http.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
@@ -122,7 +142,7 @@ if [[ $owner == rust ]]; then
 fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 -v >"$base/queue.log" 2>&1 &
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $base/native-candidate ]]; then
     progress_pid=$!
 fi
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/cert.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"

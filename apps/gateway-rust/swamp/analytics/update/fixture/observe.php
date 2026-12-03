@@ -60,6 +60,7 @@ if ($mode === 'seed') {
 
 confirm(in_array($mode, ['rust', 'stock-php'], true), 'owner');
 $node = Node::query()->findOrFail(1);
+$native = $mode === 'stock-php' || is_file("$base/native-candidate");
 $process = $node->processes()->where('name', PlausibleProcess::NAME)->sole();
 $request = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(6)
     ->withOptions(['verify' => "$base/cert.pem", 'proxy' => ''])
@@ -77,7 +78,7 @@ if ($mode === 'rust') {
         'public-rust-admission');
 }
 
-confirm(($operation->state['engine']['owner'] ?? null) === ($mode === 'rust' ? 'rust' : null), 'actual-owner');
+confirm(($operation->state['engine']['owner'] ?? null) === ($native ? null : 'rust'), 'actual-owner');
 if (is_file("$base/reverb-subscriber.php")) {
     file_put_contents("$base/watch-operation", (string) $id);
     for ($attempt = 0; $attempt < 50 && ! is_file("$base/subscribed-private-operation.$id"); $attempt++) {
@@ -88,7 +89,7 @@ if (is_file("$base/reverb-subscriber.php")) {
     confirm($progress > 1 && posix_kill($progress, SIGCONT), 'resume-observed-operation');
 }
 for ($attempt = 0; $attempt < 100 && ! $operation->status->terminal(); $attempt++) {
-    if ($mode === 'stock-php') {
+    if ($native) {
         $app->call([new ReconcileSwampOperations, 'handle']);
     }
     usleep(1_000_000);
@@ -167,4 +168,4 @@ if (is_file("$base/reverb-subscriber.php")) {
 echo json_encode(['owner' => $mode, 'status' => 'succeeded', 'http_status' => 202, 'result' => $result,
     'run_id' => $operation->state['swamp_run_id'], 'same_receipt' => true, 'fence_released' => true, 'version_projected' => true,
     ...($notices !== [] ? ['reverb_lifecycle' => $notices] : []),
-    'engine_steps' => DB::table('operation_engine_steps')->where('operation_id', $id)->count(), 'terminal_ms' => $elapsed], JSON_THROW_ON_ERROR);
+    'native' => $native, 'engine_steps' => DB::table('operation_engine_steps')->where('operation_id', $id)->count(), 'terminal_ms' => $elapsed], JSON_THROW_ON_ERROR);

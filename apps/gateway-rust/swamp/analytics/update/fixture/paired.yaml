@@ -51,7 +51,7 @@ jobs:
               assert observed["result"] == {"ready": True, "version": "3.2.1", "previous_version": "3.2.0"}
               for check in ("same_receipt", "fence_released", "version_projected", "container_unchanged", "health_verified"):
                   assert observed[check] is True
-              if owner == "stock-php":
+              if observed["native"]:
                   UUID(observed["run_id"])
                   assert observed["engine_steps"] == 0
               else:
