@@ -87,7 +87,11 @@ pub(crate) async fn capture_dns(
     if participants.is_empty() {
         return Ok(());
     }
-    let contributions = crate::credential_admission::dns_contributions(request, caller).await?;
+    let contributions = if std::env::var_os("ORBIT_RUST_CADDY_PROVIDER").is_some() {
+        dns::read_contributions().await?
+    } else {
+        crate::credential_admission::dns_contributions(request, caller).await?
+    };
     let before = dns::capture(tx, before, &contributions).await?;
     let after = dns::capture_excluding(tx, after, &contributions, removing).await?;
     let for_node = |node: i64, data: &dns::Publication| {

@@ -9,7 +9,13 @@ use crate::{
     engine, firewall_notices,
 };
 
-use super::{instance_admission::stage_group, task_execution_lock, task_operation_stop};
+use super::{
+    instance_admission::stage_group,
+    task_copy_cancel::{Cancellation, CopyCancellation},
+    task_execution_lock,
+    task_live_cancel::LiveCancel,
+    task_operation_stop,
+};
 
 const KIND: &str = "tasks.cancel";
 
@@ -36,6 +42,7 @@ pub(crate) async fn admit(
     group: i64,
     replay: Replay,
     id: &str,
+    discard: bool,
 ) -> laravel::Result<Answer> {
     let store = gateway_db()?;
     let Some(caller) = store
@@ -57,6 +64,18 @@ pub(crate) async fn admit(
     if let Some(answer) = extension_refusal().await? {
         return Ok(answer);
     }
+    let mut snapshot = store.begin().await?;
+    if let Some(answer) = replay_answer(&mut snapshot, &replay, id).await? {
+        return Ok(answer);
+    }
+    let Some(initial) = group_row(&mut snapshot, group).await? else {
+        return Ok(missing());
+    };
+    snapshot.commit().await?;
+    let live = match initial.taskable {
+        Some(instance) => LiveCancel::read(group, initial.project, instance).await?,
+        None => None,
+    };
     let Some(_execution) = task_execution_lock::acquire(group, false).await? else {
         return Ok(refuse(
             "tasks.workspace_waiting",
@@ -82,15 +101,32 @@ pub(crate) async fn admit(
     if review.0 != StatusCode::OK {
         return Ok(review);
     }
-    if row.taskable.is_some() {
-        return Ok(refuse(
-            "tasks.workspace_ownership_refused",
-            "This cancel cannot end the group's workspace: a task copy ends with task:cancel, and task VM workspaces are removed.",
-        ));
+    if let Some(copy) = &live {
+        if row.taskable != Some(copy.container.instance_id) || row.project != copy.owner.project {
+            return Ok(workspace_refused());
+        }
+        if let Some(refusal) = copy.preflight(discard).await? {
+            return Ok(refusal);
+        }
+    } else if row.taskable.is_some() {
+        return Ok(workspace_refused());
     }
     if let Some(refusal) = task_operation_stop::stop_open(group, None).await? {
         return Ok(refusal);
     }
+    let mut snapshot = store.begin().await?;
+    if let Some(refusal) = holder(&mut snapshot, group).await? {
+        return Ok(refusal);
+    }
+    snapshot.commit().await?;
+    let live = if let Some(copy) = live {
+        match copy.prepare(caller.id, id).await? {
+            Ok(prepared) => Some((copy, prepared)),
+            Err(refusal) => return Ok(refusal),
+        }
+    } else {
+        None
+    };
 
     let mut tx = store.begin().await?;
     tx.query("update tasks set id=id where 0")
@@ -102,18 +138,8 @@ pub(crate) async fn admit(
     if let Some(answer) = existing_cancel(&mut tx, group).await? {
         return Ok(answer);
     }
-    if let Some(holder) = tx
-        .query("select id from operations where lock_key=?")
-        .bind(format!("task_group:{group}"))
-        .scalar::<i64>()
-        .await?
-    {
-        return Ok(error(
-            StatusCode::CONFLICT,
-            "operation.target_busy",
-            "Another Operation owns this target.",
-            json!({"operation_id":holder}),
-        ));
+    if let Some(refusal) = holder(&mut tx, group).await? {
+        return Ok(refusal);
     }
     let Some(current) = group_row(&mut tx, group).await? else {
         return Ok(missing());
@@ -121,17 +147,64 @@ pub(crate) async fn admit(
     if let Some(refusal) = eligibility(&current) {
         return Ok(refusal);
     }
-    if current.taskable.is_some() || current.project != row.project {
-        return Ok(refuse(
-            "tasks.workspace_ownership_refused",
-            "This cancel cannot end the group's workspace: a task copy ends with task:cancel, and task VM workspaces are removed.",
-        ));
+    if current.taskable != row.taskable || current.project != row.project {
+        return Ok(workspace_refused());
+    }
+    if let Some((copy, prepared)) = live {
+        let cancel = CopyCancellation {
+            owner: copy.owner,
+            instance: copy.container.instance_id,
+            node: copy.container.node,
+            caller: &caller.name,
+            request_id: Some(id),
+            key: &replay.key,
+            fingerprint: &replay.fingerprint,
+            workspace: &copy.workspace,
+        };
+        let answer = match copy.record(&mut tx, prepared, cancel).await? {
+            Ok(Cancellation::Admitted { operation, .. } | Cancellation::Replay { operation }) => {
+                operation_answer(&mut tx, operation, id).await?
+            }
+            Ok(Cancellation::IdempotencyConflict) => refuse(
+                "operation.idempotency_conflict",
+                "This operation kind already has the Idempotency-Key with another target or input.",
+            ),
+            Ok(Cancellation::Busy { operation }) => busy(operation),
+            Err(refusal) => refusal,
+        };
+        tx.commit().await?;
+        return Ok(answer);
     }
     let node = tx.query("select node_id from node_roles where role='swamp' and status in ('active','provisioning') limit 1")
         .scalar::<i64>().await?.ok_or_else(|| engine::fail("tasks.cancel.swamp_missing"))?;
     let answer = record_empty(&mut tx, group, &current, node, &caller.name, &replay, id).await?;
     tx.commit().await?;
     Ok(answer)
+}
+
+async fn holder(tx: &mut AnyTransaction<'_>, group: i64) -> laravel::Result<Option<Answer>> {
+    let owner = tx
+        .query("select id from operations where lock_key=?")
+        .bind(format!("task_group:{group}"))
+        .scalar::<i64>()
+        .await?;
+    Ok(owner.map(|owner| busy(Some(owner))))
+}
+
+fn busy(operation: Option<i64>) -> Answer {
+    error(
+        StatusCode::CONFLICT,
+        "operation.target_busy",
+        "Another Operation owns this target.",
+        operation.map_or_else(|| json!([]), |operation| json!({"operation_id":operation})),
+    )
+}
+
+fn workspace_refused() -> Answer {
+    refuse(
+        "tasks.workspace_ownership_refused",
+        "This cancel cannot end the group's workspace: a task copy ends with task:cancel, and task VM workspaces are removed.",
+    )
 }
 
 pub(super) async fn extension_refusal() -> laravel::Result<Option<Answer>> {
@@ -208,7 +281,10 @@ async fn record_empty(
         .bind(caller).bind(request).bind(&replay.key).bind(&replay.fingerprint).bind(&now).bind(&now)
         .insert_returning_id().await?.ok_or_else(|| engine::fail("tasks.cancel.operation_missing"))?;
     firewall_notices::operation(tx, operation, true, true).await?;
-    let state = json!({"swamp_start":{"key":format!("operation:{operation}"),"workflow":"operation-task-cancel"}});
+    let mut state = json!({"swamp_start":{"key":format!("operation:{operation}"),"workflow":"operation-task-cancel"}});
+    if crate::broadcast_stage::enabled() {
+        state["swamp_start"]["broadcast"] = json!("rust");
+    }
     tx.query(
         "update operations set status='succeeded',sequence=2,result=?,state=?,started_at=?,finished_at=?,
          updated_at=?,lock_key=null where id=?",

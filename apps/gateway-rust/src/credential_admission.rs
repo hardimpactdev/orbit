@@ -112,6 +112,7 @@ pub(crate) enum Operation {
     },
     TaskGroupCancel {
         group: i64,
+        discard: bool,
     },
     TaskSubtaskCancel {
         group: i64,
@@ -345,7 +346,9 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 task_final_review::check(request.caller, group).await
             }
             Operation::TaskFinalReview { .. } => Ok(invalid()),
-            Operation::TaskGroupCancel { group } if group > 0 && request.replay.is_some() => {
+            Operation::TaskGroupCancel { group, discard }
+                if group > 0 && request.replay.is_some() =>
+            {
                 match request.replay {
                     Some(replay) => {
                         crate::families::conn_tasks::task_group_cancel::admit(
@@ -353,6 +356,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                             group,
                             replay,
                             &request.request_id,
+                            discard,
                         )
                         .await
                     }

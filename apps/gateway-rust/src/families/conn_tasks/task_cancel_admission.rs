@@ -138,16 +138,21 @@ async fn admit(
     } else {
         None
     };
-    if let Err(answer) = discard_requested(body) {
-        return Ok(serialize(answer, id));
-    }
+    let discard = match discard_requested(body) {
+        Ok(discard) => discard,
+        Err(answer) => return Ok(serialize(answer, id)),
+    };
     let request = Request {
         request_id: id.to_owned(),
         caller: caller.id,
         replay,
-        operation: parent.map_or(Operation::TaskGroupCancel { group: task }, |group| {
-            Operation::TaskSubtaskCancel { group, task }
-        }),
+        operation: parent.map_or(
+            Operation::TaskGroupCancel {
+                group: task,
+                discard,
+            },
+            |group| Operation::TaskSubtaskCancel { group, task },
+        ),
     };
     let Some(response) = credential_admission::post(
         credential_admission::PATH,

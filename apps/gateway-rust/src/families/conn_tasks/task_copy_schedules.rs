@@ -29,17 +29,22 @@ pub async fn cleanup(instance: i64) -> laravel::Result<Option<Answer>> {
     let Ok(worker) = laravel::resolve::<swamp_schedule::Worker>().await else {
         return Ok(Some(unavailable("The Schedule runtime is unavailable.")));
     };
-    cleanup_with(instance, async |action, id| match action {
-        Action::RemoveTrigger => worker.remove_trigger(id).await,
-        Action::DeleteWorkflow => worker.delete_workflow(id).await,
-        Action::DeleteCommand => worker.delete_command(id).await,
+    cleanup_with(instance, |action, id| {
+        let worker = &worker;
+        async move {
+            match action {
+                Action::RemoveTrigger => worker.remove_trigger(&id).await,
+                Action::DeleteWorkflow => worker.delete_workflow(&id).await,
+                Action::DeleteCommand => worker.delete_command(&id).await,
+            }
+        }
     })
     .await
 }
 
-async fn cleanup_with(
+async fn cleanup_with<F: Future<Output = bool>>(
     instance: i64,
-    invoke: impl AsyncFn(Action, &str) -> bool,
+    invoke: impl Fn(Action, String) -> F,
 ) -> laravel::Result<Option<Answer>> {
     let store = gateway_db()?;
     let schedules = store
@@ -66,9 +71,10 @@ async fn cleanup_with(
         }
 
         let id = schedule.id.as_str();
-        let confirmed = invoke(Action::RemoveTrigger, id).await
-            && (schedule.swamp_workflow_id.is_none() || invoke(Action::DeleteWorkflow, id).await)
-            && invoke(Action::DeleteCommand, id).await;
+        let confirmed = invoke(Action::RemoveTrigger, id.to_owned()).await
+            && (schedule.swamp_workflow_id.is_none()
+                || invoke(Action::DeleteWorkflow, id.to_owned()).await)
+            && invoke(Action::DeleteCommand, id.to_owned()).await;
         if !confirmed {
             store.query("update schedules set failed_step='remove',error_code=?,updated_at=?
                          where id=? and status='removing' and target_type='instance' and target_id=?")
@@ -132,9 +138,9 @@ mod tests {
                     .await?,
                 Some(4)
             );
-            let failed = cleanup_with(41, async |action, id| {
-                calls.borrow_mut().push((action, id.to_owned()));
-                action != Action::DeleteWorkflow
+            let failed = cleanup_with(41, |action, id| {
+                calls.borrow_mut().push((action, id));
+                std::future::ready(action != Action::DeleteWorkflow)
             })
             .await?
             .unwrap();
@@ -155,9 +161,9 @@ mod tests {
             );
 
             calls.borrow_mut().clear();
-            let refusal = cleanup_with(41, async |action, id| {
-                calls.borrow_mut().push((action, id.to_owned()));
-                true
+            let refusal = cleanup_with(41, |action, id| {
+                calls.borrow_mut().push((action, id));
+                std::future::ready(true)
             })
             .await?;
             assert!(refusal.is_none());

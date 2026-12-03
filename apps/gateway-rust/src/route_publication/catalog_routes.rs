@@ -26,7 +26,7 @@ pub(super) async fn capture(
 
 /// Keep the stored Route ID for withdrawal. Domains and scopes can be shared
 /// during a replacement, so neither identifies the Route being removed.
-pub(super) async fn capture_tagged(
+pub(crate) async fn capture_tagged(
     tx: &mut AnyTransaction<'_>,
     node_id: i64,
 ) -> laravel::Result<Vec<(i64, RouteSite)>> {

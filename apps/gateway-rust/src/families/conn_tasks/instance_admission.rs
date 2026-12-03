@@ -923,6 +923,32 @@ mod tests {
         .statement()
         .await
         .unwrap();
+        for sql in [
+            "alter table instances add column updated_at text",
+            "update instances set name='task-1',status='active' where id=41",
+            "alter table operations add column finished_at text",
+            "alter table operations add column parent_operation_id integer",
+            "alter table operations add column cancel_requested_at text",
+            "create table routes(id integer primary key, status text, sites_published integer, updated_at text)",
+            "create table route_targets(route_id integer, instance_id integer)",
+            "insert into routes values (7,'active',1,null)",
+            "insert into route_targets values (7,41)",
+            "create table route_publication_holds(node_id integer primary key, operation_id integer, created_at text, lease_until text)",
+            "create table route_withdrawal_holds(node_id integer, operation_id integer, created_at text)",
+            "create table operation_engine_steps(operation_id integer)",
+            "create table rust_firewall_starts(operation_id integer primary key)",
+            "create table instance_removals(id text primary key, requested_instance_id integer, requested_name text,
+                kind text, force integer, inventory_digest text, total integer, status text, current_step text,
+                native_intent text, created_at text, updated_at text, failed_step text, error_code text, route_withdrawn_at text)",
+            "create table instance_removal_members(instance_removal_id text, position integer, instance_id integer,
+                project_id integer, node_id integer, route_id integer, name text, environment text,
+                source_layout text, repository_identity text, checkout_path text, root text, branch text,
+                starting_commit text, source_commit text, common_repository_path text, source_identity text,
+                linked_worktree_paths text, source_digest text, runtime_published integer, origin text,
+                worktree_inventory text, route_ids text, created_at text, updated_at text)",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
         let app = laravel::Application::configure()
             .replace_env(laravel::config::Env::from_iter([(
                 "APP_KEY",
@@ -934,13 +960,18 @@ mod tests {
             let removal = record_intent(
                 &mut tx,
                 &intent,
-                json!({"instance_id":41,"node_id":3,"project_id":2,"members":[{"route_id":null}],"additional_route_ids":[]}),
+                json!({
+                    "instance_id":41,"node_id":3,"project_id":2,"force":true,"name":"task-1",
+                    "removal_id":"admitted","inventory_digest":"saved","additional_route_ids":[],
+                    "members":[{"position":0,"instance_id":41,"project_id":2,"node_id":3,"name":"task-1",
+                        "environment":"development","stored_status":"active","route_id":7,"checkout_path":"/copy"}],
+                }),
                 json!({"target":{"node_id":3,"user":"agent"}}),
                 RouteWithdrawal {
                     capture: crate::families::instance::alias_intents::withdrawal::Capture {
                         publications: vec![],
                         forward: serde_json::Map::new(),
-                        restore: serde_json::Map::from_iter([("routes".into(), json!([]))]),
+                        restore: serde_json::Map::from_iter([("routes".into(), json!([{"route_id":7,"node_ids":[3]}]))]),
                     },
                     execution_secrets: json!({}),
                     publication_nodes: vec![],
@@ -949,7 +980,7 @@ mod tests {
             ).await.unwrap();
             assert_eq!(removal["container_destroy"]["ci_hold"], true);
             assert_eq!(removal["native_destroy"]["native_runtime"], runtime.runtime);
-            assert_eq!(removal["run_budget_seconds"], 780);
+            assert_eq!(removal["run_budget_seconds"], 1110);
             let saved = &removal["direct_destroy"]["database"];
             assert_eq!(saved["owner_instance_id"], 41);
             assert_eq!(saved["intent_id"], 1);
@@ -968,6 +999,27 @@ mod tests {
             assert_eq!(payload["admission"]["kind"], "instance.destroy");
             assert_eq!(payload["admission"]["input"], serde_json::json!(databases));
             assert_eq!(payload["commands"], serde_json::json!([]));
+            let mut pair = tx.begin().await.unwrap();
+            let workspace = json!({"state":"clean"});
+            let cancellation = super::super::task_copy_cancel::CopyCancellation {
+                owner: OWNER, instance:41, node:3, caller:"proof", request_id:Some("request"),
+                key:"live-copy-cancel", fingerprint:"request-body", workspace:&workspace,
+            };
+            let super::super::task_copy_cancel::Cancellation::Admitted { operation, destroy } =
+                cancellation.record_native(&mut pair, &removal).await.unwrap()
+            else {
+                panic!("Task cancel and destroy were not admitted together");
+            };
+            assert_eq!(pair.query("select json_extract(result,'$.destroy_operation_id') from operations where id=?")
+                .bind(operation).scalar::<i64>().await.unwrap(), Some(destroy));
+            assert_eq!(pair.query("select json_extract(input,'$.direct_destroy.database.intent_id') from operations where id=?")
+                .bind(destroy).scalar::<i64>().await.unwrap(),Some(1));
+            assert_eq!(pair.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=?")
+                .bind(destroy).scalar::<String>().await.unwrap().as_deref(),Some("operation-instance-destroy"));
+            assert_eq!(pair.query("select route_ids from instance_removal_members")
+                .scalar::<String>().await.unwrap().as_deref(),Some("[7]"));
+            pair.rollback().await.unwrap();
+
         })
         .await;
         tx.query("update database_connections set path='/copy/../outside.sqlite' where id=1")
