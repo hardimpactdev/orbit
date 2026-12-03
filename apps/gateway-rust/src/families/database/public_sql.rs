@@ -119,8 +119,11 @@ async fn dispatch(peer: SocketAddr, slug: String, request: HttpRequest, import: 
                 return response;
             }
         };
+        let input = match PublicInput::from_http(&headers, &uri, bytes.clone()) {
+            Ok(input) => input,
+            Err(answer) => return audit.refuse_input(&id, answer).await,
+        };
         if import {
-            let input = PublicInput::from_http(&headers, &uri, bytes.clone());
             audit.record_input(&input.fields);
         }
         let (status, body, _) = match prepare(peer, slug, &headers, &bytes, &id, import).await {

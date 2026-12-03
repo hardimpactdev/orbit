@@ -76,7 +76,7 @@ pub async fn diagnose(
     let response_id = request_id.clone();
     let task = laravel::task::spawn(async move {
         let has_body = has_request_body(&headers, original.map(|Extension(value)| value), &bytes);
-        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed("node:executor:proof", &request_id, peer, &Method::POST, &uri, answer).await) };
         let audit = CommandAudit::start_for(
             "node:executor:proof",
             &request_id,

@@ -70,7 +70,7 @@ async fn handle(
     let id = request_id(&headers);
     let response_id = id.clone();
     let task = laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed(command, &id, peer, &laravel::axum::http::Method::POST, &uri, answer).await) };
         let audit = CommandAudit::start(command, &id, peer, &uri, &input.fields).await?;
         let result = admit(peer, release.as_deref(), &input.bytes, &id).await;
         let (status, body, _) = match result {

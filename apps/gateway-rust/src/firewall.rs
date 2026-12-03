@@ -216,7 +216,10 @@ async fn http_command(
             return response;
         }
     };
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let input = match PublicInput::from_http(&headers, &uri, bytes) {
+        Ok(input) => input,
+        Err(answer) => return audit.refuse_input(&request_id, answer).await,
+    };
     audit.record_input(&input.fields);
     let key = IdempotencyKey::from_http(&headers, input.fields);
     let (status, body) = match kind {

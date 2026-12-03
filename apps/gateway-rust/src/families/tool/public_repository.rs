@@ -65,7 +65,7 @@ pub(super) async fn remove(
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     let task = laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed(COMMAND, &request_id, peer, &Method::DELETE, &uri, answer).await) };
         let audit = CommandAudit::start_for(
             COMMAND,
             &request_id,

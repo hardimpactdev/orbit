@@ -490,7 +490,10 @@ async fn load(db: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<Opti
     Ok(Some(CatalogInput {
         node,
         roles,
-        bus_enabled: std::env::var("ORBIT_NATS_SEED").is_ok_and(|v| !v.is_empty()),
+        bus_enabled: std::env::var("ORBIT_RUST_BUS_ENABLED").map_or_else(
+            |_| std::env::var("ORBIT_NATS_SEED").is_ok_and(|v| !v.is_empty()),
+            |value| value == "1",
+        ),
         fleet_marker: std::path::Path::new(marker).is_file(),
         has_instance_runtime,
         host_fact,
