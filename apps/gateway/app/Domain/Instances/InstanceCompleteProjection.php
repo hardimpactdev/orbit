@@ -48,19 +48,39 @@ final readonly class InstanceCompleteProjection implements DirectOperationProjec
             }
             $failed = ValidatedData::nullableString($outcome['failed_step'] ?? null);
             $phase = $failed !== null && str_starts_with($failed, 'check-') ? 'check' : 'workspace';
+            $processFailure = $status === 'failed' && $failed === 'check-unit'
+                ? $this->receiptProcessFailure($operation, $outcome['process_failure'] ?? null)
+                : null;
             $error = match (true) {
                 $status === 'cancelled' => 'operation.cancelled',
                 ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $processFailure !== null => 'instance.container_process_inactive',
                 $status === 'failed' && $phase === 'check' => 'instance.complete_check_failed',
                 $status === 'failed' => 'instance.create_workspace_failed',
                 default => null,
             };
             $result = ['instance_id' => $operation->target_id, 'ready' => $status === 'succeeded',
                 'readiness' => ['route_ready_at' => null],
-                ...($status === 'failed' ? ['failed_step' => $phase, 'error_code' => $error] : [])];
+                ...($status === 'failed' ? ['failed_step' => $phase, 'error_code' => $error] : []),
+                ...($processFailure === null || $error !== 'instance.container_process_inactive' ? [] : ['process_failure' => $processFailure])];
             $this->apply($operation, [...(new EngineRun($operation->id, [], $started, $finished))->times(),
                 'status' => $status, 'error_code' => $error, 'result' => $result]);
         });
+    }
+
+    /** @return array<string, mixed>|null */
+    private function receiptProcessFailure(Operation $operation, mixed $failure): ?array
+    {
+        $members = data_get($operation->input, 'direct_provisioning.container.processes');
+        if (! is_array($failure) || ! is_array($members) || count($members) !== 1) {
+            return null;
+        }
+        $member = $members[0];
+
+        return is_int($failure['process_id'] ?? null) && is_string($failure['unit'] ?? null)
+            && ($member['id'] ?? null) === $failure['process_id'] && ($member['name'] ?? null) === $failure['unit']
+            ? $failure
+            : null;
     }
 
     public function apply(Operation $operation, array $data): Operation

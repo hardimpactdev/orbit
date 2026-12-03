@@ -138,6 +138,32 @@ it('projects the signed services outcome through Complete and refuses expired qu
         ->and(app(RustReceiptPlan::class)->read($instance->node_id, ['must-not-send' => ['file.stat', []]], hrtime(true) / 1e9 - 1))->toBeNull();
 });
 
+it('projects only the captured member diagnostic from the signed Complete outcome', function (bool $matching): void {
+    [$instance] = clonePendingCompletion();
+    ProcessDefinition::query()->create(['project_id' => $instance->project_id, 'name' => 'worker', 'environments' => ['development'],
+        'spec' => ['runtime' => 'systemd', 'command' => ['/bin/false']]]);
+    $operation = runningCompletion($instance);
+    $member = $operation->input['direct_provisioning']['container']['processes'][0];
+    $failure = ['process_id' => $member['id'] + (int) ! $matching, 'unit' => $member['name'],
+        'ActiveState' => 'failed', 'SubState' => 'failed', 'Result' => 'exit-code', 'ExecMainStatus' => 42, 'NRestarts' => 0];
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['state' => [
+        ...$operation->state,
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $at, 'finished_ms' => $at + 1,
+            'receipt_plan' => ['kind' => 'instance.complete'],
+            'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => 'check-unit', 'process_failure' => $failure]],
+    ]])->save();
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($operation->refresh()->error_code)->toBe($matching ? 'instance.container_process_inactive' : 'instance.complete_check_failed')
+        ->and($operation->result['process_failure'] ?? null)->toBe($matching ? $failure : null)
+        ->and(data_get($operation->result, 'recovery.retry.requires'))->toBe($matching ? 'project_process_definition' : null)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved);
+})->with([true, false]);
+
 it('plans guarded workspace changes for shared paths and a nested Laravel runtime', function (): void {
     $paths = [
         '/workspace' => ['directory', 33, '0755', 2, ['artisan', 'script', 'bootstrap', 'symlink', 'hard']],
@@ -306,7 +332,7 @@ it('renders ordered guest service inputs with the required manager and unit fiel
         'at' => $at, 'state' => 'metadata', 'path' => '/srv/workspace', 'from_revision' => $revision, 'mode' => '0775',
     ]]];
     $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'steps');
-    $graph = $method->invoke(app(RustInstanceCompleteServices::class), $at, $git, $unit, 'unit bytes', 'helper bytes', $digest, $workspace);
+    $graph = $method->invoke(app(RustInstanceCompleteServices::class), $at, $git, $unit, 1, 'unit bytes', 'helper bytes', $digest, $workspace);
 
     expect(array_keys($graph))->toBe(['node-helper', 'workspace-0', 'write-unit', 'reload-manager', 'start-unit', 'check-mark', 'check-git', 'check-unit'])
         ->and($graph['node-helper']['input']['owner'])->toBe(['uid' => 0, 'gid' => 0, 'mode' => '0755'])
@@ -318,8 +344,9 @@ it('renders ordered guest service inputs with the required manager and unit fiel
         ->and($graph['start-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'strict' => true, 'enabled' => true, 'state' => 'running'])
         ->and($graph['check-mark']['expect'])->toBe(['sha256' => $digest])
         ->and($graph['check-git']['input'])->toBe($git)
-        ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000])
-        ->and($graph['check-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'active']);
+        ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'diagnostics' => true])
+        ->and($graph['check-unit']['expect'])->toBe(['active_state' => 'active'])
+        ->and($graph['check-unit']['process_id'])->toBe(1);
 });
 
 /** @param array<string, mixed> $result */

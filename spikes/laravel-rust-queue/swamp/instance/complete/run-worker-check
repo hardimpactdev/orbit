@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|finalize-php|finalize-rust)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|composed-runtime-failure-php|composed-runtime-failure-rust|finalize-php|finalize-rust)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -193,6 +193,7 @@ if [[ $mode != check ]]; then
             orbit touch "$gateway_base/composed-runtime-fetch"
         fi
         [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        if [[ $mode == composed-runtime-failure-* ]]; then orbit touch "$gateway_base/composed-failure"; fi
         pin=(--node-version "$node_version")
         orbit touch "$gateway_base/composed-runtime"
         printf '%s\n' "$node_version" | orbit tee "$gateway_base/node-version" >/dev/null
@@ -341,12 +342,14 @@ run_phase() {
         timeout -k 5 520 "$gateway_base/default-runtime" "$gateway_base" "$1"
 }
 native_case() {
-    local phase=$1 owner=$2 workflow=$3 asset=$4
+    local phase=$1 owner=$2 workflow=$3 asset=$4 expected=${5:-}
     gateway systemd-run --quiet --unit="$retry_unit" --property=RuntimeMaxSec=3min \
         /usr/bin/nsenter -t "$pid" -m -n -- runuser -u orbit -- \
         "$gateway_base/default-runtime" "$gateway_base" "$phase"
     orbit bash -euo pipefail -c '
-        base=$1; fixture=$2; owner=$3; workflow=$4; asset=$5
+        base=$1; fixture=$2; owner=$3; workflow=$4; asset=$5; expected=$6
+        outcome=()
+        if [[ -n $expected ]]; then outcome=(--input "outcome=$expected"); fi
         cd "$base"
         export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
         export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
@@ -356,12 +359,12 @@ native_case() {
         cp "$base/$asset" "$base/proof-repo/workflows/workflow-$workflow.yaml"
         swamp workflow validate "$workflow" --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
         swamp workflow run "$workflow" --repo-dir "$base/proof-repo" \
-            --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
+            --input "fixture=$fixture" --input "owner=$owner" "${outcome[@]}" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
         id=$(python3 -c '"'"'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d["runId"])'"'"' <"$base/native-run.json")
         [[ $id =~ ^[a-f0-9-]{36}$ ]]
         swamp workflow history get "$id" --repo-dir "$base/proof-repo" --json >"$base/native-history.json" 2>"$base/retry-history.log"
         python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
-    ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset"
+    ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset" "$expected"
 }
 if [[ $mode == finalize-* ]]; then
     printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
@@ -533,11 +536,17 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
             node incus config device get "$guest" --project orbit-instances complete-fetch-egress bind | grep -Fxq instance
             if [[ $expected_owner == php ]]; then assert_pinned_version_absent "$guest"; fi
         fi
-        native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
+        outcome=succeeded
+        if [[ $mode == composed-runtime-failure-* ]]; then outcome=failed; fi
+        native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml "$outcome")
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
         process_unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
-        node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
+        if [[ $outcome == failed ]]; then
+            ! node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit" || exit 1
+        else
+            node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
+        fi
         node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$process_unit"
         actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$process_unit" | cut -d " " -f1)
         [[ $actual == "$(jq -er .unit_sha256 <<<"$composed")" ]]
@@ -576,8 +585,8 @@ for version in shared.iterdir():
         if [[ $mode == composed-runtime-fetch-* ]]; then
             composed=$(jq -ce '. + {pinned_version_absent_before_complete:true}' <<<"$composed")
         fi
-        composed=$(jq -ce --arg run "$native_run" '
-            . + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true,workspace_rights:true,prepared_store:true}
+        composed=$(jq -ce --arg run "$native_run" --arg outcome "$outcome" '
+            . + {proof_run_id:$run,unit_bytes_match:true,unit_matches_and_runs:($outcome == "succeeded"),original_t3_live:true,workspace_rights:true,prepared_store:true}
         ' <<<"$composed")
         exit
     fi

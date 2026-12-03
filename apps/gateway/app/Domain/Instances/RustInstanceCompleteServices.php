@@ -145,7 +145,7 @@ final readonly class RustInstanceCompleteServices
         if (! $this->receipts->available('instance.complete', $node,
             ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
             ['file.read.guest_entries', 'file.stat.guest_metadata', 'file.ensure.guest_metadata', 'systemd.manager.ensure_force_at',
-                'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at'])) {
+                'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at', 'systemd.unit.read_guest_diagnostics'])) {
             return $this->refused('capabilities');
         }
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
@@ -207,7 +207,7 @@ final readonly class RustInstanceCompleteServices
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
 
-        return $this->steps($at, $git, $unit, $content, $helper, $markDigest, $workspaceChanges, [...$storeChanges, ...$demand]);
+        return $this->steps($at, $git, $unit, $process['id'], $content, $helper, $markDigest, $workspaceChanges, [...$storeChanges, ...$demand]);
     }
 
     /**
@@ -217,7 +217,7 @@ final readonly class RustInstanceCompleteServices
      * @param  array<string, Fields>  $storeChanges
      * @return array<string, Fields>
      */
-    private function steps(array $at, array $git, string $unit, string $content, string $helper, string $markDigest, array $workspaceChanges, array $storeChanges = []): array
+    private function steps(array $at, array $git, string $unit, int $processId, string $content, string $helper, string $markDigest, array $workspaceChanges, array $storeChanges = []): array
     {
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
         $file = static fn (string $path, string $text, string $mode): array => [
@@ -235,7 +235,8 @@ final readonly class RustInstanceCompleteServices
             'start-unit' => ['action' => 'systemd.unit.ensure', 'input' => [...$unitRequest, 'strict' => true, 'enabled' => true, 'state' => 'running']],
             'check-mark' => ['action' => 'file.read', 'input' => ['at' => $at, 'path' => self::Mark], 'expect' => ['sha256' => $markDigest]],
             'check-git' => ['action' => 'git.config.read', 'input' => $git, 'expect' => ['present' => true]],
-            'check-unit' => ['action' => 'systemd.unit.read', 'input' => $unitRequest, 'expect' => ['load_state' => 'loaded', 'active_state' => 'active']],
+            'check-unit' => ['action' => 'systemd.unit.read', 'input' => [...$unitRequest, 'diagnostics' => true],
+                'expect' => ['active_state' => 'active'], 'process_id' => $processId],
         ];
     }
 

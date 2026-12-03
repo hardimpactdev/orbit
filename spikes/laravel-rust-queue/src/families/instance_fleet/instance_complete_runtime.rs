@@ -16,7 +16,7 @@ pub(super) async fn bound(id: i64) -> laravel::Result<bool> {
             "select count(*) from operations o
         where o.id=? and o.kind=? and json_extract(o.state,'$.engine.receipt_plan.kind')=?
         and exists (select 1 from json_each(o.state,'$.engine.receipt_plan.steps')
-            where json_type(value,'$.capture')='text')",
+            where json_type(value,'$.capture')='text' or json_type(value,'$.process_id')='integer')",
         )
         .bind(id)
         .bind(KIND)
@@ -117,7 +117,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 .as_i64()
                 .is_some_and(|at| now >= at);
             let failure = steps.iter().find(|step| step.status == "failed");
-            let stop = timed_out || row.cancel_requested_at.is_some() || failure.is_some();
+            let interrupted = timed_out || row.cancel_requested_at.is_some();
+            let stop = interrupted || failure.is_some();
+            let diagnose = |step: &StepRow| {
+                !interrupted
+                    && failure.is_some_and(|failed| failed.name == "start-unit")
+                    && spec(&plan, step)["process_id"].is_i64()
+            };
             let cleanup = |step: &StepRow| {
                 spec(&plan, step)["cleanup_after"]
                     .as_str()
@@ -129,20 +135,23 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             };
             let waiting = steps.iter().find(|step| {
                 step.status == "sent"
-                    && (!stop || step.first_order_expires_ms.is_some() || cleanup(step))
+                    && (!stop
+                        || step.first_order_expires_ms.is_some()
+                        || cleanup(step)
+                        || diagnose(step))
             });
             let next = match waiting {
                 Some(step)
-                    if (!stop || cleanup(step))
+                    if (!stop || cleanup(step) || diagnose(step))
                         && deadline
                         && step.resend_at_ms.is_some_and(|at| now >= at) =>
                 {
                     Some(step)
                 }
                 Some(_) => None,
-                None => steps
-                    .iter()
-                    .find(|step| step.status == "pending" && (!stop || cleanup(step))),
+                None => steps.iter().find(|step| {
+                    step.status == "pending" && (!stop || cleanup(step) || diagnose(step))
+                }),
             };
             let work = if let Some(next) = next {
                 let mut step = next.clone();
@@ -180,11 +189,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
                     state["engine"]["finished_ms"] = json!(now);
+                    let process_failure = steps
+                        .iter()
+                        .find(|step| step.name == "check-unit" && step.status == "done")
+                        .and_then(|step| {
+                            serde_json::from_str::<Value>(step.output.as_deref()?).ok()
+                        });
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" } else if row.cancel_requested_at.is_some() { "cancelled" }
-                            else if failure.is_some() { "failed" } else { "succeeded" },
+                            else if failure.is_some() || process_failure.is_some() { "failed" } else { "succeeded" },
                         "timed_out": timed_out,
-                        "failed_step": failure.map(|step| step.name.as_str()),
+                        "failed_step": if process_failure.is_some() { Some("check-unit") } else { failure.map(|step| step.name.as_str()) },
+                        "process_failure": process_failure,
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some())
                     });
                     engine::change(
@@ -249,6 +265,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 }
 
 fn observed(spec: &Value, line: &Value) -> receipt_bound::Receipt {
+    if spec["process_id"].is_i64() && line["status"] == "output" {
+        if let Some(output) = line["stdout"]
+            .as_str()
+            .and_then(|stdout| serde_json::from_str::<Value>(stdout).ok())
+            .filter(|value| value["active_state"].is_string())
+        {
+            if output["active_state"] == "active" {
+                return receipt_bound::Receipt::Done(String::new());
+            }
+            return receipt_bound::Receipt::Done(process_failure(spec, &output).to_string());
+        }
+    }
     let accepted = line["stdout"]
         .as_str()
         .filter(|stdout| {
@@ -279,6 +307,24 @@ fn observed(spec: &Value, line: &Value) -> receipt_bound::Receipt {
     }
 }
 
+fn process_failure(spec: &Value, output: &Value) -> Value {
+    let class = |key: &str, allowed: &[&str]| {
+        output[key]
+            .as_str()
+            .filter(|value| allowed.contains(value))
+            .unwrap_or("unknown")
+    };
+    json!({
+        "unit": spec["input"]["unit"],
+        "process_id": spec["process_id"],
+        "ActiveState": class("active_state", &["active", "inactive", "failed", "activating", "deactivating", "reloading", "maintenance"]),
+        "SubState": class("sub_state", &["running", "exited", "dead", "failed", "start", "start-pre", "start-post", "auto-restart", "auto-restart-queued", "stop", "stop-post", "stop-sigterm", "stop-sigkill"]),
+        "Result": class("result", &["success", "resources", "timeout", "exit-code", "signal", "core-dump", "watchdog", "start-limit-hit", "protocol", "oom-kill", "exec-condition"]),
+        "ExecMainStatus": output["exec_main_status"].as_u64().and_then(|value| i32::try_from(value).ok()),
+        "NRestarts": output["n_restarts"].as_u64().and_then(|value| i32::try_from(value).ok()),
+    })
+}
+
 pub(super) async fn on_receipt(id: i64, node: i64, line: Value, name: &str) -> laravel::Result<()> {
     {
         let _writer = WRITER.lock().await;
@@ -300,6 +346,32 @@ pub(super) async fn on_receipt(id: i64, node: i64, line: Value, name: &str) -> l
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn member_failure_uses_admitted_identity_and_public_diagnostics() {
+        let spec =
+            serde_json::json!({"process_id": 45, "input": {"unit": "orbit-process-45.service"}});
+        let answer = serde_json::json!({
+            "active_state": "failed",
+            "sub_state": "private text",
+            "result": "exit-code",
+            "exec_main_status": 42,
+            "n_restarts": -1,
+            "process_id": 99,
+        });
+        assert_eq!(
+            super::process_failure(&spec, &answer),
+            serde_json::json!({
+                "unit": "orbit-process-45.service",
+                "process_id": 45,
+                "ActiveState": "failed",
+                "SubState": "unknown",
+                "Result": "exit-code",
+                "ExecMainStatus": 42,
+                "NRestarts": null,
+            })
+        );
+    }
+
     #[test]
     fn vite_version_install_reports_one_exact_numeric_change_count() {
         assert!(super::install_changes("0"));

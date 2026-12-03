@@ -112,7 +112,9 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
     $settled = $action === 'composed-outcome';
     $composedRust = $composed && is_file($base.'/composed-rust');
     $composedRuntime = $composed && is_file($base.'/composed-runtime');
-    $cloneStates = $settled ? ['active'] : ($composedRust ? ['source_resolved', 'active'] : ['source_resolved']);
+    $composedFailure = $composed && is_file($base.'/composed-failure');
+    $terminal = $composedFailure ? 'failed' : 'succeeded';
+    $cloneStates = $settled ? [$composedFailure ? 'source_resolved' : 'active'] : ($composedRust ? ['source_resolved', 'active'] : ['source_resolved']);
     if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
         || $create->target_id !== $cloneId || (! $composed && ($create->result['services'] ?? null) !== 'seed')
         || ! is_int($childId) || ! in_array($clone->status->value, $cloneStates, true)
@@ -130,8 +132,8 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
     $steps = DB::table('operation_engine_steps')->where('operation_id', $childId)->orderBy('id')->get();
     $status = $child->status->value;
     $statusAllowed = $composedRust && $queued
-        ? in_array($status, ['queued', 'running', 'succeeded'], true)
-        : $status === ($settled ? 'succeeded' : ($queued ? 'queued' : 'cancelled'));
+        ? in_array($status, ['queued', 'running', $terminal], true)
+        : $status === ($settled ? $terminal : ($queued ? 'queued' : 'cancelled'));
     $expectLock = in_array($status, ['queued', 'running'], true) ? 'instance:'.$cloneId : null;
     if ($child->kind !== 'instance.complete' || $child->target_id !== $cloneId
         || $child->node_id !== $create->node_id || ($child->input['create_operation_id'] ?? null) !== $create->id
@@ -162,8 +164,8 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         if (count($members) !== 1 || ! is_string($unit) || preg_match('/\Aorbit-process-[a-zA-Z0-9._-]+[.]service\z/', $unit) !== 1
             || $process?->owner_id !== $cloneId || $process->desired_state->value !== 'running'
             || ! is_string($member['content'] ?? null) || ! str_contains($member['content'], $composedRuntime ? '/opt/orbit-runtime/current/bin/node' : '/usr/bin/sleep')
-            || ($settled && ($process->status->value !== 'active' || $clone->first_setup_pending
-                || ($child->result['ready'] ?? false) !== true
+            || ($settled && (! $composedFailure && ($process->status->value !== 'active' || $clone->first_setup_pending
+                || ($child->result['ready'] ?? false) !== true)
                 || ($composedRust ? ($child->state['swamp_run_id'] ?? null) !== 'engine-'.$childId
                     : preg_match('/\A[a-f0-9-]{36}\z/', (string) ($child->state['swamp_run_id'] ?? '')) !== 1)))) {
             fwrite(STDERR, "Complete fixture member-refused\n");
@@ -174,9 +176,25 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         if ($composedRuntime) {
             $required = [...$required, 'store-publish', 'store-retire-stage', 'node-install'];
         }
-        if ($composedRust && $settled && ($steps->contains(static fn (object $step): bool => $step->status !== 'done')
+        $failure = $child->result['process_failure'] ?? [];
+        if ($settled && $composedFailure && ($child->error_code !== 'instance.container_process_inactive'
+            || ($child->result['failed_step'] ?? null) !== 'check' || ($child->result['ready'] ?? null) !== false
+            || ($failure['process_id'] ?? null) !== $id || ($failure['unit'] ?? null) !== $unit
+            || ($failure['ExecMainStatus'] ?? null) !== 42 || ($failure['Result'] ?? null) !== 'exit-code'
+            || ! is_int($failure['NRestarts'] ?? null) || $process->status->value !== 'failed'
+            || data_get($child->result, 'recovery.retry.requires') !== 'project_process_definition')) {
+            fwrite(STDERR, "Complete fixture member-refused\n");
+            exit(3);
+        }
+        if ($composedRust && $settled && ! $composedFailure && ($steps->contains(static fn (object $step): bool => $step->status !== 'done')
             || array_diff($required, $signed->pluck('name')->all()) !== []
             || data_get($child->state, 'engine.receipt_outcome.status') !== 'succeeded')) {
+            fwrite(STDERR, "Complete fixture runtime-refused\n");
+            exit(3);
+        }
+        if ($composedRust && $settled && $composedFailure
+            && ($steps->firstWhere('name', 'check-unit')?->status !== 'done'
+                || data_get($child->state, 'engine.receipt_outcome.process_failure') !== $failure)) {
             fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);
         }
@@ -193,8 +211,10 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,
             'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null,
             'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count(),
-            'create_handover' => true, 'ready' => $settled, 'instance_active' => $settled,
-            'captured_member_projected' => $settled, 'used_signed_services' => $composedRust && $settled,
+            'create_handover' => true, 'ready' => $settled && ! $composedFailure, 'instance_active' => $settled && ! $composedFailure,
+            'captured_member_projected' => $settled,
+            ...($composedFailure && $settled ? ['captured_failure' => true, 'source_resolved' => true,
+                'requires_definition_change' => true, 'process_failure' => $failure] : []), 'used_signed_services' => $composedRust && $settled,
             ...($composedRuntime && $composedRust && $settled
                 ? ['node_version' => $selected, 'converted_store' => true, 'node_install_changes' => $installed] : [])],
             JSON_THROW_ON_ERROR);

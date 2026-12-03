@@ -187,6 +187,9 @@ if [[ $phase == composed-definition ]]; then
     if [[ -f $base/composed-runtime ]]; then
         definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/opt/orbit-runtime/current/bin/node","-e","setInterval(()=>{},60000)"]}}'
     fi
+    if [[ -f $base/composed-failure ]]; then
+        definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/opt/orbit-runtime/current/bin/node","-e","process.exit(42)"]}}'
+    fi
     response=$(api -H 'Content-Type: application/json' -w '%{http_code}' -o "$base/composed-definition.json" \
         -d "$definition" \
         "http://127.0.0.1:18431/api/v1/projects/$project/process-definitions")
@@ -205,11 +208,13 @@ if [[ $phase == composed-complete ]]; then
     echo composed-dispatch >"$base/stage"
     php artisan queue:work gateway --queue=operation-starts --stop-when-empty --tries=1 --timeout=150 >"$base/composed-dispatch.log" 2>&1
     echo composed-settle >"$base/stage"
+    expected=succeeded
+    if [[ -f $base/composed-failure ]]; then expected=failed; fi
     for _ in {1..120}; do
         fixture_php settle >>"$base/composed-settle.log" 2>&1
         fixture_php state "$ao" >"$base/composed-state.json"
         status=$(field status <"$base/composed-state.json")
-        if [[ $status == succeeded ]]; then
+        if [[ $status == "$expected" ]]; then
             fixture_php composed-outcome "$original"
             exit
         fi
