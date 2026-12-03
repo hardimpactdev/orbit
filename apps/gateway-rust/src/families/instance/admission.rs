@@ -122,7 +122,7 @@ pub(crate) async fn registration_reservation_matches(
 }
 
 /// Validate an import request using the raw body, as ImportInstanceEnvironmentRequest does.
-fn environment_import_fields(
+pub(super) fn environment_import_fields(
     body: &[u8],
 ) -> Result<Map<String, Value>, (&'static str, &'static str)> {
     let fields = strict_object(body, &["replace"]).map_err(|message| ("body", message))?;

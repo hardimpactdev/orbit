@@ -809,6 +809,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_instance {
+                families::instance::register(routing);
                 families::instance_fleet::register(routing);
                 return;
             }

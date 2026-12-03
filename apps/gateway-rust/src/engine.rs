@@ -291,6 +291,12 @@ fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     Ok(key)
 }
 
+pub(crate) fn seal_recipient() -> laravel::Result<String> {
+    use base64::Engine as _;
+    let public = signing_key()?.verifying_key().to_montgomery();
+    Ok(base64::engine::general_purpose::STANDARD.encode(public.as_bytes()))
+}
+
 pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
     let key = signing_key()?;
     if hex::encode(Sha256::digest(key.verifying_key().as_bytes())) != expected {

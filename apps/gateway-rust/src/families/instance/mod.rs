@@ -4,6 +4,7 @@ mod completion;
 pub(crate) mod create;
 mod default_readiness;
 pub(crate) mod environment;
+mod environment_import;
 pub(crate) mod migrate;
 pub(crate) mod registration_route;
 pub(crate) mod restore;
@@ -68,3 +69,12 @@ pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
     restore::HANDLER,
     transfer::HANDLER,
 ];
+
+pub(crate) fn register(routing: &mut laravel::routing::Routing) {
+    routing.api(|route| {
+        route.post(
+            "/v1/instances/{instance}/environment/import",
+            environment_import::serve,
+        );
+    });
+}
