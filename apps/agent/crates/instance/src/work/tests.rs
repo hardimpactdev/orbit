@@ -127,6 +127,25 @@ fn a_clean_workspace_reads_clean_as_agent_without_hooks_or_locks() {
 }
 
 #[test]
+fn an_excluded_tip_needs_no_history_read() {
+    let refs = format!("{A} refs/heads/main\n");
+    let mut copy = Copy::new(&clean_repository("", &refs));
+    copy.blob = Some(
+        json!({"baseline": {"heads": [], "stashes": [], "untracked": []}, "published": [A]})
+            .to_string()
+            .into_bytes(),
+    );
+    let mut order = input();
+    order["state"] = json!({"blob": {"sha256": "0".repeat(64)}});
+    assert_eq!(read(&copy, &order)["state"], "clean");
+    assert!(!copy
+        .ran
+        .borrow()
+        .iter()
+        .any(|call| call.contains("rev-list")));
+}
+
+#[test]
 fn changes_stashes_and_commits_beyond_the_baseline_read_dirty() {
     let refs = format!("{A} refs/heads/main\n{B} refs/heads/feature\n{S} refs/stash\n");
     let mut answers = clean_repository(" M app.php\0?? new.txt\0?? known.txt\0", &refs);
