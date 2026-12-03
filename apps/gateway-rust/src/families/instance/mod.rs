@@ -1,5 +1,6 @@
 pub(crate) mod clone;
 pub(crate) mod create;
+pub(crate) mod environment;
 pub(crate) mod migrate;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
