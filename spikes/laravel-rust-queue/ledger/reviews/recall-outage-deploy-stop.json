@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "family": "instance-deploy",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T07:12:41.403Z",
+  "commit": "392f8ae73e1dd710fe4e90da9662f25e19e9b953",
+  "blocking_findings": [],
+  "notes": "The original review approved the Rust executor changes and requested one stock checkout fix. The read-only follow-up confirmed B1 is closed. Checkout bundle cleanup requires a successful readiness probe and has a 10-second timeout with one second before forced termination. If readiness fails, the bundle may remain in the guest's temporary directory. The Ansible regression reproduced the overwritten readiness error before the fix and passed afterward.",
+  "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:d41719af-18e1-4fa8-8e45-2168a1464fd3",
+  "initial_review": {
+    "status": "changes_requested",
+    "reviewed_at": "2026-12-03T07:08:46.009Z",
+    "commit": "ce42c95afd7fc262d6e13728055bde509715d1a2",
+    "blocking_findings": [
+      "B1. Stock checkout attempted an unbounded guest bundle removal after the readiness probe failed. That command could overwrite instance.container_checkout_not_ready or prevent result.json from being written."
+    ],
+    "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:03a98478-ce68-474c-b962-7d31e3f460fe"
+  },
+  "verification": {
+    "swamp_run_id": "dfce30b3-bab2-4ae1-9b0b-dd69c776a74b",
+    "swamp_source_commit": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+    "swamp_leftovers": 0,
+    "swamp_scope": "Live signed Rust executor stop and checkout. Stock Ansible shutdown and checkout are covered by the focused Ansible fixture.",
+    "ansible_regression": "Passed in 49 seconds. The exhausted probe preserved instance.container_checkout_not_ready and issued zero subsequent guest commands.",
+    "task_check": "Passed CI plan, fixture capacity, docs impact, docs lint, Swamp control checks and fixture population."
+  }
+}
