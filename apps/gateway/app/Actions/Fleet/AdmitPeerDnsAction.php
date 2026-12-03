@@ -15,6 +15,7 @@ use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Infrastructure\WireGuard\PeerDnsPolicy;
 use App\Models\Node;
 use App\Models\Operation;
+use Illuminate\Support\Facades\DB;
 
 /** Binds one managed peer’s policy and chooses the supported writer at admission. */
 final readonly class AdmitPeerDnsAction
@@ -44,13 +45,16 @@ final readonly class AdmitPeerDnsAction
             ];
             $rust = app(RustPeerDnsAdmission::class);
             $plan = $rust->plan($node->id, $input['intent']);
-            $operation = $this->start->execute('fleet.peer_dns', 'peer_dns', $node->id, $node->id, $input,
-                $triggeredBy, $requestId, lockKey: OperationStore::lockKey('peer_dns', $node->id), start: $plan === null);
-            if ($plan !== null) {
-                $rust->bind($operation, $plan);
-            }
 
-            return $operation;
+            return DB::transaction(function () use ($node, $input, $triggeredBy, $requestId, $rust, $plan): Operation {
+                $operation = $this->start->execute('fleet.peer_dns', 'peer_dns', $node->id, $node->id, $input,
+                    $triggeredBy, $requestId, lockKey: OperationStore::lockKey('peer_dns', $node->id), start: $plan === null);
+                if ($plan !== null) {
+                    $rust->bind($operation, $plan);
+                }
+
+                return $operation;
+            });
         }, kind: 'fleet.peer_dns');
     }
 }
