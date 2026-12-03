@@ -746,7 +746,9 @@ mod tests {
     }
     #[tokio::test]
     async fn nested_removal_keeps_its_volume_and_ci_hold_in_the_intent() {
-        use super::super::task_copy_removal::{capture, capture_databases, capture_runtime};
+        use super::super::task_copy_removal::{
+            capture, capture_databases, capture_runtime, record_databases,
+        };
 
         let (_directory, writer, _db) = store("todo").await;
         let mut tx = writer.begin().await.unwrap();
@@ -852,6 +854,43 @@ mod tests {
                 "connection_id":1,"node_id":3,"checkout":"/copy","path":"/copy/db.sqlite",
             })]
         );
+        tx.query(
+            "create table database_execution_intents (id integer primary key,target_type text,
+                  target_id integer,node_id integer,payload text,created_at text,updated_at text)",
+        )
+        .statement()
+        .await
+        .unwrap();
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::from_iter([(
+                "APP_KEY",
+                "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )]))
+            .try_create()
+            .unwrap();
+        app.scope(async || {
+            let saved = record_databases(&mut tx, &intent, &databases)
+                .await
+                .unwrap();
+            assert_eq!(saved["owner_instance_id"], 41);
+            assert_eq!(saved["intent_id"], 1);
+            assert_eq!(saved["servers"], serde_json::json!(databases.servers));
+            let sealed = tx
+                .query(
+                    "select payload from database_execution_intents where id=1 and
+                        target_type='instance' and target_id=41 and node_id=3",
+                )
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap();
+            let plaintext = laravel::crypt::decrypt_string(&sealed).unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&plaintext).unwrap();
+            assert_eq!(payload["admission"]["kind"], "instance.destroy");
+            assert_eq!(payload["admission"]["input"], serde_json::json!(databases));
+            assert_eq!(payload["commands"], serde_json::json!([]));
+        })
+        .await;
         tx.query("update database_connections set path='/copy/../outside.sqlite' where id=1")
             .statement()
             .await

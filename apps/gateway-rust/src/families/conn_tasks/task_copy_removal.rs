@@ -42,10 +42,45 @@ pub struct RuntimeRemoval {
     pub teardown: Value,
 }
 
+#[derive(Serialize)]
 pub struct DatabaseRemoval {
     pub connection_ids: Vec<i64>,
     pub servers: Vec<Value>,
     pub sqlite: Vec<Value>,
+}
+
+/// Store the credential-free snapshot in the protected intent format consumed
+/// by the native workflow. Called by the credential worker after preflight.
+pub async fn record_databases(
+    tx: &mut AnyTransaction<'_>,
+    container: &ContainerRemoval,
+    snapshot: &DatabaseRemoval,
+) -> laravel::Result<Value> {
+    let payload = json!({
+        "commands": [], "projection": [],
+        "admission": {"kind":"instance.destroy","input":snapshot},
+    });
+    let sealed = laravel::crypt::encrypt_string(&payload.to_string())
+        .map_err(|_| std::io::Error::other("database intent encryption failed"))?;
+    let now = crate::engine::now();
+    let intent = tx
+        .query(
+            "insert into database_execution_intents
+                (target_type,target_id,node_id,payload,created_at,updated_at)
+                values ('instance',?,?,?,?,?) returning id",
+        )
+        .bind(container.instance_id)
+        .bind(container.node)
+        .bind(sealed)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no database intent id"))?;
+    Ok(json!({
+        "owner_instance_id":container.instance_id, "intent_id":intent,
+        "connection_ids":snapshot.connection_ids,"servers":snapshot.servers,"sqlite":snapshot.sqlite,
+    }))
 }
 
 /// Read the owned database inventory and its credential-free removal inputs.
