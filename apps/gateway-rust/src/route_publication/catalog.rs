@@ -87,6 +87,17 @@ impl<'a> StoredCatalog<'a> {
         config: Config<'a>,
     ) -> laravel::Result<Self> {
         let contributions = Contributions::read(node_id).await?;
+        Self::capture_with_contributions(tx, node_id, config, contributions).await
+    }
+
+    /// Use the Node-bound contributions fetched from the worker before opening the writer.
+    pub async fn capture_with_contributions(
+        tx: &mut AnyTransaction<'_>,
+        node_id: i64,
+        config: Config<'a>,
+        contributions: Contributions,
+    ) -> laravel::Result<Self> {
+        contributions.check_node(node_id)?;
         let routes = super::catalog_routes::capture(tx, node_id).await?;
         let mut catalog = Self::from_sources(tx, node_id, config, contributions).await?;
         catalog.routes = routes;
