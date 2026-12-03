@@ -289,12 +289,13 @@ if [[ $mode == clone || $mode == r5-* ]]; then
             "$gateway_base/default-runtime" "$gateway_base" await-native
         native_run=$(orbit bash -euo pipefail -c '
             base=$1; fixture=$2; owner=$3
+            cd "$base"
             export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
             export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
             export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
             export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
             swamp repo init "$base/proof-repo" --tool none --no-vault --json >/dev/null 2>"$base/retry-init.log"
-            cp "$base/proof-r5-retry.yaml" "$base/proof-repo/workflows/proof-r5-retry.yaml"
+            cp "$base/proof-r5-retry.yaml" "$base/proof-repo/workflows/workflow-complete-r5-retry.yaml"
             swamp workflow validate instance-complete-r5-retry --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
             swamp workflow run instance-complete-r5-retry --repo-dir "$base/proof-repo" \
                 --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
