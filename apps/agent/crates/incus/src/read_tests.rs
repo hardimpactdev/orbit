@@ -184,6 +184,19 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
 }
 
 #[test]
+fn answers_the_last_start_time_only_on_request() {
+    let started = "2026-12-03T02:00:00.001Z";
+    let fake = Fake::instance(&json!({
+        "name": "copy-1", "status": "Running", "config": {}, "last_used_at": started,
+    }), &[]);
+    let mut order = fake.order();
+    order["last_used_at"] = json!(true);
+    let read = instance_read(&order).expect("a start time read");
+    let InstanceRead::Present { last_used_at, .. } = read else { panic!("present: {read:?}") };
+    assert_eq!(last_used_at.as_deref(), Some(started));
+}
+
+#[test]
 fn a_long_snapshot_history_with_large_configs_reads_one_snapshot_at_a_time() {
     // 18 snapshots of 300 KB of configuration each, twice with the expanded one: 10.8 MB together, more than the 4 MB one
     // answer may carry.
