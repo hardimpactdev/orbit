@@ -180,7 +180,267 @@
     "http": "Retained rollback admitted with 202 through the ordinary Gateway and its signed candidate plan reached the expected terminal refusal.",
     "mcp": "Rollback to the serving revision refused through the ordinary MCP Gateway.",
     "activity": "Candidate asserted one Activity per public request and one separate terminal release Activity.",
-    "reverb": "A separate paired subscriber run is required.",
+    "reverb": "The ordinary private-channel subscriber verified four matching request Activity payloads and checked the Gateway Node updating and cleared events in both legs.",
     "side_effects": "Retained state and serving health were independently observed. Both fixtures cleaned up."
+  },
+  "reverb_runs": {
+    "stock-php": {
+      "run_id": "a242b57e-5976-40d2-8d71-b3d3d8bc0b34",
+      "owner": "stock-php",
+      "fixture": "mf-8b8e6f6a2b9df3b55971d6d3",
+      "scenario_id": "retained-recovery-protocol-refusal",
+      "status": "succeeded",
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "create",
+              "status": "succeeded",
+              "duration_ms": 259
+            }
+          ]
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "before",
+              "status": "succeeded",
+              "duration_ms": 1752
+            },
+            {
+              "name": "assert-before",
+              "status": "succeeded",
+              "duration_ms": 5
+            },
+            {
+              "name": "request",
+              "status": "succeeded",
+              "duration_ms": 474
+            },
+            {
+              "name": "assert-request",
+              "status": "succeeded",
+              "duration_ms": 4
+            },
+            {
+              "name": "terminal",
+              "status": "succeeded",
+              "duration_ms": 8557
+            },
+            {
+              "name": "assert-terminal",
+              "status": "succeeded",
+              "duration_ms": 5
+            },
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "duration_ms": 7101
+            },
+            {
+              "name": "assert-observe",
+              "status": "succeeded",
+              "duration_ms": 4
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "cleanup",
+              "status": "succeeded",
+              "duration_ms": 5576
+            },
+            {
+              "name": "assert-empty",
+              "status": "succeeded",
+              "duration_ms": 2
+            }
+          ]
+        }
+      ],
+      "operation_id": 1,
+      "release_record_id": 2,
+      "product_run_id": "d6f62cd9-4687-4dbf-9642-55424f4ca060",
+      "reverb_activity": [
+        {
+          "type": "activity.created",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "running",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        },
+        {
+          "type": "activity.updated",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "failed",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": "gateway.release_already_current"
+          }
+        },
+        {
+          "type": "activity.created",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "running",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        },
+        {
+          "type": "activity.updated",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "succeeded",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        }
+      ],
+      "code_revision": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+      "leftovers": 0
+    },
+    "rust": {
+      "run_id": "a0bca3b8-8713-4763-a14c-4025192c61ba",
+      "owner": "rust",
+      "fixture": "mf-b012594a46781934521cdb7b",
+      "scenario_id": "retained-recovery-protocol-refusal",
+      "status": "succeeded",
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "create",
+              "status": "succeeded",
+              "duration_ms": 166
+            }
+          ]
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "before",
+              "status": "succeeded",
+              "duration_ms": 1042
+            },
+            {
+              "name": "assert-before",
+              "status": "succeeded",
+              "duration_ms": 3
+            },
+            {
+              "name": "request",
+              "status": "succeeded",
+              "duration_ms": 469
+            },
+            {
+              "name": "assert-request",
+              "status": "succeeded",
+              "duration_ms": 19
+            },
+            {
+              "name": "terminal",
+              "status": "succeeded",
+              "duration_ms": 2570
+            },
+            {
+              "name": "assert-terminal",
+              "status": "succeeded",
+              "duration_ms": 3
+            },
+            {
+              "name": "observe",
+              "status": "succeeded",
+              "duration_ms": 595
+            },
+            {
+              "name": "assert-observe",
+              "status": "succeeded",
+              "duration_ms": 2
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "cleanup",
+              "status": "succeeded",
+              "duration_ms": 2865
+            },
+            {
+              "name": "assert-empty",
+              "status": "succeeded",
+              "duration_ms": 19
+            }
+          ]
+        }
+      ],
+      "operation_id": 1,
+      "release_record_id": 2,
+      "product_run_id": "engine-1",
+      "reverb_activity": [
+        {
+          "type": "activity.created",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "running",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        },
+        {
+          "type": "activity.updated",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "failed",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": "gateway.release_already_current"
+          }
+        },
+        {
+          "type": "activity.created",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "running",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        },
+        {
+          "type": "activity.updated",
+          "data": {
+            "command": "gateway:release:rollback",
+            "status": "succeeded",
+            "caller_node_id": 1,
+            "target_node_id": null,
+            "error_code": null
+          }
+        }
+      ],
+      "code_revision": "fc9a38fa9c88fdc53efacbb1d96b9a7fb592df8e",
+      "leftovers": 0
+    }
   }
 }
