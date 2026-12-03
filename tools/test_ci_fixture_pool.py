@@ -89,8 +89,8 @@ class FixturePoolTest(unittest.TestCase):
         for path, fixture in {
             'swamp/extensions/behaviors/operations/node-removal-command/workflows.ts':
                 'swamp/extensions/behaviors/operations/node-removal-command/workflows_test.ts',
-            'swamp/proof/selection.txt': 'swamp/tests/proof_verify_copy_test.ts',
-            'swamp/scripts/gateway-release-web.sh': 'swamp/tests/gateway_release_order_test.ts',
+            'swamp/proof/selection.txt': 'swamp/tests/proof_selection_test.ts',
+            'swamp/scripts/gateway-release-web.sh': 'swamp/tests/gateway_release_web_test.ts',
         }.items():
             with self.subTest(path=path):
                 plan = units.plan([path], budget, fixtures, defaults)

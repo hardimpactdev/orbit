@@ -1,0 +1,9 @@
+file = "swamp/tests/proof_selection_test.ts"
+cost = 2
+cases = [
+  "every rule in swamp/proof/selection.txt parses and every command rule resolves to an existing fleet proof case",
+  "every Rust Gateway proof mapping in swamp/proof/selection.txt matches real sources and selects an existing cases file",
+]
+inputs = [
+  "swamp/proof/selection.txt",
+]

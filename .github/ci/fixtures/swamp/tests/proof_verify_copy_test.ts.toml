@@ -26,7 +26,6 @@ inputs = [
   "swamp/ansible/task-copy-turn.yml",
   "swamp/ansible/tasks/instance-fleet.yml",
   "swamp/proof/batches.yaml",
-  "swamp/proof/selection.txt",
   "swamp/proof/instance/destroy.cases.yaml",
   "swamp/proof/runner/fleet.py",
   "swamp/proof/runner/runner.py",
