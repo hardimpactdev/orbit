@@ -159,6 +159,8 @@ impl Run for Families {
             Action::InstanceStop => instance(order, orbit_executor_instance::stop, applied),
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
+            Action::Ipv4AddressEnsure => host(order, orbit_executor_host::ipv4_address_ensure, json),
+            Action::Ipv4RouteEnsure => host(order, orbit_executor_host::ipv4_route_ensure, json),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
             Action::MachineKernelRead => host(order, orbit_executor_host::kernel_read, json),

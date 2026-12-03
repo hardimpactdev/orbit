@@ -97,6 +97,8 @@ final readonly class ExecutorOrderSigner
         'instance.stop',
         'instance.t3',
         'instance.work_read',
+        'ipv4.address.ensure',
+        'ipv4.route.ensure',
         'json.ensure',
         'machine.boot.read',
         'machine.kernel.read',

@@ -343,6 +343,10 @@ actions! {
     /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
     /// Read-only: no journal record and no target lock. Its target is the copy.
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
+    /// Converge one IPv4 host address on an owned namespace veth.
+    Ipv4AddressEnsure = "ipv4.address.ensure", Host, Node, fenced;
+    /// Converge one IPv4 main-table route on a qualified bridge or namespace veth.
+    Ipv4RouteEnsure = "ipv4.route.ensure", Host, Node, fenced;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
