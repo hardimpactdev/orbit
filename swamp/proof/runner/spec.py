@@ -22,7 +22,7 @@ NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6)\}' % '|'.join(NODES))
 STEPS = {
     'listener': (('setup',), {'on'}, {'proto', 'family', 'ports', 'block'}),
     'ufw_rule': (('setup',), {'on', 'action', 'proto', 'port'}, {'as', 'from', 'above', 'below', 'family', 'comment'}),
-    'fault': (('setup', 'act'), set(), {'on', 'command', 'fail_after', 'clear'}),
+    'fault': (('setup', 'act'), set(), {'on', 'command', 'fail_after', 'phase', 'clear'}),
     'busy_node': (('setup',), {'on'}, {'command', 'seconds'}),
     'ipv6_addresses': (('setup',), {'nodes'}, set()),
     'cli': (('setup', 'act'), {'run'}, {'forms', 'tty', 'expect', 'as', 'save'}),

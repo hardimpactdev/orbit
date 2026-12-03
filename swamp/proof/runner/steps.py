@@ -1064,12 +1064,45 @@ def remove_shim(run, node):
     run.shimmed.discard(node)
 
 
+def role_firewall_fault(run, node, *, clear=False):
+    """Fault the database add's firewall input on the disposable Gateway, after admission builds the intent."""
+    node_id = int(run.fleet.nodes[node]['node_id'])
+    trigger = f'orbit_proof_role_firewall_{node_id}'
+    if clear:
+        sql = f'DROP TRIGGER {trigger}'
+    else:
+        sql = f"""CREATE TRIGGER {trigger} AFTER UPDATE OF input ON operations
+            WHEN NEW.kind = 'node.role_add' AND NEW.node_id = {node_id}
+                AND json_extract(NEW.input, '$.native_role.role') = 'database'
+                AND json_type(OLD.input, '$.native_role') IS NULL
+                AND json_type(NEW.input, '$.native_role.firewall.desired') = 'array'
+            BEGIN
+                UPDATE operations SET input = json_insert(NEW.input, '$.native_role.firewall.desired[#]',
+                    json_array('ufw', 'allow', '65536/tcp')) WHERE id = NEW.id;
+            END"""
+    done = run.fleet.incus_exec('gateway', ['sqlite3', '-bail', '-cmd', '.timeout 3000',
+                                            '/home/orbit/.orbit/gateway.sqlite', sql])
+    if done.returncode:
+        raise Infra(f'role firewall fault on {node}: {done.stderr.strip()[-200:]}')
+    if clear:
+        run.role_firewall_faults.remove(node)
+    else:
+        run.role_firewall_faults.add(node)
+
+
 def fault(run, args):
     if args.get('clear'):
         if set(args) != {'clear'}:
             raise Infra('fault clear takes no other key')
+        for node in sorted(run.role_firewall_faults):
+            role_firewall_fault(run, node, clear=True)
         for node in sorted(run.shimmed):
             remove_shim(run, node)
+        return []
+    if 'phase' in args:
+        if set(args) != {'phase', 'on'} or args['phase'] != 'role-firewall':
+            raise Infra('a role firewall fault needs phase: role-firewall and on: NODE')
+        role_firewall_fault(run, args['on'])
         return []
     missing = {'on', 'command', 'fail_after'} - set(args)
     if missing:
@@ -1147,6 +1180,8 @@ def clone_step(method):
 def cleanup(run):
     """End what a case started on its own. The held write goes on when its lock ends, and the next case must not meet its Operation:
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
+    for node in sorted(run.role_firewall_faults):
+        role_firewall_fault(run, node, clear=True)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
