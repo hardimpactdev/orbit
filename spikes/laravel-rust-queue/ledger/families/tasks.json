@@ -16,7 +16,7 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "8d059f82617de9a41beacebb79f25c01709aa4a8",
+        "commit": "f3b78afc5bb41fa8e5f9c8d77473971cd7333157",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/task_cancel.rs"
@@ -50,12 +50,12 @@
         },
         {
           "case_id": "tasks-cancel-current-native-pair",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/wave-6b-native-pair.json",
-          "notes": "Authorized public HTTP, current durable writer parity, keyed replay, ordered notices and cleanup.",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/evidence/review-pinned-native-pair.json",
+          "notes": "Pinned PHP and Rust Gateway sources. Ordinary settlement, keyed replay, ordered notices and zero fixture leftovers.",
           "php_vs_rust_parity": true,
-          "run_id": "17a9a1d4-5d4e-40ff-8461-906793caf392",
+          "run_id": "44ac0f80-a447-48bd-a3bf-b3dc4438a3d1",
           "verdict": "passed",
-          "verified_at": "2026-12-02T18:25:10.341Z",
+          "verified_at": "2026-12-03T02:48:59.784Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/cancel/pair.yaml"
         },
         {
@@ -163,7 +163,7 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "124e2b5e801be46578a3d9cc1c2fe50f5fec2927",
+        "commit": "68a0e5894eb24d30755298857a6fcb446bca3317",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_copy_turn.rs",
@@ -189,11 +189,21 @@
         {
           "case_id": "tasks-copy-turn-live",
           "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/evidence/live-pair.json",
-          "notes": "One exact implementer continuation per leg on disposable real guests. Rust used a signed send and exact signed read. The keyed replay sent nothing further. Public results and admitted settings matched, with zero leftovers.",
+          "notes": "Full sanitized public receipt and thread row matched. Exactly one provider call and no additional send on keyed replay.",
           "php_vs_rust_parity": true,
-          "run_id": "48d287b4-0583-443c-aa91-7c9fa5d81305",
+          "run_id": "04354f70-479d-4d71-8402-80b0fada8b49",
           "verdict": "passed",
-          "verified_at": "2026-12-03T01:46:42Z",
+          "verified_at": "2026-12-03T02:43:13Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-copy-turn-live-timeout",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/evidence/live-timeout-pair.json",
+          "notes": "Full sanitized public receipt and thread row matched. Both waits left an unended turn, and the original guest run completed afterward.",
+          "php_vs_rust_parity": true,
+          "run_id": "1d186fd4-7f7d-4ce8-af5a-2300bfbe01de",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:48:05Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/live/proof.yaml"
         }
       ]
@@ -751,5 +761,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:16:03Z"
+  "updated_at": "2026-12-03T02:48:59.784Z"
 }

@@ -1,0 +1,102 @@
+{
+  "case_id": "tasks-cancel-current-native-pair",
+  "run_id": "44ac0f80-a447-48bd-a3bf-b3dc4438a3d1",
+  "verified_at": "2026-12-03T02:48:59.784Z",
+  "stock_source": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "candidate_source": "f3b78afc5bb41fa8e5f9c8d77473971cd7333157",
+  "rust_source_commit": "68a0e5894eb24d30755298857a6fcb446bca3317",
+  "binary_sha256": {
+    "orbit-gateway-laravel-rust-queue": "2db787f5be3b5bb2d0bf36544e61433a08f8a5900dbc904ae0b36ba0cbc3e4cc"
+  },
+  "job": "comparison",
+  "assertion": "settlement-notices-and-cleanup",
+  "scenario": "Authorized ordinary cancel, keyed replay, durable settlement and ordered notices.",
+  "workflow": {
+    "id": "44ac0f80-a447-48bd-a3bf-b3dc4438a3d1",
+    "status": "succeeded",
+    "startedAt": "2026-12-03T02:48:51.450Z",
+    "completedAt": "2026-12-03T02:48:59.784Z"
+  },
+  "comparison": {
+    "result": "passed",
+    "rust": {
+      "counts": {
+        "php_cancel_sql": {
+          "activity_write": 2,
+          "insight_write": 2,
+          "node_version_read": 9,
+          "operation_read": 9,
+          "other_read": 7,
+          "qualification_read": 1,
+          "relay_read": 2,
+          "relay_write": 2,
+          "settings_read": 4,
+          "task_read": 9
+        },
+        "php_cancel_tx": {
+          "TransactionBeginning": 1,
+          "TransactionCommitted": 1
+        },
+        "php_replay_sql": {
+          "activity_write": 2,
+          "node_version_read": 8,
+          "operation_read": 1,
+          "settings_read": 3,
+          "task_read": 1
+        },
+        "private_exchanges": 1,
+        "rust_sql": {
+          "node_version_read": 1,
+          "operation_read": 2,
+          "operation_write": 5,
+          "qualification_read": 1,
+          "relay_write": 3,
+          "sqlite_transaction": 2,
+          "task_read": 1,
+          "task_write": 2
+        }
+      },
+      "elapsed_seconds": {
+        "cancel": 0.24171,
+        "replay": 0.043104,
+        "show": 0.056794
+      }
+    },
+    "stock": {
+      "counts": {
+        "php_cancel_sql": {
+          "activity_write": 2,
+          "insight_write": 2,
+          "node_version_read": 9,
+          "operation_read": 16,
+          "operation_write": 3,
+          "other_read": 7,
+          "settings_read": 4,
+          "task_read": 12,
+          "task_write": 3
+        },
+        "php_cancel_tx": {
+          "TransactionBeginning": 5,
+          "TransactionCommitted": 5
+        },
+        "php_replay_sql": {
+          "activity_write": 2,
+          "node_version_read": 8,
+          "operation_read": 1,
+          "settings_read": 3,
+          "task_read": 1
+        },
+        "private_exchanges": 0,
+        "rust_sql": {}
+      },
+      "elapsed_seconds": {
+        "cancel": 0.2583,
+        "replay": 0.051394,
+        "show": 0.063704
+      }
+    }
+  },
+  "cleanup": {
+    "leftovers": 0
+  }
+}

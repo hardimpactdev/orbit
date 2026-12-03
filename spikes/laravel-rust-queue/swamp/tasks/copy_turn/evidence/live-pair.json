@@ -1,61 +1,178 @@
 {
   "case_id": "tasks-copy-turn-live",
-  "run_id": "48d287b4-0583-443c-aa91-7c9fa5d81305",
-  "verified_at": "2026-12-03T01:46:42Z",
-  "source_commit": "124e2b5e801be46578a3d9cc1c2fe50f5fec2927",
-  "rust_source_commit": "17ffd1049f50f0ac3db878746b5de703708b951e",
+  "run_id": "04354f70-479d-4d71-8402-80b0fada8b49",
+  "verified_at": "2026-12-03T02:43:13Z",
+  "source_commit": "68a0e5894eb24d30755298857a6fcb446bca3317",
+  "executor_source_commit": "7c1c90bb8a939c3b22258c6fada6af88ca9563ba",
   "binary_sha256": {
-    "orbit-executor": "40da3423379f43cdbb7008fa9bd08ac8ca7ab6c2c34db4bc0aae17edd406a06c",
-    "orbit-gateway-laravel-rust-queue": "8ac7167e7e1e592e12d3399189dccafb9ec8cc121fd841f98e24af896559de0a",
+    "orbit-executor": "fc16d9a3d54910251dd8ff654a7b2b99a712d141b67017e3e17ded92bd39f833",
+    "orbit-gateway-laravel-rust-queue": "2db787f5be3b5bb2d0bf36544e61433a08f8a5900dbc904ae0b36ba0cbc3e4cc",
     "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
   },
   "job": "turn",
   "assert_step": "public-result-and-signed-effects",
-  "scenario": "Continue one idle full-access implementer thread at the admitted settings, then replay the keyed request.",
+  "scenario": "One admitted continuation succeeds and replays without another send.",
   "provider_fixture": "Real guest Conn Server and Codex process against an isolated deterministic Responses endpoint.",
-  "expected": {
-    "state": "done",
-    "provider_instance": "codexMedium",
-    "model": "gpt-5.2",
-    "effort": "medium",
-    "reply": "Paired continuation.",
-    "provider_requests_per_leg": 1
-  },
+  "comparison_scope": "All public result and agent_threads fields, excluding timestamps and normalizing fixture thread, run and agent identities.",
   "observations": {
-    "stock": {
-      "result": {
-        "operation": 1,
-        "owner": "stock",
-        "observed": {
-          "state": "done",
-          "provider_instance": "codexMedium",
-          "model": "gpt-5.2",
-          "effort": "medium",
-          "reply": "Paired continuation."
-        },
-        "signed_steps": [],
-        "seconds": 27.08
-      },
-      "workflow_run": "048d76a2-47f5-4fcc-a184-ab7aa7103566"
-    },
     "rust": {
       "result": {
         "operation": 1,
         "owner": "rust",
         "observed": {
           "state": "done",
+          "sent": true,
+          "launched": true,
+          "ended": true,
+          "t3_thread_id": "admitted-thread",
+          "run_id": "admitted-run",
           "provider_instance": "codexMedium",
           "model": "gpt-5.2",
+          "questions": [],
+          "settled": [],
+          "spent": [],
+          "usage": {
+            "cached_input_tokens": 0,
+            "input_tokens": 23,
+            "model_calls": 1,
+            "output_tokens": 4,
+            "tokens": 27
+          },
+          "receipts": {
+            "delivery": null
+          },
           "effort": "medium",
-          "reply": "Paired continuation."
+          "observed_model": "gpt-5.2",
+          "reply": "Paired continuation.",
+          "error": null
+        },
+        "thread": {
+          "task_group_id": 1,
+          "task_id": 2,
+          "node_id": 210,
+          "role": "implementer",
+          "external_id": "admitted-thread",
+          "model": "gpt-5.2",
+          "effort": "medium",
+          "driver": "t3",
+          "runtime_key": "admitted-copy",
+          "state": "done",
+          "observation_version": 0,
+          "observation_error": null,
+          "error": null,
+          "tokens": 27,
+          "lines_added": null,
+          "lines_deleted": null,
+          "input_tokens": 23,
+          "cached_input_tokens": 0,
+          "output_tokens": 4,
+          "model_calls": 1,
+          "peak_context_tokens": null,
+          "t3_input_tokens": null,
+          "t3_cached_input_tokens": null,
+          "t3_output_tokens": null,
+          "t3_model_calls": null,
+          "t3_peak_context_tokens": null,
+          "t3_counted_total_processed_tokens": null,
+          "t3_observed_total_processed_tokens": null,
+          "t3_event_sequence": null,
+          "t3_metrics_partial": 0,
+          "t3_metrics_initialized": 0,
+          "t3_metrics_attempts": 0,
+          "t3_metrics_activity_version": 0,
+          "t3_metrics_observed_activity_version": null,
+          "archive_command_id": null,
+          "archive_attempts": 0,
+          "cost_usd": null,
+          "questions": null,
+          "provider_instance": "codexMedium",
+          "external_id_admission": "confirmed"
         },
         "signed_steps": [
           "send-turn",
           "observe-turn"
         ],
-        "seconds": 9.46
+        "seconds": 15.44
       },
-      "workflow_run": "48d287b4-0583-443c-aa91-7c9fa5d81305"
+      "workflow_run": "04354f70-479d-4d71-8402-80b0fada8b49"
+    },
+    "stock": {
+      "result": {
+        "operation": 1,
+        "owner": "stock",
+        "observed": {
+          "state": "done",
+          "error": null,
+          "ended": true,
+          "t3_thread_id": "admitted-thread",
+          "run_id": "admitted-run",
+          "sent": true,
+          "launched": true,
+          "provider_instance": "codexMedium",
+          "model": "gpt-5.2",
+          "questions": [],
+          "settled": [],
+          "spent": [],
+          "usage": {
+            "tokens": 27,
+            "input_tokens": 23,
+            "cached_input_tokens": 0,
+            "output_tokens": 4,
+            "model_calls": 1
+          },
+          "receipts": {
+            "delivery": null
+          },
+          "effort": "medium",
+          "observed_model": "gpt-5.2",
+          "reply": "Paired continuation."
+        },
+        "thread": {
+          "task_group_id": 1,
+          "task_id": 2,
+          "node_id": 210,
+          "role": "implementer",
+          "external_id": "admitted-thread",
+          "model": "gpt-5.2",
+          "effort": "medium",
+          "driver": "t3",
+          "runtime_key": "admitted-copy",
+          "state": "done",
+          "observation_version": 0,
+          "observation_error": null,
+          "error": null,
+          "tokens": 27,
+          "lines_added": null,
+          "lines_deleted": null,
+          "input_tokens": 23,
+          "cached_input_tokens": 0,
+          "output_tokens": 4,
+          "model_calls": 1,
+          "peak_context_tokens": null,
+          "t3_input_tokens": null,
+          "t3_cached_input_tokens": null,
+          "t3_output_tokens": null,
+          "t3_model_calls": null,
+          "t3_peak_context_tokens": null,
+          "t3_counted_total_processed_tokens": null,
+          "t3_observed_total_processed_tokens": null,
+          "t3_event_sequence": null,
+          "t3_metrics_partial": 0,
+          "t3_metrics_initialized": 0,
+          "t3_metrics_attempts": 0,
+          "t3_metrics_activity_version": 0,
+          "t3_metrics_observed_activity_version": null,
+          "archive_command_id": null,
+          "archive_attempts": 0,
+          "cost_usd": null,
+          "questions": null,
+          "provider_instance": "codexMedium",
+          "external_id_admission": "confirmed"
+        },
+        "signed_steps": [],
+        "seconds": 42.17
+      },
+      "workflow_run": "497d7ca6-88b2-48d8-92d1-2aa9565ba9b8"
     },
     "matched": true,
     "cleanup": {
