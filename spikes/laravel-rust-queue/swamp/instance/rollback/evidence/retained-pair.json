@@ -1,0 +1,79 @@
+{
+  "scenario_id": "retained-app-prod-rollback",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "operation_id": 1,
+    "product_run_id": "eb465580-2860-4853-8cf7-0378727f4628",
+    "http_status": 202,
+    "elapsed_ms": 61997,
+    "result": {
+      "commit": "a30ad86236ff681ea71d2dba85a0ecb09851d1fc",
+      "selected_release": "a30ad86236ff"
+    },
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "rollback_history": true,
+      "fence_released": true,
+      "selector_and_inventory_verified": true,
+      "retained_a_worker_active": true,
+      "former_live_parked": true,
+      "upstream_verified": true
+    },
+    "owner": "php",
+    "gateway_build": "489d42955ac6334e853c6f6b1d10896a90281a95",
+    "run_id": "6e67f809-a1b6-4d83-9c6e-7ea8e9a4e7b8",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0
+  },
+  "rust": {
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "elapsed_ms": 13713,
+    "result": {
+      "commit": "a30ad86236ff681ea71d2dba85a0ecb09851d1fc",
+      "selected_release": "a30ad86236ff"
+    },
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "rollback_history": true,
+      "fence_released": true,
+      "selector_and_inventory_verified": true,
+      "retained_a_worker_active": true,
+      "former_live_parked": true,
+      "upstream_verified": true
+    },
+    "orders": 16,
+    "reads": 33,
+    "signed_release_order_milestones": [
+      "publish-release",
+      "stop-live-worker-0",
+      "start-retained-worker-0",
+      "inventory-published",
+      "park-previous-release"
+    ],
+    "signed_release_read_milestones": [
+      "retained-php-extensions",
+      "retained-public-probe-0",
+      "drain-send-queue-0",
+      "final-inventory",
+      "final-selector",
+      "final-selected-guest",
+      "final-upstream"
+    ],
+    "owner": "rust",
+    "gateway_build": "489d42955ac6334e853c6f6b1d10896a90281a95",
+    "run_id": "c80f1954-74be-409b-af7a-0c0adba18430",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "executor_sha256": "7f05de7df9494abefee905f991e53313205932a2bfba2c555058674a9dd99206",
+    "rust_worker_sha256": "ee01d0f1a6d3b9fc5204614ba3f46f6d744a4841ff8d0867c0849de0da627381",
+    "leftovers": 0
+  }
+}
