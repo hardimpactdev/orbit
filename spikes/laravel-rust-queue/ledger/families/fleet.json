@@ -123,6 +123,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:24:59Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof-rust.yaml"
+        },
+        {
+          "case_id": "fleet-peer-dns-missing-hook-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/paired-missing-hook.json",
+          "notes": "Both owners inserted the missing hook, preserved unrelated bytes, matched live DNS, and verified zero leftovers. Stock rejected overlap and Rust settled five first-send steps.",
+          "php_vs_rust_parity": true,
+          "run_id": "988cc8f6-84fc-4bc6-9b0d-72b66952fbed",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:30:00Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof-rust.yaml"
         }
       ]
     },
