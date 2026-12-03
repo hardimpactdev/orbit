@@ -6,7 +6,9 @@ use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerServer;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\AiRouter\Actions\AdmitAiRouterTaskGuardAction;
@@ -134,11 +136,27 @@ if ($action === 'finalized') {
     if ($reservation->state !== ConnReservation::Finalized || $reservation->finalize_operation_id !== $operation->id
         || $operation->kind !== 'instance.finalize' || $operation->target_id !== $instance->id
         || $operation->status->value !== 'succeeded' || $instance->name !== 'finalize-proof'
-        || $instance->branch !== 'finalize-proof' || $completion->status->value !== 'queued') {
+        || $instance->branch !== 'finalize-proof' || $completion->status->value !== 'queued'
+        || ($operation->result['reloaded'] ?? null) !== true) {
         exit(2);
     }
-    echo json_encode(['instance_id' => $instance->id, 'environment' => $environment->id,
-        'completion_id' => $completion->id, 'reservation_links_operation' => true], JSON_THROW_ON_ERROR);
+    $rust = RustReceiptPlan::owns($operation);
+    $expectedRust = is_file($base.'/finalize-rust');
+    $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get();
+    if ($rust !== $expectedRust || ($rust && (
+        $steps->where('name', 'rename-branch')->where('status', 'done')->where('sends', 1)->count() !== 1
+        || $steps->where('name', 'signal-reload')->where('status', 'done')->where('sends', 1)->count() !== 1
+        || $steps->where('name', 'verify-reload')->where('status', 'done')->where('sends', 1)->count() !== 1
+        || $steps->where('name', 'restart')->where('status', 'skipped')->where('sends', 0)->count() !== 1
+        || $steps->where('name', 'verify-restart')->where('status', 'skipped')->where('sends', 0)->count() !== 1
+        || $steps->where('status', 'done')->contains(static fn (OperationEngineStep $row): bool => $row->sends !== 1)
+    ))) {
+        exit(2);
+    }
+    echo json_encode(['instance_id' => $instance->id, 'environment' => $environment->id, 'owner' => $rust ? 'rust' : 'php',
+        'completion_id' => $completion->id, 'completion_ready' => true, 'reservation_links_operation' => true,
+        'label_live_reloaded' => true, 'succeeded' => true, 'http_status' => 202,
+        'recorded_steps' => $steps->where('status', 'done')->count()], JSON_THROW_ON_ERROR);
     exit;
 }
 

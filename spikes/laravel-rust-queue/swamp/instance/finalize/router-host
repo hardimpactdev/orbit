@@ -41,10 +41,13 @@ if [[ $action == upstream ]]; then
         systemd-run --quiet --unit=finalize-proof-router \
             /usr/local/bin/cli-proxy-api -config /etc/finalize-proof-router.yaml
     '
-    for _ in {1..20}; do
+    for _ in {1..40}; do
         if router ss -ltn 'sport = :8317' | grep -q '127.0.0.1:8317'; then exit 0; fi
         sleep .25
     done
+    router systemctl show finalize-proof-router.service -p ActiveState -p SubState -p ExecMainStatus
+    router journalctl -u finalize-proof-router.service -n 25 -o cat --no-pager |
+        grep -oiE 'invalid config|failed to load|permission denied|address already in use|failed to parse|failed to start|no such file|unexpected end|panic|error' | sort -u >&2 || :
     exit 1
 fi
 [[ $action == prepare && $# == 2 ]]

@@ -36,7 +36,7 @@ if [[ $phase == hold ]]; then
 fi
 
 [[ $(id -un) == orbit ]]
-if [[ $phase == await-native || $phase == await-composed ]]; then
+if [[ $phase == await-native || $phase == await-composed || $phase == await-finalize ]]; then
     for _ in {1..100}; do
         [[ ! -d $base/native-request ]] || break
         sleep 1
@@ -48,6 +48,9 @@ if [[ $phase == await-native || $phase == await-composed ]]; then
     if [[ $phase == await-composed ]]; then
         case_name=composed
         target=composed-complete
+    elif [[ $phase == await-finalize ]]; then
+        case_name=finalize
+        target=finalize
     fi
     timeout -k 5 90 "$base/default-runtime" "$base" "$target" >"$base/native-$case_name.json" 2>"$base/native-$case_name.err" || status=$?
     printf '%s\n' "$status" >"$base/native-exit.pending"
@@ -107,6 +110,9 @@ if [[ -x $base/rust-worker ]]; then
 fi
 if [[ -f $base/composed-rust ]]; then
     export ORBIT_RUST_RECEIPT_PLANS=instance.complete
+fi
+if [[ -f $base/finalize-rust ]]; then
+    export ORBIT_RUST_RECEIPT_PLANS=instance.finalize
 fi
 
 if [[ $phase == services ]]; then
@@ -170,7 +176,7 @@ if [[ $phase == services ]]; then
     exit 1
 fi
 
-[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete|router-config|guard-apply|reserve|finalize)$ ]]
+[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete|router-config|guard-apply|reserve|pairing|finalize)$ ]]
 field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
@@ -270,6 +276,22 @@ if [[ $phase == cancel-first-completion ]]; then
     exit
 fi
 
+if [[ $phase == pairing ]]; then
+    reservation=$(< "$base/reservation")
+    [[ $reservation =~ ^[a-f0-9-]{36}$ ]]
+    for _ in {1..30}; do
+        curl --noproxy '*' -fsS --max-time 10 --interface 127.0.0.3 -H 'Accept: application/json' \
+            -o "$base/pairing.pending" "http://127.0.0.1:18431/api/v1/conn/reservations/$reservation"
+        if python3 -c 'import json,sys; p=json.load(sys.stdin)["data"].get("pairing"); sys.exit(not (isinstance(p, dict) and p.get("pairing_url")))' <"$base/pairing.pending"; then
+            mv "$base/pairing.pending" "$base/pairing-private.json"
+            exit
+        fi
+        php artisan queue:work gateway --queue=operation-starts --once --tries=1 --timeout=10 >"$base/pairing-dispatch.log" 2>&1 || :
+        fixture_php settle >>"$base/pairing-settle.log" 2>&1
+        sleep 1
+    done
+    exit 1
+fi
 if [[ $phase == router-config ]]; then
     php "$base/finalize-fixture.php" "$base" router-config
     exit

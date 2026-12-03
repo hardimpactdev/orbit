@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|finalize-php)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|finalize-php|finalize-rust)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -145,7 +145,7 @@ node_owned=yes
 orbit mkdir -m 700 "$gateway_base"
 gateway_owned=yes
 orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/identity"
-if [[ $mode == finalize-php ]]; then
+if [[ $mode == finalize-* ]]; then
     router_owned=yes
     read -r router_address router_client < <(orbit cat "$gateway_base/identity.pub" | "$here/../finalize/router-host" prepare "$fixture")
     [[ $router_address =~ ^10[.]231[.]251[.]2$ && $router_client =~ ^10[.]231[.]251[.]3$ ]]
@@ -193,7 +193,7 @@ if [[ $mode != check ]]; then
     done
     node sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$node_base" < "$here/git-origin"
 fi
-if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
     bus_port=$((20000 + 16#${fixture:0:4} % 10000))
     broker=${MIG_COMPLETE_NATS:-/home/agent/.cache/orbit-instance-proof/nats-server}
     [[ -x $broker ]]
@@ -208,6 +208,12 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         rust_worker=${MIG_COMPLETE_RUST:?Provide a tracked Rust Gateway binary.}
         [[ -x $rust_worker ]]
         orbit sh -ec 'umask 077; cat > "$1/rust-worker"; chmod 700 "$1/rust-worker"' _ "$gateway_base" < "$rust_worker"
+    fi
+    if [[ $mode == finalize-* ]]; then
+        agent_binary=${MIG_FINALIZE_AGENT:?Provide an executor binary with the guarded rename capability.}
+        [[ -x $agent_binary ]]
+        node sh -ec 'umask 022; cat > "$1/proof-agent"; chmod 755 "$1/proof-agent"' _ "$node_base" < "$agent_binary"
+        if [[ $mode == finalize-rust ]]; then orbit touch "$gateway_base/finalize-rust"; fi
     fi
     if [[ $mode == composed*-rust ]]; then
         agent_binary=${MIG_COMPLETE_AGENT:?Provide an executor binary with the Complete capabilities.}
@@ -252,8 +258,10 @@ sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
 for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml proof-composed-paired.yaml; do
     orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
 done
-if [[ $mode == finalize-php ]]; then
+if [[ $mode == finalize-* ]]; then
     orbit sh -ec 'umask 077; cat >"$1/finalize-fixture.php"; touch "$1/finalize"' _ "$gateway_base" < "$here/../finalize/fixture.php"
+    orbit sh -ec 'umask 077; cat >"$1/finalize-observe"; chmod 700 "$1/finalize-observe"' _ "$gateway_base" < "$here/../finalize/swamp-observe"
+    orbit sh -ec 'umask 077; cat >"$1/proof-finalize.yaml"' _ "$gateway_base" < "$here/../finalize/proof-paired.yaml"
 fi
 orbit sh -ec 'umask 077; cat > "$1/ssh-relay.py"' _ "$gateway_base" < "$here/../php_index/ssh-relay.py"
 printf '%s\n' "$high_id" | orbit tee "$gateway_base/high-id" >/dev/null
@@ -295,7 +303,7 @@ orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 
     timeout -k 5 90 "$gateway_base/default-runtime" "$gateway_base" provision
 gateway systemd-run --quiet --uid=orbit --unit="$ssh_relay_unit" --property=RuntimeMaxSec=22min \
     /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
-if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
     gateway systemd-run --quiet --uid=orbit --unit="$bus_unit" --property=RuntimeMaxSec=22min \
         /usr/bin/python3 "$gateway_base/node-bus" outer "$gateway_base" "$bus_port"
 fi
@@ -309,7 +317,7 @@ done
 [[ $(orbit cat "$gateway_base/stage") == ready ]]
 pid=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
 [[ $pid =~ ^[1-9][0-9]*$ ]]
-if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
     orbit cat "$gateway_base/signing.pub" |
         node sh -ec 'umask 077; cat > "$1/signing.pending"; mv "$1/signing.pending" "$1/signing.pub"' _ "$node_base"
 fi
@@ -368,7 +376,7 @@ if [[ $mode == composed-runtime-* ]]; then
 fi
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
-if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-php ]]; then
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
     if node ss -ltn 'sport = :3800' | grep -q ':3800' ||
         node incus list --project orbit-instances --format json |
             jq -e 'any(.[].expanded_devices[]?; .type == "proxy" and (.listen // "" | endswith(":3800")))' >/dev/null; then
@@ -380,23 +388,72 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         node incus exec --project orbit-instances "$name" -- \
             python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
     }
-    if [[ $mode == finalize-php ]]; then
+    if [[ $mode == finalize-* ]]; then
+        printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
         run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
+        printf '%s\n' 'Applying the stock task guard.' >&2
         guard=$(run_phase guard-apply)
+        printf '%s\n' 'Reserving the Conn clone.' >&2
+        df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
         reservation=$(run_phase reserve)
         guest="instance-$((high_id + 1))"
         draft=$(jq -er '.branch | select(test("^draft-[a-f0-9]{8}$"))' <<<"$reservation")
         branch() {
             node incus exec --project orbit-instances --cwd /srv/workspace "$guest" -- runuser -u agent -- git symbolic-ref --short HEAD
         }
+        session() {
+            node incus exec --project orbit-instances "$guest" -- /usr/bin/python3 -c "$(cat "$here/../finalize/session.py")" "$1" "$fixture"
+        }
+        invocation() {
+            node incus exec --project orbit-instances "$guest" -- systemctl show t3.service -p InvocationID --value
+        }
+        guest_identity() {
+            node incus query "/1.0/instances/$guest?project=orbit-instances" |
+                jq -er '.config["volatile.uuid"] | select(test("^[a-f0-9-]{36}$"))'
+        }
         [[ $(branch) == "$draft" ]]
         before=$(node_facts)
-        finalized=$(run_phase finalize)
-        [[ $(branch) == finalize-proof && $(node_facts) == "$before" ]]
-        finalized=$(jq -ce --argjson before "$reservation" '
-            select(.environment==$before.environment and .instance_id==$before.instance_id)
-            | . + {same_commit:true,final_branch:true,same_guest:true}
+        original_guest=$(guest_identity)
+        original_server=$(invocation)
+        [[ $original_server =~ ^[a-f0-9]{32}$ ]]
+        run_phase pairing
+        paired=$(orbit cat "$gateway_base/pairing-private.json" | session pair)
+        orbit rm -f -- "$gateway_base/pairing-private.json"
+        expected_owner=${mode#finalize-}
+        proof_output="/tmp/mig-finalize-router-$fixture/finalize-result"
+        native_case await-finalize "$expected_owner" instance-finalize-reservation proof-finalize.yaml > "$proof_output" &
+        proof_pid=$!
+        for _ in {1..100}; do
+            if orbit test -f "$gateway_base/native-exit"; then break; fi
+            kill -0 "$proof_pid"
+            sleep 1
+        done
+        [[ $(orbit cat "$gateway_base/native-exit") == 0 ]]
+        finalized=$(orbit cat "$gateway_base/native-finalize.json")
+        [[ $(branch) == finalize-proof && $(node_facts) == "$before" && $(guest_identity) == "$original_guest" && $(invocation) == "$original_server" ]]
+        verified=$(session verify)
+        label="finalize-proof.mig-$fixture"
+        jq -e --arg label "$label" --argjson before "$paired" '.identity == $before.identity and .label == $label and .label != $before.label' <<<"$verified" >/dev/null
+        node incus exec --project orbit-instances "$guest" -- /usr/bin/python3 -c '
+from pathlib import Path
+import socket, sys
+label, guest = sys.argv[1:]
+assert Path("/etc/hostname").read_text().strip() == label and socket.gethostname() == label
+assert Path("/etc/machine-info").read_text() == "PRETTY_HOSTNAME="+label+"\n"
+assert "ORBIT_INSTANCE=finalize-proof" in Path("/etc/orbit/instance").read_text().splitlines()
+line = next(row for row in Path("/etc/hosts").read_text().splitlines() if row.split() and row.split()[0] == "127.0.1.1")
+assert line.split()[1:] == [label, "finalize-proof", guest]
+' "$label" "$guest"
+        finalized=$(jq -ce --argjson reserved "$reservation" --argjson guard "$guard" '
+            select(.environment==$reserved.environment and .instance_id==$reserved.instance_id)
+            | . + $guard + {same_commit:true,final_branch:true,same_guest:true,guest_name_files_match:true,original_session_live:true}
         ' <<<"$finalized")
+        printf '%s\n' "$finalized" | orbit tee "$gateway_base/finalize-observed.pending" >/dev/null
+        orbit mv "$gateway_base/finalize-observed.pending" "$gateway_base/finalize-observed.json"
+        wait "$proof_pid"
+        run_id=$(< "$proof_output")
+        [[ $run_id =~ ^[a-f0-9-]{36}$ ]]
+        finalized=$(jq -ce --arg run_id "$run_id" '. + {wrapper_run:$run_id}' <<<"$finalized")
         exit
     fi
     if [[ $mode == composed-* ]]; then
