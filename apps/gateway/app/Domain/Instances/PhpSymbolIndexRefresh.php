@@ -42,7 +42,12 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
         // (docs/reference/development-containers.md#agent-instructions).
         $agentFolder = app(InstanceContainer::class)->seedAgentFolder($instance->project()->firstOrFail());
 
-        return DB::transaction(function () use ($instance, $caller, $requestId, $agentFolder, $seedRefresh): Operation {
+        $rust = app(RustPhpIndex::class);
+        $before = $seedRefresh || ! in_array(self::Kind, config()->array('orbit.rust_receipt_plans'), true) ? null : $instance->runtime()->first();
+        $prepared = $before === null || $instance->status !== InstanceState::Active || PhpSymbolIndex::intent($instance) === null ? null
+            : $rust->prepare($instance, $before, InstanceDeploymentIntent::container($instance, $before, $agentFolder));
+
+        return DB::transaction(function () use ($instance, $caller, $requestId, $agentFolder, $seedRefresh, $rust, $prepared): Operation {
             $instance = Instance::query()->with(['node.roles', 'project'])->lockForUpdate()->findOrFail($instance->id);
             $runtime = $instance->runtime()->first();
             // A host checkout has no container and no seed to hold an index.
@@ -73,11 +78,13 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
 
             // The seed that clones copy: the run refuses with `instance.php_index_seed_moved` before any snapshot when the container's
             // HEAD is another commit, as after a failed deployment, since its seed phase would retake `seed-<HEAD>` and delete this one.
-            return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
-                // An instruction refresh never builds the index: an index failure cannot hold the instructions back.
-                ['container' => array_diff_key(InstanceDeploymentIntent::container($instance, $runtime, $agentFolder), $seedRefresh ? ['php_index' => true] : []),
-                    'seed_commit' => $runtime->seed_commit,
-                    ...($seedRefresh ? ['seed_refresh' => true] : [])], $caller, $requestId,
+            // An instruction refresh never builds the index: an index failure cannot hold the instructions back.
+            $input = ['container' => array_diff_key(InstanceDeploymentIntent::container($instance, $runtime, $agentFolder), $seedRefresh ? ['php_index' => true] : []),
+                'seed_commit' => $runtime->seed_commit, ...($seedRefresh ? ['seed_refresh' => true] : [])];
+            if (($owned = $rust->admit($instance, $runtime, $input, $prepared, $caller, $requestId)) !== null) {
+                return $owned;
+            }
+            return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
                 lockKey: OperationStore::lockKey('instance', $instance->id));
         });
     }

@@ -22,6 +22,9 @@ if [[ $phase == hold ]]; then
     fi
     if [[ $case_name == php_index ]]; then
         /usr/bin/python3 "$base/ssh-relay.py" inner "$base" 22 >"$base/index-relay.log" 2>&1 &
+        if [[ $owner == rust ]]; then
+            runuser -u orbit -- /usr/bin/python3 "$base/ssh-relay.py" nats-inner "$base" 4222 >"$base/index-bus-relay.log" 2>&1 &
+        fi
     fi
     printf '127.0.0.1 localhost swamp.orbit\n' >hosts
     chmod 644 "$base/hosts"
@@ -59,6 +62,10 @@ fi
 if [[ $phase == services ]]; then
     echo keys >stage
     mkdir -m700 checkout orbit-home storage
+    if [[ $case_name == php_index ]]; then
+        mkdir -m700 orbit-home/ca
+        install -m 0600 "$base/keys/index-root.pem" orbit-home/ca/root.pem
+    fi
     printf 'PROOF_IMPORTED=%s\n' "$(openssl rand -hex 16)" >checkout/.env
     openssl rand -hex 16 >keys/preexisting
     php -r 'echo "base64:",base64_encode(random_bytes(32));' >keys/laravel
@@ -96,11 +103,19 @@ fi
 export APP_ENV=local APP_DEBUG=false APP_KEY="$(cat keys/laravel)" APP_URL=http://127.0.0.1:18431
 export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
 export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway"
+if [[ $case_name == php_index && $owner == rust && $phase != services ]]; then
+    export ORBIT_RUST_RECEIPT_PLANS=instance.php_index
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+    export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
+fi
 if [[ $case_name == php_index ]]; then
     export ORBIT_AGENT_DELIVERY="$base/index-agent-delivery.json"
 fi
 export ORBIT_HOME="$base/orbit-home" CACHE_STORE=file LOG_CHANNEL=stderr LOG_LEVEL=warning
-export BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_NATS_SEED=
+export BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database
+: "${ORBIT_NATS_SEED:=}"
+export ORBIT_NATS_SEED
 export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat keys/identity.pub)"
 if [[ $phase != services ]]; then
@@ -149,17 +164,20 @@ services)
     export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
     if [[ $owner == rust ]]; then
         key_fixture="$base/setup-fixture.php"
-        if [[ $case_name == env_import ]]; then key_fixture="$base/fixture.php"; fi
+        if [[ $case_name == env_import || $case_name == php_index ]]; then key_fixture="$base/fixture.php"; fi
         if [[ $case_name == sync_environment ]]; then key_fixture="$base/fixture.php"; fi
         echo bus-keys >"$base/stage"
         php "$key_fixture" "$base" bus-keys
-        if [[ $case_name == env_import || $case_name == sync_environment ]]; then
+        if [[ $case_name == env_import || $case_name == sync_environment || $case_name == php_index ]]; then
             export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor")"
         fi
         export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
         export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/engine.sock"
         if [[ $case_name == sync_environment ]]; then
             export ORBIT_RUST_RECEIPT_PLANS=instance.sync_environment
+        fi
+        if [[ $case_name == php_index ]]; then
+            export ORBIT_RUST_RECEIPT_PLANS=instance.php_index
         fi
         export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
@@ -184,6 +202,13 @@ services)
             sleep .1
         done
         grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+        if [[ $case_name == php_index ]]; then
+            echo executor-capabilities >"$base/stage"
+            fixture=${base##*/mig-env-}
+            { cat "$base/keys/executor.pub"; cat "$base/keys/index-root.pem"; } |
+                ssh -F /dev/null -i "$base/keys/identity" -o IdentitiesOnly=yes -o BatchMode=yes                     -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/keys/index-known-hosts"                     root@127.0.0.2 "/var/lib/php-index-$fixture/node-fixture" start-executor "$fixture" "$(cat "$base/index-bus-port")" >/dev/null
+            php "$base/index-fixture.php" "$base" capabilities
+        fi
         if [[ $case_name == env_import || $case_name == sync_environment ]]; then
             echo executor-capabilities >"$base/stage"
             touch "$base/bus-ready"
@@ -193,7 +218,8 @@ services)
                 php "$base/fixture.php" "$base" capabilities
             fi
         fi
-    else
+    fi
+    if [[ $owner == php || $case_name == php_index ]]; then
         php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
     fi
     php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
@@ -224,6 +250,21 @@ act)
     fi
     if [[ $case_name == php_index ]]; then
         cd "$base/source/apps/gateway"
+        if [[ -f $base/index-paired ]]; then
+            ORBIT_RUST_RECEIPT_PLANS= php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/prime.json"
+            prime=$(jq -er '.operation | select(type=="number")' "$base/prime.json")
+            for _ in {1..120}; do
+                php "$base/fixture.php" "$base" settle
+                case $(api --fail "http://127.0.0.1:18431/api/v1/operations/$prime" | jq -er .data.status) in
+                    succeeded) touch "$base/prime-ready"; break ;;
+                    queued|running|waiting) sleep 2 ;;
+                    *) exit 1 ;;
+                esac
+            done
+            test -f "$base/prime-ready"
+            fixture=${base##*/mig-env-}
+            ssh -F /dev/null -i "$base/keys/identity" -o IdentitiesOnly=yes -o BatchMode=yes                 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/keys/index-known-hosts"                 root@127.0.0.2 "/var/lib/php-index-$fixture/node-fixture" rebaseline "$fixture" >/dev/null
+        fi
         php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/accepted.json"
         cd "$base"
         id=$(python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["instance"]==int(sys.argv[1]) and type(data["operation"]) is int; print(data["operation"])' "$(cat index-instance)" <accepted.json)

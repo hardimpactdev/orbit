@@ -8,7 +8,7 @@ case "$case_name:$owner" in
     env_import:php|env_import:rust) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
     run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
     sync_environment:php|sync_environment:rust) workflow=php-stock-sync-environment; proof="$here/../sync_environment/proof.yaml" ;;
-    php_index:php) workflow=php-stock-php-index; proof="$here/../php_index/proof.yaml" ;;
+    php_index:php|php_index:rust) workflow=php-stock-php-index; proof="$here/../php_index/proof.yaml" ;;
     *) exit 2 ;;
 esac
 revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
@@ -75,6 +75,7 @@ elif [[ $case_name == sync_environment ]]; then
     orbit tee "$base/sync-fixture.php" <"$here/../sync_environment/fixture.php" >/dev/null
 elif [[ $case_name == php_index ]]; then
     orbit tee "$base/index-fixture.php" <"$here/../php_index/fixture.php" >/dev/null
+    if [[ ${MIG_INDEX_PAIRED:-0} == 1 ]]; then orbit touch "$base/index-paired"; fi
 fi
 if [[ $owner == rust ]]; then
     orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
@@ -129,6 +130,9 @@ orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
 }
 if [[ $case_name == php_index ]]; then
     "$here/../php_index/transport" prepare "$fixture" "$base" "$revision"
+    if [[ $owner == rust ]]; then
+        "$here/../php_index/transport" stage-executor "$fixture" "$base" "${MIG_EXECUTOR_BINARY:?}"
+    fi
 fi
 status=0
 workflow_limit=12m

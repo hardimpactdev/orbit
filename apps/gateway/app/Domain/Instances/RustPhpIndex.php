@@ -1,0 +1,113 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Instances;
+
+use App\Actions\Operations\StartOperationAction;
+use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\EngineRun;
+use App\Domain\Operations\OperationStore;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
+use App\Models\Operation;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Http;
+
+final readonly class RustPhpIndex
+{
+    public const string Plan = 'instance.php_index.r1';
+
+    private const array Actions = ['file.ensure', 'file.read', 'file.stat', 'git.worktree.read', 'incus.instance.read',
+        'incus.snapshot.ensure', 'incus.snapshot.rename', 'json.ensure', 'phpactor.index.ensure', 'systemd.unit.ensure'];
+
+    private const array Features = ['file.ensure.guest_move', 'file.read.guest_entries', 'file.stat.guest_revision',
+        'file.stat.guest_permissions', 'git.worktree.index_flags', 'git.worktree.excludes_file',
+        'incus.snapshot.ensure_created_at', 'json.ensure_at', 'systemd.unit.ensure_activity_at'];
+
+    public function __construct(private RustReceiptPlan $plans, private RustInstanceAdmission $admission) {}
+
+    /** @param array<string, mixed> $container
+     * @return array<string, mixed>|null
+     */
+    public function prepare(Instance $instance, InstanceRuntime $runtime, array $container): ?array
+    {
+        if ($runtime->incus_project !== 'orbit-instances' || $runtime->power_state !== InstanceRuntimePowerState::Running
+            || $runtime->seed_commit === null || $runtime->seed_taken_at === null || ! is_array($container['php_index'] ?? null)
+            || ! is_string($php = $container['php'] ?? null) || ($container['processes'] ?? null) !== []
+            || ($container['mail_units'] ?? null) !== [] || ! $this->plans->available(PhpSymbolIndexRefresh::Kind, $instance->node_id, self::Actions, self::Features)) {
+            return null;
+        }
+        $ca = app(LeafCertificateSigner::class)->rootCertificate();
+        $cert = openssl_x509_parse($ca);
+        if (! is_array($cert) || ! is_string($cert['hash'] ?? null)) {
+            return null;
+        }
+        $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
+        $runtimePath = $container['php_index']['runtime'];
+        $search = collect($container['environment'])->first(static fn (string $var): bool => str_starts_with($var, 'PATH='));
+        if (! is_string($search)) {
+            return null;
+        }
+        $units = array_column($container['units'], 'name');
+        try {
+            $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(60)
+                ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => config()->string('orbit.rust_engine_socket')]])
+                ->acceptJson()->post('http://127.0.0.1/engine/instance-php-index/qualify', [
+                    'id' => $instance->id, 'node' => $instance->node_id, 'runtime_id' => $runtime->id, 'seed_commit' => $runtime->seed_commit,
+                    'container' => $container, 'ca' => $ca, 'ca_subject_hash' => $cert['hash'],
+                ]);
+        } catch (ConnectionException) {
+            return null;
+        }
+        $prepared = $reply->ok() ? $reply->json() : null;
+        if (! is_array($prepared) || ! is_array($prepared['manifest'] ?? null) || ! is_string($prepared['manifest_sha256'] ?? null)) {
+            return null;
+        }
+
+        return [
+            'runtime_id' => $runtime->id, 'seed_taken_at' => $runtime->seed_taken_at->getTimestampMs(),
+            'container' => $container, 'target' => [
+                'at' => $at, 'units' => $units, 'seed_commit' => $runtime->seed_commit,
+                'git_read' => ['at' => [...$at, 'user' => 'agent'], 'worktree' => $container['workspace'],
+                    'counts_only' => true, 'index_flags' => true, 'excludes_file' => '/home/agent/.config/git/ignore'],
+                'build' => ['at' => $at, 'user' => 'agent', 'uid' => InstanceHostIntent::AgentUid, 'gid' => InstanceHostIntent::AgentUid, 'home' => '/home/agent',
+                    'checkout' => $container['php_index']['root'], 'php' => $php, 'phpactor' => $runtimePath.'/bin/phpactor',
+                    'phpactor_part' => $runtimePath.'/phpactor', 'search_path' => explode(':', substr($search, 5)), 'seconds' => $container['php_index']['seconds']],
+                ...$prepared,
+            ],
+        ];
+    }
+
+    /** @param array<string, mixed> $input
+     * @param array<string, mixed>|null $prepared
+     */
+    public function admit(Instance $instance, InstanceRuntime $runtime, array $input, ?array $prepared, ?string $caller, ?string $requestId): ?Operation
+    {
+        if ($prepared === null || $prepared['runtime_id'] !== $runtime->id || $prepared['seed_taken_at'] !== $runtime->seed_taken_at?->getTimestampMs()
+            || $prepared['container'] !== $input['container'] || $prepared['target']['seed_commit'] !== $runtime->seed_commit) {
+            return null;
+        }
+        $op = app(StartOperationAction::class)->execute(PhpSymbolIndexRefresh::Kind, 'instance', $instance->id, $instance->node_id,
+            [...$input, 'instance_id' => $instance->id, 'node_id' => $instance->node_id, 'rust_index' => $prepared['target']], $caller, $requestId,
+            lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+        $this->admission->bind($op, ['instance_plan' => self::Plan, 'receipt_plan' => ['kind' => PhpSymbolIndexRefresh::Kind]]);
+
+        return $op;
+    }
+
+    public static function owns(Operation $operation): bool
+    {
+        return $operation->kind === PhpSymbolIndexRefresh::Kind && $operation->operation_version === 1 && $operation->parent_operation_id === null
+            && $operation->target_type === 'instance' && ($operation->state['swamp_run_id'] ?? null) === EngineRun::runIdOf($operation->id)
+            && data_get($operation->state, 'engine.owner') === 'rust' && data_get($operation->state, 'engine.instance_plan') === self::Plan
+            && ($operation->input['instance_id'] ?? null) === $operation->target_id && ($operation->input['node_id'] ?? null) === $operation->node_id;
+    }
+
+    public static function unclaimed(Operation $operation): bool
+    {
+        return self::owns($operation) && $operation->started_at === null
+            && data_get($operation->state, 'engine.start_pending') === true;
+    }
+}

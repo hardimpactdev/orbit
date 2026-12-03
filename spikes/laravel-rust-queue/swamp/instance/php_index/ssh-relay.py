@@ -14,13 +14,15 @@ async def transfer(reader, writer):
 
 async def main():
     mode, base, port = sys.argv[1:]
-    path = str(Path(base) / "node-ssh.sock")
+    path = str(Path(base) / ("node-ssh.sock" if mode in ("outer", "inner") else "node-nats.sock"))
 
     async def accept(client, response):
         upstream = None
         try:
             if mode == "outer":
                 remote, upstream = await asyncio.open_connection("10.45.0.2", int(port))
+            elif mode == "nats-inner":
+                remote, upstream = await asyncio.open_connection("127.0.0.1", int(port))
             else:
                 remote, upstream = await asyncio.open_unix_connection(path)
             await asyncio.gather(transfer(client, upstream), transfer(remote, response))
@@ -29,8 +31,10 @@ async def main():
             if upstream is not None:
                 upstream.close()
 
-    if mode == "outer":
+    if mode in ("outer", "nats-inner"):
         server = await asyncio.start_unix_server(accept, path)
+    elif mode == "nats-outer":
+        server = await asyncio.start_server(accept, "10.45.0.1", int(port))
     else:
         server = await asyncio.start_server(accept, "127.0.0.2", 22)
     async with server:

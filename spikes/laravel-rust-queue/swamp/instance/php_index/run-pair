@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+export MIG_FIXTURE_CASE=php_index MIG_INDEX_PAIRED=1
+stock=$(MIG_FIXTURE_OWNER=php "$here/../env_import/run-stock")
+rust=$(MIG_FIXTURE_OWNER=rust "$here/../env_import/run-stock")
+jq -en --argjson php "$stock" --argjson rust "$rust" '
+    select($php.status=="succeeded" and $rust.status=="succeeded" and $php.leftovers==0 and $rust.leftovers==0)
+    | select(($php.checks|all) and ($rust.checks|all))
+    | select(($php.result|del(.commit,.seed_agent_digest))==($rust.result|del(.commit,.seed_agent_digest)))
+    | select(($rust.executor_steps|length)>0 and ($rust.executor_steps|all(.status=="done" and .sends>0)))
+    | {scenario_id:"php-index-retakes-same-commit-seed",php_vs_rust_parity:true,php:$php,rust:$rust,leftovers:0}'

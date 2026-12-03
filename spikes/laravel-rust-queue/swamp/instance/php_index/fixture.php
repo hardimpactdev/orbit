@@ -24,6 +24,19 @@ requireIndexFact(config('database.default') === 'sqlite' && config('database.con
 $id = (int) file_get_contents($base.'/index-instance');
 $commit = trim(file_get_contents($base.'/index-seed'));
 requireIndexFact($id >= 1600000000 && preg_match('/\A[a-f0-9]{40}\z/', $commit) === 1, 'fixture_identity');
+$owner = file($base.'/case', FILE_IGNORE_NEW_LINES)[1] ?? '';
+if ($phase === 'capabilities') {
+    $bus = app(\App\Domain\Engine\MachineBus::class);
+    for ($try = 0; $try < 80; $try++) {
+        if (in_array('phpactor.index.ensure', $bus->nodeActions(2), true)
+            && in_array('git.worktree.index_flags', $bus->nodeFeatures(2), true)) {
+            return;
+        }
+        usleep(250_000);
+    }
+    throw new RuntimeException('worker_capability_missing');
+}
+
 if ($phase === 'seed') {
     DB::table('nodes')->where('id', 2)->update(['user' => 'root', 'instance_bridge' => '10.211.43.0/24']);
     DB::table('projects')->where('id', 1)->update(['type' => 'laravel-app', 'php_version' => '8.5', 'default_branch' => 'main', 'root' => 'public']);
@@ -37,11 +50,15 @@ if ($phase === 'seed') {
 }
 
 requireIndexFact($phase === 'observe', 'phase');
-$operation = Operation::query()->sole();
+$accepted = json_decode(file_get_contents($base.'/accepted.json'), true, flags: JSON_THROW_ON_ERROR);
+$operation = Operation::query()->findOrFail($accepted['operation']);
+$result = $operation->result;
 $runtime = DB::table('instance_runtimes')->where('instance_id', $id)->sole();
 $run = $operation->state['swamp_run_id'] ?? '';
 $checks = [
-    'stock_owner' => preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
+    'stock_owner' => $owner === 'rust'
+        ? $run === 'engine-'.$operation->id && data_get($operation->state, 'engine.owner') === 'rust'
+        : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
     'stock_terminal_status' => $operation->kind === 'instance.php_index' && $operation->target_id === $id && $operation->status->value === 'succeeded',
     'exact_seed_commit' => $operation->input['seed_commit'] === $commit && $runtime->seed_commit === $commit,
     'seed_record_updated' => strtotime($runtime->seed_taken_at) >= $operation->created_at->getTimestamp(),
@@ -53,6 +70,9 @@ foreach ($checks as $check => $passed) {
 }
 echo json_encode([
     'operation_id' => $operation->id, 'product_run_id' => $run,
+    'result' => $result,
+    'executor_steps' => $owner === 'rust' ? DB::table('operation_engine_steps')->where('operation_id', $operation->id)
+        ->get(['name', 'action', 'status', 'sends'])->all() : [],
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
 ], JSON_THROW_ON_ERROR), "\n";

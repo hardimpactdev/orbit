@@ -86,6 +86,27 @@ CONFIG
     systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=25min /usr/sbin/sshd -D -f "$base/sshd.conf"
     touch "$base/ready"
     ;;
+start-executor)
+    owned "$name"
+    port=${3:?}
+    [[ $port =~ ^[0-9]{5}$ && ! -e $base/executor.pub && ! -e $base/gateway-ca.pem ]]
+    IFS= read -r signer
+    [[ $signer =~ ^[A-Za-z0-9+/]{43}=$ ]]
+    printf '%s\n' "$signer" >"$base/executor.pub"
+    cat >"$base/gateway-ca.pem"
+    openssl x509 -in "$base/gateway-ca.pem" -noout
+    systemd-run --quiet --unit="$fixture-php-index-executor.service" --property=RuntimeMaxSec=25min         unshare --mount "$base/executor" "$base" "$port"
+    ;;
+rebaseline)
+    owned "$name"
+    commit=$(cat "$base/seed-commit")
+    checkout | cmp - "$base/checkout-before"
+    guest test -f /etc/orbit/seed-manifest.json
+    guest runuser -u agent -- test -f /home/agent/.cache/orbit-php-index.json
+    guest runuser -u agent -- rm -- /home/agent/.cache/orbit-php-index.json
+    seed_time "seed-$commit" >"$base/seed-before"
+    guest systemctl show -p InvocationID --value orbit-frankenphp.service >"$base/unit-before"
+    ;;
 observe)
     owned "$name"
     commit=$(cat "$base/seed-commit")
