@@ -34,7 +34,9 @@ final readonly class ConnServerRolloutProjection implements DirectOperationProje
         $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
         $intent = ValidatedData::object($operation->input['intent'] ?? []);
         $status = $outcome['status'] ?? null;
+        $members = $intent['nodes'] ?? null;
         if ($operation->kind !== ConnServerRollout::Kind || ($intent['dry_run'] ?? null) !== true
+            || ! is_array($members) || ! array_is_list($members)
             || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
             || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
             throw new RuntimeException('engine.conn_rollout_outcome_invalid');
@@ -42,8 +44,8 @@ final readonly class ConnServerRolloutProjection implements DirectOperationProje
 
         $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()->groupBy('node_id');
         $nodes = [];
-        foreach ($intent['nodes'] as $member) {
-            $id = $member['node_id'];
+        foreach ($members as $member) {
+            $id = ValidatedData::integer(ValidatedData::object($member)['node_id'] ?? null);
             $local = $steps->get($id, collect())->keyBy('name');
             $failed = $local->firstWhere('status', 'failed');
             $health = $local->get($id.'-health');
