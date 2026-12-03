@@ -185,6 +185,42 @@ it('counts the guard phase of a forwarder run as the guard it applied', function
         ->and(Operation::query()->where('kind', 'ai_router.task_guard')->count())->toBe(1);
 });
 
+it('reapplies installed forwarders whose routes changed even when the guard is current', function (): void {
+    $beast = guardReleaseForwarderNode('beast');
+    $sabre = guardReleaseNode('sabre', '10.44.0.8');
+    $shark = guardReleaseNode('shark', '10.44.0.9');
+    guardReleaseRun(OperationStatus::Succeeded, null);
+    $admit = app(AdmitAiRouterModelForwarderAction::class);
+    foreach ([$beast, $sabre, $shark] as $node) {
+        $forwarder = $admit->execute($node, 'incusbr0', '10.253.0.1');
+        if ($node->id !== $shark->id) {
+            $input = $forwarder->input;
+            $input['intent']['forwarder']['caddyfile'] = preg_replace(
+                '~\thandle /orbit/v1/github/token \{\n.*?\n\t\}\n~s', '', $input['intent']['forwarder']['caddyfile'],
+            );
+            $forwarder->forceFill(['input' => $input]);
+        }
+        guardReleaseEnd($forwarder);
+    }
+    expect(app(AiRouterTaskGuard::class)->appliedDigest($this->services))->toBe(guardReleaseDigest());
+
+    foreach ([$beast, $sabre] as $index => $node) {
+        expect(guardReleasePass())->toBe(60);
+        $phase = GatewayRelease::query()->sole()->phases[AiRouterTaskGuardRelease::Phase];
+        $operation = Operation::query()->findOrFail($phase['operation_id']);
+        expect($operation->kind)->toBe('ai_router.model_forwarder')
+            ->and($operation->target_id)->toBe($node->id)
+            ->and($operation->input['intent']['forwarder']['caddyfile'])->toContain('handle /orbit/v1/github/token', 'rewrite * /api/v1/github/token')
+            ->and(guardReleasePass())->toBe(60)
+            ->and(Operation::query()->where('triggered_by', 'like', 'release:%')->count())->toBe($index + 1);
+        guardReleaseEnd($operation);
+    }
+
+    expect(guardReleasePass())->toBeNull()
+        ->and(GatewayRelease::query()->sole()->phases[AiRouterTaskGuardRelease::Phase]['status'])->toBe('current')
+        ->and(Operation::query()->where('triggered_by', 'like', 'release:%')->count())->toBe(2);
+});
+
 it('never brings back a guard that was taken off or never applied', function (?string $state): void {
     if ($state !== null) {
         guardReleaseRun(OperationStatus::Succeeded, null);
@@ -295,12 +331,12 @@ function guardReleaseUndigested(Operation $run): Operation
 }
 
 /** An agent Node and an active Gateway, so a forwarder run can be admitted for the Node. */
-function guardReleaseForwarderNode(): Node
+function guardReleaseForwarderNode(string $name = 'shark'): Node
 {
     $gateway = guardReleaseNode('gateway', '10.44.0.2');
     $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
 
-    return guardReleaseNode('shark', '10.44.0.7');
+    return guardReleaseNode($name, '10.44.0.7');
 }
 
 it('sees a forwarder addition that ends between its first look and its admission, and admits no guard without the Node', function (): void {
