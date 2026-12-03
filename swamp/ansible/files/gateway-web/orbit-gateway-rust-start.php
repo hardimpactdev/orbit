@@ -89,6 +89,7 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
+        'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],

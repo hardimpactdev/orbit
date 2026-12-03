@@ -13,34 +13,117 @@ wait_file() {
     return 1
 }
 
-for leg in php rust; do
+submit() {
+    python3 - "$address" "$firewall/$verb" "$key" "$request_id" "$rule" "$proof/reply" \
+        >>"$capture/responses" <<'PYTHON'
+from http.client import HTTPConnection
+from pathlib import Path
+import sys
+import time
+
+host, path, key, request, rule, reply = sys.argv[1:]
+client = HTTPConnection(host, 18080, timeout=4)
+client.request("POST", path, rule, {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Idempotency-Key": key,
+    "X-Orbit-Request-Id": request,
+})
+response = client.getresponse()
+body = response.read()
+received = time.time_ns() // 1000
+assert response.status == 202, (path, response.status)
+print(request, received)
+Path(reply).write_bytes(body)
+client.close()
+PYTHON
+}
+
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$bus = $app->make(App\Infrastructure\Engine\EngineBus::class);
+$bus->ensureNode(3);
+for ($attempt = 0; $attempt < 120; $attempt++) {
+    if (in_array('ufw.ensure_rule', $bus->nodeActions(3), true)) {
+        exit(0);
+    }
+    usleep(250_000);
+}
+fwrite(STDERR, "Node 3 did not report ufw.ensure_rule.\n");
+exit(1);
+PHP
+
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+
+capture_leg() {
+    local replicate=$1 leg=$2 verb key request_id id
+    local capture="$proof/$replicate/$leg"
     operation=
     rollback=
-    capture="$proof/$leg"
     install -d -o orbit -g orbit -m 0700 "$capture"
-    if [[ $leg == rust ]]; then cache_config firewall; else cache_config ''; fi
+    if [[ $leg == rust ]]; then
+        cache_config firewall
+    else
+        cache_config ''
+    fi
     systemctl restart "$web"
     wait_web
-    as_gateway "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem         >"$capture/subscriber.log" 2>&1 &
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
     subscriber_pid=$!
     wait_file "$capture/subscribed-private-orbit"
     test -e "$capture/unauthorized-denied"
 
     for verb in allow remove; do
-        systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
-        horizon_paused=1
+        systemctl kill --kill-whom=all --signal=STOP "$engine"
+        engine_paused=1
         key=$(cat /proc/sys/kernel/random/uuid)
         request_id=$(cat /proc/sys/kernel/random/uuid)
         printf '%s\n' "$request_id" >>"$capture/requests"
-        expect_status 202 "$firewall/$verb" -H "Idempotency-Key: $key" -H "X-Orbit-Request-Id: $request_id" -H 'Content-Type: application/json' --data "$rule"
+        submit
         id=$(field data id)
-        if [[ $verb == allow ]]; then operation=$id; else rollback=$id; fi
+        if [[ $verb == allow ]]; then operation=$id; fi
         printf '%s\n' "$id" >>"$capture/ids"
         touch "$capture/watch-$id"
         wait_file "$capture/subscribed-private-operation.$id"
-        systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service
-        horizon_paused=0
+        if [[ $leg == php ]]; then
+            as_gateway env APP_CONFIG_CACHE="$proof/config.php" ORBIT_TRACE_RECORD_BROADCAST=1 \
+                "$php" artisan queue:work gateway --queue=operation-starts --once --no-interaction \
+                >>"$capture/php-queue.log" 2>&1
+        fi
+        python3 - "$id" "$leg" >>"$capture/ownership" <<'PYTHON'
+import json
+import sqlite3
+import sys
+import time
+
+operation, runtime = sys.argv[1:]
+with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+    for _ in range(50 if runtime == "php" else 1):
+        state = json.loads(db.execute("SELECT state FROM operations WHERE id = ?", (operation,)).fetchone()[0])
+        if "swamp_run_id" in state:
+            break
+        time.sleep(0.1)
+assert state["swamp_run_id"] == f"engine-{operation}", state.get("swamp_run_id")
+owner = state.get("engine", {}).get("owner", "php")
+assert owner == runtime, (operation, owner, runtime)
+print(f"operation={operation} owner={owner} run={state['swamp_run_id']}")
+PYTHON
+        systemctl kill --kill-whom=all --signal=CONT "$engine"
+        engine_paused=0
         wait_operation "$id"
+        if [[ $verb == remove ]]; then rollback=$id; fi
+        python3 - "$proof/reply" >>"$capture/final.jsonl" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as response:
+    print(json.dumps(json.load(response)["data"]))
+PYTHON
         if [[ $verb == allow ]]; then
             python3 - "$id" >"$capture/rule" <<'PYTHON'
 import sqlite3
@@ -54,13 +137,38 @@ PYTHON
         # Replay the same idempotency key after settlement.
         request_id=$(cat /proc/sys/kernel/random/uuid)
         printf '%s\n' "$request_id" >>"$capture/requests"
-        expect_status 202 "$firewall/$verb" -H "Idempotency-Key: $key" -H "X-Orbit-Request-Id: $request_id" -H 'Content-Type: application/json' --data "$rule"
+        submit
         test "$(field data id)" = "$id"
     done
+    if [[ $replicate == 3 && $leg == rust ]]; then
+        python3 "$root/apps/gateway-rust/swamp/broadcast-parity/rollback.py" "$address" "$target" "$capture"
+    fi
     sleep 2
     kill "$subscriber_pid"
     wait "$subscriber_pid" || true
     subscriber_pid=
+    cat "$capture/ownership"
+}
+
+for replicate in 1 2 3; do
+    mkdir "$proof/$replicate"
+    capture_leg "$replicate" php
+    capture_leg "$replicate" rust
 done
 
+journalctl --sync
+journalctl -u "$web" -u "$engine" -u "$api" -u "$worker" --since "$proof_started" -o cat --no-pager |
+        python3 -c '
+import json
+import sys
+for line in sys.stdin:
+    if line.startswith("{"):
+        line = json.loads(line).get("msg", "")
+    if line.startswith("record-broadcast "):
+        print(line.rstrip())
+' >"$proof/publishers"
+
+for queue_log in "$proof"/[123]/php/php-queue.log; do
+    sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
+done
 python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"

@@ -277,7 +277,21 @@ pub(crate) async fn drain() {
         if lock.try_lock().is_err() {
             continue;
         }
-        match claim().await {
+        let Ok(response_lock) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(home.join("rust-broadcast-response.lock"))
+        else {
+            failed("Could not open Rust broadcast response lock", 1);
+            continue;
+        };
+        if response_lock.try_lock().is_err() {
+            continue;
+        }
+        let rows = claim().await;
+        drop(response_lock);
+        match rows {
             Ok(rows) if !rows.is_empty() => deliver(rows, &mut cooldown).await,
             Ok(_) => (),
             Err(_) => failed("Could not claim Rust broadcast snapshots", 1),
@@ -319,7 +333,22 @@ async fn deliver(rows: Vec<Row>, cooldown: &mut HashMap<Option<IpAddr>, Instant>
             if *old && cooldown.contains_key(address) {
                 continue;
             }
-            if !publisher.send(&row, &payload).await {
+            if publisher.send(&row, &payload).await {
+                if !old
+                    && std::env::var("ORBIT_TRACE_RECORD_BROADCAST").as_deref() == Ok("1")
+                    && let Ok(event) = serde_json::from_str::<serde_json::Value>(&payload)
+                {
+                    eprintln!(
+                        "record-broadcast rust {}",
+                        serde_json::json!([
+                            row.channel,
+                            row.event,
+                            event["id"],
+                            event["data"]["sequence"]
+                        ])
+                    );
+                }
+            } else {
                 failed("Rust Reverb send failed", 1);
                 if *old {
                     cooldown.insert(*address, Instant::now() + Duration::from_secs(30));

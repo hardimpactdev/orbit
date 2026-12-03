@@ -42,13 +42,32 @@ beforeEach(function (): void {
 
 it('stages the PHP firewall Activity around the forwarded admission', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
-    Http::fake(function (): PromiseInterface {
+    $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
+    Http::fake(function () use ($responseLock): PromiseInterface {
+        $drain = fopen($responseLock, 'r');
+        if ($drain === false) {
+            throw new RuntimeException('Rust broadcast response lock is missing.');
+        }
+        try {
+            expect(flock($drain, LOCK_EX | LOCK_NB))->toBeFalse();
+        } finally {
+            fclose($drain);
+        }
         expect(DB::table('rust_broadcast_outbox')->pluck('event')->all())->toBe(['activity.created']);
 
         return Http::response(['data' => ['id' => 77]], 202);
     });
 
     $this->postJson($this->allow, ['port' => '9001'])->assertAccepted();
+    $drain = fopen($responseLock, 'r');
+    if ($drain === false) {
+        throw new RuntimeException('Rust broadcast response lock is missing.');
+    }
+    try {
+        expect(flock($drain, LOCK_EX | LOCK_NB))->toBeTrue();
+    } finally {
+        fclose($drain);
+    }
     expect(DB::table('rust_broadcast_outbox')->orderBy('id')->pluck('event')->all())
         ->toBe(['activity.created', 'activity.updated']);
 });

@@ -51,6 +51,7 @@ while ($ws->isConnected()) {
             throw new RuntimeException('Reverb refused the request');
         } elseif (isset($frame['channel']) && str_contains($event, '.')) {
             file_put_contents($capture.'/frames.jsonl', json_encode([
+                'received_us' => (int) (microtime(true) * 1_000_000),
                 'event' => $event, 'channel' => $frame['channel'], 'data' => $frame['data'],
             ], JSON_THROW_ON_ERROR)."\n", FILE_APPEND);
         }

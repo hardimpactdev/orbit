@@ -33,6 +33,8 @@ chown orbit:orbit "$proof"
 chmod 0700 "$proof"
 
 cleanup() {
+    if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
+    if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
     if [[ ${reverb_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-websocket.service || true; fi
     if [[ ${rust_worker_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$worker" || true; fi
     if [[ -n ${operation:-} && -z ${rollback:-} ]]; then
@@ -41,7 +43,6 @@ cleanup() {
             wait_operation "$(field data id)" || echo 'firewall cleanup failed' >&2
     fi
     if [[ -n ${subscriber_pid:-} ]]; then kill "$subscriber_pid" 2>/dev/null || true; fi
-    if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     systemctl stop "${units[@]}" >/dev/null 2>&1 || true
     for unit in "${units[@]}"; do
         rm -f -- "/etc/systemd/system/$unit" "/run/systemd/system/$unit.d/90-orbit-proof.conf"
@@ -62,18 +63,27 @@ cache_config() {
         export APP_CONFIG_CACHE="$1/config.php" ORBIT_RUST_FAMILIES="$2"
         export APP_PACKAGES_CACHE="$1/packages.php" APP_SERVICES_CACHE="$1/services.php"
         export ORBIT_RUST_DIRECT_BROADCAST="$4"
+        if [[ "$5" == broadcast-parity ]]; then
+            export ORBIT_ENGINE_KINDS=firewall.allow,firewall.remove
+        fi
         "$3" artisan config:cache --no-interaction --quiet
         chmod 0600 "$APP_CONFIG_CACHE"
-    ' proof "$proof" "$1" "$php" "$direct_broadcast"
+    ' proof "$proof" "$1" "$php" "$direct_broadcast" "${mode:-}"
 }
 
 # The production launcher uses the same Laravel cache and derives the NATS Gateway user from this account seed.
+mode=${1:-}
+install -o orbit -g orbit -m 0600 /dev/null "$proof/credentials"
 as_gateway "$php" >"$proof/credentials" <<'PHP'
 <?php
 require 'vendor/autoload.php';
 echo 'ORBIT_NATS_SEED=', App\Infrastructure\Engine\NatsCredentials::newSeed(), "\n";
 echo 'ORBIT_EXECUTOR_SIGNING_KEY=', base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair())), "\n";
 PHP
+if [[ $mode == broadcast-parity ]]; then
+    sed -i '/^ORBIT_EXECUTOR_SIGNING_KEY=/d' "$proof/credentials"
+    { printf 'ORBIT_EXECUTOR_SIGNING_KEY='; cat "$staged/executor-signing-key"; } >>"$proof/credentials"
+fi
 chown orbit:orbit "$proof/credentials"
 chmod 0600 "$proof/credentials"
 bash "$assets/orbit-gateway-rust-install" "$assets" orbit
@@ -115,6 +125,9 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
+    if [[ $mode == broadcast-parity ]]; then
+        printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
+    fi
 done
 printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
 systemctl daemon-reload
@@ -128,7 +141,12 @@ http() {
 expect_status() {
     local expected=$1
     shift
-    test "$(http "$@" -o "$proof/reply" -w '%{http_code}')" = "$expected"
+    local status
+    status=$(http "$@" -o "$proof/reply" -w '%{http_code}')
+    if [[ $status != "$expected" ]]; then
+        printf '%s returned HTTP %s, expected %s\n' "$1" "$status" "$expected" >&2
+        return 1
+    fi
 }
 field() {
     python3 -c 'import json, sys; value=json.load(open(sys.argv[1])); print(value[sys.argv[2]][sys.argv[3]])' "$proof/reply" "$1" "$2"

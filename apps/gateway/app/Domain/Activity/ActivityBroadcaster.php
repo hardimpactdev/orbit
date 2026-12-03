@@ -61,6 +61,38 @@ final readonly class ActivityBroadcaster
         return array_intersect($columns, self::NoticeColumns) !== [];
     }
 
+    private static function usesRustOutbox(string $command): bool
+    {
+        return str_starts_with($command, 'firewall:')
+            && config()->boolean('orbit.rust_direct_broadcast')
+            && RustGatewayRouting::socket('firewall') !== '';
+    }
+
+    public static function deferRoutedFirewallBroadcasts(string $command): void
+    {
+        if (! self::usesRustOutbox($command)) {
+            return;
+        }
+
+        // Match PHP's post-response delivery. The drain takes an exclusive lock only while
+        // claiming rows, so this never makes an HTTP response wait for Reverb.
+        $lock = @fopen(config()->string('orbit.home').'/rust-broadcast-response.lock', 'c');
+        if ($lock === false) {
+            Log::warning('Could not defer firewall broadcasts.', ['broadcast_failures' => 1]);
+
+            return;
+        }
+
+        if (! flock($lock, LOCK_SH)) {
+            fclose($lock);
+            Log::warning('Could not defer firewall broadcasts.', ['broadcast_failures' => 1]);
+
+            return;
+        }
+
+        app()->terminating(static fn () => fclose($lock));
+    }
+
     private function send(RecordEventType $type, Activity $activity): void
     {
         if (str_starts_with($activity->command, 'activity:')) {
@@ -71,9 +103,7 @@ final readonly class ActivityBroadcaster
         $notice = self::notice($activity);
         $dispatch = function () use ($type, $id, $notice): void {
             // The PHP ingress Activity and Rust admission share an ordered publisher on firewall requests.
-            if (str_starts_with($notice['command'], 'firewall:')
-                && config()->boolean('orbit.rust_direct_broadcast')
-                && RustGatewayRouting::socket('firewall') !== '') {
+            if (self::usesRustOutbox($notice['command'])) {
                 try {
                     DB::table('rust_broadcast_outbox')->insert([
                         'event' => $type->value,

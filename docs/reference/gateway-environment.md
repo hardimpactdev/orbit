@@ -26,7 +26,7 @@ For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the 
 
 ### Rust record broadcasts
 
-`ORBIT_RUST_DIRECT_BROADCAST` enables the Rust publisher for rehearsal. It defaults to false. Refresh the Gateway configuration cache and restart both Rust units to change it. The publisher reads serving and retiring Reverb credentials and the Orbit CA from the same Gateway configuration that PHP uses. Keep PHP's relay running to drain the notices already queued there.
+Set `ORBIT_RUST_DIRECT_BROADCAST=true` when switching a family to Rust after its Reverb parity rehearsal passes. The switch defaults to false. Refresh the Gateway configuration cache, restart both Rust units, and reload PHP ingress workers to apply the change. The publisher reads serving and retiring Reverb credentials and the Orbit CA from the same Gateway configuration that PHP uses. Keep PHP's relay running to drain the notices already queued there.
 
 ### Task cancel writer
 
