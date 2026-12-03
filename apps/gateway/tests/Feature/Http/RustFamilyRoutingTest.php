@@ -9,6 +9,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Infrastructure\Processes\CommandDeadline;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Cluster;
@@ -228,6 +229,22 @@ it('forwards Project maintenance operations and keeps Project reads on PHP', fun
     }
     $this->getJson('/api/v1/projects/901')->assertNotFound();
     Http::assertSentCount(2);
+});
+
+it('sets the Project merge admission cutoff from the remaining relay budget', function (): void {
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+    $deadline = app(CommandDeadline::class);
+    $before = microtime(true);
+    $deadline->within(3, fn () => $this->postJson('/api/v1/projects/901/pr-merge', [], [
+        'Idempotency-Key' => 'merge-cutoff', 'X-Orbit-Merge-Deadline-Ms' => '1',
+    ])->assertAccepted());
+
+    Http::assertSent(function (Request $request) use ($before): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Merge-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
+    });
 });
 
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
