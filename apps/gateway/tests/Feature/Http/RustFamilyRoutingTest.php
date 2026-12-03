@@ -596,3 +596,48 @@ it('preserves Rust errors for database server writes', function (string $code, i
     ['operation.target_busy', 409],
     ['database.executor_unavailable', 503],
 ]);
+
+it('refuses multipart at the relay even after PHP consumes the bytes', function (string $body): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example', 'CONTENT_LENGTH' => '74',
+    ], content: $body)->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->error_code)->toBe('validation.failed')
+        ->and($activity->properties['input'])->toBe([])->and(Operation::query()->exists())->toBeFalse();
+})->with(['', "--example\r\nmalformed"]);
+
+it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (bool $framed): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+    $server = ['CONTENT_TYPE' => 'application/json'];
+    if ($framed) {
+        $server['CONTENT_LENGTH'] = (string) ($limit + 1);
+    }
+    $this->call('POST', $this->allow, server: $server, content: $framed ? '' : str_repeat(' ', $limit + 1))
+        ->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('gateway.unhandled')->and($activity->properties['input'])->toBe([])
+        ->and(Operation::query()->exists())->toBeFalse();
+})->with([true, false]);
+
+it('relays a body above two MiB with the active PHP limit and matched command', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $body = '{"padding":"'.str_repeat('x', 2 * 1024 * 1024).'"}';
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_ORBIT_INGRESS_COMMAND' => 'other',
+        'HTTP_X_ORBIT_INGRESS_BODY_LIMIT' => '0',
+    ], content: $body)->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->body() === $body
+        && $request->hasHeader('X-Orbit-Ingress-Command', 'firewall:allow')
+        && $request->hasHeader('X-Orbit-Ingress-Body-Limit', (string) ini_parse_quantity((string) ini_get('post_max_size'))));
+    expect(Activity::query()->count())->toBe(0);
+});

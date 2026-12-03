@@ -419,6 +419,15 @@ pub async fn stage_native_start(
     Ok(())
 }
 
+pub fn payload_too_large() -> Answer {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "gateway.unhandled",
+        "The gateway could not complete the request.",
+        json!([]),
+    )
+}
+
 pub fn validation_error(field: &str, message: &str) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -529,6 +538,28 @@ impl CommandAudit {
 
     pub fn record_input(&mut self, fields: &Value) {
         self.properties["input"] = audit_input(fields);
+    }
+
+    pub async fn refuse_extraction(
+        self,
+        id: &str,
+        rejection: laravel::axum::extract::rejection::BytesRejection,
+    ) -> laravel::axum::response::Response {
+        use laravel::axum::response::IntoResponse;
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return self.refuse_input(id, payload_too_large()).await;
+        }
+        let mut response = rejection.into_response();
+        if let Err(error) = self
+            .finish(None, response.status().as_u16(), &Value::Null)
+            .await
+        {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        if let Ok(value) = id.parse() {
+            response.headers_mut().insert("x-orbit-request-id", value);
+        }
+        response
     }
 
     pub async fn refuse_input(

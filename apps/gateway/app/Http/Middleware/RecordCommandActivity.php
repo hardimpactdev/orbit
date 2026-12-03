@@ -24,6 +24,7 @@ use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tools\ToolOperationException;
 use App\Http\Requests\Nodes\RemoveNodeRoleInputParser;
 use App\Http\Requests\TopLevelJsonObjectInspector;
+use App\Http\Responses\ApiErrorResponse;
 use App\Http\Responses\RendersApiError;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\Activity\CommandActivityInputSanitizer;
@@ -183,7 +184,22 @@ final readonly class RecordCommandActivity
         return $response;
     }
 
-    private function start(Request $request): Activity
+    /** @param array<string,list<string>> $details */
+    public function refuseBody(Request $request, string $code, string $message, array $details, int $status): Response
+    {
+        $startedAt = microtime(true);
+        $request->attributes->set('orbit.error_code', $code);
+        $response = ApiErrorResponse::make($request, $code, $message, $details, $status);
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(self::class, $route->excludedMiddleware(), true)) {
+            $activity = $this->start($request, includeInput: false);
+            $this->persist($activity, $request, ['status' => 'failed', 'error_code' => $code, 'duration_ms' => $this->duration($startedAt)]);
+        }
+
+        return $response;
+    }
+
+    private function start(Request $request, bool $includeInput = true): Activity
     {
         $requestId = $request->attributes->get('orbit.request_id');
         $route = $request->route();
@@ -201,7 +217,7 @@ final readonly class RecordCommandActivity
             'event' => 'command',
             'properties' => [
                 ...($toolCommand ? [] : ['method' => $request->method(), 'path' => $request->path()]),
-                'input' => $toolCommand ? [] : $this->activityInput($request),
+                'input' => ! $includeInput || $toolCommand ? [] : $this->activityInput($request),
             ],
             'request_id' => is_string($requestId) ? $requestId : '',
             'command' => is_string($command) ? $command : 'unknown',

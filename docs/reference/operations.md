@@ -153,7 +153,7 @@ Start endpoints validate access, idempotency, and input, commit a `queued` Opera
 | `validation.failed` | 422 | Malformed `Idempotency-Key` or invalid input |
 | `operation.target_busy` | 409 | Another open Operation holds the target (`details.operation_id` / `operation_ids`) |
 
-For Operation routes served by the public Rust listener, send request fields as a JSON object. Routes that accept form fields also support URL-encoded bodies. Multipart requests and unreadable bodies return HTTP 422 with `validation.failed` before admission. This also applies when PHP has already consumed a multipart body.
+For Operation routes served by the public Rust listener, send request fields as a JSON object. Routes that accept form fields also support URL-encoded bodies. Multipart requests and unreadable bodies return HTTP 422 with `validation.failed` before admission. The PHP relay checks the content type even when PHP-FPM has already consumed the body. The relay and listener use the PHP pool’s `post_max_size`. An oversized command returns HTTP 413 with one failed Activity and no recorded input.
 
 ### Retry a start with a key
 
