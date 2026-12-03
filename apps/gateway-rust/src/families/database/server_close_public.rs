@@ -96,11 +96,11 @@ async fn public(
 ) -> Response {
     let input = PublicInput::from_http(&headers, &uri, body);
     let method = match command {
-        ServerCommand::Close => "PATCH",
-        ServerCommand::Destroy => "DELETE",
+        ServerCommand::Close => laravel::axum::http::Method::PATCH,
+        ServerCommand::Destroy => laravel::axum::http::Method::DELETE,
     };
     let audit =
-        match CommandAudit::start_method(command.command(), method, &id, peer, &uri, &input.fields)
+        match CommandAudit::start_for(command.command(), &id, peer, &method, &uri, &input.fields)
             .await
         {
             Ok(audit) => audit,

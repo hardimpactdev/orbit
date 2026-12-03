@@ -45,11 +45,11 @@ pub(super) async fn dispatch(
     let response_id = id.clone();
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, body);
-        let audit = match CommandAudit::start_method(
+        let audit = match CommandAudit::start_for(
             COMMAND,
-            "PATCH",
             &id,
             peer,
+            &laravel::axum::http::Method::PATCH,
             &uri,
             &input.fields,
         )

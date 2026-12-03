@@ -269,7 +269,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
-    if !public_write && !public_websocket
+    if !public_write
+        && !public_websocket
         && !public_database_user
         && !public_database_server
         && !public_vault

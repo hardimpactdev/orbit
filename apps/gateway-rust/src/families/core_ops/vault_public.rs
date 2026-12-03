@@ -96,25 +96,17 @@ pub(super) async fn dispatch(
             Method::DELETE => "vault:destroy",
             _ => "vault:sync",
         };
-        let audit = match CommandAudit::start_method(
-            command,
-            method.as_str(),
-            &id,
-            peer,
-            &uri,
-            &input.fields,
-        )
-        .await
-        {
-            Ok(audit) => audit,
-            Err(_) => {
-                return activity_http::respond(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &id,
-                    unavailable().1,
-                );
-            }
-        };
+        let audit =
+            match CommandAudit::start_for(command, &id, peer, &method, &uri, &input.fields).await {
+                Ok(audit) => audit,
+                Err(_) => {
+                    return activity_http::respond(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &id,
+                        unavailable().1,
+                    );
+                }
+            };
         let (status, data, _) = prepare(peer, method, &headers, &input.bytes, &id)
             .await
             .unwrap_or_else(|_| unavailable());

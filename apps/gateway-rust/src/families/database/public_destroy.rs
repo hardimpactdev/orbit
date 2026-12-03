@@ -45,13 +45,19 @@ pub(super) async fn dispatch(
     let response_id = id.clone();
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, body);
-        let audit =
-            match CommandAudit::start_method(COMMAND, "DELETE", &id, peer, &uri, &input.fields)
-                .await
-            {
-                Ok(audit) => audit,
-                Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
-            };
+        let audit = match CommandAudit::start_for(
+            COMMAND,
+            &id,
+            peer,
+            &laravel::axum::http::Method::DELETE,
+            &uri,
+            &input.fields,
+        )
+        .await
+        {
+            Ok(audit) => audit,
+            Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
+        };
         let (status, data, _) = prepare(peer, &headers, &input.bytes, slug, &id)
             .await
             .unwrap_or_else(|_| unavailable());
