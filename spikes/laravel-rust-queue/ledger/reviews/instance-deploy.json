@@ -12,6 +12,12 @@
     "The stock ordinary phase and signed relay case do not admit or settle a Gateway NATS Operation."
   ],
   "notes": "The reviewed ordinary component pair independently verified PHP settings, a pinned active-worker replacement and preservation of private names with 23 correlated receipts and zero leftovers. The verdict applies to the pinned Start follow-up and preserves the earlier approval of the six proven operations.",
+  "followup_verification": {
+    "implementation_commit": "6af48359e8",
+    "evidence_commit": "dbdfa1081b",
+    "status": "in_progress",
+    "notes": "The later 25-receipt ordinary component pair verified app-group repair and an idempotent retry. Focused planner tests cover the proxy change count and Incus start-time gate and Doctor's operator and agent checks. The account plan checks the live nftables guard before granting the nested workspace group, with old images retained on stock Start. These subsequent changes are outside the pinned review. Gateway worker parity and the kept-fleet proof remain open."
+  },
   "slice": "instance-deploy",
   "provider_instance_id": "claudeAgent",
   "model": "claude-opus-5-5",
