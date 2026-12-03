@@ -266,6 +266,47 @@ fn quote_argument(argument: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn applies_the_node_placement_rules_to_stored_nodes() -> laravel::Result<()> {
+        let database = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", database.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = crate::activity_http::gateway_db()?;
+            db.query("create table nodes (id integer primary key, name text, platform text,
+                    status text, wireguard_ip text, user text)")
+                .statement().await?;
+            db.query("insert into nodes values
+                (1, 'ready', 'linux', 'active', '10.45.0.2', 'orbit-node'),
+                (2, 'unmanaged', 'linux', 'active', null, 'orbit'),
+                (3, 'unsupported', 'darwin', 'active', '10.45.0.3', 'orbit'),
+                (4, 'bad-account', 'linux', 'active', '10.45.0.4', '../orbit')")
+                .statement().await?;
+            let mut tx = db.begin().await?;
+            let placement = resolve(&mut tx, 1).await?.expect("available Node");
+            assert_eq!(placement.user, "orbit-node");
+            assert_eq!(placement.directory, "/home/orbit-node");
+            for (id, status, code) in [
+                (2, StatusCode::CONFLICT, "process.target_inactive"),
+                (3, StatusCode::UNPROCESSABLE_ENTITY, "process.platform_unsupported"),
+                (4, StatusCode::CONFLICT, "process.target_unavailable"),
+                (5, StatusCode::NOT_FOUND, "resource.not_found"),
+            ] {
+                let result = resolve(&mut tx, id).await?;
+                assert!(matches!(result, Err((actual, _, Some(error))) if actual == status && error == code));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn renders_node_unit_and_managed_environment() -> laravel::Result<()> {
         let placement = Placement {
