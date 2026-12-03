@@ -61,13 +61,15 @@ run_owner() (
             if (( owns_guest )); then
                 orbit grep -hEio 'permission denied|no such file or directory|command not found|not authenticated|authentication required|access denied|invalid argument|repository already initialized|connection refused|connection timed out|failed to fetch|not permitted|network is unreachable|not a git repository|file name too long|failed to resolve' \
                     "$guest/driver-init.log" "$guest/init.log" "$guest/launch.log" "$guest/stage-error" >&2 2>/dev/null || true
+                orbit grep -hEio 'curl: \([0-9]+\)|http/[0-9.]+ [45][0-9][0-9]|permission denied|address already in use|connection refused|certificate verify failed|error loading config|failed to bind' \
+                    "$guest/launch.log" "$guest/caddy.log" "$guest/http.log" >&2 2>/dev/null || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
                 orbit grep -hE '^(Gateway Release (launch|runtime|fixture) failed at line [0-9]+|stage=(create|before|request|terminal|observe|cleanup))$' \
                     "$guest/launch.log" "$guest/stage" "$guest/stage-error" >&2 2>/dev/null
             fi
         fi
         if (( owns_host )); then
-            sudo -n systemctl stop "$host_unit" || failed=1
+            sudo -n systemctl stop "$host_unit" 2>/dev/null || true
             sudo -n systemctl reset-failed "$host_unit" 2>/dev/null
             [[ $(sudo -n systemctl show -p MainPID --value "$host_unit") == 0 ]] || failed=1
             [[ ! -d /sys/fs/cgroup/system.slice/$host_unit ]] || failed=1
@@ -111,7 +113,8 @@ run_owner() (
         -addext subjectAltName=DNS:gateway.orbit -out "$base/caddy/root-ca.pem" -keyout "$base/gateway.key"
     sshd_root=/srv/inner-pool/pool/containers/nested-app-dev/rootfs
     sudo -n install -m 755 "$sshd_root/usr/sbin/sshd" "$base/sshd"
-    mkdir "$base/openssh"
+    mkdir "$base/openssh" "$base/sshd-libs"
+    sudo -n install -m 644 "$sshd_root/usr/lib/x86_64-linux-gnu/libwrap.so.0" "$base/sshd-libs/libwrap.so.0"
     for component in sshd-auth sshd-session; do
         sudo -n install -m 755 "$sshd_root/usr/lib/openssh/$component" "$base/openssh/$component"
     done

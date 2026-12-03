@@ -52,8 +52,8 @@ observe_host() {
     done <"$base/service-pids"
 }
 health() {
-    curl --noproxy '*' -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
-    curl --noproxy '*' -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/api/v1/gateway/status |
+    curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
+    curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/api/v1/gateway/status |
         jq -e --arg live "$live" '.data.status == "ok" and .data.version == $live and .data.release_sha == $live' >/dev/null
 }
 case "$phase" in

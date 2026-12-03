@@ -87,7 +87,9 @@ php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$
 queue_pid=$!
 printf '%s\n' "$queue_pid" "$http_pid" "${runtime_pids[@]}" >"$base/runtime-pids"
 printf '%s\n' "$http_pid" "$queue_pid" >"$base/service-pids"
-timeout 20 curl --retry 15 --retry-connrefused --retry-delay 1 -fsS --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
+timeout 20 bash -c 'until curl --noproxy "*" -fsS -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'
+timeout 20 curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 --retry 15 --retry-connrefused --retry-delay 1 \
+    -fsS --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
 # Shell steps re-enter the private database and transport environment.
 env -0 | while IFS= read -r -d '' entry; do
     case "${entry%%=*}" in
@@ -102,7 +104,7 @@ swamp workflow run stock-gateway-release --input "fixture=${base##*release-}" --
 run=$(jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))' "$base/proof.json")
 swamp workflow history get "$run" --json >"$base/raw-history.json" 2>"$base/history.log"
 jq -ce --arg run "$run" --arg owner "$owner" --arg fixture "${base##*release-}" '
-    select(.id == $run) |
+    select((.id // .runId) == $run) |
     {run_id:$run,owner:$owner,fixture:$fixture,scenario_id:"retained-recovery-protocol-refusal",status,
      jobs:[.jobs[] | {name,status,steps:[.steps[] | {name,status,duration_ms:.duration}]}]}
 ' "$base/raw-history.json" >"$base/history.json"

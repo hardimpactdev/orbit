@@ -28,7 +28,7 @@ mount --bind "$base/caddy" /etc/caddy/orbit-cert-current
 printf '127.0.0.1 localhost\n192.0.2.1 gateway.orbit\n' >"$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
 timeout 20 bash -c 'until ip -4 addr show lo | grep -q "192.0.2.1/"; do sleep .2; done'
-"$base/sshd" -D -e -f /dev/null -h "$base/host" -o ListenAddress=192.0.2.1 \
+LD_LIBRARY_PATH="$base/sshd-libs" "$base/sshd" -D -e -f /dev/null -h "$base/host" -o ListenAddress=192.0.2.1 \
     -o PidFile=none -o AuthorizedKeysFile=/home/orbit/authorized-proof -o AllowUsers=orbit \
     -o AllowTcpForwarding=no -o PermitTunnel=no -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no >"$base/sshd.log" 2>&1 &
 if [[ $owner == rust ]]; then
