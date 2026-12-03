@@ -8,9 +8,11 @@ use App\Domain\Nodes\RustNodeAgentRekey;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 
@@ -91,6 +93,33 @@ it('uses the stock converge result and retains held digests only after the end c
     'CLI check failed' => ['failed', 'verify-cli-file'],
 ]);
 
+function nodeReceiptHub(): Node
+{
+    return Node::withoutEvents(fn (): Node => Node::query()->forceCreate([
+        'name' => 'receipt-hub', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+        'wireguard_ip' => '10.44.0.1', 'public_ssh_host' => '10.44.0.1', 'user' => 'orbit',
+    ]));
+}
+
+it('persists Hub step custody separately from the departing Node target', function (): void {
+    $node = nodeReceiptTarget();
+    $hub = nodeReceiptHub();
+    $fence = OperationStore::lockKey('node', $node->id);
+    $operation = app(OperationStore::class)->create('node.remove', 'node', $node->id, $node->id, [], 'operator', null, $fence, prepareNativeStart: false);
+
+    app(RustReceiptPlan::class)->bind($operation, [
+        'read-hub-link' => ['node' => $hub->id, 'action' => 'wireguard.link.read', 'input' => ['interface' => 'orbit'], 'expect' => ['up' => true]],
+    ]);
+
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->sole();
+    expect($operation->refresh()->node_id)->toBe($node->id)
+        ->and($operation->lock_key)->toBe($fence)
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($step->node_id)->toBe($hub->id)
+        ->and($step->target)->toBe((string) $hub->id)
+        ->and(data_get($operation->state, 'engine.receipt_plan.steps.read-hub-link.node'))->toBe($hub->id);
+});
+
 it('settles removal through the stock projection and releases its publication hold', function (string $status, bool $timedOut, ?string $error): void {
     $node = nodeReceiptTarget();
     $node->update(['status' => 'removing']);
@@ -102,10 +131,7 @@ it('settles removal through the stock projection and releases its publication ho
     $state = $operation->state;
     $state['engine']['receipt_outcome']['timed_out'] = $timedOut;
     $operation->forceFill(['state' => $state])->save();
-    $hub = Node::withoutEvents(fn (): Node => Node::query()->forceCreate([
-        'name' => 'receipt-hub', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
-        'wireguard_ip' => '10.44.0.1', 'public_ssh_host' => '10.44.0.1', 'user' => 'orbit',
-    ]));
+    $hub = nodeReceiptHub();
     expect(app(RoutePublicationHolds::class)->holdRun($operation, [$hub->id]))->toBeTrue();
 
     app(RustReceiptSettlement::class)->apply($operation->id);

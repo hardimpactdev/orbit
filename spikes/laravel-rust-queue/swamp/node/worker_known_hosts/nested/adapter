@@ -56,11 +56,14 @@ if (base / "hub.sh").exists():
     indicators = re.compile(
         r"(?i)SSL(?:CertVerification)?Error|CertificateError|TimeoutError|ConnectionResetError|"
         r"ConnectionRefusedError|RemoteDisconnected|JSONDecodeError|Network is unreachable|"
-        r"Address already in use|connection timed out|failed to listen|"
+        r"Address already in use|connection timed out|failed to listen|curl: \(\d+\)|"
         r"wave14_http_status=[0-9]{3}(?: code=[a-z_.]+)?"
     )
     for path in base.glob("*.log"):
-        matches = sorted(set(indicators.findall(path.read_text(errors="replace"))))
+        try:
+            matches = sorted(set(indicators.findall(path.read_text(errors="replace"))))
+        except PermissionError:
+            continue
         if matches:
             diagnostics.setdefault(path.name, []).extend(matches)
 if ((base / "setup.sh").exists() or (base / "target.sh").exists()) and (base / "gateway.sqlite").is_file():
