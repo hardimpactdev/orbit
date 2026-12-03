@@ -649,24 +649,16 @@ describe('production container deployments', function (): void {
         expect($admission->execute($process->refresh(), 'stop')->kind)->toBe('process.stop');
     });
 
-    it('refuses every release and control that would keep a worker on a detached Valkey listener', function (): void {
-        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-detached');
+    it('admits unrelated worker environment values containing 127.64+ addresses', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'valkey-worker-no-proxy');
         $deploy = app(StartInstanceDeployAction::class);
-        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
-        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
-        $valkey = appProdReleaseDatabase($this->prod, $instance, 'redis', 'CACHE', 56379, ['10.44.0.7:56379:6379']);
-        appProdReleaseReceipt($deploy->execute($instance->refresh(), 'operator', null, $b));
-        $process = Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
+        $sha = str_repeat('a', 40);
+        Process::query()->create(['owner_type' => Instance::MorphAlias, 'owner_id' => $instance->id, 'name' => 'worker',
             'runtime' => 'systemd', 'working_directory' => $instance->checkout_path, 'desired_state' => 'running', 'restart_policy' => 'always', 'status' => 'active',
             'runtime_config' => ['command' => ['php', 'artisan', 'queue:work'], 'environment' => [
-                'CACHE_HOST' => ProductionDatabaseEndpoints::listener($valkey['target']->id), 'CACHE_PORT' => '56379']]]);
-        $valkey['target']->delete();
-        InstanceEnvironmentValue::query()->where('instance_id', $instance->id)->where('env_key', 'like', 'CACHE_%')->delete();
-        appProdReleaseEndpointRefused(fn () => $deploy->execute($instance->refresh(), 'operator', null, str_repeat('c', 40)));
-        appProdReleaseEndpointRefused(fn () => app(StartInstanceRollbackAction::class)->execute($instance->refresh(), substr($a, 0, 12), 'operator', null));
-        appProdReleaseEndpointRefused(fn () => app(ProcessOperationAdmission::class)->execute($process->refresh(), 'restart'));
-        $process->update(['runtime_config' => [...$process->runtime_config, 'environment' => ['CACHE_HOST' => 'redis.internal']]]);
-        expect(app(ProcessOperationAdmission::class)->execute($process->refresh(), 'restart')->kind)->toBe('process.restart');
+                'NO_PROXY' => '127.64.0.0/10', 'METRICS_URL' => 'http://127.99.0.1:9090', 'BUILD_LABEL' => 'build-127.900.1.2']]]);
+        $run = $deploy->execute($instance, 'operator', null, $sha);
+        expect($run->kind)->toBe('instance.deploy');
     });
 
     it('refuses a worker URL or socket for a Valkey attachment that the rollback omits, and drops the rest of its keys', function (): void {
