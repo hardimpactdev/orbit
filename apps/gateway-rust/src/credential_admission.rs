@@ -51,6 +51,9 @@ pub(crate) enum Operation {
     CaddyContributions {
         node: i64,
     },
+    NodeWorkWaits {
+        nodes: Vec<i64>,
+    },
     WebsocketAppCreate {
         name: String,
     },
@@ -214,6 +217,18 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     Contributions::read(node)
                         .await
                         .and_then(|sites| serde_json::to_value(sites).map_err(Into::into))
+                        .map(|body| (StatusCode::OK, body, None))
+                }
+            }
+            Operation::NodeWorkWaits { nodes } => {
+                if nodes.is_empty()
+                    || nodes.iter().any(|&node| node < 1)
+                    || request.replay.is_some()
+                {
+                    Ok(invalid())
+                } else {
+                    crate::node_work_admission::read_php_waits(&nodes)
+                        .await
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
