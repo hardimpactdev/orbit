@@ -893,6 +893,8 @@ Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted wi
 
 With the `websocket` family enabled, PHP relays app creation, app destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb. A fresh create returns `websocket.gateway_unavailable` if the private worker cannot answer.
 
+With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
+
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.
 
 Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.

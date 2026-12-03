@@ -191,6 +191,7 @@ pub(crate) async fn admit_create(
     ] {
         payload[field] = value;
     }
+    crate::route_publication::stage_record(&mut tx, route, true).await?;
     let operation = tx.query("insert into operations (operation_version,kind,target_type,target_id,node_id,lock_key,input,state,status,sequence,attempts,
                               triggered_by,request_id,idempotency_key,idempotency_fingerprint,write_nodes,created_at,updated_at)
                               values (1,'route.create','route',?,?,?,?, '[]','queued',1,0,'operator',?,?,?,?,?,?) returning id")
