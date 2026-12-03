@@ -1,12 +1,13 @@
 id: 98d9e3f1-e6d6-4d40-b802-0c21d279469f
 name: schedule-container-controls
 version: 1
-description: Exercise public Schedule controls and managed freeze and thaw on an isolated development container.
+description: Exercise public Schedule controls, managed sleep and native boot continuations on an isolated development container.
 inputs:
   type: object
   properties:
     owner: {type: string, enum: [rust], default: rust}
-    fixture: {type: string, pattern: '^ifp-container-schedule-[a-f0-9]{12}$'}
+    scenario: {type: string, enum: [container-schedule, container-native], default: container-schedule}
+    fixture: {type: string, pattern: '^ifp-container-(schedule|native)-[a-f0-9]{12}$'}
   required: [fixture]
 jobs:
 - name: schedule
@@ -16,8 +17,8 @@ jobs:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
       behaviorName: schedule-container-stage
       inputs:
-        env: &env {FIXTURE: '${{ inputs.fixture }}'}
-        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" container-schedule setup'
+        env: &env {FIXTURE: '${{ inputs.fixture }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" "$SCENARIO" setup'
         timeout: 180000
   - name: verify-controls
     dependsOn: [{step: stage-guest, condition: &ok {type: succeeded}}]
@@ -26,15 +27,15 @@ jobs:
       behaviorName: schedule-container-observe
       inputs:
         env: *env
-        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" container-schedule schedule'
-        timeout: 240000
-  - name: controls-passed
+        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" "$SCENARIO" schedule'
+        timeout: 600000
+  - name: proof-passed
     dependsOn: [{step: verify-controls, condition: *ok}]
     task:
       type: assert
       expr: steps["verify-controls"].outputs.stdout.trim() == "container_controls_verified"
       severity: high
-      message: Signed receipts, guest units and the journal must confirm the controls and freeze and thaw sequence.
+      message: The Gateway receipts and guest observations must satisfy the selected lifecycle scenario.
 - name: cleanup
   dependsOn: [{job: schedule, condition: {type: always}}]
   steps:
@@ -44,7 +45,7 @@ jobs:
       behaviorName: schedule-container-cleanup
       inputs:
         env: *env
-        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" container-schedule cleanup'
+        run: '"/home/orbit/mig-power-${FIXTURE##*-}/invoke" "$SCENARIO" cleanup'
   - name: no-resources
     dependsOn: [{step: remove-guest, condition: *ok}]
     task:

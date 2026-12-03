@@ -2,6 +2,7 @@
 # Hold the outer lock until the private services, guest and both staging trees are gone.
 set -euo pipefail
 umask 077
+trap 'printf "Outer runner failed at line %s\n" "$LINENO" >&2' ERR
 export CARGO_TARGET_DIR=/home/agent/cargo-target
 here=$(cd "$(dirname "$0")" && pwd)
 case_name=${1:?sleep or wake}
@@ -14,6 +15,7 @@ case "$case_name" in
     sleep) workflow=instance-sleep-php-signed-routed ;;
     wake) workflow=instance-wake-php-frozen-web ;;
     container-schedule) [[ $owner == rust ]]; workflow=schedule-container-controls ;;
+    container-native) [[ $owner == rust ]]; workflow=schedule-container-controls ;;
     *) exit 2 ;;
 esac
 stock=$(git rev-parse "${MIG_POWER_GATEWAY_REVISION:-f9f06d2cb1}^{commit}")
@@ -65,6 +67,7 @@ trap 'exit 143' TERM
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 420 9 || { printf "Could not acquire the power proof lock\n" >&2; exit 1; }
 under_limit() { awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'; }
+df -P /srv/inner-pool | under_limit || { printf "Inner pool disk limit reached\n" >&2; exit 1; }
 df -P /home/agent | under_limit || { printf "Outer disk limit reached\n" >&2; exit 1; }
 gw df -P /home/orbit | under_limit || { printf "Gateway disk limit reached\n" >&2; exit 1; }
 node df -P /home/orbit | under_limit || { printf "Node disk limit reached\n" >&2; exit 1; }
@@ -81,7 +84,7 @@ gw tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/pro
 gw cat /usr/bin/valkey-server | node sh -ec 'cat >"$1/valkey-server"; chmod 700 "$1/valkey-server"' _ "$base"
 gw cat /usr/lib/x86_64-linux-gnu/libjemalloc.so.2 | node sh -ec 'cat >"$1/lib/libjemalloc.so.2"' _ "$base"
 tar -cf - -C "$here" driver services observe.py seed.php reverb.php stock-peer.php node-bus.py | node tar -xf - -C "$base"
-if [[ $case_name == container-schedule ]]; then
+if [[ $case_name == container-* ]]; then
     node sh -ec 'cat >"$1/container-schedule.py"' _ "$base" <"$here/../../schedule/container-schedule/observe.py"
 fi
 node chmod 700 "$base/driver" "$base/services"
@@ -122,6 +125,9 @@ KbdInteractiveAuthentication no
 AllowUsers root@10.45.0.1
 ForceCommand $base/driver
 CONFIG
+if [[ $case_name == container-native ]]; then
+    source "$here/../../schedule/container-schedule/native-stage"
+fi
 node /usr/sbin/sshd -t -f "$base/sshd.conf"
 node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"
 for _ in {1..20}; do
@@ -136,20 +142,22 @@ fi
 orbit /usr/local/bin/swamp repo init "$gw_base/repo" --tool none --no-vault --json >"$tmp/init" 2>&1 ||
     { jq -rc 'select(type=="object") | {code}' "$tmp/init" >&2; exit 1; }
 proof_path="$here/../$case_name/proof.yaml"
-if [[ $case_name == container-schedule ]]; then proof_path="$here/../../schedule/container-schedule/proof.yaml"; fi
+if [[ $case_name == container-* ]]; then proof_path="$here/../../schedule/container-schedule/proof.yaml"; fi
 orbit sh -ec 'cat >"$1/repo/workflows/workflow-stock.yaml"' _ "$gw_base" <"$proof_path"
 swamp workflow validate "$workflow" --json >"$tmp/validate" 2>&1 ||
     { jq -rc 'select(type=="object") | {code, valid}' "$tmp/validate" >&2; exit 1; }
 status=0
-swamp workflow run "$workflow" --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 12m --json >"$tmp/run" 2>"$tmp/stderr" || status=$?
+proof_inputs=(--input "fixture=$fixture" --input "owner=$owner")
+if [[ $case_name == container-* ]]; then proof_inputs+=(--input "scenario=$case_name"); fi
+swamp workflow run "$workflow" "${proof_inputs[@]}" --skip-reports --timeout 12m --json >"$tmp/run" 2>"$tmp/stderr" || status=$?
 run_id=$(jq -er '(.id // .runId) | select(type=="string" and test("^[a-f0-9-]{36}$"))' "$tmp/run")
 swamp workflow history get "$run_id" --json >"$tmp/history" 2>"$tmp/stderr"
 jq '{status, jobs: [.jobs[] | {name,status,steps:[.steps[]|{name,status,exit_codes:[.dataArtifacts[]? | .attributes.exitCode | numbers]}]}]}' "$tmp/history" >&2
 if (( status != 0 )) || ! jq -e '.status == "succeeded"' "$tmp/history" >/dev/null; then
     printf 'Failed native run %s, fixture %s\n' "$run_id" "$fixture" >&2
     node sh -ec 'cd "$1"; for log in services.log observe.log driver.log driver.stderr; do if test -f "$log"; then sed -n -E "/^(Observer |RuntimeError:|Service readiness failed:|Fixture service exited:|Failed at line|Fixture service PID mismatch|nsenter:|RTNETLINK answers:)/p" "$log"; fi; done' _ "$base" >&2
-    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log peer.log; do if test -f "$log"; then
-        grep -oE "(LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|could not relay the signed order|Permission denied|Connection refused|No such file or directory|Broken pipe|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing)" "$log" | sort -u
+    node sh -ec 'cd "$1"; for log in http.log queue.log bus-php.log rust-worker.log rust-family.log executor.log nats.log peer.log seed.log native-reconciler.log native-serve.log native-worker.log native-ssh.log native-git.log; do if test -f "$log"; then
+        grep -oE "(auth_gate_blocked|network_unavailable|no_credential|extension_not_found|CHECK constraint failed|NOT NULL constraint failed: [a-z_.]+|Address already in use|Resource temporarily unavailable|os error [0-9]+|Unknown option|Invalid argument|Operation not permitted|LogicException|RuntimeException|TypeError|ErrorException|QueryException|engine\.[a-z_]+|nats bus joined|nats bus ended|capability report failed|could not relay the signed order|Permission denied|Connection refused|No such file or directory|Broken pipe|SQLSTATE\[[A-Z0-9]+\]|The file [a-z0-9.-]+ is missing|The clone stage file \[scripts/[a-z_]+\.py\] is missing)" "$log" | sort -u
     fi; done' _ "$base" >&2
     exit 1
 fi

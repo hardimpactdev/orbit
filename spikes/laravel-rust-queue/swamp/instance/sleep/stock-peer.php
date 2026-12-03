@@ -7,6 +7,8 @@ use App\Infrastructure\AgentView\WebSocketEndpoint;
 
 require 'vendor/autoload.php';
 [$script, $dir, $agent] = $argv;
+$mode = $argv[3] ?? (basename($agent) === 'fixture-executor' ? 'executor' : 'agent');
+$relay = [$agent, ...($mode === 'agent' ? ['execute'] : []), 'relay'];
 $tenant = json_decode(file_get_contents("$dir/websocket.json"), true, flags: JSON_THROW_ON_ERROR);
 $channel = 'presence-node.2';
 $peer = new StreamWebSocketClient;
@@ -39,7 +41,7 @@ while ($peer->isConnected()) {
             throw new RuntimeException('The stock Gateway order signature did not verify.');
         }
         file_put_contents("$dir/stock-orders.jsonl", $bytes."\n", FILE_APPEND);
-        $process = proc_open(['setpriv', '--reuid=61890', '--regid=61890', '--clear-groups', $agent, ...(basename($agent) === 'fixture-executor' ? [] : ['execute']), 'relay'],
+        $process = proc_open(['setpriv', '--reuid=61890', '--regid=61890', '--clear-groups', ...$relay],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
         fwrite($pipes[0], $data['order']."\n");
         fclose($pipes[0]);
