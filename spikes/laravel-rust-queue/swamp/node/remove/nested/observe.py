@@ -1,5 +1,6 @@
 import http.client
 import json
+import re
 import sqlite3
 import ssl
 import subprocess
@@ -39,7 +40,6 @@ def native_history(run_id):
 
 
 def record_native_failure(op_id):
-    import re
     with closing(sqlite3.connect(base / "gateway.sqlite")) as db:
         state, = db.execute("select state from operations where id=?", (op_id,)).fetchone()
     identifiers = [json.loads(state)["swamp_run_id"]]
@@ -115,8 +115,18 @@ assert operation["status"] == "succeeded", (operation["status"], operation.get("
 terminal_ms = round((time.monotonic() - started) * 1000)
 assert request("DELETE", "nodes/2", 202)["id"] == op_id
 result = operation["result"]
-assert result["offline"] is True and result["removed"] is True and result["roles_shed"] == []
-assert result["node_id"] == 2 and result["name"] == "target"
+assert result == {
+    "schema_version": 1, "node_id": 2, "name": "target", "removed": True, "offline": True,
+    "roles_shed": [],
+    "retained_on_node": [
+        "User account, installed packages, application data, role release data and volumes, and host-side WireGuard configuration",
+        "Metrics node exporter package, its Orbit systemd drop-in and its firewall rule for port 9100",
+        "Node agent, its systemd unit, binary, and /etc/orbit/agent configuration",
+        "Swamp worker unit, credentials and cache",
+        "Orbit management SSH keys",
+    ],
+    "follow_up": "Discard the Node or clear the reported retained artifacts when it is reachable.",
+}
 assert peers() == {neighbor: "127.0.0.4/32"}
 assert subprocess.run(["sudo", "-n", "test", "!", "-e", departing_path], check=False).returncode == 0
 assert digest(f"{peer_dir}/3.conf") == neighbor_digest
