@@ -1,0 +1,59 @@
+{
+  "run": "a7126fea-9b3c-45d4-99e9-61c0c8fa797e",
+  "observed": {
+    "admission": {
+      "candidate": "rust",
+      "stock": "php"
+    },
+    "candidate": {
+      "already_closed": {
+        "http": 202,
+        "kind": "database_server.close",
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      },
+      "authenticated_ping": true,
+      "blank_password_refused": true,
+      "http": 202,
+      "keyed_replay": true,
+      "kind": "database_server.close",
+      "published_noauth": true,
+      "result": {
+        "default_open": false
+      },
+      "status": "succeeded"
+    },
+    "matched": true,
+    "operation_ids": {
+      "php": 538,
+      "rust": 543
+    },
+    "reverb_frames_per_runtime": 12,
+    "scenario": "close",
+    "stock": {
+      "already_closed": {
+        "http": 202,
+        "kind": "database_server.close",
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      },
+      "authenticated_ping": true,
+      "blank_password_refused": true,
+      "http": 202,
+      "keyed_replay": true,
+      "kind": "database_server.close",
+      "published_noauth": true,
+      "result": {
+        "default_open": false
+      },
+      "status": "succeeded"
+    }
+  },
+  "cleanup": {
+    "leftovers": 0
+  }
+}

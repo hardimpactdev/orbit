@@ -8,19 +8,11 @@ use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Broadcasting\RustRecordOutbox;
-use App\Domain\DatabaseConnections\DatabaseDriver;
-use App\Domain\DatabaseConnections\RustDatabaseScope;
-use App\Domain\DatabaseServers\DatabaseServerProcess;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RustGatewayRouting;
-use App\Domain\Processes\ProcessSpecification;
-use App\Domain\Processes\ProcessTargetResolver;
 use App\Domain\Schedules\RustScheduleCron;
 use App\Http\Requests\Activities\ListActivitiesRequest;
-use App\Http\Requests\DatabaseConnections\StoreDatabaseConnectionRequest;
-use App\Http\Requests\DatabaseConnections\StoreDatabaseUserRequest;
-use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
 use App\Http\Requests\Routes\SetRouteTargetRequest;
@@ -34,7 +26,6 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
-use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
@@ -62,9 +53,13 @@ final readonly class RouteRustFamily
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
+            'database:create' => ['database', 'database.create'],
             'database:query' => ['database', 'database.read'],
+            'database:server:create' => ['database_server', 'database_server.create'],
+            'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
             'task:sync' => ['tasks', 'tasks.sync'],
+            'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
@@ -77,6 +72,18 @@ final readonly class RouteRustFamily
             'project:maintenance:inspect' => ['project', 'project.detect'],
             'project:maintenance:routine' => ['project', 'project.routine'],
             'project:pr-merge' => ['project', 'project.pr_merge'],
+        ],
+        'PATCH' => [
+            'database:update' => ['database', 'database.update'],
+            'database:server:update' => ['database_server', 'database_server.close'],
+        ],
+        'DELETE' => [
+            'database:destroy' => ['database', 'database.destroy'],
+            'database:server:destroy' => ['database_server', 'database_server.destroy'],
+            'vault:destroy' => ['vault', 'vault.teardown'],
+        ],
+        'PUT' => [
+            'vault:setup' => ['vault', 'vault.setup'],
         ],
     ];
 
@@ -203,85 +210,6 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if ($family === 'database_server_create' && ! $this->freshValkey($request)) {
-            return $next($request);
-        }
-
-        if (in_array($family, ['database_server', 'database_server_create'], true)) {
-            $reply = $this->forward($request, $family, $socket);
-            // These declines are returned before Rust admits the operation.
-            if ($reply->getStatusCode() === 409 && in_array($request->attributes->get('orbit.error_code'), [
-                'database.candidate_scope_unavailable', 'database.executor_unavailable',
-            ], true)) {
-                $request->attributes->remove('orbit.error_code');
-                $request->attributes->remove('orbit.error_message');
-
-                return $next($request);
-            }
-
-            return $reply;
-        }
-
-        if ($family === 'database') {
-            return app(HandleOperationIdempotency::class)->handle(
-                $request, function (Request $request) use ($route, $socket, $next): Response {
-                    $input = RustDatabaseScope::input($route);
-                    if ($input === null) {
-                        return $next($request);
-                    }
-
-                    $reply = $this->forward($request, 'database', $socket, $input === [] ? null : $input);
-                    // The listener emits this only from pre-admission checks, before it records any Operation.
-                    if ($reply->getStatusCode() === 422 && in_array($request->attributes->get('orbit.error_code'), [
-                        'database.candidate_scope_unsupported', 'database.candidate_scope',
-                    ], true)) {
-                        $request->attributes->remove('orbit.error_code');
-                        $request->attributes->remove('orbit.error_message');
-
-                        return $next($request);
-                    }
-
-                    return $reply;
-                },
-            );
-        }
-
-        if ($family === 'database_create') {
-            $server = config()->string('orbit.rust_database_create_server');
-            if ($server === '' || $request->input('server') !== $server) {
-                return $next($request);
-            }
-
-            return app(HandleOperationIdempotency::class)->handle(
-                $request, function (Request $request) use ($server, $socket, $next): Response {
-                    $input = app(StoreDatabaseConnectionRequest::class);
-                    if (array_diff(array_keys($input->validationData()), ['slug', 'server']) !== []
-                        || ! DatabaseServer::query()->where('slug', $server)->where('driver', DatabaseDriver::Pgsql->value)->exists()) {
-                        return $next($request);
-                    }
-
-                    return $this->forward($request, 'database', $socket);
-                },
-            );
-        }
-
-        if ($family === 'database_user_create') {
-            $input = app(StoreDatabaseUserRequest::class)->payload();
-            if (! $input->readOnly || $input->replication) {
-                return $next($request);
-            }
-
-            $reply = $this->forward($request, 'database_user', $socket);
-            if ($request->attributes->get('orbit.error_code') === 'database.candidate_scope_unavailable') {
-                $request->attributes->remove('orbit.error_code');
-                $request->attributes->remove('orbit.error_message');
-
-                return $next($request);
-            }
-
-            return $reply;
-        }
-
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
             return $next($request);
         }
@@ -302,34 +230,7 @@ final readonly class RouteRustFamily
         return $this->forward($request, $family, $socket);
     }
 
-    private function freshValkey(Request $request): bool
-    {
-        $nodeId = (int) config()->string('orbit.rust_database_server_create_node');
-        if ($nodeId < 1 || $request->input('driver') !== 'redis'
-            || $request->input('tag', StoreDatabaseServerRequest::DEFAULT_VALKEY_TAG) !== StoreDatabaseServerRequest::DEFAULT_VALKEY_TAG
-            || $request->input('node_id') !== $nodeId) {
-            return false;
-        }
-
-        $data = app(StoreDatabaseServerRequest::class)->payload();
-        if (DatabaseServer::query()->where('slug', $data->slug)->exists()) {
-            return false;
-        }
-
-        $node = Node::query()->findOrFail($data->nodeId);
-        $target = app(ProcessTargetResolver::class)->forNodeAdmission($node);
-        DatabaseServerProcess::validatePrivateAddresses($node);
-        $server = new DatabaseServer(['slug' => $data->slug, 'tag' => $data->tag, 'port' => $data->port, 'driver' => DatabaseDriver::Redis]);
-        app(ProcessSpecification::class)->attributes(
-            DatabaseServerProcess::valkeyData($server, $node, $data->slug, DatabaseServerProcess::volume($data->slug)),
-            $target,
-        );
-
-        return true;
-    }
-
-    /** @param array<string, mixed>|null $privateInput */
-    public function forward(Request $request, string $family, string $socket, ?array $privateInput = null, ?Schedule $schedule = null): Response
+    public function forward(Request $request, string $family, string $socket, ?Schedule $schedule = null): Response
     {
         $route = $request->route();
         if (! $route instanceof Route) {
@@ -341,10 +242,7 @@ final readonly class RouteRustFamily
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
         $contentType = 'application/json';
-        if ($privateInput !== null) {
-            $query = '';
-            $body = json_encode($privateInput, JSON_THROW_ON_ERROR);
-        } elseif ($schedule !== null) {
+        if ($schedule !== null) {
             app(EmptyScheduleRequest::class)->validated();
             $caller = $request->getUserResolver()();
             $query = '';

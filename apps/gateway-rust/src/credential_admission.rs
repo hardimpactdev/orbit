@@ -17,8 +17,12 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::activity_http::{self, Answer};
+use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
-use crate::families::database::{public_sql, user_create};
+use crate::families::database::{
+    public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
+    server_create, user_create,
+};
 use crate::route_publication::{
     contributions::{Contributions, MAX_BYTES},
     dns,
@@ -94,6 +98,9 @@ pub(crate) enum Operation {
         node: i64,
     },
     DnsContributions {},
+    NodeWorkWaits {
+        nodes: Vec<i64>,
+    },
     WebsocketAppCreate {
         name: String,
     },
@@ -127,6 +134,33 @@ pub(crate) enum Operation {
         slug: String,
         connection: i64,
         input: user_create::Input,
+    },
+    #[serde(rename = "database_server_close")]
+    ServerClose {
+        slug: String,
+        server: i64,
+    },
+    #[serde(rename = "database_server_destroy")]
+    ServerDestroy {
+        slug: String,
+        server: i64,
+    },
+    DatabaseServerCreate {
+        input: server_create::Input,
+    },
+    DatabaseCreate {
+        fields: serde_json::Map<String, Value>,
+    },
+    DatabaseDestroy {
+        slug: String,
+    },
+    DatabaseUpdate {
+        slug: String,
+        connection: i64,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Vault {
+        input: vault_public::Admission,
     },
 }
 
@@ -276,6 +310,18 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .and_then(|records| serde_json::to_value(records).map_err(Into::into))
                 .map(|body| (StatusCode::OK, body, None)),
             Operation::DnsContributions {} => Ok(invalid()),
+            Operation::NodeWorkWaits { nodes } => {
+                if nodes.is_empty()
+                    || nodes.iter().any(|&node| node < 1)
+                    || request.replay.is_some()
+                {
+                    Ok(invalid())
+                } else {
+                    crate::node_work_admission::read_php_waits(&nodes)
+                        .await
+                        .map(|body| (StatusCode::OK, body, None))
+                }
+            }
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
@@ -360,6 +406,62 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::ServerClose { slug, server } => {
+                server_close::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
+            Operation::DatabaseServerCreate { input } => {
+                public_server_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &input,
+                )
+                .await
+            }
+            Operation::DatabaseCreate { fields } => {
+                public_create::commit(&request.request_id, request.caller, request.replay, fields)
+                    .await
+            }
+            Operation::DatabaseDestroy { slug } => {
+                public_destroy::commit(&request.request_id, request.caller, request.replay, &slug)
+                    .await
+            }
+            Operation::DatabaseUpdate {
+                slug,
+                connection,
+                fields,
+            } => {
+                public_update::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    fields,
+                )
+                .await
+            }
+            Operation::Vault { input } => {
+                vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::ServerDestroy { slug, server } => {
+                server_close::destroy(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
         }
         .unwrap_or_else(|_| unavailable())
     } else {
@@ -393,35 +495,53 @@ fn unavailable() -> Answer {
     )
 }
 
-pub(crate) fn fingerprint(target: &str, id: i64, body: &[u8], secret: Option<&str>) -> String {
+pub(crate) fn fingerprint(
+    target: &str,
+    id: impl Serialize,
+    body: &[u8],
+    secret: Option<&str>,
+) -> String {
+    let target = crate::php_json::encode(&json!({(target): id}));
+    fingerprint_target(&target, body, secret.as_slice())
+}
+
+pub(crate) fn untargeted_replay(
+    headers: &HeaderMap,
+    body: &[u8],
+    secrets: &[&str],
+) -> Result<Option<Replay>, Answer> {
+    Replay::from_headers(headers, false, || fingerprint_target("[]", body, secrets))
+}
+
+fn fingerprint_target(target: &str, body: &[u8], secrets: &[&str]) -> String {
     let input = match crate::public_http::unique_json(body) {
         Some(mut value) => {
-            if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
-                fields.remove(secret);
+            if let Some(fields) = value.as_object_mut() {
+                for secret in secrets {
+                    fields.remove(*secret);
+                }
             }
             crate::php_json::encode(&canonical(value))
         }
         None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
     };
-    let outer = json!({"target": {(target): id}, "input": input});
-    let target = crate::php_json::encode(&outer["target"]);
-    let input = crate::php_json::encode(&outer["input"]);
+    let input = crate::php_json::encode(&json!(input));
     hex::encode(Sha256::digest(format!(
         r#"{{"target":{target},"input":{input}}}"#
     )))
 }
+
 fn canonical(value: Value) -> Value {
     match value {
-        Value::Object(fields) => {
-            let sorted: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
-            Value::Object(
-                sorted
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical(value)))
-                    .collect(),
-            )
-        }
         Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
         value => value,
     }
 }

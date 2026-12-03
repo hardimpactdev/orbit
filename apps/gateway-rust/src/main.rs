@@ -38,6 +38,7 @@ pub mod gateway_config;
 mod gateway_sqlite_file;
 mod gateway_sqlite_write;
 mod mcp;
+mod node_work_admission;
 mod operation_show;
 mod php_json;
 pub mod process_admission;
@@ -444,6 +445,9 @@ struct EngineConsume;
 #[laravel::console::command]
 impl EngineConsume {
     async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        if broadcast_stage::enabled() {
+            laravel::task::spawn(record_broadcast::drain());
+        }
         engine::consume().await
     }
 }

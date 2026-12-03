@@ -16,7 +16,7 @@ covers:
 
 A Database connection is a Gateway record that describes one database: its driver, where it lives, and how to log in. The Gateway stores passwords encrypted. You can register an existing database, create one on a [Database server](/reference/database-servers), inspect it, and attach it to an Instance. The registry never starts or stops a database server. [`database`](/cli/database) lists the commands.
 
-The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports a managed PostgreSQL table list, a bounded single-row integer update and a managed Valkey index change. The Operation result records the table names, affected row count or index validation outcome.
+The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports managed Valkey index changes and can admit MySQL and PostgreSQL Database User creation.
 
 PHP keeps list, detail, schema and describe requests. With the database family enabled, Rust admits both read and write SQL queries through one route. The Operation uses the existing Swamp workflow with the database placement and the protected intent recorded at admission.
 

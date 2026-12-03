@@ -208,7 +208,16 @@ fn fingerprint(connection: i64, body: &[u8]) -> String {
 }
 
 pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&str>) -> String {
-    credential_admission::fingerprint("database_connection", connection, body, secret)
+    fingerprint_for("database_connection", connection, body, secret)
+}
+
+pub(super) fn fingerprint_for(
+    target: &str,
+    id: impl serde::Serialize,
+    body: &[u8],
+    secret: Option<&str>,
+) -> String {
+    credential_admission::fingerprint(target, id, body, secret)
 }
 
 #[derive(laravel::db::FromRow)]

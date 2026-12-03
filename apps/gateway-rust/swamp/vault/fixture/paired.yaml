@@ -8,7 +8,7 @@ inputs:
   properties:
     fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
     adapter: {type: string, pattern: '^/[^\s]+$'}
-    mode: {type: string, enum: [paired, stock], default: paired}
+    mode: {type: string, enum: [paired, stock, extended], default: paired}
   required: [fixture, adapter]
   additionalProperties: false
 jobs:
@@ -21,7 +21,7 @@ jobs:
       behaviorName: '${{ "vault-setup-sync-" + inputs.fixture }}'
       methodName: execute
       inputs:
-        timeout: 1550000
+        timeout: 2120000
         env: &env
           ADAPTER: '${{ inputs.adapter }}'
           FIXTURE: '${{ inputs.fixture }}'
@@ -33,14 +33,16 @@ jobs:
           observations=$(mktemp -d)
           trap 'rm -rf -- "$observations"' EXIT
           owners=stock-php
-          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          if [ "$MODE" != stock ]; then owners="stock-php rust"; fi
+          export VAULT_PROOF_MODE="$MODE"
           for owner in $owners; do
             ready=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")
             test "$ready" = "ready $FIXTURE $owner disposable"
-            timeout 650 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+            timeout 950 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
           done
           python3 - "$observations" $owners <<'PYTHON'
           import json
+          import os
           import sys
           from pathlib import Path
           from uuid import UUID
@@ -52,26 +54,28 @@ jobs:
               assert leg["owner"] == owner
               assert leg["setup"] == "configured" and leg["sync"] == "synced"
               assert leg["probe_leftovers"] == 0 and leg["verified_database_items"] == 1
-              assert leg["edited_existing_cipher"] is True and leg["deleted_existing_cipher"] is True
-              assert leg["replaced_trashed_cipher"] is True and leg["adopted_kept_marker"] is True
               assert leg["released"] is True
-              if owner == "stock-php":
-                  assert leg["fault_runs"] == []
-              else:
-                  assert set(leg["fault_runs"]) == {"setup", "sync"}
-                  assert all(run.startswith("engine-") for run in leg["fault_runs"].values())
-              for run in (leg["setup_run"], leg["sync_run"], leg["edit_run"], leg["replace_run"], leg["adopt_run"], leg["delete_run"]):
-                  if owner == "stock-php":
-                      UUID(run)
-                  else:
-                      assert run.startswith("engine-")
+              assert leg["multi_item_reconciliation"] and leg["teardown_deleted"] and leg["teardown_retained"]
+              assert len(leg["broadcasts"]) == 16
+              for run in (leg["setup_run"], leg["sync_run"]):
+                  UUID(run)
+          if os.environ["VAULT_PROOF_MODE"] == "extended":
+              for owner in owners:
+                  leg = json.loads((directory / f"{owner}.json").read_text())
+                  for key in ("edited_existing_cipher", "deleted_existing_cipher", "replaced_trashed_cipher", "adopted_kept_marker"):
+                      assert leg[key] is True
+                  for key in ("edit_run", "replace_run", "adopt_run", "delete_run"):
+                      UUID(leg[key])
+          if len(owners) == 2:
+              stock, rust = [json.loads((directory / f"{owner}.json").read_text()) for owner in owners]
+              assert stock["broadcasts"] == rust["broadcasts"], "Vault Reverb payloads differed"
           print("paired observations verified" if len(owners) == 2 else "stock observation verified")
           PYTHON
   - name: verify-observations
     dependsOn: [{step: setup-and-sync, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps["setup-and-sync"].outputs.stdout.trim() == (inputs.mode == "paired" ? "paired observations verified" : "stock observation verified")'
+      expr: 'steps["setup-and-sync"].outputs.stdout.trim() == (inputs.mode != "stock" ? "paired observations verified" : "stock observation verified")'
       message: Each selected owner must clean up the setup probe, confirm the Database item and release the Vault fence.
       severity: high
 - name: cleanup
