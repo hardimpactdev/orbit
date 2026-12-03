@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:25:51Z",
+  "updated_at": "2026-12-03T02:31:12Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 118,
+    "implemented_operations": 119,
     "proven_operations": 117,
-    "passed_swamp_baselines": 120,
-    "active_instances": 7,
+    "passed_swamp_baselines": 121,
+    "active_instances": 6,
     "running_subagents": 4,
-    "in_progress_families_count": 5,
+    "in_progress_families_count": 4,
     "in_progress_operations_count": 7,
     "reviewed_families_approved": 14
   },
@@ -58,14 +58,14 @@
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "818771968f",
+      "head_sha": "8bdee04fc1",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
-      "coordinator_run_status": "completed",
+      "coordinator_run_status": "running",
       "root_disk_pct": "26%",
-      "inner_pool_pct": "58%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "tasks",
         "project",
@@ -73,23 +73,26 @@
         "database_server",
         "database_user"
       ],
-      "active_families": [
-        "tasks"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:c2fcf596-c838-429c-a6ed-74d651ee4b5f:delegate-task:2916fc2b-0c66-4118-8972-d9bd23387746",
-          "title": "Read-only Tasks family review",
+          "id": "node:provider:codex:native-item:call_7f60d462d49e4a5e803c7e7183a7a581%3A01a239b9-60b1-71a2-869e-20537e573c21",
+          "title": "/root/publish_review_fixes",
           "status": "running",
-          "families": [
-            "tasks"
-          ],
+          "families": [],
+          "operations": []
+        },
+        {
+          "id": "node:provider:codex:native-item:call_8e95335a920f4496bd0a1e8167b5b0b8%3A01a239b9-7058-7b51-b3ee-04b2008bafeb",
+          "title": "/root/copy_cancel_review_fixes",
+          "status": "running",
+          "families": [],
           "operations": []
         }
       ],
-      "completed_subagents_count": 11,
-      "summary": "d-only Tasks family review](conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/thread:delegated-task:command:mcp:c2fcf596-c838-429c-a6ed-74d651ee4b5f:delegate-task:2916fc2b-0c66-4118-8972-d9bd23387746) is running at `818771968f`. The verdict record is pending."
+      "completed_subagents_count": 12,
+      "summary": "Claude found six blockers across publish, copy-turn, and cancel. I\u2019ll record the verdict and use the migration skill to coordinate fixes and fresh proofs."
     },
     {
       "name": "mig-process-schedule",
@@ -102,7 +105,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "process",
         "schedule"
@@ -129,7 +132,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "ff488082b0",
+      "head_sha": "1ea8d82e46",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -146,7 +149,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "The native R5 stock proof passed. The owning-Node retry returned `202`, settled successfully, and recorded zero steps, orders, receipts, or product Swamp calls. The checkout and T3 identity were unchanged. The Rust leg is running from the same pinned revision."
+      "summary": "Both live R5 legs passed with matching no-work results and zero leftovers. I recorded the paired evidence in the ledger. Complete remains `in_progress` because the composed case still needs its Rust guest execution and live pair."
     },
     {
       "name": "mig-instance-deploy",
@@ -180,7 +183,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "61%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
       ],
@@ -222,13 +225,13 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "79f804a470",
+      "head_sha": "f54bb1a5d3",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "46%",
+      "root_disk_pct": "45%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
@@ -237,30 +240,22 @@
       ],
       "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:b0dcfb4f-1bf1-4b6f-83e7-e2f1f3281c7d:delegate-task:be43f892-c0c4-432a-9f58-dc4bfe3e80ab",
-          "title": "Wave 15 \u2014 Relocate executor gaps and live parity",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 46,
-      "summary": " task check passed in the slice. Integration passed `git diff --check`, and the completed worktree was removed. Disk use is **46% on `/`** and **57% on `/srv/inner-pool`**.  Role Relocate continues in Wave 15. Node Add\u2019s physical macOS proof gate remains open."
+      "running_subagents": [],
+      "completed_subagents_count": 47,
+      "summary": "_relocate/evidence/wave12-worker-local.json)  **Node remains 10/12 proven.** Relocate still needs a qualified disposable multi-Node adapter and a live PHP/Rust pair that verifies settlement and zero leftovers. Node Add\u2019s physical macOS proof gate remains open."
     },
     {
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "cc05882463",
+      "head_sha": "48b77b7a00",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "59%",
-      "inner_pool_pct": "59%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "fleet",
         "gateway"
@@ -271,7 +266,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 36,
-      "summary": "ve findings. The focused PHP checks and Conn Server scheduling tests passed. I\u2019m rerunning Peer DNS with a fixture that starts without a DNS hook, so both owners must insert it. The live Conn Server and held Reboot reruns will follow under the same proof lock."
+      "summary": "ing-hook Peer DNS pair passed. Both owners inserted the hook, preserved unrelated bytes, matched live DNS, and verified zero leftovers. The Rust rerun also passed with the new executor capability required at admission. I committed the evidence as `48b77b7a00`."
     }
   ],
   "in_progress_families": {
@@ -281,7 +276,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/analytics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
+      "updated_at": "2026-12-03T02:31:12Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
@@ -289,7 +284,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
+      "updated_at": "2026-12-03T02:31:12Z"
     },
     "instance": {
       "instance": "mig-instance-shark",
@@ -297,7 +292,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
+      "updated_at": "2026-12-03T02:31:12Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
@@ -305,15 +300,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "Prove Container Schedules native wake and deploy",
       "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
-    },
-    "tasks": {
-      "instance": "mig-tasks-sabre",
-      "branch": "migration/tasks",
-      "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
-      "activity": "Read-only Tasks family review",
-      "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
+      "updated_at": "2026-12-03T02:31:12Z"
     }
   },
   "in_progress_operations": {
@@ -366,7 +353,7 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "activity": "Coordinator active on migration/instance-provision",
       "status": "running",
-      "updated_at": "2026-12-03T02:25:51Z"
+      "updated_at": "2026-12-03T02:31:12Z"
     }
   },
   "family_reviews": {
@@ -642,6 +629,24 @@
       "blocking_findings": [],
       "notes": "Host Schedule scope. Nick approved the narrow Node-sealed stdin exception. Paired trigger and Run evidence and due-slot lease-loss coverage cleared the remaining blockers.",
       "branch": "migration/process-schedule"
+    },
+    "tasks": {
+      "schema_version": 1,
+      "family": "tasks",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T02:26:13Z",
+      "commit": "818771968f2d0d19d3ee01f516fa121facdad73d",
+      "blocking_findings": [
+        "Publish draft reuse can omit docs waiver lines from the proposed PR body.",
+        "Publish stable-base workflow refusal loses the stock code and refused paths.",
+        "Publish may report failure after a confirmed push if the base or PR body changes before settlement.",
+        "Copy-turn timeout interrupts the bound run and settles it as ended instead of leaving it for later stock settlement.",
+        "Copy-turn proof omits most projected receipt and thread fields and hides the thought-level mismatch.",
+        "Cancel proof and ledger reference unreachable candidate source."
+      ],
+      "notes": "Pinned read-only family review. Rust routing is off by default. Resolve these findings and re-verify the affected operations before approval.",
+      "branch": "migration/tasks"
     },
     "tool": {
       "schema_version": 1,
