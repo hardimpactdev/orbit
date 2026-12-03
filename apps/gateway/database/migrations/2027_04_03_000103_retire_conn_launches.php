@@ -23,7 +23,9 @@ return new class extends Migration
         });
         Schema::dropIfExists('conn_launch_intents');
         Schema::table('executor_wake_notices', function (Blueprint $table): void {
-            $table->dropColumn('reconcile_conn');
+            // Keep reconcile_conn writable while the outgoing Gateway (and rollbacks) still insert it;
+            // default false lets this release omit the column so a later migration can drop it safely.
+            $table->boolean('reconcile_conn')->default(false)->change();
         });
     }
 };

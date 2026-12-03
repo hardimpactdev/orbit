@@ -3,16 +3,23 @@
 declare(strict_types=1);
 
 use App\Data\Operations\OperationData;
+use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Instances\Power\ExecutorWakeNotices;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RetiredOperationSettlement;
+use App\Jobs\Operations\BroadcastOperationNotice;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use App\Models\Operation;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -96,3 +103,65 @@ it('cancels an open Operation of a removed kind on a cancel request', function (
 
     expect($operation->refresh()->lock_key)->toBeNull();
 })->with(array_keys(REMOVED_CONN_KINDS));
+
+it('keeps executor_wake_notices.reconcile_conn writable across rollout and rollback while defaulting to false for the new writer', function (): void {
+    expect(Schema::hasColumn('executor_wake_notices', 'reconcile_conn'))->toBeTrue();
+
+    // Recreate the pre-migration schema (NOT NULL without default) with an in-flight row and re-run the retirement migration.
+    Schema::drop('executor_wake_notices');
+    Schema::create('executor_wake_notices', function (Blueprint $table): void {
+        $table->id();
+        $table->unsignedBigInteger('operation_id');
+        $table->string('type');
+        $table->string('channel');
+        $table->json('notice');
+        $table->boolean('reconcile_conn');
+    });
+
+    $operation = removedConnOperation('conn.launch', OperationStatus::Running, minutes: 5);
+    $preMigrationId = DB::table('executor_wake_notices')->insertGetId([
+        'operation_id' => $operation->id,
+        'type' => RecordEventType::OperationUpdated->value,
+        'channel' => 'orbit',
+        'notice' => json_encode(['status' => 'queued'], JSON_THROW_ON_ERROR),
+        'reconcile_conn' => true,
+    ]);
+
+    (require database_path('migrations/2027_04_03_000103_retire_conn_launches.php'))->up();
+
+    expect(Schema::hasColumn('executor_wake_notices', 'reconcile_conn'))->toBeTrue()
+        ->and((bool) DB::table('executor_wake_notices')->where('id', $preMigrationId)->value('reconcile_conn'))->toBeTrue();
+
+    // Outgoing Gateway writer still inserts reconcile_conn explicitly during rollout and rollback.
+    $outgoingTrueId = DB::table('executor_wake_notices')->insertGetId([
+        'operation_id' => $operation->id,
+        'type' => RecordEventType::OperationUpdated->value,
+        'channel' => 'orbit',
+        'notice' => json_encode(['status' => 'succeeded'], JSON_THROW_ON_ERROR),
+        'reconcile_conn' => true,
+    ]);
+    $outgoingFalseId = DB::table('executor_wake_notices')->insertGetId([
+        'operation_id' => $operation->id,
+        'type' => RecordEventType::OperationUpdated->value,
+        'channel' => 'operation.'.$operation->id,
+        'notice' => json_encode(['status' => 'running'], JSON_THROW_ON_ERROR),
+        'reconcile_conn' => false,
+    ]);
+
+    expect((bool) DB::table('executor_wake_notices')->where('id', $outgoingTrueId)->value('reconcile_conn'))->toBeTrue()
+        ->and((bool) DB::table('executor_wake_notices')->where('id', $outgoingFalseId)->value('reconcile_conn'))->toBeFalse();
+
+    // New Gateway writer omits reconcile_conn and receives false from the schema default.
+    app(ExecutorWakeNotices::class)->record($operation, RecordEventType::OperationUpdated, ['status' => 'running'], 'orbit');
+    $newWriterRow = DB::table('executor_wake_notices')->orderByDesc('id')->first();
+
+    expect($newWriterRow)->not->toBeNull()
+        ->and($newWriterRow->reconcile_conn)->not->toBeNull()
+        ->and((bool) $newWriterRow->reconcile_conn)->toBeFalse();
+
+    Bus::fake([BroadcastOperationNotice::class]);
+    app(ExecutorWakeNotices::class)->relay($operation->id);
+
+    Bus::assertDispatchedTimes(BroadcastOperationNotice::class, 4);
+    expect(DB::table('executor_wake_notices')->count())->toBe(0);
+});
