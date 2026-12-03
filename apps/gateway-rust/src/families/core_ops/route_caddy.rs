@@ -9,7 +9,6 @@ use laravel::axum::{
 use orbit_executor_core::action::Action;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{
     activity_http::gateway_db,
@@ -189,25 +188,6 @@ async fn admit_transaction(node: i64, version: i64, graph: &[Step]) -> laravel::
     Ok(id)
 }
 
-pub(crate) fn captured(caddy: &Value) -> laravel::Result<(&str, String)> {
-    let content = text(caddy, "content")?;
-    let hash = hex::encode(Sha256::digest(content.as_bytes()));
-    let addresses = caddy["listen_addresses"].as_array();
-    if !content.starts_with("# Managed by Orbit: Node Caddy build\n")
-        || caddy["version"] != hash[..32]
-        || caddy["unserved"].as_bool().is_none()
-        || addresses.is_none_or(|rows| {
-            rows.iter().any(|row| {
-                row.as_str()
-                    .is_none_or(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())
-            })
-        })
-    {
-        return Err(invalid("caddy.input_invalid"));
-    }
-    Ok((content, hash))
-}
-
 pub(crate) async fn local_step(plan: &Value, step: &Step) -> laravel::Result<Option<String>> {
     if step.name != CAPTURE {
         return Err(invalid("caddy.unknown_step"));
@@ -235,7 +215,7 @@ pub(crate) async fn local_step(plan: &Value, step: &Step) -> laravel::Result<Opt
     }
     let caddy: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| invalid("caddy.input_invalid"))?;
-    captured(&caddy)?;
+    crate::route_publication::validate_caddy_snapshot(&caddy)?;
     Ok(Some(caddy.to_string()))
 }
 
@@ -261,7 +241,7 @@ pub(crate) fn input(step: &Step, outputs: &Outputs) -> laravel::Result<Value> {
         PUBLISH => {
             caddy_gid(outputs)?;
             let caddy = observation(outputs, CAPTURE)?;
-            let (content, _) = captured(&caddy)?;
+            let (content, _) = crate::route_publication::validate_caddy_snapshot(&caddy)?;
             publish_input(content, &observation(outputs, GUARD)?, Replace::Always)
         }
         POST_CHECK => Ok(json!({"path":CADDYFILE})),
@@ -271,7 +251,7 @@ pub(crate) fn input(step: &Step, outputs: &Outputs) -> laravel::Result<Value> {
 
 pub(crate) fn verify(outputs: &Outputs, observed: &Value) -> laravel::Result<()> {
     let caddy = observation(outputs, CAPTURE)?;
-    let (_, hash) = captured(&caddy)?;
+    let (_, hash) = crate::route_publication::validate_caddy_snapshot(&caddy)?;
     verify_file(&hash, caddy_gid(outputs)?, observed)
 }
 
@@ -297,6 +277,7 @@ pub(crate) fn success(outputs: &Outputs) -> laravel::Result<Value> {
 mod tests {
     use super::*;
     use crate::route_engine::StepOutput;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn published_result_requires_the_captured_bytes_and_caddy_metadata() {

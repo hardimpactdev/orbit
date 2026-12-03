@@ -26,16 +26,36 @@ case $action in
         printf 'http: 127.0.0.1:18222\n' >>"$dir/nats.conf"
         launch nats "$bundle/nats-server" -c "$dir/nats.conf"
         timeout 12 bash -c 'until curl -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+        launch consumer php artisan orbit:engine-consume
+        timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
         if [[ $backend == rust ]]; then
             export ORBIT_RUST_FAMILIES=websocket ORBIT_RUST_SOCKET="$dir/ws.sock" ORBIT_RUST_ENGINE_SOCKET="$dir/engine.sock"
-            export SPIKE_NATIVE_DB="$dir/native.sqlite" SPIKE_WEBSOCKET_SYNC_SOCKET="$ORBIT_RUST_SOCKET"
+            export SPIKE_NATIVE_DB="$dir/native.sqlite" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET"
+            export SPIKE_NATS_URL="nats://10.232.0.1:$ORBIT_NATS_PORT" SPIKE_NATS_SEED_FILE="$dir/rust-worker.seed"
+            php -r '
+                require "vendor/autoload.php";
+                $app = require "bootstrap/app.php";
+                $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                echo App\Infrastructure\Engine\GatewayBus::gatewaySeed();
+            ' >"$SPIKE_NATS_SEED_FILE"
             export SPIKE_TRACE_FAMILY_INGRESS=1
+            export ORBIT_RUST_BROADCAST_PROJECTOR="$bundle/projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+            php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
+            launch rust-worker env -u ORBIT_RUST_LISTEN_SOCKET "$bundle/rust-gateway" engine:worker
+            timeout 12 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
             launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
-            timeout 12 bash -c 'until [[ -S $SPIKE_WEBSOCKET_SYNC_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
+            timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
+        else
+            php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
         fi
-        launch consumer php artisan orbit:engine-consume
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
-            -addext 'subjectAltName=DNS:gateway.orbit,DNS:reverb.orbit' -keyout "$dir/ca/key" -out "$dir/ca/root.pem" 2>/dev/null
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Orbit-proof-CA \
+            -addext 'basicConstraints=critical,CA:TRUE' -keyout "$dir/ca/root.key" -out "$dir/ca/root.pem" 2>/dev/null
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=gateway.orbit \
+            -keyout "$dir/ca/key" -out "$dir/ca/server.csr" 2>/dev/null
+        printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:gateway.orbit,DNS:reverb.orbit\n' >"$dir/ca/server.ext"
+        openssl x509 -req -in "$dir/ca/server.csr" -CA "$dir/ca/root.pem" -CAkey "$dir/ca/root.key" \
+            -extfile "$dir/ca/server.ext" -days 1 -out "$dir/ca/server.pem" 2>/dev/null
+        rm "$dir/ca/root.key" "$dir/ca/server.csr" "$dir/ca/server.ext"
         cat >"$dir/Gatewayfile" <<CADDY
 {
     admin off
@@ -44,7 +64,7 @@ case $action in
 }
 https://gateway.orbit {
     bind 10.232.0.1
-    tls $dir/ca/root.pem $dir/ca/key
+    tls $dir/ca/server.pem $dir/ca/key
     root * $PWD/public
     php_fastcgi unix/$dir/fpm.sock
 }
@@ -53,6 +73,7 @@ CADDY
         cat >"$dir/fpm.conf" <<FPM
 [global]
 error_log=$dir/fpm-error.log
+pid=$dir/fpm.pid
 [fixture]
 listen=$dir/fpm.sock
 pm=static
@@ -61,7 +82,6 @@ clear_env=no
 FPM
         launch fpm /usr/sbin/php-fpm8.5 -F -y "$dir/fpm.conf"
         launch gateway-caddy /usr/bin/caddy run --config "$dir/Gatewayfile" --adapter caddyfile
-        timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
         ;;
     reverb)
         cd "$bundle/reverb"
@@ -82,7 +102,7 @@ FPM
 }
 https://reverb.orbit {
     bind 10.232.0.2
-    tls $dir/ca/root.pem $dir/ca/key
+    tls $dir/ca/server.pem $dir/ca/key
     reverse_proxy 127.0.0.1:18080
 }
 CADDY
@@ -93,6 +113,13 @@ CADDY
         timeout 30 bash -c "until sqlite3 -cmd '.timeout 1000' '$DB_DATABASE' \"select 1 from websocket_runtimes where state='serving' and boot_id is not null\" | grep -qx 1; do sleep .2; done" \
             || { tail -n 8 "$dir"/{reverb,gateway-caddy,fpm-error}.log; exit 1; }
         ;;
-    observe) php "$bundle/probe.php" "$dir" "$backend" "$4" ;;
+    observe)
+        capture="$dir/capture"
+        mkdir "$capture"
+        launch subscriber php -d "curl.cainfo=$dir/ca/root.pem" "$bundle/subscriber.php" \
+            "$capture" https://gateway.orbit 10.232.0.2 10.232.0.2 "$dir/ca/root.pem" --wireguard-only
+        timeout 12 bash -c 'until [[ -f $1/subscribed-private-orbit ]]; do sleep .1; done' _ "$capture"
+        php "$bundle/probe.php" "$dir" "$backend" "$4"
+        ;;
     *) exit 2 ;;
 esac

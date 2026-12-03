@@ -32,6 +32,12 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    WebsocketAppCreate {
+        name: String,
+    },
+    WebsocketAppRotate {
+        name: String,
+    },
     DatabaseSql {
         slug: String,
         connection: i64,
@@ -98,6 +104,22 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
         });
     let result = if valid {
         match request.operation {
+            Operation::WebsocketAppCreate { name } => Ok(
+                crate::families::core_ops::websocket_admission::commit_create(
+                    &name,
+                    request.caller,
+                    request.replay,
+                )
+                .await,
+            ),
+            Operation::WebsocketAppRotate { name } => Ok(
+                crate::families::core_ops::websocket_admission::commit_rotate(
+                    &name,
+                    request.caller,
+                    request.replay,
+                )
+                .await,
+            ),
             Operation::DatabaseSql {
                 slug,
                 connection,

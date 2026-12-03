@@ -172,7 +172,15 @@ pub(crate) async fn admit(
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok());
     let keyed = key.zip(ingress.fingerprint.as_deref());
-    let (status, body, _) = match admit_once(peer, route, capture, keyed, &request).await {
+    let admission = match active_peer(peer).await {
+        Ok(Ok(caller)) => {
+            crate::route_admission::admit_target_set(caller.id, route, capture, keyed, &request)
+                .await
+        }
+        Ok(Err(answer)) => Ok(Err(answer)),
+        Err(failure) => Err(failure),
+    };
+    let (status, body, _) = match admission {
         Ok(Ok((result, operation))) => {
             if let Some(operation) = operation {
                 publish_start(operation).await;
@@ -233,20 +241,17 @@ struct Association {
     status: String,
 }
 
-async fn admit_once(
-    peer: SocketAddr,
+/// Admit an already captured target change for an authenticated caller.
+pub(crate) async fn admit_target_set(
+    caller: i64,
     route: i64,
     capture: Value,
     keyed: Option<(&str, &str)>,
     request: &str,
 ) -> laravel::Result<Result<(Value, Option<i64>), Answer>> {
-    let caller = match active_peer(peer).await? {
-        Ok(caller) => caller,
-        Err(answer) => return Ok(Err(answer)),
-    };
     let node = id(&capture, "node_id")?;
     let version = id(&capture, "operation_version")?;
-    if !allows_serving(caller.id, node).await? {
+    if !allows_serving(caller, node).await? {
         return Ok(Err(error(
             StatusCode::FORBIDDEN,
             "node_access.required",
@@ -438,7 +443,8 @@ async fn admit_once(
             .statement()
             .await?;
     }
-    plan["caller_node_id"] = json!(caller.id);
+    crate::route_publication::stage_record(&mut tx, route, false).await?;
+    plan["caller_node_id"] = json!(caller);
     plan["write_nodes"] = json!([node]);
     let operation = tx.query(
         "insert into operations (operation_version,kind,target_type,target_id,node_id,lock_key,input,state,status,sequence,attempts,
@@ -458,7 +464,7 @@ async fn admit_once(
                '$.hold_nodes',json(?),'$.hold_wait_reason',?) where id=?",
         ).bind(json!([node]).to_string()).bind(reason).bind(operation).statement().await?;
     } else {
-        take(&mut tx, operation, node, &at).await?;
+        crate::route_publication::acquire(&mut tx, operation, node, &at).await?;
     }
     let answer = crate::firewall::operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;
@@ -497,33 +503,9 @@ async fn hold_conflict(
     if older.is_some() {
         return Ok(Some("older_waiter"));
     }
-    let held = tx
-        .query(
-            "select operation_id from route_publication_holds where node_id=? union all
-         select operation_id from route_withdrawal_holds where node_id=? limit 1",
-        )
-        .bind(node)
-        .bind(node)
-        .scalar::<i64>()
-        .await?;
-    Ok(held.map(|_| "node_held"))
-}
-
-async fn take(
-    tx: &mut AnyTransaction<'_>,
-    operation: i64,
-    node: i64,
-    at: &str,
-) -> laravel::Result<()> {
-    tx.query(
-        "insert into route_publication_holds (node_id,operation_id,created_at) values (?,?,?)",
-    )
-    .bind(node)
-    .bind(operation)
-    .bind(at)
-    .statement()
-    .await?;
-    Ok(())
+    Ok(crate::route_publication::held(tx, node)
+        .await?
+        .then_some("node_held"))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -564,7 +546,7 @@ pub(crate) async fn promote_waiters() -> laravel::Result<()> {
                 continue;
             }
             let at = now();
-            take(&mut tx, waiter.id, node, &at).await?;
+            crate::route_publication::acquire(&mut tx, waiter.id, node, &at).await?;
             tx.query(
                 "update operations set status='queued', sequence=sequence+1, updated_at=?,
                    state=json_set(json_remove(state,'$.hold_wait_reason'),'$.swamp_run_id',?)

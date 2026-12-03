@@ -1,0 +1,36 @@
+{
+  "gateway_revision": "6e878ca40e0034ff7e7b7683ce6cfcba8512b045",
+  "rust_binary_sha256": "211f5a6ee313c4073c8e180770d7a0c653a922a95004d11848a9d62465425ca5",
+  "run_id": "ee7bb6dd-6530-4f73-97ba-c11c0dbc3f2f",
+  "status": "succeeded",
+  "ingress": "ordinary PHP Gateway with existing Route capture",
+  "observation": {
+    "admission": [
+      202,
+      "queued",
+      "route.create"
+    ],
+    "after": "primary fixture bytes",
+    "before": "unserved",
+    "catalog": [
+      {
+        "domain": "new.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "mcp_replay": true,
+    "sibling_after": "unserved",
+    "sibling_before": "unserved",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.create",
+      "result": {
+        "ready": true,
+        "route_id": 1
+      },
+      "status": "succeeded"
+    }
+  }
+}

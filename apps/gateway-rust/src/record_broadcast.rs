@@ -64,10 +64,66 @@ struct FirewallDeleted {
     source: String,
 }
 
-#[derive(Serialize)]
-struct Record<'a, T> {
-    r#type: &'a str,
+#[derive(Deserialize, Serialize)]
+struct RouteTarget {
     id: i64,
+    instance_id: i64,
+    position: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Route {
+    id: i64,
+    kind: String,
+    project_id: Option<i64>,
+    node_id: Option<i64>,
+    cluster_id: Option<i64>,
+    generation_basis_node_id: Option<i64>,
+    domain: String,
+    provenance: String,
+    publication: String,
+    status: String,
+    failed_step: Option<String>,
+    error_code: Option<String>,
+    replaces_route_id: Option<i64>,
+    replaced_by_route_id: Option<i64>,
+    replacement_step: Option<String>,
+    target_set_step: Option<String>,
+    target: Option<RouteTarget>,
+    targets: Vec<RouteTarget>,
+    process_id: Option<i64>,
+    upstream: Option<String>,
+    analytics_instance_id: Option<i64>,
+    web_root: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RouteDeleted {
+    id: i64,
+    domain: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Schedule {
+    id: String,
+    target_type: String,
+    target_id: i64,
+    name: String,
+    calendar: String,
+    command: String,
+    timeout_seconds: i64,
+    desired_timer_state: String,
+    status: String,
+    failed_step: Option<String>,
+    error_code: Option<String>,
+    last_run_at: Option<String>,
+    last_run_status: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Record<'a, I, T> {
+    r#type: &'a str,
+    id: I,
     at: &'a str,
     data: T,
 }
@@ -83,7 +139,11 @@ struct Row {
 
 impl Row {
     fn payload(&self) -> Result<Option<String>, serde_json::Error> {
-        fn encode<T: Serialize>(row: &Row, id: i64, data: T) -> Result<String, serde_json::Error> {
+        fn encode<I: Serialize, T: Serialize>(
+            row: &Row,
+            id: I,
+            data: T,
+        ) -> Result<String, serde_json::Error> {
             crate::php_json::encode_ordered(&Record {
                 r#type: &row.event,
                 id,
@@ -104,6 +164,12 @@ impl Row {
             "activity.created" | "activity.updated" => payload!(Activity),
             "firewall.created" => payload!(FirewallCreated),
             "firewall.deleted" => payload!(FirewallDeleted),
+            "route.created" | "route.updated" => payload!(Route),
+            "route.deleted" => payload!(RouteDeleted),
+            "schedule.updated" => {
+                let data: Schedule = serde_json::from_str(&self.snapshot)?;
+                encode(self, &data.id, &data).map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -384,6 +450,18 @@ mod tests {
         };
         // PHP RecordBroadcast::broadcastWith() and FirewallRuleData::toArray(), encoded with default flags.
         let expected = r#"{"type":"firewall.created","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"node_id":2,"node":"Node","label":"\u00e9 \/ \ud83d\ude00","action":"allow","source":"10.44.0.1\/32","protocol":"tcp","port":"443","status":"active","backend_status":"active","failed_step":null,"error_code":null}}"#;
+        assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
+    }
+    #[test]
+    fn schedule_envelope_matches_php_string_id_and_optional_fields() {
+        let row = super::Row {
+            id: 1,
+            event: "schedule.updated".into(),
+            channel: "orbit".into(),
+            snapshot: r#"["schedule-1","node",2,"test","daily","/bin/true",30,"disabled","active",null,null,null,null]"#.into(),
+            at: "2026-01-01T12:00:00+00:00".into(),
+        };
+        let expected = r#"{"type":"schedule.updated","id":"schedule-1","at":"2026-01-01T12:00:00+00:00","data":{"id":"schedule-1","target_type":"node","target_id":2,"name":"test","calendar":"daily","command":"\/bin\/true","timeout_seconds":30,"desired_timer_state":"disabled","status":"active","failed_step":null,"error_code":null,"last_run_at":null,"last_run_status":null}}"#;
         assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
     }
 }

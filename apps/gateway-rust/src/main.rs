@@ -40,13 +40,16 @@ mod gateway_sqlite_write;
 mod mcp;
 mod operation_show;
 mod php_json;
+pub mod process_admission;
 mod public_http;
 mod read_audit;
 mod record_broadcast;
+mod route_admission;
 mod route_create;
 mod route_destroy;
 mod route_engine;
 mod route_ingress;
+pub mod route_publication;
 mod route_update;
 mod sanitizer;
 mod task_cancel;
@@ -763,7 +766,6 @@ fn main() -> ExitCode {
                 families::core_ops::register_private_routes(routing);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
-                families::core_ops::register_websocket_routes(routing);
                 families::node_tool::register(routing);
                 return;
             }
@@ -819,7 +821,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_websocket {
-                families::core_ops::register_websocket_routes(routing);
+                families::core_ops::register(routing);
                 return;
             }
             if private_conn {

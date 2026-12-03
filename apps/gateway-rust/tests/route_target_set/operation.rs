@@ -215,7 +215,7 @@ async fn target_set_waits_for_an_older_writer_and_both_hold_types() -> laravel::
         .statement()
         .await?;
     assert_eq!(hold_conflict(&mut tx, 4, 2).await?, None);
-    take(&mut tx, 4, 2, "2026-12-01 00:00:00").await?;
+    crate::route_publication::acquire(&mut tx, 4, 2, "2026-12-01 00:00:00").await?;
     tx.query("update operations set status='queued' where id=4")
         .statement()
         .await?;

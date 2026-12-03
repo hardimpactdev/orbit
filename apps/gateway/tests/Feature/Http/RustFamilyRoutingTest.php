@@ -38,6 +38,15 @@ beforeEach(function (): void {
     $this->allow = '/api/v1/nodes/'.$this->target->id.'/firewall-rules/allow';
 });
 
+it('serves Process reads in PHP with the Process family enabled', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake();
+
+    $this->getJson('/api/v1/processes')->assertOk()->assertJsonPath('data', []);
+
+    Http::assertNothingSent();
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
@@ -136,6 +145,48 @@ it('forwards the encoded target, raw body and original peer and leaves Activity 
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]
         && ! $request->hasHeader('Authorization') && ! $request->hasHeader('X-Forwarded-For'));
     expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
+});
+
+it('passes WebSocket admission through without furnishing private admission fields', function (string $method, string $path, string $body): void {
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call($method, $path, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'repeat.1',
+        'HTTP_X_ORBIT_INGRESS_FINGERPRINT' => str_repeat('f', 64),
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === $method
+        && $request->url() === 'http://127.0.0.1'.$path
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'repeat.1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->whereIn('command', ['websocket:sync', 'websocket:app:destroy', 'websocket:app:create', 'websocket:app:rotate'])->count())->toBe(0);
+})->with([
+    ['POST', '/api/v1/websocket-sync', ''],
+    ['DELETE', '/api/v1/websocket-apps/test-app', ''],
+    ['POST', '/api/v1/websocket-apps', '{ "name": "test-app" }'],
+    ['POST', '/api/v1/websocket-apps/test-app/rotate', '{}'],
+]);
+
+it('records a WebSocket listener outage and admits the same request after switching back to PHP', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/test/backend.sock']);
+    $headers = ['Idempotency-Key' => 'switchback'];
+
+    $this->postJson('/api/v1/websocket-sync', [], $headers)->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'websocket.gateway_unavailable');
+    expect(Operation::query()->where('kind', 'websocket.sync')->count())->toBe(0);
+    $activity = Activity::query()->where('command', 'websocket:sync')->sole();
+    expect($activity->error_code)->toBe('websocket.gateway_unavailable');
+
+    config(['orbit.rust_families' => '']);
+    $this->postJson('/api/v1/websocket-sync', [], $headers)->assertAccepted()
+        ->assertJsonPath('data.kind', 'websocket.sync');
+    expect(Operation::query()->where('kind', 'websocket.sync')->count())->toBe(1)
+        ->and(Activity::query()->where('command', 'websocket:sync')->count())->toBe(2);
 });
 
 it('passes form bytes and query independently', function (): void {

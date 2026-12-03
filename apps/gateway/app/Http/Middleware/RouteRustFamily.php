@@ -64,6 +64,17 @@ final readonly class RouteRustFamily
         ],
     ];
 
+    private const array WEBSOCKET_OPERATIONS = [
+        'POST' => [
+            'websocket:sync' => ['websocket', 'websocket.sync'],
+            'websocket:app:create' => ['websocket', 'websocket.app_create'],
+            'websocket:app:rotate' => ['websocket', 'websocket.app_rotate'],
+        ],
+        'DELETE' => [
+            'websocket:app:destroy' => ['websocket', 'websocket.app_destroy'],
+        ],
+    ];
+
     /** @return array{family: string, socket: string}|null */
     public static function publicBackend(Request $request): ?array
     {
@@ -73,7 +84,9 @@ final readonly class RouteRustFamily
         }
 
         $name = $route->getName();
-        $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name] ?? null);
+        $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
+            ?? null);
         if ($capability === null) {
             return null;
         }
@@ -147,6 +160,9 @@ final readonly class RouteRustFamily
             throw new LogicException('Family routing requires a matched API route.');
         }
         $operation = StartsOperation::forRoute($route);
+        if ($family === 'process' && $operation === null) {
+            return $next($request);
+        }
         if ($operation !== null && RustGatewayRouting::excludes($operation->requestKind($request))) {
             return $next($request);
         }

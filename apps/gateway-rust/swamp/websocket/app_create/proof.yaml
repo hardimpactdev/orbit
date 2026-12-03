@@ -38,6 +38,7 @@ jobs:
       expr: &expected >-
         steps.observe.outputs.stdout.trim().contains('"terminal":"succeeded"')
         && steps.observe.outputs.stdout.trim().contains('"backend":"applied"')
+        && steps.observe.outputs.stdout.trim().contains('"switchback":true')
       message: Reverb did not confirm the admitted WebSocket revision.
       severity: high
 - name: rust

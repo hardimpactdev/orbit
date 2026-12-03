@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::http::{HeaderMap, StatusCode, Uri};
+use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
 use laravel::db::sqlx;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::activity_http::gateway_db;
+use crate::activity_http::{Answer, error, gateway_db};
 
 /// The managed Unix listener uses stderr for its journal. The syslog priority prefix makes this an
 /// error in systemd. The chain uses typed diagnostics because free-form error messages can include
@@ -156,6 +156,148 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
     }
 }
 
+/// Laravel TopLevelJsonObjectInspector, with the empty-list exception used by
+/// the empty Schedule and Route request classes.
+pub fn strict_body(
+    bytes: &[u8],
+    allowed: &[&str],
+    accepts_empty_list: bool,
+) -> Result<Map<String, Value>, Answer> {
+    let is_trimmed = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b);
+    let Some(start) = bytes.iter().position(|byte| !is_trimmed(byte)) else {
+        return Ok(Map::new());
+    };
+    if accepts_empty_list
+        && bytes[start..]
+            .strip_prefix(b"[]")
+            .is_some_and(|tail| tail.iter().all(is_trimmed))
+    {
+        return Ok(Map::new());
+    }
+    let invalid = |message| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"body": [message]}),
+        )
+    };
+    if !matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Object(_))) {
+        return Err(invalid("The request body must be a valid JSON object."));
+    }
+    let Some(Value::Object(fields)) = unique_json(bytes) else {
+        return Err(invalid(
+            "The request body contains duplicate top-level keys.",
+        ));
+    };
+    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid(
+            "The request body contains unsupported top-level keys.",
+        ));
+    }
+    Ok(fields)
+}
+
+pub fn select_idempotency_key<'a>(
+    mut values: impl Iterator<Item = &'a str>,
+) -> Result<Option<&'a str>, Answer> {
+    let Some(key) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_none()
+        && (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+    {
+        return Ok(Some(key));
+    }
+    Err(error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+        "The request data is invalid.",
+        json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+    ))
+}
+
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
+    select_idempotency_key(
+        headers
+            .get_all("idempotency-key")
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default()),
+    )
+}
+
+pub fn operation_fingerprint(caller: Option<(i64, &str)>, target: &str, bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let caller = caller.map_or_else(String::new, |(id, command)| {
+        format!(
+            r#""caller_node_id":{id},"command":{},"#,
+            crate::php_json::encode(&json!(command))
+        )
+    });
+    let identity = format!(
+        r#"{{{caller}"target":{},"input":{}}}"#,
+        target,
+        crate::php_json::encode(&json!(fingerprint_input(bytes))),
+    );
+    hex::encode(sha2::Sha256::digest(identity))
+}
+
+pub async fn operation_replay(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+    key: &str,
+    fingerprint: &str,
+) -> laravel::Result<Result<Option<i64>, Answer>> {
+    #[derive(laravel::db::FromRow)]
+    struct Keyed {
+        id: i64,
+        fingerprint: Option<String>,
+    }
+    let row = tx.query(
+        "select id, idempotency_fingerprint as fingerprint from operations where kind=? and idempotency_key=?
+         union all select operation_id as id, fingerprint from operation_idempotency_aliases where kind=? and key=? limit 1",
+    ).bind(kind).bind(key).bind(kind).bind(key).select_one_as::<Keyed>().await?;
+    Ok(match row {
+        None => Ok(None),
+        Some(row) if row.fingerprint.as_deref() == Some(fingerprint) => Ok(Some(row.id)),
+        Some(_) => Err(error(
+            StatusCode::CONFLICT,
+            "operation.idempotency_conflict",
+            "This operation kind already has the Idempotency-Key with another target or input.",
+            json!({}),
+        )),
+    })
+}
+
+fn fingerprint_input(content: &[u8]) -> String {
+    use sha2::Digest as _;
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), canonical(&map[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    match crate::public_http::unique_json(content) {
+        Some(value) => crate::php_json::encode(&canonical(&value)),
+        None => format!(
+            "invalid-json:{}",
+            hex::encode(sha2::Sha256::digest(content))
+        ),
+    }
+}
+
 pub struct CommandAudit {
     id: i64,
     started: Instant,
@@ -178,10 +320,21 @@ impl CommandAudit {
         uri: &Uri,
         fields: &Value,
     ) -> laravel::Result<Self> {
+        Self::start_for(command, request_id, peer, &Method::POST, uri, fields).await
+    }
+
+    pub async fn start_for(
+        command: &str,
+        request_id: &str,
+        peer: SocketAddr,
+        method: &Method,
+        uri: &Uri,
+        fields: &Value,
+    ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
         let properties = json!({
-            "method": "POST",
+            "method": method.as_str(),
             "path": uri.path().trim_matches('/'),
             "input": audit_input(fields)
         });
@@ -236,5 +389,47 @@ impl CommandAudit {
             .statement()
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_bound_fingerprint_matches_php_field_order() {
+        use sha2::Digest as _;
+        assert_eq!(
+            super::operation_fingerprint(Some((7, "websocket:app:rotate")), r#"{"websocket_app":"demo"}"#, b"{}"),
+            hex::encode(sha2::Sha256::digest(br#"{"caller_node_id":7,"command":"websocket:app:rotate","target":{"websocket_app":"demo"},"input":"{}"}"#)),
+        );
+    }
+
+    #[test]
+    fn strict_body_distinguishes_invalid_shape_duplicate_and_unknown_keys() {
+        for (input, message) in [
+            (
+                r#"{"unknown":"#,
+                "The request body must be a valid JSON object.",
+            ),
+            (
+                r#"{"unknown":1,"\u0075nknown":2}"#,
+                "The request body contains duplicate top-level keys.",
+            ),
+            (
+                r#"{"unknown":1}"#,
+                "The request body contains unsupported top-level keys.",
+            ),
+        ] {
+            let (status, body, _) = strict_body(input.as_bytes(), &["name"], false).unwrap_err();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["error"]["details"]["body"][0], message);
+        }
+        assert!(strict_body(b"\t[]\r\n", &[], true).unwrap().is_empty());
+        assert!(strict_body(b"[]", &[], false).is_err());
+        assert_eq!(
+            strict_body(br#"{"name":"web"}"#, &["name"], false).unwrap()["name"],
+            "web"
+        );
     }
 }

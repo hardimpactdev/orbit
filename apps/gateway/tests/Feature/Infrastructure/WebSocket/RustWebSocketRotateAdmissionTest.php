@@ -2,17 +2,12 @@
 
 declare(strict_types=1);
 
-use App\Domain\Operations\OperationRequestFingerprint;
 use App\Domain\WebSocket\WebSocketAppIssuer;
 use App\Domain\WebSocket\WebSocketRegistry;
-use App\Http\Requests\Operations\StartsOperation;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\WebSocketRegistryOperation;
-use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
-use Illuminate\Http\Client\Request;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -31,61 +26,8 @@ beforeEach(function (): void {
     config()->set('orbit.rust_engine_socket', '/fixture/engine.sock');
 });
 
-function rustRotateReceipt(int $actorId): array
-{
-    return ['id' => 41, 'kind' => 'websocket.app_rotate', 'target_type' => 'websocket_revision', 'target_id' => 3,
-        'status' => 'queued', 'sequence' => 1,
-        'input' => ['registry_operation_id' => (string) Str::uuid(), 'epoch' => (string) Str::uuid(), 'revision' => 3,
-            'app' => ['id' => 11, 'name' => 'target', 'app_id' => 'id', 'key' => 'key', 'instance_ids' => [],
-                'instance_rollout' => ['state' => 'configuration_stored', 'instance_ids' => [], 'requires_env_sync' => true, 'requires_reload' => true]],
-            'caller_node_id' => $actorId]];
-}
-
-it('samples app and attachment presence in one statement and sends only replacement ciphertext', function (): void {
-    $app = app(WebSocketAppIssuer::class)->issue('target');
-    $oldSecret = $app->secret;
-    $version = app(WebSocketRegistry::class)->version();
-    $requestId = (string) Str::uuid();
-    $fingerprint = app(OperationRequestFingerprint::class)->make(
-        $this->gateway, 'websocket:app:rotate', ['websocket_app' => 'target'], '[]',
-        new StartsOperation('websocket.app_rotate', bindCaller: true),
-    );
-    $queries = [];
-    DB::listen(static function (QueryExecuted $query) use (&$queries): void {
-        if (str_contains($query->sql, 'websocket_apps') || str_contains($query->sql, 'websocket_app_targets')) {
-            $queries[] = strtolower(trim($query->sql));
-        }
-    });
-    Http::fake(['http://127.0.0.1/api/v1/websocket-apps/target/rotate' => function (Request $request) use ($oldSecret, $requestId, $fingerprint) {
-        expect($request->method())->toBe('POST')
-            ->and($request->header('X-Orbit-Request-Id'))->toBe([$requestId])
-            ->and($request->header('X-Orbit-Ingress-Fingerprint'))->toBe([$fingerprint])
-            ->and($request->header('Idempotency-Key'))->toBe(['rotate-key']);
-        $body = $request->data();
-        expect(array_keys($body))->toBe(['actor_node_id', 'registry_key', 'operation_version', 'version_deprecated', 'secret_ciphertext'])
-            ->and($body['actor_node_id'])->toBe($this->gateway->id)->and($body['operation_version'])->toBe(1);
-        $replacement = Crypt::decrypt($body['secret_ciphertext'], false);
-        expect(strlen($replacement))->toBe(40)
-            ->and($replacement !== $oldSecret)->toBeTrue()
-            ->and(str_contains($request->body(), $oldSecret) || str_contains($request->body(), $replacement))->toBeFalse();
-
-        return Http::response(['data' => rustRotateReceipt($this->gateway->id)], 202);
-    }]);
-
-    $this->postJson('/api/v1/websocket-apps/target/rotate', [], [
-        'Idempotency-Key' => 'rotate-key', 'X-Orbit-Request-Id' => $requestId,
-    ])->assertAccepted()->assertHeader('X-Orbit-Request-Id', $requestId)
-        ->assertJsonPath('data.input.app.instance_rollout.requires_env_sync', true)
-        ->assertJsonPath('data.input.app.instance_rollout.requires_reload', true)
-        ->assertJsonMissingPath('data.input.app.secret_ciphertext');
-    expect($queries)->toHaveCount(1)
-        ->and(str_contains($queries[0], 'select exists') && str_contains($queries[0], 'websocket_app_targets'))->toBeTrue()
-        ->and(str_contains($queries[0], 'secret'))->toBeFalse();
-    expect($app->fresh()->credential_generation)->toBe(1)->and(app(WebSocketRegistry::class)->version())->toBe($version)
-        ->and(Operation::query()->count())->toBe(0);
-});
-
-it('keeps unkeyed, reserved, and other versions on stock admission', function (): void {
+it('uses stock rotation admission after switching the family back to PHP', function (): void {
+    config(['orbit.rust_families' => '']);
     Http::fake();
     app(WebSocketAppIssuer::class)->issue('unkeyed');
     app(WebSocketAppIssuer::class)->issue('gateway');
@@ -100,7 +42,8 @@ it('keeps unkeyed, reserved, and other versions on stock admission', function ()
     Http::assertNothingSent();
 });
 
-it('keeps a known attachment on stock before preparing any secret', function (): void {
+it('preserves the registry key conflict for an attached app after switchback', function (): void {
+    config(['orbit.rust_families' => '']);
     Http::fake();
     $app = app(WebSocketAppIssuer::class)->issue('attached');
     $projectId = DB::table('projects')->insertGetId([
@@ -120,29 +63,4 @@ it('keeps a known attachment on stock before preparing any secret', function ():
         ->assertConflict()->assertJsonPath('error.code', 'websocket.idempotency_conflict');
     Http::assertNothingSent();
     expect($app->fresh()->credential_generation)->toBe(1);
-});
-
-it('keeps exact public replay and reports selected drift or a bad rollout without a second write', function (): void {
-    $app = app(WebSocketAppIssuer::class)->issue('target');
-    config(['orbit.rust_families' => '']);
-    $key = ['Idempotency-Key' => 'original'];
-    $id = $this->postJson('/api/v1/websocket-apps/target/rotate', [], $key)->assertAccepted()->json('data.id');
-    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/fixture/websocket.sock']);
-    $invalid = rustRotateReceipt($this->gateway->id);
-    $invalid['input']['app']['instance_rollout']['requires_reload'] = false;
-    Http::fakeSequence('http://127.0.0.1/api/v1/websocket-apps/target/rotate')
-        ->push(['error' => ['code' => 'websocket.attachments_changed']], 409)
-        ->push(['data' => $invalid], 202)
-        ->pushFailedConnection();
-
-    $this->postJson('/api/v1/websocket-apps/target/rotate', [], $key)->assertAccepted()->assertJsonPath('data.id', $id);
-    $this->postJson('/api/v1/websocket-apps/elsewhere/rotate', [], $key)->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
-    $fresh = ['Idempotency-Key' => 'fresh'];
-    $this->postJson('/api/v1/websocket-apps/target/rotate', [], $fresh)
-        ->assertConflict()->assertJsonPath('error.code', 'websocket.attachments_changed');
-    $this->postJson('/api/v1/websocket-apps/target/rotate', [], $fresh)->assertInternalServerError();
-    $this->postJson('/api/v1/websocket-apps/target/rotate', [], $fresh)
-        ->assertServiceUnavailable()->assertJsonPath('error.code', 'websocket.gateway_unavailable');
-    Http::assertSentCount(3);
-    expect($app->fresh()->credential_generation)->toBe(2)->and(Operation::query()->count())->toBe(1);
 });

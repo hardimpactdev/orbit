@@ -114,6 +114,14 @@ jobs:
               sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
             fi
             assert_replay succeeded
+            mcp_request=$(jq -cn --arg key "$name" '{
+              jsonrpc:"2.0",id:1,method:"tools/call",
+              params:{name:"route-create",arguments:{domain:"new.parity.test",instance_id:1,"Idempotency-Key":$key}}
+            }')
+            mcp=$(request -H 'Content-Type: application/json' --data-binary "$mcp_request" http://10.231.0.1:18431/mcp)
+            jq -e --argjson id "$id" '
+              .result | select(.isError != true) | .content[0].text | fromjson | .operation.id == $id
+            ' <<<"$mcp" >/dev/null
             after=$(site new.parity.test)
             sibling_after=$(site unused.parity.test)
             catalog=$(sqlite3 -cmd '.timeout 5000' -json "$db" 'SELECT domain, publication, status FROM routes ORDER BY domain')
@@ -121,7 +129,7 @@ jobs:
             signed_receipts=$([[ $receipts -gt 0 ]] && echo true || echo false)
             jq -cSn --argjson admission "$admission" --argjson terminal "$terminal" --argjson catalog "${catalog:-[]}" \
               --arg before "$before" --arg after "$after" --arg sibling_before "$sibling_before" --arg sibling_after "$sibling_after" \
-              --argjson signed_receipts "$signed_receipts" '{$admission,$terminal,$catalog,$before,$after,$sibling_before,$sibling_after,$signed_receipts}' | tee "$dir/observation.json"
+              --argjson signed_receipts "$signed_receipts" '{$admission,$terminal,$catalog,$before,$after,$sibling_before,$sibling_after,$signed_receipts,mcp_replay:true}' | tee "$dir/observation.json"
           PROOF
   - name: live result
     dependsOn: [{step: observe, condition: {type: succeeded}}]
@@ -134,6 +142,7 @@ jobs:
         && steps.observe.outputs.stdout.trim().contains('"sibling_after":"unserved"')
         && steps.observe.outputs.stdout.trim().contains('"admission":[202,"queued","route.create"]')
         && steps.observe.outputs.stdout.trim().contains('"signed_receipts":true')
+        && steps.observe.outputs.stdout.trim().contains('"mcp_replay":true')
         && steps.observe.outputs.stdout.trim().contains('"catalog":[{"domain":"new.parity.test","publication":"private","status":"active"}]')
         && steps.observe.outputs.stdout.trim().contains('"status":"succeeded"')
       message: Route admission, terminal result, catalog or trusted HTTPS differed from the scenario.

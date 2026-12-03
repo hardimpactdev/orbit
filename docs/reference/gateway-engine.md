@@ -229,6 +229,10 @@ Each flow declares what the engine needs of its kind beside its steps (`EngineDe
 
 Keyed Route create, update, destroy and target-set requests replay through the PHP Gateway before Rust admission captures a fresh plan. Both open and terminal Operations replay as HTTP 202.
 
+Rust admission can use `route_publication::certificates` and `route_publication::caddy` to capture a Node's current and prospective publication in its writer transaction. The caller supplies the qualified topology, effective PHP sockets, and extension sites. The renderer checks the Node's publication holds, applies planned role leaf additions and withdrawals to the stored certificate markers in memory, and produces the whole Caddyfile with its version and listener addresses.
+
+Certificate capture reads and hashes the public Orbit root and records the admitted leaf domain, version, and placement. The Gateway signer retains custody of the CA key. The PHP parity fixtures cover role publication, a Cluster Router transition, and a reserved registration Route.
+
 ### route.create
 
 The engine runs the admitted `route_create` plan as host catalogue primitives that the Gateway composes ([route create](/cli/route/create#proposed-executor-path)). The steps keep the Route holds and the waiting-create Caddyfile refresh. They run in this order:
@@ -890,6 +894,10 @@ Tool and Cluster writes enter the PHP controllers, which validate the request an
 To record changes to the agent role in Rust, include `node_roles` in `ORBIT_RUST_FAMILIES`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles family enabled so the Gateway publishes committed notices through its normal broadcaster.
 
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
+
+With the `websocket` family enabled, PHP relays app creation, app destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb. A fresh create returns `websocket.gateway_unavailable` if the private worker cannot answer.
+
+With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.
 
