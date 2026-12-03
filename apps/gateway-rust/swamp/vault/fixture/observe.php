@@ -41,7 +41,12 @@ function mcpOperationId(string $base, string $tool, string $key, array $fields =
     $reply = Http::acceptJson()->withoutRedirecting()->timeout(6)->withOptions(['verify' => "$base/root.pem", 'proxy' => ''])
         ->post('https://127.0.0.2:18443/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
             'params' => ['name' => $tool, 'arguments' => ['Idempotency-Key' => $key, ...$fields]]]);
-    verify($reply->ok() && $reply->json('result.isError') !== true, 'mcp-operation');
+    if (! $reply->ok() || $reply->json('result.isError') === true) {
+        $content = $reply->json('result.content.0.text');
+        $error = is_string($content) ? (json_decode($content, true)['error']['code'] ?? null) : null;
+        $safe = is_string($error) && preg_match('/^[a-z_.]{1,60}$/D', $error) === 1 ? $error : 'unavailable';
+        throw new VaultFixtureFailure("mcp-operation-{$reply->status()}-{$safe}");
+    }
     $content = $reply->json('result.content.0.text');
     verify(is_string($content), 'mcp-content');
     $receipt = json_decode($content, true, flags: JSON_THROW_ON_ERROR);
@@ -146,9 +151,9 @@ try {
     $password = bin2hex(random_bytes(24));
     $database = DatabaseConnection::query()->create(['slug' => 'vault-proof-database', 'driver' => 'pgsql', 'host' => 'proof-database.orbit',
         'database' => 'proof', 'port' => 5432, 'username' => 'proof', 'password' => $password]);
-    $sync = api($base, 'vault/sync', 'POST');
-    $syncId = $sync->json('data.id');
-    verify($sync->status() === 202 && is_int($syncId), 'ordinary-sync-admission');
+    $syncId = mcpOperationId($base, 'vault-sync', 'vault-initial-sync');
+    $sync = api($base, 'vault/sync', 'POST', key: 'vault-initial-sync');
+    verify($sync->status() === 202 && $sync->json('data.id') === $syncId, 'ordinary-sync-replay');
     $settledSync = awaitOperation($base, $syncId);
     [$items, $trash] = $observe();
     $marker = 'database-connection:'.$database->id;
