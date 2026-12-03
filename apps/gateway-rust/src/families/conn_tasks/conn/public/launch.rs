@@ -39,7 +39,7 @@ trait InstanceAdmission {
         tx: &mut AnyTransaction<'_>,
         instance: i64,
         process: i64,
-        definition: i64,
+        definition: &str,
     ) -> impl Future<Output = laravel::Result<Option<serde_json::Value>>> + Send;
 }
 
@@ -91,7 +91,7 @@ impl InstanceAdmission for SharedInstanceAdmission {
         _tx: &mut AnyTransaction<'_>,
         _instance: i64,
         _process: i64,
-        _definition: i64,
+        _definition: &str,
     ) -> laravel::Result<Option<serde_json::Value>> {
         Ok(None)
     }
@@ -480,7 +480,7 @@ mod tests {
             _tx: &mut AnyTransaction<'_>,
             _instance: i64,
             _process: i64,
-            _definition: i64,
+            _definition: &str,
         ) -> laravel::Result<Option<serde_json::Value>> {
             Ok(Some(
                 json!({"id": 8, "name": "orbit-web.service", "content": "updated unit"}),
@@ -516,10 +516,10 @@ mod tests {
                 "insert into instances values (4,2,'owned-clone',17,'source_resolved')",
                 "create table conn_environments (id integer primary key, instance_id integer, node_id integer, environment_id text)",
                 "insert into conn_environments values (3,4,17,'owned-environment')",
-                "create table processes (id integer primary key, owner_type text, owner_id integer, status text, source_definition_id integer)",
-                "insert into processes values (8,'instance',4,'failed',11)",
-                "create table process_definitions (id integer primary key, project_id integer, environments text)",
-                "insert into process_definitions values (11,2,'[\"development\"]')",
+                "create table processes (id integer primary key, owner_type text, owner_id integer, status text, source_definition_id text)",
+                "insert into processes values (8,'instance',4,'failed','875bda62-dc3d-4706-89f2-4a855d35bd43')",
+                "create table process_definitions (id text primary key, project_id integer, environments text)",
+                "insert into process_definitions values ('875bda62-dc3d-4706-89f2-4a855d35bd43',2,'[\"development\"]')",
                 "create table conn_profile_bindings (node_id integer, conn_profile_id integer)",
                 "insert into conn_profile_bindings values (17,6)",
                 "create table operations (id integer primary key, operation_version integer, child_versions text, kind text,

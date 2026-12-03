@@ -330,7 +330,7 @@ async fn definition_changed(
     #[derive(laravel::db::FromRow)]
     struct Process {
         status: String,
-        source_definition_id: Option<i64>,
+        source_definition_id: Option<String>,
     }
     let record = tx
         .query(
@@ -352,15 +352,15 @@ async fn definition_changed(
             "select id from process_definitions where id = ? and project_id = ?
             and exists (select 1 from json_each(environments) where value = 'development')",
         )
-        .bind(definition)
+        .bind(&definition)
         .bind(project)
-        .scalar::<i64>()
+        .scalar::<String>()
         .await?;
     if active.is_none() {
         return Ok(true);
     }
     let expected = instances
-        .development_retry_unit(tx, instance, process_id, definition)
+        .development_retry_unit(tx, instance, process_id, &definition)
         .await?;
     Ok(expected
         .as_ref()
