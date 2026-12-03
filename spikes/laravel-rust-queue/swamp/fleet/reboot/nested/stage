@@ -142,10 +142,10 @@ run_owner() (
     proof_dir=spikes/laravel-rust-queue/swamp/fleet/reboot
     orbit tee "$base/proof.yaml" >/dev/null <"$proof_dir/proof.yaml"
     orbit tee "$base/bus.php" >/dev/null <spikes/laravel-rust-queue/swamp/node/worker_known_hosts/nested/bus.php
-    git archive aeabf1f6fa apps/gateway packages/php-sdk swamp | orbit tar -xf - -C "$base/source"
+    revision=aeabf1f6fa
+    if [[ $owner == rust ]]; then revision=$(git rev-parse HEAD); fi
+    git archive "$revision" apps/gateway packages/php-sdk swamp | orbit tar -xf - -C "$base/source"
     if [[ $owner == rust ]]; then
-        tar -cf - apps/gateway/app/Actions/Fleet/AdmitFleetRebootAction.php apps/gateway/app/Infrastructure/Engine/RustEngineWorker.php \
-            apps/gateway/app/Domain/Fleet/RustFleetReboot.php apps/gateway/config/orbit.php | orbit tar -xf - -C "$base/source"
         objcopy --strip-debug "$worker_binary" "$private/worker"
         orbit tee "$base/worker" >/dev/null <"$private/worker"
         orbit chmod 700 "$base/worker"
