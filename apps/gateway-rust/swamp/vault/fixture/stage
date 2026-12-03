@@ -54,6 +54,13 @@ if [[ $mode == pair ]]; then
     remote chmod 700 "$base/bundle/worker" "$base/bundle/nats"
     git archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/rust"
 fi
+# The release's generated MCP manifest is ignored by Git and absent from both source archives.
+manifest="$root/apps/gateway/resources/mcp/tools.json"
+test -s "$manifest"
+for owner in stock-php rust; do
+    if [[ $owner == rust && $mode == stock-only ]]; then continue; fi
+    remote sh -ec 'umask 077; mkdir -p "$1"; cat >"$1/tools.json"' _ "$base/bundle/$owner/apps/gateway/resources/mcp" <"$manifest"
+done
 git archive "$stock" swamp/workflows/workflow-operation-vault-{setup,sync,teardown}.yaml swamp/extensions/behaviors/operations/vault-sync     | remote tar -xf - --strip-components=1 -C "$base/bundle/stock-swamp"
 
 grants=$(mktemp -d)
