@@ -72,6 +72,7 @@ final readonly class RouteRustFamily
 
             'project:maintenance:inspect' => ['project', 'project.detect'],
             'project:maintenance:routine' => ['project', 'project.routine'],
+            'project:pr-merge' => ['project', 'project.pr_merge'],
         ],
     ];
 
