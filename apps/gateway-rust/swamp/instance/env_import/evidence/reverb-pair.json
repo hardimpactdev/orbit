@@ -1,0 +1,211 @@
+{
+  "scenario_id": "instance-environment-import-reverb",
+  "php_vs_rust_parity": true,
+  "php": {
+    "scenario_id": "host-env-import-adopts-owned-file",
+    "run_id": "c60bcebf-0566-4108-9e12-6c5929d6b2d8",
+    "php_build": "22997c637db109b6e1445c7f912e603d0c6092cd",
+    "owner": "php",
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "46fab824-dc75-4048-9894-ca9981d98555",
+    "http_status": 202,
+    "public_result": {
+      "instance_id": 1,
+      "operation": "import",
+      "changed": true,
+      "key_count": 2
+    },
+    "accepted_to_terminal_ms": 8842,
+    "checks": {
+      "public_result_matches": true,
+      "vault_copy_absent": true,
+      "owned_regular_file": true,
+      "file_digest_unchanged": true,
+      "stored_value_encrypted": true,
+      "existing_value_preserved": true,
+      "public_results_value_free": true,
+      "staging_absent": true
+    },
+    "reverb": {
+      "activity.created": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "env:import",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "activity.updated": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "env:import",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": 2,
+          "error_code": null,
+          "duration_ms": 0,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "operation.created": [
+        {
+          "id": 1,
+          "kind": "instance.env_import",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null
+        }
+      ],
+      "operation.updated": [
+        {
+          "id": 1,
+          "kind": "instance.env_import",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": 5,
+          "current_step": null
+        }
+      ]
+    },
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "host-env-import-adopts-owned-file",
+    "run_id": "813beb10-c20f-48c5-8058-7ba853e9fb6f",
+    "php_build": "0b686fce70808eb6dcf1e072fc982c66766c6a29",
+    "owner": "rust",
+    "rust_source": "0b686fce70808eb6dcf1e072fc982c66766c6a29",
+    "rust_binary_sha256": "98e6f24531cb44e75b369cd13bc02b69b101da84db4dfb394936d006851f65d4",
+    "executor_sha256": "6a6a6528fc732e269fe2259c739e7ff0c8b6f4ce87635430738cc126a41c159c",
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "public_result": {
+      "instance_id": 1,
+      "operation": "import",
+      "changed": true,
+      "key_count": 2
+    },
+    "point_reads": 2,
+    "accepted_to_terminal_ms": 2297,
+    "checks": {
+      "public_result_matches": true,
+      "vault_copy_absent": true,
+      "owned_regular_file": true,
+      "file_digest_unchanged": true,
+      "stored_value_encrypted": true,
+      "existing_value_preserved": true,
+      "public_results_value_free": true,
+      "staging_absent": true,
+      "mcp_replays_same_operation": true,
+      "request_id_unknown": true,
+      "unknown_error": true,
+      "request_id_inactive": true,
+      "inactive_error": true,
+      "request_id_no_access": true,
+      "no_access_error": true,
+      "request_id_invalid": true,
+      "invalid_error": true,
+      "request_id_outage": true,
+      "outage_error": true,
+      "request_id_rollback": true,
+      "php_switchback_replays_same_operation": true,
+      "one_activity_per_request": true,
+      "rust_served_http_and_mcp": true,
+      "idempotent_replay": true,
+      "owner_bound_at_public_admission": true,
+      "guarded_read_confirmed": true,
+      "sealed_ranges_removed": true
+    },
+    "reverb": {
+      "activity.created": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "env:import",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "activity.updated": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "env:import",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": 2,
+          "error_code": null,
+          "duration_ms": 0,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "operation.created": [
+        {
+          "id": 1,
+          "kind": "instance.env_import",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null
+        }
+      ],
+      "operation.updated": [
+        {
+          "id": 1,
+          "kind": "instance.env_import",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": 5,
+          "current_step": null
+        }
+      ]
+    },
+    "leftovers": 0
+  }
+}
