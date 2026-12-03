@@ -256,9 +256,41 @@ pub(in crate::families) fn guard_input(
         }))
         .ok()
     };
+    let guarded_peers = || -> Option<Value> {
+        let peer = steps.iter().find(|peer| peer.name == "apply-hub-peers")?;
+        let link: HubLink = serde_json::from_value(output("read-hub-link")?).ok()?;
+        let key = output("read-hub-key")?;
+        let admitted = serde_json::from_value(expected("read-hub-peers")["peers"].clone()).ok()?;
+        let live = serde_json::from_value(output("read-hub-peers")?["peers"].clone()).ok()?;
+        let order = serde_json::from_value(json!({
+            "action": peer.action,
+            "node": peer.node_id.to_string(),
+            "target": peer.target,
+            "operation": format!("{id}:{}", peer.name),
+            "nonce": "000102030405060708090a0b0c0d0e0f",
+            "expires_ms": crate::engine::now_ms() + 8_000,
+        }))
+        .ok()?;
+        Some(
+            peer_update(
+                order,
+                expected("read-hub-key")["public_key"].as_str()?,
+                key["public_key"].as_str(),
+                &link,
+                u16::try_from(expected("read-hub-link")["listen_port"].as_u64()?).ok()?,
+                plan["steps"][&peer.name]["input"]["departing_key"].as_str()?,
+                &admitted,
+                &live,
+            )
+            .ok()?
+            .input,
+        )
+    };
     let input = &spec["input"];
     match step.name.as_str() {
         "ensure-hub-config" => {
+            // Refuse an oversized guarded peer order before changing either Hub file.
+            guarded_peers()?;
             let admitted = revision(expected("read-hub-config"))?;
             let observed = serde_json::from_value(output("read-hub-config")?).ok()?;
             let mut guarded = hub_config_update(&admitted, &observed, &admitted.sha256).ok()?;
@@ -270,36 +302,7 @@ pub(in crate::families) fn guard_input(
             let observed = serde_json::from_value(output("read-peer-file")?).ok()?;
             peer_file_removal(input["path"].as_str()?, &admitted, &observed).ok()
         }
-        "apply-hub-peers" => {
-            let link: HubLink = serde_json::from_value(output("read-hub-link")?).ok()?;
-            let key = output("read-hub-key")?;
-            let admitted =
-                serde_json::from_value(expected("read-hub-peers")["peers"].clone()).ok()?;
-            let live = serde_json::from_value(output("read-hub-peers")?["peers"].clone()).ok()?;
-            let order = serde_json::from_value(json!({
-                "action": step.action,
-                "node": step.node_id.to_string(),
-                "target": step.target,
-                "operation": format!("{id}:{}", step.name),
-                "nonce": "000102030405060708090a0b0c0d0e0f",
-                "expires_ms": crate::engine::now_ms() + 8_000,
-            }))
-            .ok()?;
-            Some(
-                peer_update(
-                    order,
-                    expected("read-hub-key")["public_key"].as_str()?,
-                    key["public_key"].as_str(),
-                    &link,
-                    u16::try_from(expected("read-hub-link")["listen_port"].as_u64()?).ok()?,
-                    input["departing_key"].as_str()?,
-                    &admitted,
-                    &live,
-                )
-                .ok()?
-                .input,
-            )
-        }
+        "apply-hub-peers" => guarded_peers(),
         "publish-dns" => {
             let link = serde_json::from_value(output("verify-hub-link")?).ok()?;
             let remaining =
