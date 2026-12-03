@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:01:02Z",
+  "updated_at": "2026-12-03T02:03:48Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,11 +8,11 @@
     "implemented_operations": 113,
     "proven_operations": 111,
     "passed_swamp_baselines": 115,
-    "active_instances": 7,
+    "active_instances": 8,
     "running_subagents": 5,
-    "in_progress_families_count": 6,
-    "in_progress_operations_count": 12,
-    "reviewed_families_approved": 12
+    "in_progress_families_count": 8,
+    "in_progress_operations_count": 10,
+    "reviewed_families_approved": 13
   },
   "instances": [
     {
@@ -26,7 +26,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "18%",
-      "inner_pool_pct": "67%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "firewall",
         "route",
@@ -74,14 +74,14 @@
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "3e47cbd82d",
+      "head_sha": "701b70e491",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "26%",
-      "inner_pool_pct": "61%",
+      "inner_pool_pct": "59%",
       "owned_families": [
         "tasks",
         "project",
@@ -101,7 +101,7 @@
         }
       ],
       "completed_subagents_count": 10,
-      "summary": "`tasks.copy_turn` is proven and committed in `3a641e357c`. Both legs continued the exact guest thread, matched the result, and made no extra provider request on keyed replay. Cleanup found zero leftovers. `tasks.publish` now has the nested fleet slot."
+      "summary": "The Rust `publish` leg passed. It kept the matching draft, pushed the exact branch through the signed flow, and revoked the grant. The PHP leg is running now, with comparison and cleanup still pending."
     },
     {
       "name": "mig-process-schedule",
@@ -111,60 +111,58 @@
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "24%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "process",
         "schedule"
       ],
-      "active_families": [],
+      "active_families": [
+        "process",
+        "schedule"
+      ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 9,
-      "summary": " did not finish wiring the isolated fixture to execute them, so B1 and B2 still lack live success evidence. The final Opus re-review and approval record remain pending.  The branch is clean. No disposable fixtures were created, and disk usage stayed below 75%."
+      "summary": "I\u2019ll delegate both live proofs to one fresh Codex worker. The Opus review will follow the committed proof results."
     },
     {
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "73172f94d2",
+      "head_sha": "5e899347e2",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "29%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
       "active_families": [
         "instance"
       ],
-      "active_operations": [
-        "instance.complete",
-        "instance.create",
-        "instance.deploy",
-        "instance.php_index"
-      ],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "Complete\u2019s stock Create and Deploy both passed using the existing Incus daemon. The disposable default had the expected seed digests, and cleanup left the shared instance running. PHP Index\u2019s stock leg also passed. Its Rust leg is running now."
+      "summary": "lt executor passed PHP Index\u2019s capability check, and its stock seed prime succeeded. The measured refresh still selected PHP, so the pair remains unproven. I\u2019ve handed the live slot back to Complete while the PHP Index agent isolates the qualification refusal."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "b7a7123971",
+      "head_sha": "a9d805fe7d",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "59%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "instance"
       ],
@@ -186,8 +184,8 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "23%",
-      "inner_pool_pct": "58%",
+      "root_disk_pct": "24%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -233,7 +231,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "58%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "cluster",
         "tool",
@@ -272,13 +270,13 @@
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "1a1cb8170e",
+      "head_sha": "f8d2b5392e",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "59%",
+      "root_disk_pct": "58%",
       "inner_pool_pct": "58%",
       "owned_families": [
         "fleet",
@@ -290,8 +288,8 @@
       ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 34,
-      "summary": "onn Server diagnostic narrowed the failure to opening the fixture\u2019s system bus. The minimal Node image omitted the distro\u2019s `messagebus` account. I added that account to the disposable fixture and a preflight that checks systemd over D-Bus before Swamp starts."
+      "completed_subagents_count": 35,
+      "summary": "Opus approved the Gateway recheck at `de1e2041da`, and I committed the review record as `f8d2b5392e`. The fresh Conn Server fixture now passes the systemd D-Bus preflight. The paired run is continuing."
     }
   ],
   "in_progress_families": {
@@ -301,7 +299,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/analytics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "fleet": {
       "instance": "mig-instance-fleet",
@@ -309,7 +307,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "gateway": {
       "instance": "mig-instance-fleet",
@@ -317,7 +315,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "instance": {
       "instance": "mig-instance-shark",
@@ -325,7 +323,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "metrics": {
       "instance": "mig-core-ops-sabre",
@@ -333,7 +331,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/metrics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -341,7 +339,23 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Resume Node Remove from recovered Gateway work",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
+    },
+    "process": {
+      "instance": "mig-process-schedule",
+      "branch": "migration/process-schedule",
+      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
+      "activity": "Coordinator active on migration/process-schedule",
+      "status": "running",
+      "updated_at": "2026-12-03T02:03:48Z"
+    },
+    "schedule": {
+      "instance": "mig-process-schedule",
+      "branch": "migration/process-schedule",
+      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
+      "activity": "Coordinator active on migration/process-schedule",
+      "status": "running",
+      "updated_at": "2026-12-03T02:03:48Z"
     }
   },
   "in_progress_operations": {
@@ -365,24 +379,6 @@
       "branch": "migration/instance",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "instance.create": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
-    },
-    "instance.deploy": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
     },
     "instance.fleet": {
       "instance": "mig-instance-shark",
@@ -419,7 +415,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/metrics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "metrics.enable": {
       "instance": "mig-core-ops-sabre",
@@ -428,7 +424,7 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/metrics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     },
     "node.remove": {
       "instance": "mig-node-tool",
@@ -437,7 +433,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Resume Node Remove from recovered Gateway work",
       "status": "running",
-      "updated_at": "2026-12-03T02:01:02Z"
+      "updated_at": "2026-12-03T02:03:48Z"
     }
   },
   "family_reviews": {
@@ -546,6 +542,17 @@
         "firewall.rs lines 19-20 say managed and role protected entries are not reproduced, but protected_entries includes them."
       ],
       "branch": "feat/gateway-rust-migration"
+    },
+    "gateway": {
+      "schema_version": 1,
+      "family": "gateway",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T02:02:19Z",
+      "commit": "de1e2041da9dff8a5a371ab2dfa281e929f01b5a",
+      "blocking_findings": [],
+      "notes": "Reviewed retained rollback refusal parity, fencing, secret custody, and genuine paired Swamp evidence. Follow-up approved the added refusal and lease lifecycle tests.",
+      "branch": "migration/instance-fleet"
     },
     "process": {
       "schema_version": 1,

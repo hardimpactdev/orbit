@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T01:51:07Z",
+  "updated_at": "2026-12-03T02:03:48Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -976,7 +976,8 @@
           "Focused Incus test passed for grow-only root convergence and the refusal to alter incompatible or larger roots.",
           "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod.",
           "71 focused Gateway Pest tests with 701 assertions passed serially. Three Start planner tests cover config, egress, hostname rendering and readiness polling. The stopped write, bounded directory enumeration, guest runtime read and root growth primitive tests passed.",
-          "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers."
+          "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers.",
+          "Five focused Start planner tests passed on the resumed branch, including guarded guest settings and private host names, stopped boot preconditions, and enabled-unit ActiveState and Job readiness."
         ]
       },
       "kind": "instance.start",
