@@ -9,6 +9,7 @@ pub mod certificates;
 pub mod checkout;
 pub mod contributions;
 pub mod topology;
+pub mod withdrawal;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
 

@@ -419,7 +419,7 @@ fn unlink(read: FileRead, path: &str) -> Result<Option<Value>> {
 fn file(path: &str, content: &str, from: Option<String>, group: &str, mode: &str) -> Value {
     json!({"path":path,"content":{"blob":{"content":content}},"from_sha256":from,"owner":{"user":"root","group":group,"mode":mode}})
 }
-fn canonical_catalog(value: &mut Value) {
+pub(crate) fn canonical_catalog(value: &mut Value) {
     match value {
         Value::Array(a) if a.is_empty() => *value = json!({}),
         Value::Array(a) => a.iter_mut().for_each(canonical_catalog),
