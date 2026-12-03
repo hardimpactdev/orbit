@@ -30,6 +30,7 @@ mod task_execution_lock;
 pub(crate) mod task_group_cancel;
 mod task_live_cancel;
 pub mod task_operation_stop;
+pub(crate) mod task_pr_admission;
 pub(crate) mod task_subtask_cancel;
 pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
@@ -44,6 +45,7 @@ pub(super) fn register(routing: &mut Routing) {
     proof_pool_drain_admission::register(routing);
     task_cancel_admission::register(routing);
     task_complete_admission::register(routing);
+    task_pr_admission::register(routing);
     task_sync_admission::register(routing);
     project::register(routing);
     conn::public::register(routing);

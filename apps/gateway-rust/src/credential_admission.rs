@@ -121,6 +121,20 @@ pub(crate) enum Operation {
     TaskComplete {
         group: i64,
     },
+    TaskDependencyMerge {
+        group: i64,
+        publish_operation_id: i64,
+        head_sha: String,
+    },
+    TaskPrReady {
+        group: i64,
+        head_sha: String,
+        mode: String,
+    },
+    TaskPrMerge {
+        group: i64,
+        head_sha: String,
+    },
     TaskSync {
         group: i64,
     },
@@ -403,6 +417,49 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 };
             }
             Operation::TaskComplete { .. } => Ok(invalid()),
+            Operation::TaskDependencyMerge {
+                group,
+                publish_operation_id,
+                head_sha,
+            } if group > 0 && publish_operation_id > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_dependency_merge(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    publish_operation_id,
+                    head_sha,
+                )
+                .await
+            }
+            Operation::TaskDependencyMerge { .. } => Ok(invalid()),
+            Operation::TaskPrReady {
+                group,
+                head_sha,
+                mode,
+            } if group > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_pr_ready(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    head_sha,
+                    mode,
+                )
+                .await
+            }
+            Operation::TaskPrReady { .. } => Ok(invalid()),
+            Operation::TaskPrMerge { group, head_sha } if group > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_pr_merge(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    head_sha,
+                )
+                .await
+            }
+            Operation::TaskPrMerge { .. } => Ok(invalid()),
             Operation::TaskSync { group } => {
                 crate::families::conn_tasks::task_sync_admission::commit(
                     &request.request_id,

@@ -55,6 +55,64 @@ impl Worker {
     }
 }
 
+pub(crate) async fn has_workflow(id: &str, name: &str) -> bool {
+    let (Some(server), Some(token)) = (
+        std::env::var_os("SWAMP_SERVE_URL").filter(|value| !value.is_empty()),
+        std::env::var_os("SWAMP_SERVER_TOKEN_FILE").filter(|value| !value.is_empty()),
+    ) else {
+        return false;
+    };
+    let mut command = Command::new("swamp");
+    command
+        .args([
+            "workflow",
+            "get",
+            id,
+            "--json",
+            "--quiet",
+            "--no-telemetry",
+            "--server",
+        ])
+        .arg(server)
+        .arg("--token-file")
+        .arg(token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return false;
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        const MAX_OUTPUT: u64 = 131_072;
+        let mut output = Vec::new();
+        if stdout
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut output)
+            .await
+            .is_err()
+            || output.len() as u64 > MAX_OUTPUT
+            || !child.wait().await.is_ok_and(|status| status.success())
+        {
+            return false;
+        }
+        let Ok(reply) = serde_json::from_slice::<Value>(&output) else {
+            return false;
+        };
+        let outer = reply
+            .get("workflow")
+            .or_else(|| reply.get("data"))
+            .unwrap_or(&reply);
+        let workflow = outer.get("workflow").unwrap_or(outer);
+        workflow["id"].as_str() == Some(id) && workflow["name"].as_str() == Some(name)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn run(args: &[&str], deleting_workflow: Option<&str>) -> bool {
     let (Some(server), Some(token)) = (
         std::env::var_os("SWAMP_SERVE_URL").filter(|value| !value.is_empty()),

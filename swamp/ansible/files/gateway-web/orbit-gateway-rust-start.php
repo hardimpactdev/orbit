@@ -139,6 +139,7 @@ try {
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
+        'ORBIT_DEPENDENCY_DETECTION_SERVICES_NODE_ID' => (string) (config('dependency_detection.services_node_id') ?? ''),
         'ORBIT_RUST_METRICS_PACKAGE_VERSIONS' => json_encode(config('metrics.rust_package_versions'), JSON_THROW_ON_ERROR),
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
@@ -170,6 +171,9 @@ try {
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
         $environment['ORBIT_TASKS_PR_MODE'] = config()->string('orbit.tasks.pr_mode');
+        $environment['ORBIT_DEPENDENCY_MERGE_PROJECTS_JSON'] = json_encode(config('dependency_merge.projects', []), JSON_THROW_ON_ERROR);
+        $environment['ORBIT_TASK_PR_REVIEWER'] = (string) (config('task_pull_requests.reviewer') ?? '');
+        $environment['ORBIT_RUST_TASKS_PR_READY_REPOSITORIES'] = implode(',', config()->array('task_pull_requests.controlled_ready_repositories'));
         foreach (['implementer', 'reviewer'] as $role) {
             foreach (['provider', 'model', 'effort'] as $field) {
                 $environment['ORBIT_TASKS_COPY_'.strtoupper($role).'_'.strtoupper($field)] = config()->string("orbit.tasks.copy_agents.{$role}.{$field}");

@@ -451,7 +451,7 @@ fn read_token(reply: &Value, permission: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn check_state(rows: &[Value], head: &str) -> &'static str {
+pub(crate) fn check_state(rows: &[Value], head: &str) -> &'static str {
     if rows.is_empty() {
         "missing"
     } else if rows

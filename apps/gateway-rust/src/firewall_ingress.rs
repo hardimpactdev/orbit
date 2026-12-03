@@ -237,7 +237,17 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
-            ("/api/v1/tasks/", &["sync", "cancel", "complete"][..]),
+            (
+                "/api/v1/tasks/",
+                &[
+                    "sync",
+                    "cancel",
+                    "complete",
+                    "dependency-merge",
+                    "pr-ready",
+                    "pr-merge",
+                ][..],
+            ),
             (
                 "/api/v1/projects/",
                 &["maintenance/inspect", "maintenance/routine", "pr-merge"][..],

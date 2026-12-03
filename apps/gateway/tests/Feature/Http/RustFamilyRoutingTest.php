@@ -612,6 +612,29 @@ it('forwards task complete unchanged when tasks family is enabled', function ():
     expect(Activity::query()->where('command', 'task:complete')->count())->toBe(0);
 });
 
+it('forwards task PR ready, PR merge, and dependency merge unchanged when tasks family is enabled', function (string $action, array $body, string $command): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        "http://127.0.0.1/api/v1/tasks/72/{$action}" => Http::response([
+            'data' => ['id' => 901, 'status' => 'queued'],
+        ], 202),
+    ]);
+
+    $this->postJson("/api/v1/tasks/72/{$action}", $body, ['Idempotency-Key' => "{$action}:72"])
+        ->assertAccepted()
+        ->assertJsonPath('data.id', 901);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === "http://127.0.0.1/api/v1/tasks/72/{$action}"
+        && $request->data() === $body
+        && $request->hasHeader('Idempotency-Key', "{$action}:72")
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', $command)->count())->toBe(0);
+})->with([
+    'pr-ready' => ['pr-ready', ['head_sha' => str_repeat('a', 40), 'mode' => 'manual'], 'task:pr-ready'],
+    'pr-merge' => ['pr-merge', ['head_sha' => str_repeat('a', 40)], 'task:pr-merge'],
+    'dependency-merge' => ['dependency-merge', ['publish_operation_id' => 12, 'head_sha' => str_repeat('a', 40)], 'task:dependency-merge'],
+]);
+
 it('forwards database server creation input unchanged', function (string $driver): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));

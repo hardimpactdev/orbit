@@ -38,7 +38,7 @@ install -d -o orbit -g orbit -m 0700 "$proof/forge-ini"
 cat /etc/ssl/certs/ca-certificates.crt "$proof/ca.crt" >"$proof/forge-ca.pem"
 printf 'curl.cainfo=%s/forge-ca.pem\n' "$proof" >"$proof/forge-ini/99-forge.ini"
 chown orbit:orbit "$proof/forge-ca.pem" "$proof/forge-ini/99-forge.ini" "$proof/forge.key"
-python3 "$root/apps/gateway-rust/swamp/project/forge-fixture.py" "$proof/forge.port" \
+python3 "${FORGE_SCRIPT:-$root/apps/gateway-rust/swamp/project/forge-fixture.py}" "$proof/forge.port" \
     --cert "$proof/forge.crt" --key "$proof/forge.key" >"$proof/forge.log" 2>&1 &
 forge_pid=$!
 timeout 5 bash -c 'until test -s "$1"; do sleep .1; done' _ "$proof/forge.port"
