@@ -233,6 +233,20 @@ it('names a refused environment file, its content and an unchecked content with 
     'typed read of an error' => ['Read the .env check', 'tasks.publish_secret_unchecked', 'tasks.publish_secret_unchecked'],
 ]);
 
+it('projects bundle failures onto the publish operation', function (string $step, string $detail, string $code): void {
+    [$group, $operation, $run] = runningCopyPublish();
+    $projected = app(TaskPublishProjection::class)->apply($operation, ['run_id' => $run, 'status' => 'failed', 'started_at' => now()->subMinute()->toIso8601String(),
+        'finished_at' => now()->toIso8601String(), 'failure' => ['failed_step' => $step, 'detail' => $detail]]);
+
+    expect($projected->error_code)->toBe($code)->and($projected->result)->toBe(['error_code' => $code])
+        ->and($projected->state['native_failure']['detail'])->toBe($detail)->and($group->refresh()->pr_url)->toBeNull();
+})->with([
+    ['Check the fetch', 'Git prerequisite fetch failed: fatal: remote error: upload-pack: not our ref '.str_repeat('f', 40), 'tasks.publish_prerequisite_missing'],
+    ['Fetch the start commit', 'Command exited with code 128', 'tasks.publish_prerequisite_missing'],
+    ['Read bundle prerequisites', 'Invalid bundle header', 'tasks.publish_bundle_invalid'],
+    ['Import the bundle', 'fatal: early EOF', 'tasks.publish_bundle_invalid'],
+]);
+
 it('names the copy check\'s and the base check\'s refusal with its code and its paths, lines and secret names, and nothing is pushed', function (string $step, ?string $detail, array $result): void {
     [$group, $check] = copyPublishWorld();
     $operation = app(TaskPublishIntent::class)->start($group, StartTaskPublishData::from(['check' => $check->id]), 'test', null);

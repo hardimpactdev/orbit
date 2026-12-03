@@ -296,8 +296,39 @@ jobs:
     - step: Export the copy
       condition: {type: succeeded}
     writes: true
-  - name: Fetch the start commit
-    # The exported bundle is bounded to start..candidate: fetch the recorded start commit from origin before verifying and importing it.
+  - name: Read bundle prerequisites
+    labels: {role: swamp}
+    queueTimeout: 30
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: ${{ "task-publish-prerequisites-" + string(inputs.intent.node_id) }}
+      methodName: execute
+      inputs:
+        run: |
+          set -eu
+          export LC_ALL=C
+          ids="$ORBIT_REPOSITORY/prerequisites"
+          printf '%s\n' "$ORBIT_START" >"$ids"
+          if [ "$ORBIT_START" != "$ORBIT_COMMIT" ]; then
+            timeout 30 git -C "$ORBIT_REPOSITORY" bundle list-heads "$ORBIT_BUNDLE" >/dev/null 2>&1
+            # The bundle header ends at the blank line. Only the object ID of a prerequisite (-oid subject) leaves it.
+            awk -v width="${#ORBIT_START}" '/^$/ {exit} /^-/ {
+              id = substr($1, 2); if (length(id) != width || id ~ /[^0-9a-f]/) exit 1; print id
+            }' "$ORBIT_BUNDLE" >>"$ids"
+          fi
+          sort -u -o "$ids" "$ids"
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
+          ORBIT_BUNDLE: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/candidate.bundle" }}
+          ORBIT_START: ${{ inputs.intent.workspace.start }}
+          ORBIT_COMMIT: ${{ inputs.intent.commit }}
+    dependsOn:
+    - {step: Init the bare repo, condition: {type: succeeded}}
+    writes: true
+  - name: Fetch the prerequisites
     labels:
       role: swamp
     queueTimeout: 30
@@ -307,10 +338,15 @@ jobs:
       behaviorName: ${{ ("task-publish-start-" + string(inputs.intent.node_id) + "-" + string(inputs.intent.group_id)).split(".").join("-") }}
       methodName: execute
       inputs:
-        run: >-
-          set -eu;
-          timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags --no-write-fetch-head --depth=1 -- "$ORBIT_REMOTE" "$ORBIT_START" 2>/dev/null;
-          git -C "$ORBIT_REPOSITORY" cat-file -e "$ORBIT_START^{commit}"
+        ignoreExitCode: true
+        run: |
+          set -eu
+          ids="$ORBIT_REPOSITORY/prerequisites"
+          awk '{print $1 ":refs/orbit/prerequisites/" $1}' "$ids" >"$ids.refspecs"
+          timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags --no-write-fetch-head --depth=1 --stdin -- "$ORBIT_REMOTE" <"$ids.refspecs"
+          while IFS= read -r id; do
+            git -C "$ORBIT_REPOSITORY" cat-file -e "$id^{commit}"
+          done <"$ids"
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
@@ -327,12 +363,20 @@ jobs:
           GIT_CONFIG_VALUE_3: ${{ vault.get(inputs.execution_secrets.read_authorization.vault, inputs.execution_secrets.read_authorization.key) }}
           ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
           ORBIT_REMOTE: ${{ inputs.intent.remote }}
-          ORBIT_START: '${{ inputs.intent.workspace.start }}'
     dependsOn:
-    - step: Init the bare repo
+    - step: Read bundle prerequisites
       condition:
         type: succeeded
     writes: true
+  - name: Check the fetch
+    labels: {role: swamp}
+    dependsOn:
+    - {step: Fetch the prerequisites, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["Fetch the prerequisites"].outputs.exitCode == 0'
+      message: '${{ "Git prerequisite fetch failed: " + steps["Fetch the prerequisites"].outputs.stderr }}'
+      severity: high
   - name: Import the bundle
     labels:
       role: swamp
@@ -343,18 +387,24 @@ jobs:
       behaviorName: ${{ ("task-publish-import-" + string(inputs.intent.node_id) + "-" + string(inputs.intent.group_id)).split(".").join("-") }}
       methodName: execute
       inputs:
-        run: >-
-          set -eu;
-          timeout 30 git -C "$ORBIT_REPOSITORY" bundle verify --quiet "$ORBIT_BUNDLE";
-          timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags "$ORBIT_BUNDLE" "$ORBIT_REF:refs/heads/candidate"
+        run: |
+          set -eu
+          if [ "$ORBIT_START" = "$ORBIT_COMMIT" ]; then
+            git -C "$ORBIT_REPOSITORY" update-ref refs/heads/candidate "$ORBIT_START"
+          else
+            timeout 30 git -C "$ORBIT_REPOSITORY" bundle verify --quiet "$ORBIT_BUNDLE"
+            timeout 60 git -C "$ORBIT_REPOSITORY" fetch --quiet --no-tags "$ORBIT_BUNDLE" "$ORBIT_REF:refs/heads/candidate"
+          fi
         env:
+          ORBIT_START: ${{ inputs.intent.workspace.start }}
+          ORBIT_COMMIT: ${{ inputs.intent.commit }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_NOSYSTEM: '1'
           ORBIT_REF: '${{ "refs/heads/" + inputs.intent.workspace.branch }}'
           ORBIT_BUNDLE: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/candidate.bundle" }}
           ORBIT_REPOSITORY: ${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}
     dependsOn:
-    - step: Fetch the start commit
+    - step: Check the fetch
       condition:
         type: succeeded
     writes: true
@@ -408,7 +458,7 @@ jobs:
         run: >-
           set -eu;
           base=$(git -C "$ORBIT_REPOSITORY" rev-parse -q --verify "$ORBIT_START:$ORBIT_PATH" || true);
-          commits=$(timeout 30 git -C "$ORBIT_REPOSITORY" rev-list "$ORBIT_START..refs/heads/candidate" --);
+          commits=$(timeout 30 git -C "$ORBIT_REPOSITORY" rev-list "$ORBIT_START..refs/heads/candidate" --not '--glob=refs/orbit/prerequisites/*' --);
           for commit in $commits; do
           held=$(git -C "$ORBIT_REPOSITORY" rev-parse -q --verify "$commit:$ORBIT_PATH" || true);
           if [ "$held" != "$base" ]; then echo tasks.publish_secret_path; exit 3; fi;
@@ -466,6 +516,7 @@ jobs:
           export LC_ALL=C
           work=$ORBIT_DIRECTORY/content
           mkdir "$work"
+          # The shallow start cannot reach older fork points. Exclude every bundle boundary as the full copy does.
           range="$ORBIT_START..refs/heads/candidate"
           repo() { git -C "$ORBIT_REPOSITORY" "$@"; }
           # The refusal line goes to a file of the scratch: Swamp keeps no stderr of a command step, "Read the .env check" reads it.
@@ -479,8 +530,8 @@ jobs:
             fi
           }
           first() {
-            repo log -m -t --reverse --format=%H --find-object="$1" "$range" -- >"$work/first"
-            repo log --reverse --format='%H %T' "$range" -- >>"$work/first"
+            repo log -m -t --reverse --format=%H --find-object="$1" "$range" --not '--glob=refs/orbit/prerequisites/*' -- >"$work/first"
+            repo log --reverse --format='%H %T' "$range" --not '--glob=refs/orbit/prerequisites/*' -- >>"$work/first"
             awk -v id="$1" 'NF == 1 { print; exit } $2 == id { print $1; exit }' "$work/first"
           }
           if [ ! -f "$ORBIT_FILE" ] || [ -L "$ORBIT_FILE" ]; then echo 'tasks.publish_secret_unchecked: the copy has no .env file' >&2; exit 1; fi
@@ -572,7 +623,7 @@ jobs:
           fi
           # The Club key of a nested-fleet copy counts as a value, also if the start tree holds it; a hit reads like any other.
           if [ -n "$ORBIT_NESTED" ]; then awk '{ sub(/\r$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } length($0) >= 8' "$work/club" >>"$work/checked"; fi
-          timeout 60 git -C "$ORBIT_REPOSITORY" rev-list --objects "$range" -- >"$work/objects"
+          timeout 60 git -C "$ORBIT_REPOSITORY" rev-list --objects "$range" --not '--glob=refs/orbit/prerequisites/*' -- >"$work/objects"
           # The copy check read the copy's own repository: its object set must be the one this bundle pushes.
           scanned=$(cut -d ' ' -f 1 "$work/objects" | sort -u | sha256sum | cut -d ' ' -f 1)
           if [ "$scanned" != "$ORBIT_SCANNED" ]; then echo 'tasks.publish_secret_unchecked: the copy check read another range' >&2; exit 1; fi

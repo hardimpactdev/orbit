@@ -33,8 +33,8 @@ const ssh = { target: { node_id: node, host: "10.6.0.7", user: "orbit", port: 22
 const workspace = { runtime: { project: "orbit-instances", name: "task-41" }, branch: "task-41", snapshot_id: "0b8a4c1e-5d1f-4c55-9d35-1c0f6a2b7e10" };
 const publish = (group: number) => ({ operation_id: 900 + group, intent: { group_id: group, instance_id: 500 + group, node_id: node, workspace, ssh_execution: ssh } });
 
-Deno.test("a publish names its group only for the content check, the import and the push", () => {
-  assertEquals(scoped("workflow-operation-task-publish.yaml", publish(41), publish(42)), ["Check the .env content", "Fetch the start commit", "Import the bundle", "Push the branch"]);
+Deno.test("a publish names its group only for the content check, fetch, import and push", () => {
+  assertEquals(scoped("workflow-operation-task-publish.yaml", publish(41), publish(42)), ["Check the .env content", "Fetch the prerequisites", "Import the bundle", "Push the branch"]);
 });
 
 Deno.test("the publish passes its group to every workspace phase", () => {

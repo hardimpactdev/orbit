@@ -54,8 +54,8 @@ sequenceDiagram
   %%> - starts one Swamp run on serve (Node 209)
   %%> Inputs:
   %%> - the commit, tree, branch `task-42`, default branch and the optional title and body
-  %%> - the vault key names of the token and Git authorization header, never their values; no token exists yet
-  %%> - for a task copy: the `.env` the Gateway renders from the Instance's stored values, as the vault copy `task-publish-environment-<operation>`; the agent cannot change it
+  %%> - the vault key names of the token and Git authorization header, never their values; the push token is minted after the checks
+  %%> - for a task copy: the `.env` the Gateway renders from the Instance's stored values, as the vault copy `task-publish-environment-<operation>`; the read credential for fetching prerequisites is stored at `task-publish-read-<operation>`; destroy removes both keys for each publish
   %%> - for a copy in the nested-fleet project: the Club key's one vault entry `nested-fleet-club-api-key`, which every nested start reads, when the Gateway holds a key
   GW-->>CLI: 202 Accepted<br/>task #5165
   %%> What you get:
@@ -70,7 +70,7 @@ sequenceDiagram
     %%> - the workspace phase reads the checkout as `agent` in the container through its Node; HEAD must be the checked commit
     SW->>N: Export the copy
     %%> How:
-    %%> - the workspace phase bundles the branch bounded to `^<start> <branch>` as `agent`, checks its head and tree against the candidate, and fetches it to this worker; the Node keeps no copy
+    %%> - the workspace phase bundles the branch bounded to `^<start> <branch>` as `agent`, checks its head and tree against the candidate, and fetches it to this worker; an empty range transfers only the check inputs
     %%> - the phase runs as the behavior `task-workspace-NODE-GROUP` for up to 1,800 s, so a publish of another group's copy on this Node never waits for its lock; the content check, import and push name their group too
     %%> - the Node also pulls the copy's `.env` as a regular file and fetches it beside the bundle; its bytes enter no result or log
     %%> - and the copy's proposed pull request body for the task branch, `.git/orbit/proposed-pr-bodies/task-GROUP.md`, when it is a regular file of at most 64 KiB: data, never run; without it the publish sends the caller's text
@@ -86,12 +86,18 @@ sequenceDiagram
   Note over SW: Init the bare repo
   %%> How:
   %%> - one bounded native command on the worker; no shipped script
-  SW->>GH: Fetch the start commit
+  Note over SW: Read bundle prerequisites
   %%> How:
-  %%> - fetches the recorded start commit (`--depth=1`) from origin into the scratch bare repository using the read-only `read_authorization` header so the bounded `start..candidate` bundle can be verified and imported
+  %%> - reads the prerequisite object IDs from the bundle header and includes the recorded start
+  SW->>GH: Fetch the prerequisites
+  %%> How:
+  %%> - fetches each required commit at depth one from origin with the read credential
+  Note over SW: Check the fetch
+  %%> How:
+  %%> - an unsuccessful fetch stops publication with `tasks.publish_prerequisite_missing` and Git’s diagnostic
   Note over SW: Import the bundle
   %%> How:
-  %%> - verifies the bounded bundle against the fetched start commit and imports it into `refs/heads/candidate`
+  %%> - verifies the bundle against all prerequisites and imports it into `refs/heads/candidate`; an invalid bundle fails with `tasks.publish_bundle_invalid`. For an empty range the worker sets the candidate ref to the fetched start
   Note over SW: Read bundle contents
   %%> How:
   %%> - one bounded native command on the worker; no shipped script

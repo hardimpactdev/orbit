@@ -608,8 +608,10 @@
                       if subprocess.run(git_argv + ['merge-base', '--is-ancestor', start, ref], capture_output=True, env=env,
                                         check=False, timeout=60).returncode != 0:
                           refuse('snapshot_mismatch')
-                      if start == candidate['head']:
-                          # A bundle cannot be empty: when candidate is start itself, include that single commit bounded by its parent(s).
+                      if start == head and 'worker_bundle' in request:
+                          return {'head': head, 'tree': candidate['tree'], 'changed': False}
+                      if start == head:
+                          # A Node export still hands its caller a bundle.
                           parents = text('rev-list', '--parents', '-n', '1', start).split()[1:]
                           bundle_args = ['^' + parent for parent in parents] + [ref]
                       else:
@@ -718,23 +720,26 @@
         prefix: orbit-task-export-
       register: workspace_export
       changed_when: false
-    - name: Copy the agent's bundle to the Node
-      ansible.builtin.command:
-        argv: [incus, --project, "{{ intent.runtime.project }}", file, pull,
-               "{{ intent.runtime.name }}{{ workspace_result.guest_bundle }}", "{{ workspace_export.path }}/branch.bundle"]
-        expand_argument_vars: false
-        stdin: ''
-        stdin_add_newline: false
-      changed_when: false
-    - name: Check the transferred bytes on the Node
-      ansible.builtin.stat:
-        path: "{{ workspace_export.path }}/branch.bundle"
-        checksum_algorithm: sha256
-      register: workspace_bundle_stat
-    - name: Verify the transferred bundle checksum
-      ansible.builtin.assert:
-        that: workspace_bundle_stat.stat.checksum == workspace_result.sha256
-        fail_msg: tasks.workspace_phase_failed
+    - name: Transfer the bundle when the export produced one
+      when: workspace_result.guest_bundle is defined
+      block:
+        - name: Copy the agent's bundle to the Node
+          ansible.builtin.command:
+            argv: [incus, --project, "{{ intent.runtime.project }}", file, pull,
+                   "{{ intent.runtime.name }}{{ workspace_result.guest_bundle }}", "{{ workspace_export.path }}/branch.bundle"]
+            expand_argument_vars: false
+            stdin: ''
+            stdin_add_newline: false
+          changed_when: false
+        - name: Check the transferred bytes on the Node
+          ansible.builtin.stat:
+            path: "{{ workspace_export.path }}/branch.bundle"
+            checksum_algorithm: sha256
+          register: workspace_bundle_stat
+        - name: Verify the transferred bundle checksum
+          ansible.builtin.assert:
+            that: workspace_bundle_stat.stat.checksum == workspace_result.sha256
+            fail_msg: tasks.workspace_phase_failed
     # The publish checks the candidate against the copy's .env on the worker. Its bytes never enter a result or a log.
     - name: Copy the copy's .env to the Node
       when: intent.worker_environment is defined
@@ -806,7 +811,7 @@
           {{ workspace_result | combine({'node_scratch': workspace_export.path, 'bundle': workspace_export.path ~ '/branch.bundle'}) }}
     # A publication takes the bundle to the worker, which pushes it; the Node keeps nothing.
     - name: Fetch the bundle to the worker
-      when: intent.worker_bundle is defined
+      when: intent.worker_bundle is defined and workspace_result.guest_bundle is defined
       ansible.builtin.fetch:
         src: "{{ workspace_export.path }}/branch.bundle"
         dest: "{{ intent.worker_bundle }}"
@@ -819,7 +824,7 @@
       ansible.builtin.file: { path: "{{ workspace_export.path }}", state: absent }
       changed_when: false
     - name: Return the worker bundle path
-      when: intent.worker_bundle is defined
+      when: intent.worker_bundle is defined and workspace_result.guest_bundle is defined
       ansible.builtin.set_fact:
         workspace_result: "{{ workspace_result | combine({'bundle': intent.worker_bundle}) }}"
   rescue:
