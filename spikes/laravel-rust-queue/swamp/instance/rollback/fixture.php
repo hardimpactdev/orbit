@@ -153,14 +153,19 @@ $evidence = [
 if ($owner === 'rust') {
     $steps = DB::table('operation_engine_steps')->where('operation_id', $operation->id)->get();
     $orders = $steps->whereNotNull('first_order_expires_ms');
-    fact($orders->isNotEmpty() && $orders->every(fn ($step) => $step->status === 'done' && $step->node_id === $guest['node_id']), 'signed_orders');
-    $milestones = [
-        'retained-php-extensions', 'publish-release', 'stop-live-worker-0', 'start-retained-worker-0',
-        'retained-public-probe-0', 'inventory-published', 'drain-send-queue-0', 'park-previous-release',
+    $reads = $steps->whereNull('first_order_expires_ms')->whereNotNull('first_sent_ms');
+    fact($orders->isNotEmpty() && $reads->isNotEmpty()
+        && $steps->every(fn ($step) => $step->status === 'done' && $step->node_id === $guest['node_id']), 'signed_steps');
+    $orderMilestones = ['publish-release', 'stop-live-worker-0', 'start-retained-worker-0', 'inventory-published', 'park-previous-release'];
+    $readMilestones = [
+        'retained-php-extensions', 'retained-public-probe-0', 'drain-send-queue-0',
         'final-inventory', 'final-selector', 'final-selected-guest', 'final-upstream',
     ];
-    fact(collect($milestones)->diff($orders->pluck('name'))->isEmpty(), 'signed_release_milestones');
+    fact(collect($orderMilestones)->diff($orders->pluck('name'))->isEmpty(), 'signed_release_order_milestones');
+    fact(collect($readMilestones)->diff($reads->pluck('name'))->isEmpty(), 'signed_release_read_milestones');
     $evidence['orders'] = $orders->count();
-    $evidence['signed_release_milestones'] = $milestones;
+    $evidence['reads'] = $reads->count();
+    $evidence['signed_release_order_milestones'] = $orderMilestones;
+    $evidence['signed_release_read_milestones'] = $readMilestones;
 }
 echo json_encode($evidence, JSON_THROW_ON_ERROR);
