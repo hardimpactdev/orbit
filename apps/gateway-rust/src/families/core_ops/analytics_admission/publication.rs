@@ -5,12 +5,29 @@ use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
 use crate::{
+    credential_admission,
     route_engine::invalid,
     route_publication::{
         catalog::{Config, StoredCatalog},
         contributions::Contributions,
     },
 };
+
+/// Fetch the affected Nodes' extension descriptors before claiming the SQLite writer.
+pub async fn contributions_from_worker(
+    request_id: &str,
+    caller: i64,
+    nodes: impl IntoIterator<Item = i64>,
+) -> laravel::Result<BTreeMap<i64, Contributions>> {
+    let mut contributions = BTreeMap::new();
+    for node in nodes {
+        if let std::collections::btree_map::Entry::Vacant(entry) = contributions.entry(node) {
+            entry
+                .insert(credential_admission::caddy_contributions(request_id, caller, node).await?);
+        }
+    }
+    Ok(contributions)
+}
 
 pub async fn capture(
     tx: &mut AnyTransaction<'_>,
@@ -111,7 +128,7 @@ mod tests {
                 gateway_checkout: "/srv/gateway", gateway_web: "/srv/web", gateway_home: file.path(),
                 gateway_release_node: None, websocket_port: 8790, activation: None,
             };
-            assert!(prospective(&mut tx, config, BTreeMap::new(), &[1]).await?.is_empty());
+            assert!(prospective(&mut tx, config, contributions_from_worker("test", 7, []).await?, &[1]).await?.is_empty());
             let state = tx.query("select json_array(status,sites_published,transition_node_id,transition_cluster_id,replacement_step)
                 from routes where id=1").scalar::<String>().await?.unwrap();
             assert_eq!(serde_json::from_str::<Value>(&state)?, json!(["pending",0,10,20,null]));
