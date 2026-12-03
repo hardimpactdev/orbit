@@ -14,3 +14,5 @@ Append `stock` or `rust` to diagnose one owner. The default runs both owners thr
 The proof starts with the task guard applied, then creates the first forwarder using the ordinary Gateway console command. A third Node runs a separate systemd manager, SSH daemon, executor and private bridge in the disposable fixture. The guard witness stays outside the task source range.
 
 The verifier checks the terminal Operation and owner, guard fence release, credential redaction, service configuration and dependencies, bridge HTTP status, nftables counter increments, guard SSH reachability and probe cleanup. The final workflow job tears down both fixture legs even if an observation fails.
+
+Both legs remove the guard through its stock Gateway workflow while the forwarder is still active. The verifier then withdraws the forwarder through the ordinary console and checks that the guard stays off, the forwarder listener closes, and the units, files, account and firewall state are removed.

@@ -122,7 +122,7 @@ UNIT
         [[ $(readlink "/proc/$leader/ns/pid") == "$(<"$base/forwarder-namespace")" ]]
         [[ $(readlink "/proc/$leader/ns/net") == "$(<"$base/forwarder-network")" ]]
         if [[ $mode == verify ]]; then
-            exec nsenter --target "$leader" --pid --mount --net -- bash "$bundle/forwarder-host-check.sh"
+            exec nsenter --target "$leader" --pid --mount --net -- bash "$bundle/forwarder-host-check.sh" "${5:-apply}"
         fi
         [[ $owner == rust && -f $base/keys/public ]]
         exec nsenter --target "$leader" --pid --mount --net -- bash -ec '

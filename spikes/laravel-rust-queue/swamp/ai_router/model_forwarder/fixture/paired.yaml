@@ -1,6 +1,6 @@
 id: 39effc28-f949-44db-ac66-9849220420b3
 name: ai-router-model-forwarder-gateway-paired
-description: Apply the first model forwarder through the ordinary Gateway console and compare protected bridge observations.
+description: Apply the first model forwarder and withdraw it with the guard off through both ordinary Gateway owners.
 version: 1
 inputs:
   type: object
@@ -13,14 +13,14 @@ inputs:
 jobs:
 - name: compare
   steps:
-  - name: observe-apply
+  - name: observe-lifecycle
     task:
       type: behavior
       behaviorType: command/shell
       behaviorName: '${{ "ai-router-model-forwarder-gateway-" + inputs.fixture }}'
       methodName: execute
       inputs:
-        timeout: 1750000
+        timeout: 2300000
         env: &env
           ADAPTER: '${{ inputs.adapter }}'
           FIXTURE: '${{ inputs.fixture }}'
@@ -36,7 +36,7 @@ jobs:
           failed=0
           for owner in $owners; do
             if ! test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner" ||
-                ! timeout 810 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"; then
+                ! timeout 1070 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"; then
               failed=1
             fi
             test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
@@ -60,22 +60,39 @@ jobs:
                           "no_key_files", "boot_order_verified", "outside_timeout"):
                   assert data[key], key
               assert data["probe_leftovers"] == 0
-              if owner == "stock-php":
-                  UUID(data["run_id"])
-                  assert data["engine_steps"] == 0
-              else:
-                  assert data["run_id"].startswith("engine-")
-                  assert data["engine_steps"] > 0
-              results.append(data["result"])
+              guard = data["guard_removal"]
+              UUID(guard["run_id"])
+              assert guard["engine_steps"] == 0
+              assert guard["guard_absent"] and guard["outside_closed"] and guard["trust_preserved"]
+              assert guard["lock_released"] and guard["redacted"] and guard["same_operation"]
+              assert guard["result"] == {"origin": "http://10.44.0.3:8318"}
+              assert data["guard_off"]["guard_closed_before_withdrawal"]
+              assert data["guard_off"]["forwarder_still_installed"]
+              withdrawal = data["withdrawal"]
+              for key in ("guard_closed_after_withdrawal", "guard_still_absent", "ssh_alive",
+                          "units_removed", "files_removed", "table_removed", "firewall_removed",
+                          "account_removed", "listener_removed"):
+                  assert withdrawal[key], key
+              assert withdrawal["probe_leftovers"] == 0
+              for operation in (data, withdrawal):
+                  assert operation["owner"] == owner and operation["status"] == "succeeded"
+                  assert operation["lock_released"] and operation["redacted"]
+                  if owner == "stock-php":
+                      UUID(operation["run_id"])
+                      assert operation["engine_steps"] == 0
+                  else:
+                      assert operation["run_id"].startswith("engine-")
+                      assert operation["engine_steps"] > 0
+                  results.append(operation["result"])
           assert all(result == {"origin": "http://10.77.0.1:8319"} for result in results)
-          print("verified " + ("paired" if len(owners) == 2 else ("stock" if owners[0] == "stock-php" else "rust")) + " AI Router model forwarder")
+          print("verified " + ("paired" if len(owners) == 2 else ("stock" if owners[0] == "stock-php" else "rust")) + " AI Router model forwarder lifecycle")
           PYTHON
   - name: verify-comparison
-    dependsOn: [{step: observe-apply, condition: {type: succeeded}}]
+    dependsOn: [{step: observe-lifecycle, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps["observe-apply"].outputs.stdout.trim() == ("verified " + inputs.mode + " AI Router model forwarder")'
-      message: Each owner must apply the forwarder, prove protected bridge behavior and leave no witness network resources.
+      expr: 'steps["observe-lifecycle"].outputs.stdout.trim() == ("verified " + inputs.mode + " AI Router model forwarder lifecycle")'
+      message: Each owner must prove protected bridge behavior on apply, withdraw while the guard is off and leave no witness network resources.
       severity: high
 - name: cleanup
   dependsOn: [{job: compare, condition: {type: always}}]

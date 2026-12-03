@@ -8,6 +8,8 @@ directory=/etc/orbit/ai-router-forwarder
 table=orbit_ai_router_forwarder
 unit=orbit-ai-router-forwarder.service
 table_unit=orbit-ai-router-forwarder-table.service
+phase=${1:-apply}
+[[ $phase == apply || $phase == guard-off || $phase == withdrawn ]]
 
 # The caller enters the disposable forwarder Node before invoking this check.
 address_matches() {
@@ -22,6 +24,50 @@ route_absent() {
 }
 address_matches "$bridge" "$address"
 address_matches orbit 10.44.0.4
+
+# Product proof resources must be gone before the independent witness starts.
+test -z "$(find /run -maxdepth 1 -name 'airp-*' -print)"
+test -z "$(ip netns list | awk '/^orbit-forwarder-check([[:space:]]|$)/')"
+route_absent 169.254.254.2
+ip -j link show | python3 -c '
+    import json, re, sys
+    assert not any(re.fullmatch(r"ofchk0|ah[0-9a-f]{10}", link["ifname"]) for link in json.load(sys.stdin))
+'
+
+if [[ $phase != apply ]]; then
+    timeout 2 bash -c 'exec 3<>/dev/tcp/$1/22' _ "$guard"
+    refusal=0
+    curl --noproxy '*' -s --interface 10.44.0.4 --max-time 2 "http://$guard:8318/" >/dev/null || refusal=$?
+    [[ $refusal == 7 || $refusal == 28 ]]
+    if [[ $phase == guard-off ]]; then
+        systemctl is-active --quiet "$unit"
+        systemctl is-active --quiet "$table_unit"
+        nft -j list table inet "$table" >/dev/null
+        printf '{"guard_closed_before_withdrawal":true,"forwarder_still_installed":true}\n'
+        exit 0
+    fi
+
+    [[ ! -e $directory && ! -L $directory && ! -e /var/lib/orbit-ai-router-forwarder && ! -L /var/lib/orbit-ai-router-forwarder ]]
+    for managed_unit in "$unit" "$table_unit"; do
+        unit_path="/etc/systemd/system/$managed_unit"
+        [[ ! -e $unit_path && ! -L $unit_path ]]
+        if systemctl is-active --quiet "$managed_unit"; then exit 1; fi
+        if systemctl is-enabled --quiet "$managed_unit"; then exit 1; fi
+    done
+    nft -j list tables | python3 -c '
+        import json, sys
+        assert not any(item.get("table", {}).get("name") == sys.argv[1]
+                       and item["table"].get("family") == "inet" for item in json.load(sys.stdin)["nftables"])
+    ' "$table"
+    firewall=$(ufw status numbered)
+    [[ $firewall != *'orbit:ai-router-forwarder'* ]]
+    if getent passwd orbit-ai-router-forwarder >/dev/null; then exit 1; else [[ $? == 2 ]]; fi
+    listeners=$(ss -H -ltn4 src "$address" sport = :8319)
+    [[ -z $listeners ]]
+    printf '{"guard_closed_after_withdrawal":true,"ssh_alive":true,"units_removed":true,"files_removed":true,"table_removed":true,"firewall_removed":true,"account_removed":true,"listener_removed":true,"probe_leftovers":0}\n'
+    exit 0
+fi
+
 systemctl is-active --quiet "$unit"
 systemctl is-active --quiet "$table_unit"
 systemctl is-enabled --quiet "$unit"
@@ -33,15 +79,6 @@ systemctl is-enabled --quiet "$table_unit"
 test "$(find "$directory" -type f -name '*.key' -print | wc -l)" = 0
 test "$(grep -c 'tls_trust_pool file /etc/orbit/agent/ca.pem' "$directory/Caddyfile")" = 4
 test "$(ufw status numbered | grep -c 'orbit:ai-router-forwarder$')" = 1
-
-# Product proof resources must be gone before the independent witness starts.
-test -z "$(find /run -maxdepth 1 -name 'airp-*' -print)"
-test -z "$(ip netns list | awk '/^orbit-forwarder-check([[:space:]]|$)/')"
-route_absent 169.254.254.2
-ip -j link show | python3 -c '
-    import json, re, sys
-    assert not any(re.fullmatch(r"ofchk0|ah[0-9a-f]{10}", link["ifname"]) for link in json.load(sys.stdin))
-'
 
 counter() {
     nft -j list chain inet "$table" "$1" | python3 -c '

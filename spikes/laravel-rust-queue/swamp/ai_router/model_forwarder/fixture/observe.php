@@ -63,11 +63,12 @@ try {
         check(false, 'forwarder-capabilities');
     }
 
-    check($mode === 'apply', 'scenario');
+    check(in_array($mode, ['apply', 'withdraw'], true), 'scenario');
+    $withdraw = $mode === 'withdraw';
     $output = new BufferedOutput;
     $started = hrtime(true);
     $status = Artisan::call('ai-router:model-forwarder', [
-        'node' => 'forwarder', '--bridge' => 'witnessbr', '--address' => '10.77.0.1',
+        'node' => 'forwarder', ...($withdraw ? ['--remove' => true] : ['--bridge' => 'witnessbr', '--address' => '10.77.0.1']),
     ], $output);
     $line = trim($output->fetch());
     check($status === 0 && preg_match('/\AOperation ([1-9][0-9]*) running\z/', $line, $match) === 1, 'ordinary-console-admission');
@@ -75,6 +76,8 @@ try {
     $operation = Operation::query()->findOrFail($id);
     check($operation->kind === 'ai_router.model_forwarder' && $operation->node_id === 2 && $operation->target_id === 3, 'ordinary-operation');
     check(($operation->state['engine']['owner'] ?? null) === ($owner === 'rust' ? 'rust' : null), 'worker-owner');
+    check(data_get($operation->input, 'intent.state') === ($withdraw ? 'absent' : 'present')
+        && data_get($operation->input, 'intent.forwarder.state') === ($withdraw ? 'absent' : 'present'), 'admitted-intent');
     $deadline = hrtime(true) + 240_000_000_000;
     while (! $operation->status->terminal() && hrtime(true) < $deadline) {
         if ($owner === 'stock-php') {
@@ -100,8 +103,12 @@ try {
 
     $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->pluck('status', 'name')->all();
     if ($owner === 'rust') {
-        foreach (['bridge-identity', 'allow-forwarder-at-guard', 'probe-relayed-http', 'verify-forward-drop', 'verify-output-reset',
-            'verify-input-reset', 'remove-probe-return-route', 'remove-probe-pair', 'remove-probe-namespace'] as $required) {
+        $requiredSteps = $withdraw
+            ? ['guard-port-idle', 'withdraw-forwarder-rule', 'stop-forwarder', 'stop-table-unit', 'withdraw-table',
+                'verify-forwarder-account', 'verify-forwarder-idle', 'router-ssh-after', 'guard-refused-after']
+            : ['bridge-identity', 'allow-forwarder-at-guard', 'probe-relayed-http', 'verify-forward-drop', 'verify-output-reset',
+                'verify-input-reset', 'remove-probe-return-route', 'remove-probe-pair', 'remove-probe-namespace'];
+        foreach ($requiredSteps as $required) {
             check(($steps[$required] ?? null) === 'done', 'required-receipt-'.$required);
         }
     } else {
