@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:11:19Z",
+  "updated_at": "2026-12-03T05:14:24Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,9 +8,9 @@
     "implemented_operations": 125,
     "proven_operations": 123,
     "passed_swamp_baselines": 126,
-    "active_instances": 1,
+    "active_instances": 2,
     "running_subagents": 0,
-    "in_progress_families_count": 1,
+    "in_progress_families_count": 2,
     "in_progress_operations_count": 4,
     "reviewed_families_approved": 24
   },
@@ -23,8 +23,8 @@
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "21%",
       "inner_pool_pct": "61%",
       "owned_families": [
@@ -36,11 +36,15 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
-      "active_operations": [],
+      "active_families": [
+        "ai_router"
+      ],
+      "active_operations": [
+        "ai_router.task_guard"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 10,
-      "summary": "bre-paired-blocked.json)  Rust tests, serial Pest, Pint, and docs lint passed. `bin/task-check` still fails `docs-impact` because it requires updates to five pages outside the authorized file scope. Final disk usage was 23% on `/` and 61% on `/srv/inner-pool`."
+      "summary": "I\u2019ll verify the task guard\u2019s implementation pin, rerun focused checks, and update the ledger before sending HEAD to Opus for read-only review."
     },
     {
       "name": "mig-tasks-sabre",
@@ -93,7 +97,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "fb5a101fb0",
+      "head_sha": "1d89e0af98",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -224,13 +228,21 @@
     }
   ],
   "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T05:14:24Z"
+    },
     "instance": {
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:11:19Z"
+      "updated_at": "2026-12-03T05:14:24Z"
     }
   },
   "in_progress_operations": {
