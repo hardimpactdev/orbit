@@ -220,6 +220,15 @@ C
         incus config device add "$name" offline nic nictype=bridged parent="$bridge" name=eth0 >/dev/null
         root="/srv/inner-pool/pool/containers/$name/rootfs"
         sudo -n bash -s "$root" "$source_root" "$name" <"$here/../../reboot/nested/rootfs"
+        if [[ $scenario == conn_server_rollout ]]; then
+            sudo -n bash -s "$root" "$source_root" <<'BUS_ACCOUNTS'
+set -eu
+for database in passwd group; do
+    entry=$(grep '^messagebus:' "$2/etc/$database")
+    printf '%s\n' "$entry" >>"$1/etc/$database"
+done
+BUS_ACCOUNTS
+        fi
         sudo -n install -d -m 0755 "$root/usr/local" "$root/usr/local/bin"
         sudo -n install -m 0755 "$private/$suffix" "$root/usr/local/bin/orbit-agent"
         if [[ $scenario == cli_converge ]]; then
@@ -257,6 +266,11 @@ UNIT
             sleep 1
         done
         incus exec "$name" -- systemctl is-active --quiet orbit-agent.service
+        if [[ $scenario == conn_server_rollout ]]; then
+            incus exec "$name" -- systemctl start dbus.service
+            incus exec "$name" -- busctl --timeout=3 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+                org.freedesktop.systemd1.Manager GetUnit s orbit-agent.service >/dev/null
+        fi
         invocation=$(incus exec "$name" --user 1000 --group 1000 -- sudo -n systemctl show -p InvocationID --value orbit-agent.service)
         [[ $invocation =~ ^[a-f0-9]{32}$ ]]
         incus exec "$name" -- sh -ec 'ip link set eth0 up; ip address add "192.0.2.$1/29" dev eth0; test -z "$(ip route show default)"' _ "$octet"
