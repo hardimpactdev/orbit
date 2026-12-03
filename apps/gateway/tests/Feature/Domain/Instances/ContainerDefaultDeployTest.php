@@ -456,7 +456,7 @@ it('records on each retake whether the seed is composable, as the seed writer re
         ->and($retake([]))->toBeNull();
 });
 
-it('re-arms enabled container timers when deployment starts a quiesced guest', function (): void {
+it('re-arms enabled container timers when deployment starts a quiesced guest', function (string $status, ?string $error): void {
     $instance = deployDefault(container: true);
     Schedule::query()->create([
         'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
@@ -478,13 +478,17 @@ it('re-arms enabled container timers when deployment starts a quiesced guest', f
     expect($result->status)->toBe(OperationStatus::Running)
         ->and(array_keys($state['engine']['receipt_plan']['steps']))->toBe(['check-running', 'timer-0']);
     $state['engine']['finished_ms'] = now()->getTimestampMs();
-    $state['engine']['receipt_outcome'] = ['status' => 'failed'];
+    $state['engine']['receipt_outcome'] = ['status' => $status];
     $result->update(['state' => $state]);
     app(RustReceiptSettlement::class)->apply($result->id);
-    expect($result->refresh()->error_code)->toBe('schedule.activation_failed')
+    expect($result->refresh()->status->value)->toBe($status)
+        ->and($result->error_code)->toBe($error)
         ->and($result->lock_key)->toBeNull()
-        ->and($instance->deployments()->latest('id')->firstOrFail()->status)->toBe('failed');
-});
+        ->and($instance->deployments()->latest('id')->firstOrFail()->status)->toBe($status);
+})->with([
+    'success' => ['succeeded', null],
+    'executor refusal' => ['failed', 'schedule.activation_failed'],
+]);
 
 it('records the seed commit and a running container after a deployment passes, and leaves the checkout seed alone', function (): void {
     $instance = deployDefault(container: true);
