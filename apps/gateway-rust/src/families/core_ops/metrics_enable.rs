@@ -15,7 +15,6 @@ use crate::{
     activity_http::gateway_db,
     engine::{self, OpRow, WRITER, receipt_bound},
     families::{EngineHandler, receipt_plan},
-    route_engine,
 };
 
 use super::{
@@ -262,7 +261,8 @@ async fn prepare_site(
     if !matches!(grafana.pending_login().await, Login::Admin) {
         return Err(engine::fail("metrics.grafana_login_unconfirmed"));
     }
-    let leaf = route_engine::sign_leaf(&publication.domain, request, &publication.root).await?;
+    let leaf = crate::route_publication::sign_leaf(&publication.domain, request, &publication.root)
+        .await?;
     let owner = |mode: &str| json!({"user":"root", "group":"caddy", "mode":mode});
     let file = |name: &str, content: &str| {
         json!({

@@ -49,7 +49,7 @@ mod route_create;
 mod route_destroy;
 mod route_engine;
 mod route_ingress;
-mod route_publication;
+pub mod route_publication;
 mod route_update;
 mod sanitizer;
 mod task_cancel;
