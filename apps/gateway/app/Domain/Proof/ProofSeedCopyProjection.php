@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace App\Domain\Proof;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
-use App\Domain\Engine\EngineRun;
 use App\Models\Activity;
 use App\Models\Node;
 use App\Models\Operation;
@@ -37,7 +37,7 @@ final readonly class ProofSeedCopyProjection implements DirectOperationProjectio
 
     public function applyReceipt(Operation $operation): void
     {
-        $engine = ValidatedData::object($operation->state['engine']);
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
         $outcome = ValidatedData::object($engine['receipt_outcome']);
         $status = ValidatedData::string($outcome['status']);
         $this->apply($operation, [

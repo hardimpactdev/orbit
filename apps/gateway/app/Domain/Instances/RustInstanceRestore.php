@@ -13,6 +13,7 @@ use App\Infrastructure\Processes\DockerProcessRenderer;
 use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -37,8 +38,13 @@ final readonly class RustInstanceRestore
             return null;
         }
         $servers = [];
-        foreach ($input['servers'] as $row) {
-            $server = DatabaseServer::query()->with('process')->find($row['server_id']);
+        $rows = $input['servers'] ?? null;
+        if (! is_array($rows)) {
+            return null;
+        }
+        foreach ($rows as $item) {
+            $row = ValidatedData::object($item);
+            $server = DatabaseServer::query()->with('process')->find(ValidatedData::integer($row['server_id']));
             $process = $server?->process;
             if ($server === null || $process === null || $server->driver !== DatabaseDriver::Pgsql
                 || $server->node_id !== $row['node_id'] || $process->owner_type !== Node::class

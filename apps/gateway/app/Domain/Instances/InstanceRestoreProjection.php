@@ -69,7 +69,7 @@ final readonly class InstanceRestoreProjection implements DirectOperationProject
             if ($operation->status->terminal()) {
                 return;
             }
-            $engine = ValidatedData::object($operation->state['engine']);
+            $engine = ValidatedData::object($operation->state['engine'] ?? null);
             $outcome = ValidatedData::object($engine['receipt_outcome']);
             $status = ValidatedData::string($outcome['status']);
             $data = [

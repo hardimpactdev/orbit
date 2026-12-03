@@ -70,7 +70,7 @@ final readonly class RustReceiptPlan
         }
         $after = [];
         foreach ($steps as $name => $spec) {
-            $node = $spec['node'] ?? $operation->node_id;
+            $node = ValidatedData::integer($spec['node'] ?? $operation->node_id);
             $steps[$name]['node'] = $node;
             OperationEngineStep::query()->create([
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $node,
