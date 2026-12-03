@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+export MIG_UNREGISTER_GATEWAY_REVISION
+MIG_UNREGISTER_GATEWAY_REVISION=$(git -C "$here" rev-parse HEAD)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+"$here/../unregister/run-stock" register >"$scratch/php.json"
+"$here/../unregister/run-stock" register-rust >"$scratch/rust.json"
+
+jq -en --slurpfile php "$scratch/php.json" --slurpfile rust "$scratch/rust.json" '
+    $php[0] as $stock | $rust[0] as $candidate |
+    select($stock.status == "succeeded" and $candidate.status == "succeeded"
+        and $stock.leftovers == 0 and $candidate.leftovers == 0
+        and $stock.source_commit == $candidate.source_commit
+        and $stock.observed.instance_update_reverb_parity == true
+        and $candidate.observed.instance_update_reverb_parity == true
+        and $candidate.observed.rust_published_instance_update == true
+        and $stock.observed.instance_update_snapshot_sha256 == $candidate.observed.instance_update_snapshot_sha256)
+    | {source_commit:$stock.source_commit, instance_update_snapshot_sha256:$stock.observed.instance_update_snapshot_sha256,
+        php:$stock, rust_worker:$candidate}'

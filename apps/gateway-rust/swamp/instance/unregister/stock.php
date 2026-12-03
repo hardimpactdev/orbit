@@ -3,11 +3,17 @@
 declare(strict_types=1);
 
 use App\Actions\Operations\ExpireOperationAction;
+use App\Data\Instances\InstanceData;
+use App\Domain\Nodes\RoleName;
+use App\Domain\WebSocket\WebSocketRegistry;
 use App\Domain\WireGuard\VpnSettings;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\WebSocket\NativeWebSocketCredentialManager;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Activity;
+use App\Models\DatabaseConnection;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeFact;
@@ -15,7 +21,9 @@ use App\Models\Process;
 use App\Models\Route;
 use App\Models\Operation;
 use App\Models\Project;
+use App\Models\WebSocketRuntime;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Str;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -35,6 +43,31 @@ function requireFact(bool $condition, string $label): void
         fwrite(STDERR, 'Fixture check failed: '.$label."\n");
         exit(1);
     }
+}
+
+if ($argv[1] === 'websocket') {
+    $node = Node::query()->where('name', 'gateway')->sole();
+    $node->update(['wireguard_ip' => '127.0.0.4']);
+    Node::query()->where('name', 'fixture')->sole()->accessibleNodes()->syncWithoutDetaching([$node->id]);
+    $node->roles()->firstOrCreate(['role' => RoleName::WebSocket], ['status' => 'active']);
+    DatabaseConnection::query()->create(['slug' => 'register-valkey', 'driver' => 'redis',
+        'node_id' => $node->id, 'host' => '127.0.0.1', 'port' => 16379]);
+    $manager = app(NativeWebSocketCredentialManager::class);
+    $manager->ensure($node);
+    $version = app(WebSocketRegistry::class)->version();
+    WebSocketRuntime::query()->where('node_id', $node->id)->firstOrFail()->update([
+        'state' => 'serving', 'boot_id' => (string) Str::uuid(), 'reported_at' => now(),
+        'epoch' => $version['epoch'], 'applied_revision' => max(1, $version['revision']),
+    ]);
+    app(WebSocketDnsTarget::class)->markServing($node->id);
+    $tenant = $manager->current();
+    requireFact($tenant !== null, 'registration WebSocket tenant unavailable');
+    umask(0077);
+    file_put_contents($data.'/websocket.json', json_encode(
+        ['id' => $tenant->appId, 'key' => $tenant->appKey, 'secret' => $tenant->appSecret],
+        JSON_THROW_ON_ERROR,
+    ));
+    exit;
 }
 
 if ($argv[1] === 'seed') {
@@ -142,7 +175,11 @@ if ($argv[1] === 'diagnostic') {
 requireFact(in_array($argv[1], ['observe', 'observe-rust', 'replay'], true), 'unknown observation');
 $kind = $scenario === 'peer_dns' ? 'fleet.peer_dns' : 'instance.'.$scenario;
 requireFact($operation->kind === $kind && $operation->target_id === 1, 'wrong Operation');
-requireFact(Operation::query()->count() === 1, 'expected one Operation');
+$operations = Operation::query();
+if ($registration) {
+    $operations->where('kind', $kind);
+}
+requireFact($operations->count() === 1, 'expected one Operation');
 $observed = [
     'http_status' => 202,
     'succeeded' => $operation->status->value === 'succeeded',
@@ -235,7 +272,7 @@ if ($scenario === 'peer_dns') {
             && ($replay['operation']['id'] ?? null) === $operation->id
             && ($replay['operation']['kind'] ?? null) === 'instance.register'
             && ($replay['operation']['status'] ?? null) === 'succeeded'
-            && Operation::query()->count() === 1, 'MCP replay changed the admitted Operation');
+            && $operations->count() === 1, 'MCP replay changed the admitted Operation');
         $httpRequest = $response['meta']['request_id'];
         $mcpRequest = $replay['meta']['request_id'];
         requireFact($httpRequest !== $mcpRequest
@@ -244,6 +281,44 @@ if ($scenario === 'peer_dns') {
         $observed['mcp_replayed_http_operation'] = true;
         $observed['one_activity_per_request'] = true;
     }
+    $frames = [];
+    $records = [];
+    $capture = $data.'/capture/frames.jsonl';
+    for ($attempt = 0; $attempt < 50; $attempt++) {
+        $frames = is_file($capture) ? array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES),
+        ) : [];
+        $records = array_values(array_filter($frames, static fn (array $frame): bool =>
+            $frame['event'] === 'instance.updated' && $frame['channel'] === 'private-orbit'));
+        if ($records !== []) {
+            break;
+        }
+        usleep(100_000);
+    }
+    requireFact(count($records) === 1, 'registration Instance update count differs');
+    $record = json_decode($records[0]['data'], true, flags: JSON_THROW_ON_ERROR);
+    requireFact(array_keys($record) === ['type', 'id', 'at', 'data'] && $record['type'] === 'instance.updated'
+        && $record['id'] === $instance->id && $record['data'] === InstanceData::fromModel($instance)->toArray(),
+        'registration Instance update payload differs');
+    if (getenv('PROOF_REGISTER_RUST') === '1') {
+        $started = array_filter($frames, static function (array $frame) use ($operation): bool {
+            if ($frame['event'] !== 'operation.updated' || $frame['channel'] !== 'private-orbit') {
+                return false;
+            }
+            $data = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
+
+            return $data['id'] === $operation->id && $data['kind'] === 'instance.register' && $data['status'] === 'running';
+        });
+        requireFact(count($started) === 1, 'Rust registration running event count differs');
+        $published = 'record-broadcast rust '.json_encode(['orbit', 'instance.updated', $instance->id, null], JSON_THROW_ON_ERROR);
+        requireFact(substr_count(file_get_contents($base.'/runtime-state/rust-worker.log'), $published) === 1,
+            'Rust registration update publisher differs');
+        $observed['rust_published_instance_update'] = true;
+
+    }
+    $observed['instance_update_reverb_parity'] = true;
+    $observed['instance_update_snapshot_sha256'] = hash('sha256', json_encode($record['data'], JSON_THROW_ON_ERROR));
     $observed += [
         'same_reserved_instance' => true,
         'registered' => ($operation->result['registered'] ?? false) === true,
