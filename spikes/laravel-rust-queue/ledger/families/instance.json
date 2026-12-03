@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T01:41:17Z",
+  "updated_at": "2026-12-03T01:43:52Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -49,6 +49,16 @@
           "run_id": "a8546530-2e49-4b86-8368-a83a4f700071",
           "verdict": "passed",
           "verified_at": "2026-12-03T01:40:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
+        },
+        {
+          "case_id": "production-clone-refuses-recursive-submodules",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/clone/evidence/submodules-refusal-pair.json",
+          "notes": "Both owners refused a clean candidate with an initialized two-level submodule tree, released the Instance lock, and left the preview unpublished and no production release.",
+          "php_vs_rust_parity": true,
+          "run_id": "88dd3203-0adb-496b-88d5-8178ba6a6afd",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:43:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
         }
       ]

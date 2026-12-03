@@ -1,0 +1,44 @@
+{
+  "scenario_id": "production-clone-refuses-recursive-submodules",
+  "paired": [
+    {
+      "scenario_id": "production-clone-refuses-recursive-submodules",
+      "run_id": "cc7ef4dd-d038-40f7-912b-684aff7fdb43",
+      "elapsed_ms": 33488,
+      "job": "clone",
+      "assert_step": "check",
+      "cleanup_job": "cleanup",
+      "cleanup_assert_step": "check-cleanup",
+      "observed": {
+        "operation_id": 1,
+        "recursive_submodules_refused": true,
+        "instance_lock_released": true,
+        "preview_unpublished": true
+      },
+      "owner": "php",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "leftovers": 0
+    },
+    {
+      "scenario_id": "production-clone-refuses-recursive-submodules",
+      "run_id": "88dd3203-0adb-496b-88d5-8178ba6a6afd",
+      "elapsed_ms": 12089,
+      "job": "clone",
+      "assert_step": "check",
+      "cleanup_job": "cleanup",
+      "cleanup_assert_step": "check-cleanup",
+      "observed": {
+        "operation_id": 1,
+        "recursive_submodules_refused": true,
+        "instance_lock_released": true,
+        "preview_unpublished": true
+      },
+      "owner": "rust",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "leftovers": 0,
+      "rust_worker_sha256": "ae94e29f09071c3f74a76b1057c0b30c2cc68dcd43e79418e9ba9131289caf35",
+      "executor_sha256": "196afe924d69a30ff8b1342007ae3349d4d3e0ba995b00c56b2bc7167182dbf0",
+      "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+    }
+  ]
+}
