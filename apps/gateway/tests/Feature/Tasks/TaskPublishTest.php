@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\ExpireOperationAction;
 use App\Data\Tasks\StartTaskPublishData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\GitHub\GitHubAppCredentials;
@@ -24,6 +25,8 @@ use App\Domain\Tasks\TaskRustPublish;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
 use App\Models\InstanceEnvironmentValue;
@@ -268,6 +271,9 @@ it('hands a waiver-adjusted body to stock before issuing any signed effect', fun
         ->and($projected->state['swamp_start'])->toBe(['key' => 'operation:'.$operation->id.':publish-waivers', 'workflow' => TaskRustPublish::StockWorkflow]);
     expect(fn () => app(TaskPublishProjection::class)->apply($projected, $data))
         ->toThrow(fn (ResourceOperationException $e) => expect($e->errorCode)->toBe('operation.run_unbound'));
+    Queue::assertPushed(StartAdmittedSwampRun::class, 1);
+    Queue::fake([StartAdmittedSwampRun::class]);
+    (new ReconcileSwampOperations)->settleOne($operation->id, app(SwampCommandStep::class), app(ExpireOperationAction::class));
     Queue::assertPushed(StartAdmittedSwampRun::class, 1);
     Http::assertNothingSent();
 });
