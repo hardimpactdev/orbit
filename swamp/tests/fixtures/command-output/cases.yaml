@@ -6,6 +6,13 @@ contexts:
       stdout:
         sample: tool-helper-refusal.txt
       msg: non-zero return code
+  tool-helper-unnamed-failure:
+    ansible_failed_result:
+      rc: 1
+      stdout: '{"error_code":null}
+
+        '
+      msg: non-zero return code
   tool-command-failure:
     ansible_failed_result:
       rc: 1
@@ -3294,6 +3301,11 @@ cases:
   field: vars.tool_failure_codes
   context: tool-helper-refusal
   expected: [tool.package_protected]
+- file: tasks/node-converge-tool.yml
+  task: Record this Tool failure and continue the loop
+  field: vars.tool_failure_codes
+  context: tool-helper-unnamed-failure
+  expected: []
 - file: tasks/node-converge-tool.yml
   task: Record this Tool failure and continue the loop
   field: vars.tool_failure_codes

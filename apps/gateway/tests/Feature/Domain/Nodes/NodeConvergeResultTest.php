@@ -96,9 +96,36 @@ it('fails closed on malformed, inconsistent or secret-bearing nested terminal ev
     'empty installed version' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '', 'error_code' => null]])],
     'duplicate Tool' => [fn (): array => converge_receipt(null, array_fill(0, 2, ['id' => 1, 'status' => 'installed', 'installed_version' => '1.2.3', 'error_code' => null]))],
     'installed Tool with an error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'installed', 'installed_version' => '1.2.3', 'error_code' => 'tool.package_protected']])],
-    'Tool without its error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'failed', 'installed_version' => null]])],
+    'empty Tool error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'failed', 'installed_version' => null, 'error_code' => '']])],
     'unbounded Tool error code' => [fn (): array => converge_receipt(null, [['id' => 1, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'brew: error: private-canary']])],
 ]);
+
+it('accepts older node converge reports whose Tool observations omit error_code and preserves ownership', function (): void {
+    $this->tools[1]->update(['owned' => false, 'status' => 'installing', 'installed_version' => null]);
+    $intent = ['tools' => [
+        ['id' => $this->tools[0]->id, 'manager_id' => $this->tools[0]->tool_manager_id, 'package' => $this->tools[0]->package, 'version_constraint' => null, 'owned' => true, 'tool_status' => 'installed'],
+        ['id' => $this->tools[1]->id, 'manager_id' => $this->tools[1]->tool_manager_id, 'package' => $this->tools[1]->package, 'version_constraint' => null, 'owned' => false, 'tool_status' => 'installing'],
+    ]];
+    $this->operation->update(['input' => ['_converge' => ['intent' => $intent]]]);
+    // Original pre-deployment payload shape: no `error_code` field on either observation.
+    $result = converge_receipt(null, [
+        ['id' => $this->tools[0]->id, 'status' => 'failed', 'installed_version' => null],
+        ['id' => $this->tools[1]->id, 'status' => 'installed', 'installed_version' => '2.3.4'],
+    ]);
+
+    $operation = app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'result' => $result]);
+
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->error_code)->toBeNull()
+        ->and($operation->result['tools'])->toBe([
+            ['id' => $this->tools[0]->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+            ['id' => $this->tools[1]->id, 'status' => 'installed', 'installed_version' => '2.3.4', 'error_code' => null],
+        ])
+        ->and($this->tools[0]->refresh()->error_code)->toBe('tool.update_failed')
+        ->and($this->tools[1]->refresh()->status->value)->toBe('installed')
+        ->and($this->tools[1]->installed_version)->toBe('2.3.4')
+        ->and($this->tools[1]->owned)->toBeTrue();
+});
 
 beforeEach(function (): void {
     $this->node = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'target', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.7', 'public_ssh_host' => '10.44.0.7', 'user' => 'orbit']));

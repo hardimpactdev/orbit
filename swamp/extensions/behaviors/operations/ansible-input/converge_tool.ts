@@ -87,7 +87,8 @@ if (import.meta.main) {
         console.log(JSON.stringify(toolState(Deno.args[0], input)));
     } catch (error) {
         // Never return package-manager output or arbitrary exception text to an Operation.
-        console.log(JSON.stringify({ error_code: error instanceof ToolRefusal ? error.code : "tool.install_failed" }));
+        // Emit null for unnamed helper failures so the Gateway selects tool.install_failed or tool.update_failed.
+        console.log(JSON.stringify({ error_code: error instanceof ToolRefusal ? error.code : null }));
         Deno.exit(1);
     }
 }

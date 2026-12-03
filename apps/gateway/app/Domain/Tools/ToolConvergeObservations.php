@@ -28,7 +28,8 @@ final readonly class ToolConvergeObservations
             'tools.*.id' => ['required', 'integer', 'min:1', 'distinct:strict'],
             'tools.*.status' => ['required', 'in:installed,failed'],
             'tools.*.installed_version' => ['present', 'nullable', 'string', 'max:255', 'not_regex:/[\x00-\x20\x7f]/'],
-            'tools.*.error_code' => ['present', 'nullable', 'string', 'regex:'.self::ErrorCodePattern],
+            // A converge started before this release omits `error_code`; treat it as null so its observations are not discarded on upgrade.
+            'tools.*.error_code' => ['sometimes', 'nullable', 'string', 'regex:'.self::ErrorCodePattern],
         ]);
         if (! is_array($raw) || $valid->fails() || ($complete && count($raw) !== count($plans))) {
             $this->invalid();
@@ -39,14 +40,17 @@ final readonly class ToolConvergeObservations
             $id = $observation['id'];
             $plan = is_int($id) ? ($plans[$id] ?? null) : null;
             $version = $observation['installed_version'];
-            if ($plan === null || ($observation['status'] === 'installed' && (! is_string($version) || $observation['error_code'] !== null))) {
+            $errorCode = $observation['error_code'] ?? null;
+            if ($plan === null
+                || ($errorCode !== null && (! is_string($errorCode) || preg_match(self::ErrorCodePattern, $errorCode) !== 1))
+                || ($observation['status'] === 'installed' && (! is_string($version) || $errorCode !== null))) {
                 $this->invalid();
             }
             $desired = $plan['desired_version'] ?? null;
             if ($observation['status'] === 'installed' && is_string($desired) && ! new ToolDefinition($desired, null, null)->matches(ToolManagerName::from(ValidatedData::string($plan['manager'])), $version)) {
                 $this->invalid();
             }
-            $observations[] = $observation;
+            $observations[] = [...$observation, 'error_code' => $errorCode];
         }
 
         return $observations;

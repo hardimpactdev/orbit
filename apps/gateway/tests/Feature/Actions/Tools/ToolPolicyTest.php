@@ -21,6 +21,7 @@ use App\Domain\Tools\AptRepositoryOutcomes;
 use App\Domain\Tools\AptRepositoryProjection;
 use App\Domain\Tools\ToolConvergeIntent;
 use App\Domain\Tools\ToolConvergeObservations;
+use App\Domain\Tools\ToolConvergeProjection;
 use App\Domain\Tools\ToolIntentProjection;
 use App\Domain\Tools\ToolOperation;
 use App\Domain\Tools\ToolOperationException;
@@ -439,9 +440,116 @@ it('records the code a failed convergence observation names, and classes a failu
     expect($tree->refresh()->error_code)->toBeNull()->and($tree->failed_operation)->toBeNull();
 
     foreach ([['status' => 'installed', 'installed_version' => '1.0-1', 'error_code' => 'tool.package_held'],
-        ['status' => 'failed', 'installed_version' => null, 'error_code' => 'brew: private output'], ['status' => 'failed', 'installed_version' => null]] as $invalid) {
+        ['status' => 'failed', 'installed_version' => null, 'error_code' => 'brew: private output'], ['status' => 'failed', 'installed_version' => null, 'error_code' => '']] as $invalid) {
         expect(fn () => $results->validate([['id' => $tree->id, ...$invalid]], $plans, false))->toThrow(ResourceOperationException::class);
     }
+});
+
+it('accepts pre-deployment tool converge reports omitting error_code without discarding installs or ownership', function (): void {
+    policySwamp();
+    $node = policyNode('dev');
+    $apt = ToolManagerRecord::query()->create(['node_id' => $node->id, 'name' => 'apt', 'status' => 'active']);
+    $installed = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $apt->id, 'package' => 'tree',
+        'desired_version' => '1.10', 'installed_version' => null, 'status' => 'installing', 'owned' => false]);
+    $existing = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $apt->id, 'package' => 'nano',
+        'desired_version' => '2.0', 'installed_version' => '1.0', 'status' => 'installed', 'owned' => true]);
+    $neverInstalled = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $apt->id, 'package' => 'ed',
+        'desired_version' => '1.0', 'installed_version' => null, 'status' => 'failed', 'failed_operation' => ToolOperation::Install,
+        'error_code' => 'tool.install_failed', 'owned' => false]);
+
+    $converge = app(StartToolConvergeAction::class)->execute($node, 'test');
+    $converge->update(['state' => ['swamp_run_id' => 'legacy-run']]);
+
+    // Original payload emitted by a converge started before deployment: observations carry no `error_code` key.
+    $done = app(ToolConvergeProjection::class)->apply($converge, [
+        'run_id' => 'legacy-run',
+        'status' => 'succeeded',
+        'started_at' => now()->toAtomString(),
+        'finished_at' => now()->toAtomString(),
+        'result' => [
+            'succeeded' => true,
+            'changed' => 1,
+            'cleanup_complete' => true,
+            'tools' => [
+                ['id' => $installed->id, 'status' => 'installed', 'installed_version' => '1.10'],
+                ['id' => $existing->id, 'status' => 'failed', 'installed_version' => null],
+                ['id' => $neverInstalled->id, 'status' => 'failed', 'installed_version' => null],
+            ],
+            'repositories' => [],
+        ],
+    ]);
+
+    expect($done->error_code)->toBe('tool.converge_failed')
+        ->and($done->result['tools'])->toBe([
+            ['id' => $installed->id, 'status' => 'installed', 'installed_version' => '1.10', 'error_code' => null],
+            ['id' => $existing->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+            ['id' => $neverInstalled->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+        ])
+        ->and($installed->refresh()->only(['status', 'installed_version', 'owned', 'error_code', 'failed_operation']))
+        ->toBe(['status' => ToolStatus::Installed, 'installed_version' => '1.10', 'owned' => true, 'error_code' => null, 'failed_operation' => null])
+        ->and($existing->refresh()->only(['status', 'failed_operation', 'error_code']))
+        ->toBe(['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::Update, 'error_code' => 'tool.update_failed'])
+        ->and($neverInstalled->refresh()->only(['status', 'failed_operation', 'error_code']))
+        ->toBe(['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::Install, 'error_code' => 'tool.install_failed']);
+
+    // A fully-succeeding older report succeeds cleanly and establishes ownership.
+    $second = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $apt->id, 'package' => 'ripgrep',
+        'desired_version' => '14.0', 'installed_version' => null, 'status' => 'installing', 'owned' => false]);
+    $clean = app(StartToolConvergeAction::class)->execute($node, 'test', [$second->id]);
+    $clean->update(['state' => ['swamp_run_id' => 'legacy-run-2']]);
+    $applied = app(ToolConvergeProjection::class)->apply($clean, [
+        'run_id' => 'legacy-run-2',
+        'status' => 'succeeded',
+        'started_at' => now()->toAtomString(),
+        'finished_at' => now()->toAtomString(),
+        'result' => [
+            'succeeded' => true,
+            'changed' => 1,
+            'cleanup_complete' => true,
+            'tools' => [['id' => $second->id, 'status' => 'installed', 'installed_version' => '14.0']],
+            'repositories' => [],
+        ],
+    ]);
+
+    expect($applied->status->value)->toBe('succeeded')
+        ->and($applied->result['outcome'])->toBe('applied')
+        ->and($second->refresh()->owned)->toBeTrue()
+        ->and($second->installed_version)->toBe('14.0');
+});
+
+it('records tool.update_failed for an installed Homebrew Tool when an unnamed helper failure emits null error_code', function (): void {
+    policySwamp();
+    $node = policyNode('dev');
+    $brew = ToolManagerRecord::query()->create(['node_id' => $node->id, 'name' => 'brew', 'status' => 'active']);
+    $installed = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $brew->id, 'package' => 'jq',
+        'desired_version' => '1.8.0', 'installed_version' => '1.7.1', 'status' => 'installed', 'owned' => true]);
+    $uninstalled = Tool::query()->create(['node_id' => $node->id, 'tool_manager_id' => $brew->id, 'package' => 'fzf',
+        'desired_version' => '0.60.0', 'installed_version' => null, 'status' => 'installing', 'owned' => false]);
+
+    $converge = app(StartToolConvergeAction::class)->execute($node, 'test', [$installed->id, $uninstalled->id]);
+    $converge->update(['state' => ['swamp_run_id' => 'brew-malformed-run']]);
+
+    app(ToolConvergeProjection::class)->apply($converge, [
+        'run_id' => 'brew-malformed-run',
+        'status' => 'succeeded',
+        'started_at' => now()->toAtomString(),
+        'finished_at' => now()->toAtomString(),
+        'result' => [
+            'succeeded' => true,
+            'changed' => 0,
+            'cleanup_complete' => true,
+            'tools' => [
+                ['id' => $installed->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+                ['id' => $uninstalled->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => null],
+            ],
+            'repositories' => [],
+        ],
+    ]);
+
+    expect($installed->refresh()->only(['status', 'failed_operation', 'error_code']))
+        ->toBe(['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::Update, 'error_code' => 'tool.update_failed'])
+        ->and($uninstalled->refresh()->only(['status', 'failed_operation', 'error_code']))
+        ->toBe(['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::Install, 'error_code' => 'tool.install_failed']);
 });
 
 it('keeps an unavailable cask local and a failed existing Tool repair eligible for direct correction', function (): void {

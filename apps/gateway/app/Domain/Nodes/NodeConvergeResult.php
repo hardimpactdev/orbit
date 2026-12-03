@@ -53,7 +53,8 @@ final class NodeConvergeResult
             'tools.*.id' => ['required', 'integer', 'min:1', 'distinct:strict'],
             'tools.*.status' => ['required', Rule::in(['installed', 'failed'])],
             'tools.*.installed_version' => ['present', 'nullable', 'string', 'max:255', 'not_regex:/[\x00-\x20\x7f]/'],
-            'tools.*.error_code' => ['present', 'nullable', 'string', 'regex:'.ToolConvergeObservations::ErrorCodePattern],
+            // A converge started before this release omits `error_code`; treat it as null so its observations are not discarded on upgrade.
+            'tools.*.error_code' => ['sometimes', 'nullable', 'string', 'regex:'.ToolConvergeObservations::ErrorCodePattern],
             // Each Instance container without Chromium's trust store and why (docs/reference/development-containers.md#trust).
             't3_restart_deferred' => ['sometimes', 'array', 'list', 'max:1000'],
             't3_restart_deferred.*' => ['required', 'string', 'distinct', 'regex:/\A[a-z0-9-]{1,63}\/[A-Za-z0-9-]{1,63}\z/D'],
@@ -112,13 +113,18 @@ final class NodeConvergeResult
                 self::invalid();
             }
         }
+        $tools = [];
         foreach (is_array($raw['tools'] ?? null) ? $raw['tools'] : [] as $tool) {
             $observation = ValidatedData::object($tool);
+            $errorCode = $observation['error_code'] ?? null;
             if (! is_int($observation['id']) || in_array($rows[4]['status'], ['skipped', 'unchanged'], true)
-                || ($observation['status'] === 'installed' && ($observation['installed_version'] === null || $observation['installed_version'] === '' || $observation['error_code'] !== null))) {
+                || ($errorCode !== null && (! is_string($errorCode) || preg_match(ToolConvergeObservations::ErrorCodePattern, $errorCode) !== 1))
+                || ($observation['status'] === 'installed' && ($observation['installed_version'] === null || $observation['installed_version'] === '' || $errorCode !== null))) {
                 self::invalid();
             }
+            $tools[] = [...$observation, 'error_code' => $errorCode];
         }
+        $raw['tools'] = $tools;
 
         return ValidatedData::object($raw);
     }

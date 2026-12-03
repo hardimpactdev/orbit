@@ -371,6 +371,35 @@ Deno.test("a protected package cannot produce a machine plan", () => {
 Deno.test("a failed Tool postcondition is not installed", () => {
     assertThrows(() => toolState("verify", { ...apt, ...aptFacts, query: { rc: 0, stdout: "tree\tinstall ok installed\t3.0.0-1\n" } }));
 });
+Deno.test("the Tool helper emits null for unnamed failures such as malformed Homebrew inventory JSON and keeps refusal codes", async () => {
+    const helper = new URL("../extensions/behaviors/operations/ansible-input/converge_tool.ts", import.meta.url).pathname;
+    const run = async (mode: string, payload: unknown) => {
+        const child = new Deno.Command(Deno.execPath(), {
+            args: ["run", "--no-prompt", "--allow-read", helper, mode],
+            stdin: "piped", stdout: "piped", stderr: "piped",
+        }).spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(JSON.stringify(payload)));
+        await writer.close();
+        const output = await child.output();
+        return { code: output.code, stdout: new TextDecoder().decode(output.stdout), stderr: new TextDecoder().decode(output.stderr) };
+    };
+    // Malformed Homebrew inventory JSON on an installed Tool throws SyntaxError, not ToolRefusal: emit null so Gateway picks tool.update_failed.
+    const malformed = await run("inspect", {
+        node_id: 7, user: "orbit",
+        tool: { manager: "brew", package: "jq", version_constraint: null, desired_version: "1.8.0", protected: [], owned: true, tool_status: "installed", installed_version: "1.7.1" },
+        version: { rc: 0, stdout: "Homebrew 4.6.0\n" },
+        query: { rc: 0, stdout: "{malformed-brew-inventory-private-canary" },
+    });
+    assertEquals(malformed.code, 1);
+    assertEquals(JSON.parse(malformed.stdout), { error_code: null });
+    assertEquals(malformed.stdout.includes("private-canary"), false);
+    assertEquals(malformed.stderr, "");
+    // Named ToolRefusal errors keep their refusal code.
+    const refused = await run("plan", { ...apt, tool: { ...apt.tool, package: "openssh-server", protected: ["openssh-server"] } });
+    assertEquals(refused.code, 1);
+    assertEquals(JSON.parse(refused.stdout), { error_code: "tool.package_protected" });
+});
 
 Deno.test("the workflow has ordered phase invocations and an always-dependent private cleanup", () => {
     const workflow = parse(Deno.readTextFileSync(new URL("../workflows/workflow-operation-node-converge-direct.yaml", import.meta.url))) as {

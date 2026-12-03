@@ -37,6 +37,7 @@ cases = [
   "an out-of-constraint candidate is rejected before returning write argv",
   "a protected package cannot produce a machine plan",
   "a failed Tool postcondition is not installed",
+  "the Tool helper emits null for unnamed failures such as malformed Homebrew inventory JSON and keeps refusal codes",
   "the workflow has ordered phase invocations and an always-dependent private cleanup",
   "a failed role command exports only its bounded task and return code",
   "converge classifies unreachable without exporting host output",
