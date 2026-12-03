@@ -164,7 +164,12 @@ final readonly class RouteRustFamily
         $connectionError = null;
         $target = $request->getRequestUri();
         try {
-            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
+            $timeout = $this->deadline->cap(15);
+            if ($request->routeIs('project:pr-merge')) {
+                // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
+                $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
+            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
                 ->withOptions([
                     'expect' => false,

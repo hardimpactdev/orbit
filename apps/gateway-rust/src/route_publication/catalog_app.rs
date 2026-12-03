@@ -86,15 +86,19 @@ async fn project(
     route: StoredRoute,
     node: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
-    let targets = tx.query(
+    let sql = format!(
         "select i.id as instance_id,i.node_id,n.lan_ip,n.wireguard_ip
          from route_targets t join instances i on i.id=t.instance_id join nodes n on n.id=i.node_id
          where t.route_id=? and n.wireguard_ip is not null
-           and (i.status in ('active','source_resolved') or (i.clone_candidate_id is not null and i.clone_completed_at is null)
-               or (i.status='reserved' and exists (select 1 from instance_runtimes runtime
-                    where runtime.instance_id=i.id and runtime.clone_source_instance_id is not null)))
+           and {eligible}
          order by t.position,t.id",
-    ).bind(route.id).select_as::<Target>().await?;
+        eligible = super::catalog_routes::ELIGIBLE_INSTANCE,
+    );
+    let targets = tx
+        .query(laravel::db::sqlx::AssertSqlSafe(sql))
+        .bind(route.id)
+        .select_as::<Target>()
+        .await?;
     let workloads: Vec<_> = targets
         .iter()
         .map(|target| Workload {
@@ -200,13 +204,22 @@ async fn materialize(
     };
     let projected = match site {
         Site::Workload { target, public } if target.node == node => {
-            let mut site = checkout::placed(tx, route.id, target.instance)
-                .await?
-                .ok_or_else(unsupported)?;
+            let mut site = checkout::placed(
+                tx,
+                route.id,
+                target.instance,
+                checkout::WorkloadSite::Instance,
+            )
+            .await?
+            .ok_or_else(unsupported)?;
             if public {
                 site.scope = ingress_scope();
                 site.public_listener = true;
                 site.preserve_forwarded_identity = true;
+                // Public app Routes target production workloads.
+                if site.local_http_upstream.is_some() {
+                    return Err(unsupported());
+                }
                 site.vite_port = None;
                 site.local_http_upstream = None;
                 site.dev_upstream = None;
@@ -237,10 +250,15 @@ async fn materialize(
             remote,
         } if host == node => {
             let first = local.first().ok_or_else(unsupported)?;
-            let mut site = checkout::placed(tx, route.id, first.instance)
-                .await?
-                .ok_or_else(unsupported)?;
-            if site.certificate_scope.is_some() || site.local_http_upstream.is_some() {
+            let mut site = checkout::placed(
+                tx,
+                route.id,
+                first.instance,
+                checkout::WorkloadSite::RouterPool,
+            )
+            .await?
+            .ok_or_else(unsupported)?;
+            if site.certificate_scope.is_some() {
                 return Err(unsupported());
             }
             site.scope = router_scope();

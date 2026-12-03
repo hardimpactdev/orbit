@@ -2,13 +2,13 @@
 pub mod caddy;
 pub mod catalog;
 mod catalog_app;
-mod catalog_container;
 mod catalog_proxy;
 mod catalog_router;
 pub(crate) mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;
+mod container_site;
 pub mod contributions;
 pub mod dns;
 pub mod topology;
