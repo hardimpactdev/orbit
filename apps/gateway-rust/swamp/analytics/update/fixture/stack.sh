@@ -38,6 +38,10 @@ if ! timeout 50 bash -c 'until curl --noproxy "*" -fs http://127.0.0.1:8123/ping
     printf 'analytics stack: clickhouse-not-ready\n' >&2
     docker inspect --format 'ClickHouse {{.State.Status}} {{.State.ExitCode}}' clickhouse >&2
     docker logs clickhouse 2>&1 | grep -ioE 'Permission denied|not enough threads|Cannot allocate memory|CANNOT_OPEN_FILE|Address family not supported|XMLException|DB::Exception' | sort -u >&2 || true
+    docker cp clickhouse:/var/log/clickhouse-server/clickhouse-server.err.log - 2>/dev/null \
+        | tar -xO 2>/dev/null \
+        | grep -ioE 'Code: [0-9]+|CANNOT_[A-Z_]+|permission denied|not enough threads|cannot allocate memory|operation not permitted|address family not supported|no space left|not a directory' \
+        | sort -u >&2 || true
     exit 1
 fi
 image=ghcr.io/plausible/community-edition:v3.2.1

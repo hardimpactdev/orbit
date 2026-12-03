@@ -133,7 +133,7 @@ if (is_file("$base/reverb-subscriber.php")) {
         $phase = $data['status'];
         confirm($frame['payload']['type'] === $event && array_keys($frame['payload']) === ['type', 'id', 'at', 'data'], 'public-reverb-envelope');
         if (str_starts_with($event, 'operation.')) {
-            confirm(array_keys($data) === ['id','kind','target_type','target_id','status','sequence','current_step'], 'public-operation-notice');
+            confirm(array_keys($data) === ['id', 'kind', 'target_type', 'target_id', 'status', 'sequence', 'current_step'], 'public-operation-notice');
             confirm($data['sequence'] >= ($operationStatuses[$channel]['sequence'] ?? 0), 'monotonic-operation-progress');
             if ($phase === ($operationStatuses[$channel]['status'] ?? null)) {
                 $operationStatuses[$channel]['sequence'] = $data['sequence'];
@@ -146,7 +146,7 @@ if (is_file("$base/reverb-subscriber.php")) {
             $data['current_step'] = null;
             $notices['http'][] = [$channel, $event, $data];
         } else {
-            confirm(array_keys($data) === ['id','request_id','command','status','caller_node_id','target_node_id','error_code','duration_ms','occurred_at'], 'public-activity-notice');
+            confirm(array_keys($data) === ['id', 'request_id', 'command', 'status', 'caller_node_id', 'target_node_id', 'error_code', 'duration_ms', 'occurred_at'], 'public-activity-notice');
             $which = match ($data['request_id']) {
                 $activity->request_id => 'http',
                 $mcpActivity->request_id => 'mcp',
