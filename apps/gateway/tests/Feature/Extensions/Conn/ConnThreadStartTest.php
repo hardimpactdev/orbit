@@ -1172,6 +1172,16 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
     // deadline 10 s from here, leaving the rest of the 15 s budget for the admissions and the assertions.
     TimeBudget::seconds(15);
     $deadline = hrtime(true) / 1e9 + 10;
+    // Set right before each read: the socket waits only for what is left of the deadline, and a passed deadline fails at once.
+    $untilDeadline = static function ($socket) use ($deadline): bool {
+        $left = $deadline - hrtime(true) / 1e9;
+        if ($left <= 0) {
+            return false;
+        }
+        stream_set_timeout($socket, (int) $left, (int) (($left - (int) $left) * 1e6));
+
+        return true;
+    };
     $default = threadDefault($this->beast, 'tool');
     $database = tempnam(sys_get_temp_dir(), 'branch-race-');
     $copy = new PDO('sqlite:'.$database);
@@ -1215,17 +1225,16 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
                         }
                     }
                     $socket = $pairs[$index][1];
-                    // The barrier waits for the other admission to boot and read, up to the shared deadline.
-                    stream_set_timeout($socket, max(1, (int) ceil($deadline - hrtime(true) / 1e9)));
                     config(['database.connections.sqlite.database' => $database]);
                     DB::purge('sqlite');
                     // Both reads see an unoccupied target before either create takes the writer lock.
                     $ready = false;
-                    DB::listen(function (QueryExecuted $query) use ($socket, &$ready): void {
+                    DB::listen(function (QueryExecuted $query) use ($socket, &$ready, $untilDeadline): void {
                         if (! $ready && DB::transactionLevel() === 0 && str_contains($query->sql, 'from "instances" where "project_id"') && str_contains($query->sql, 'order by "id"')) {
                             $ready = true;
                             fwrite($socket, 'R');
-                            if (fread($socket, 1) !== 'G') {
+                            // The barrier waits for the other admission to boot and read, up to the shared deadline.
+                            if (! $untilDeadline($socket) || fread($socket, 1) !== 'G') {
                                 throw new RuntimeException('Admission barrier timed out.');
                             }
                         }
@@ -1245,8 +1254,8 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
         }
         foreach ($pairs as $pair) {
             fclose($pair[1]);
-            stream_set_timeout($pair[0], max(1, (int) ceil($deadline - hrtime(true) / 1e9)));
-            expect(fread($pair[0], 1))->toBe('R');
+            expect($untilDeadline($pair[0]))->toBeTrue('The admissions did not reach the barrier before the deadline.')
+                ->and(fread($pair[0], 1))->toBe('R');
         }
         foreach ($pairs as $pair) {
             fwrite($pair[0], 'G');
