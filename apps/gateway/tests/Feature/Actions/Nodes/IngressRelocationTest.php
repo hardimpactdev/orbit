@@ -420,30 +420,31 @@ it('refuses an Ingress move from a public Route workload while the Router is ano
         ->and($assignment->refresh()->node_id)->toBe($source->id);
 });
 
-it('holds every Node of the Cluster against Route writes for the whole move and frees them at its end', function (): void {
+it('holds Cluster members and private DNS publishers against Route writes for the whole move and frees them at its end', function (): void {
     Http::preventStrayRequests();
     fakeIngressRelocationDispatch();
-    ['source' => $source, 'target' => $target] = ingressRelocationFleet();
+    ['source' => $source, 'target' => $target, 'vpn' => $vpn] = ingressRelocationFleet();
     ingressRelocationGateway();
 
     $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
 
     expect(DB::table('route_publication_holds')->where('operation_id', $operation->id)->orderBy('node_id')->pluck('node_id')->all())
-        ->toBe([$source->id, $target->id]);
+        ->toBe([$vpn->id, $source->id, $target->id]);
 
     settleIngressRelocation($operation, ['Apply the Ingress role' => 'failed', 'Publish the role DNS-0' => 'skipped'], 'Apply the Ingress role');
 
     expect(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
 });
 
-it('refuses an Ingress move while a Route write holds a Node of the Cluster, before it records anything', function (): void {
+it('refuses an Ingress move while a Route write holds a publication Node, before it records anything', function (string $publisher): void {
     Http::preventStrayRequests();
     fakeIngressRelocationDispatch();
-    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment, 'vpn' => $vpn] = ingressRelocationFleet();
     ingressRelocationGateway();
-    $write = Operation::query()->create(['kind' => 'route.update', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $source->id,
+    $held = $publisher === 'cluster' ? $source : $vpn;
+    $write = Operation::query()->create(['kind' => 'route.update', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $held->id,
         'input' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
-    DB::table('route_publication_holds')->insert(['node_id' => $source->id, 'operation_id' => $write->id, 'created_at' => now(), 'lease_until' => null]);
+    DB::table('route_publication_holds')->insert(['node_id' => $held->id, 'operation_id' => $write->id, 'created_at' => now(), 'lease_until' => null]);
 
     $this->mock(LeafCertificateSigner::class)->shouldNotReceive('rootCertificate');
 
@@ -452,7 +453,7 @@ it('refuses an Ingress move while a Route write holds a Node of the Cluster, bef
 
     expect(Operation::query()->where('kind', 'node.role_relocate')->count())->toBe(0)
         ->and($assignment->refresh()->node_id)->toBe($source->id);
-});
+})->with(['cluster', 'private DNS']);
 
 it('refuses an Ingress move that would reach a public Process on another listener than the recorded one', function (): void {
     Http::preventStrayRequests();

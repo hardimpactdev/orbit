@@ -28,10 +28,17 @@ jobs:
             run: |-
               set -eu
               export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
-              export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1
+              export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1 CARGO_INCREMENTAL=0
               flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock bash -s <<'PAIR'
               set -eu
               umask 077
+              check_disks() {
+                for volume in / /srv/inner-pool; do
+                  used=$(df -P "$volume" | awk 'NR == 2 { sub(/%$/, "", $5); print $5 }')
+                  test -n "$used" && test "$used" -lt 75 || return 1
+                done
+              }
+              check_disks
               observations=$(mktemp -d)
               cleanup() {
                 result=$?
@@ -47,11 +54,13 @@ jobs:
                 rm -rf -- "$observations" || left=1
                 test "$left" = 0 || exit 1
                 printf 'both fixtures left=0\n'
+                check_disks || exit 1
                 exit "$result"
               }
               trap cleanup EXIT
               trap 'exit 1' HUP INT TERM
               for owner in stock-php rust; do
+                check_disks
                 status=$(timeout -k 5 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner" 2>/dev/null)
                 test "$status" = "ready $FIXTURE $owner disposable"
                 timeout -k 5 540 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null
@@ -73,6 +82,7 @@ jobs:
                 (.[0] | observations_match and .owner == "stock-php" and
                   .native_job == "confirm" and .native_step == "Confirm the move" and
                   .native_step_status == "succeeded" and
+                  (.native_run_id | strings | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
                   .signed_orders == 0 and .signed_receipts == 0 and .signed_reads == 0) and
                 (.[1] | observations_match and .owner == "rust" and
                   (.signed_orders | positive_count) and .signed_receipts == .signed_orders and

@@ -215,13 +215,15 @@ final readonly class NativeNodeRoleRelocateInput
         return $probes;
     }
 
-    /** Every Node of the target's Cluster: the move holds them against Route writes for its whole run.
+    /** The move holds its Cluster and private DNS publishers against Route writes for its whole run.
      * @return list<int>
      */
     public static function heldNodes(Node $target): array
     {
-        return array_values(Node::query()->where('cluster_id', $target->cluster_id)->orderBy('id')->pluck('id')
-            ->map(static fn (mixed $id): int => ValidatedData::integer($id))->all());
+        $nodes = Node::query()->where('cluster_id', $target->cluster_id)->pluck('id')
+            ->merge(PrivateDnsPublicationNodes::query()->pluck('id'));
+
+        return array_values($nodes->map(static fn (mixed $id): int => ValidatedData::integer($id))->unique()->sort()->all());
     }
 
     /** Every name the target serves on its public listener once it holds the Ingress.

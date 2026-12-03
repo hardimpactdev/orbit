@@ -329,7 +329,7 @@ final readonly class AdmitNodeRoleOperationAction
             }
             // The run writes Caddyfiles rendered during admission, also when it gives the Ingress back, so no Route write may change them meanwhile.
             if ($role === RoleName::Ingress && ! app(RoutePublicationHolds::class)->holdRun($operation, NativeNodeRoleRelocateInput::heldNodes($target))) {
-                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node of the Cluster. Run the move again once it ends.', 409);
+                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node needed for Ingress relocation. Run the move again once it ends.', 409);
             }
 
             $native = app(NativeNodeRoleRelocateInput::class);

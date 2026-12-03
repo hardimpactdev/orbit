@@ -1,0 +1,18 @@
+{
+  "case_id": "role-relocate-dedicated-ingress",
+  "base_commit": "7ee272ae811d56e56a10dc6fe7b73d9cb89f05fa",
+  "checks": {
+    "pest_ingress_relocation": {
+      "passed": 29,
+      "assertions": 127
+    },
+    "paired_shell_with_synthetic_adapter": {
+      "success_path": "passed",
+      "failed_rust_observation": "failed with teardown verified",
+      "host_lock_held_in_all_adapter_calls": true,
+      "leftover_synthetic_fixture_directories": 0
+    }
+  },
+  "live_run_id": null,
+  "php_vs_rust_parity": false
+}
