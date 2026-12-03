@@ -90,3 +90,33 @@ pub(crate) fn public_ingress(
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(_, action)| matches!(action, "environment/import" | "setup"))
 }
+
+#[cfg(test)]
+mod tests {
+    use laravel::axum::http::{Method, Uri};
+
+    use super::public_ingress;
+
+    #[test]
+    fn public_ingress_accepts_only_the_instance_endpoints_with_admission() {
+        for path in [
+            "/api/v1/instances/1/environment/import",
+            "/api/v1/instances/1/setup",
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            assert!(public_ingress(&Method::POST, &uri));
+            assert!(!public_ingress(&Method::GET, &uri));
+        }
+
+        for path in [
+            "/api/v1/instances/register",
+            "/api/v1/instances/1/sleep",
+            "/api/v1/instances/1/wake",
+            "/api/v1/instances/1/start",
+            "/api/v1/instances/1/fleet",
+            "/api/v1/private/instance-power/wake/admit",
+        ] {
+            assert!(!public_ingress(&Method::POST, &path.parse().unwrap()));
+        }
+    }
+}
