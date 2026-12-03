@@ -147,7 +147,7 @@ chmod 0755 /usr/sbin/policy-rc.d
 opts=(-o Acquire::http::Proxy=http://127.0.0.1:38081 -o Acquire::https::Proxy=http://127.0.0.1:38081 -o Acquire::Retries=0)
 export DEBIAN_FRONTEND=noninteractive
 apt-get "${opts[@]}" update > /tmp/guard-apt.log 2>&1 && \
-    apt-get "${opts[@]}" install -y --no-install-recommends caddy openssh-server ufw sudo >> /tmp/guard-apt.log 2>&1 || {
+    apt-get "${opts[@]}" install -y --no-install-recommends openssh-server ufw sudo >> /tmp/guard-apt.log 2>&1 || {
     grep -oE '(^E: [A-Za-z ]+|404 Not Found|403 Forbidden|Connection refused|Could not connect|Temporary failure)' /tmp/guard-apt.log | sort -u >&2 || :
     exit 1
 }
@@ -166,6 +166,8 @@ router sh -ec '
     chown orbit:orbit /home/orbit/.ssh/authorized_keys
     chmod 600 /home/orbit/.ssh/authorized_keys
 ' < "$scratch/authorized.pub"
+node cat /usr/bin/caddy | router sh -ec 'cat >/usr/bin/caddy; chmod 755 /usr/bin/caddy'
+test "$(node sha256sum /usr/bin/caddy)" = "$(router sha256sum /usr/bin/caddy)"
 router sh -ec 'cat >/usr/local/bin/cli-proxy-api; chmod 755 /usr/local/bin/cli-proxy-api' <"$scratch/cli-proxy-api"
 router cat /etc/ssh/ssh_host_ed25519_key.pub >"$scratch/host.pub"
 printf '%s %s\n' "$address" "$client"

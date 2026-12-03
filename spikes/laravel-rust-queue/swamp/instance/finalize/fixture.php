@@ -106,7 +106,7 @@ if ($action === 'guard-debug') {
     $secrets = app(AiRouterSecrets::class);
     $process = proc_open(['/usr/bin/timeout', '-k', '2', '45', '/opt/orbit/ansible/venv/bin/ansible-playbook',
         '-i', 'localhost,', '--tags', 'apply', $source.'/ai-router-task-guard.yml'],
-        [['file', '/dev/null', 'r'], ['file', $run.'/ansible.log', 'w'], ['redirect', 1]], $run, [
+        [['file', '/dev/null', 'r'], ['file', $run.'/ansible.log', 'w'], ['redirect', 1]], $pipes, $run, [
             'HOME' => '/home/orbit', 'PATH' => '/usr/bin:/bin', 'ORBIT_RUN' => $run,
             'ORBIT_TASK_KEY' => $secrets->task(), 'ORBIT_ANCHOR_KEY' => $secrets->anchor($origin),
             'ANSIBLE_CONFIG' => $source.'/ansible.cfg', 'ANSIBLE_FORCE_COLOR' => '0',
