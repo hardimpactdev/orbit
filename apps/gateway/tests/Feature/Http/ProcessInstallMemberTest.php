@@ -102,6 +102,15 @@ it('settles the indexed Process with its native registration after both results 
     $state['engine']['finished_ms'] = 1_000;
     $state['engine']['receipt_outcome'] = ['status' => 'succeeded'];
     $operation->update(['state' => $state]);
+    if ($rustBroadcast) {
+        DB::beginTransaction();
+        $projection->apply($operation, $terminal);
+        $this->assertDatabaseCount('rust_broadcast_outbox', 1);
+        DB::rollBack();
+        $this->assertDatabaseCount('rust_broadcast_outbox', 0);
+        expect($operation->fresh()->status->value)->toBe('running')
+            ->and($instance->fresh()->status->value)->toBe('reserved');
+    }
     $projection->apply($operation, $terminal);
 
     expect($operation->fresh()->status->value)->toBe('succeeded')
