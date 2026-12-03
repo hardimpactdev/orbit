@@ -8,9 +8,10 @@ use std::net::Ipv4Addr;
 use super::metrics_credentials_worker::{ACTIVE_KEY, PENDING_KEY, protected_setting};
 use crate::activity_http::{Answer, error, gateway_db};
 use crate::credential_admission::Replay;
-use crate::{engine, firewall};
+use crate::engine;
+use crate::public_http::{operation_receipt, operation_replay_receipt};
 
-const KIND: &str = "metrics.credentials_reset";
+pub(super) const KIND: &str = "metrics.credentials_reset";
 const LOCK: &str = "metrics:role";
 
 #[derive(laravel::db::FromRow)]
@@ -22,54 +23,8 @@ struct MetricNode {
     ssh_host_fingerprint: Option<String>,
 }
 
-#[derive(laravel::db::FromRow)]
-struct Saved {
-    id: i64,
-    fingerprint: Option<String>,
-}
-
 fn reject(status: StatusCode, code: &'static str, message: &str) -> Answer {
     error(status, code, message, json!({}))
-}
-
-async fn accepted(
-    tx: &mut AnyTransaction<'_>,
-    id: i64,
-    request_id: &str,
-) -> laravel::Result<Answer> {
-    let data = firewall::operation_data(tx, id, true).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        json!({"data":data,"meta":{"request_id":request_id}}),
-        None,
-    ))
-}
-
-pub(crate) async fn replay(
-    tx: &mut AnyTransaction<'_>,
-    identity: &Replay,
-    request_id: &str,
-) -> laravel::Result<Option<Answer>> {
-    let existing = tx
-        .query("select id, idempotency_fingerprint as fingerprint from operations where kind = ? and idempotency_key = ?
-                union all select operation_id as id, fingerprint from operation_idempotency_aliases where kind = ? and key = ? limit 1")
-        .bind(KIND)
-        .bind(&identity.key)
-        .bind(KIND)
-        .bind(&identity.key)
-        .select_one_as::<Saved>()
-        .await?;
-    match existing {
-        None => Ok(None),
-        Some(row) if row.fingerprint.as_deref() == Some(&identity.fingerprint) => {
-            accepted(tx, row.id, request_id).await.map(Some)
-        }
-        Some(_) => Ok(Some(reject(
-            StatusCode::CONFLICT,
-            "operation.idempotency_conflict",
-            "This operation kind already has the Idempotency-Key with another target or input.",
-        ))),
-    }
 }
 
 struct Target {
@@ -168,7 +123,7 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         .statement()
         .await?;
     if let Some(identity) = &identity
-        && let Some(answer) = replay(&mut tx, identity, request_id).await?
+        && let Some(answer) = operation_replay_receipt(&mut tx, KIND, identity, request_id).await?
     {
         return Ok(answer);
     }
@@ -253,7 +208,7 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         .await?;
     }
     crate::firewall_notices::operation(&mut tx, id, true, true).await?;
-    let answer = accepted(&mut tx, id, request_id).await?;
+    let answer = operation_receipt(&mut tx, id, request_id).await?;
     tx.commit().await?;
     drop(writer);
     if local_source.is_some()
