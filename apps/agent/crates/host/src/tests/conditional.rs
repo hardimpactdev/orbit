@@ -321,7 +321,7 @@ fn directory_publish_moves_the_checked_inode_and_recovers_its_result() {
     fs::write(system.path("/staging/tree/readme"), "published bytes").expect("file");
     let input = json!({"source":"/staging/tree","path":"/published/one","uid":uid,"gid":gid});
     let recorded = std::cell::RefCell::new(None);
-    assert_eq!(crate::directory::publish(&system, &input, None, &|value| {
+    assert_eq!(crate::directory_publish::publish(&system, &input, None, &|value| {
         assert!(system.path("/staging/tree/readme").is_file());
         assert!(!system.path("/published/one").exists());
         recorded.replace(Some(value.clone()));
@@ -329,8 +329,8 @@ fn directory_publish_moves_the_checked_inode_and_recovers_its_result() {
     }), Ok(1));
     assert_eq!(fs::read(system.path("/published/one/readme")).expect("published"), b"published bytes");
     assert!(!system.path("/staging/tree").exists());
-    assert_eq!(crate::directory::publish(&system, &input, recorded.borrow().as_ref(), &|_| panic!("new note")), Ok(0));
-    assert_eq!(crate::directory::publish(&system, &input, None, &|_| panic!("new note")).expect_err("unowned replay").code,
+    assert_eq!(crate::directory_publish::publish(&system, &input, recorded.borrow().as_ref(), &|_| panic!("new note")), Ok(0));
+    assert_eq!(crate::directory_publish::publish(&system, &input, None, &|_| panic!("new note")).expect_err("unowned replay").code,
         "owned_revision_conflict");
 }
 
@@ -340,7 +340,7 @@ fn directory_publish_an_entry_created_after_the_note_is_preserved() {
     let (uid, gid) = me();
     fs::create_dir(system.path("/source")).expect("source");
     let input = json!({"source":"/source","path":"/destination","uid":uid,"gid":gid});
-    let err = crate::directory::publish(&system, &input, None, &|_| {
+    let err = crate::directory_publish::publish(&system, &input, None, &|_| {
         fs::create_dir(system.path("/destination")).expect("competitor");
         Ok(())
     }).expect_err("occupied");
@@ -364,7 +364,7 @@ fn directory_publish_refuses_ownership_symlinks_and_an_unwritten_note_before_eff
         ("/source", "/published", uid, "directory.publish_failed"),
     ] {
         let input = json!({"source":from,"path":path,"uid":owner,"gid":gid});
-        assert_eq!(crate::directory::publish(&system, &input, None, &|_| Err("no journal".to_owned()))
+        assert_eq!(crate::directory_publish::publish(&system, &input, None, &|_| Err("no journal".to_owned()))
             .expect_err("refused").code, code);
     }
     assert!(system.path("/source").is_dir());

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Source in the fixture runtime after exporting the isolated Gateway configuration.
+transfer_bus_env() {
+    export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+    export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
+    export ORBIT_NATS_PORT=14227
+    export SPIKE_NATS_URL=nats://10.237.27.2:14227
+    export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS=instance.transfer
+    export ORBIT_RUST_INSTANCE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET"
+}
+
+start_transfer_bus() {
+    [[ $base == "/var/tmp/mig-transfer-$fixture" && $(hostname -s) == "$fixture-gateway" ]]
+    install -d -m 0700 "$ORBIT_HOME/ssh" "$base/work"
+    install -m 0600 "$base/keys/identity" "$ORBIT_HOME/ssh/id_ed25519"
+    php "$base/rust-bus.php" "$base" seed "$fixture"
+    transfer_bus_env
+    php "$base/rust-bus.php" "$base" config "$fixture"
+    start nats "$base/nats-server" -c "$base/nats.conf"
+    wait_for grep -F 'Server is ready' "$base/logs/nats.log"
+    start rust-worker "$base/rust-gateway" engine:worker
+    wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    start engine-consume php artisan orbit:engine-consume
+    wait_for grep -F 'consuming receipts and engine events' "$base/logs/engine-consume.log"
+    touch "$base/bus-ready"
+    if ! wait_for php "$base/rust-bus.php" "$base" report "$fixture"; then
+        php "$base/rust-bus.php" "$base" report "$fixture"
+    fi
+}

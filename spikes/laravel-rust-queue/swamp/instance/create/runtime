@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Private shared PHP and Rust harness for a disposable seed and its copy.
+set -Eeuo pipefail
+umask 077
+fixture=${1:?} phase=${2:?}
+[[ $EUID == 0 && $(hostname -s) == nested-app-dev && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+base="/var/tmp/mig-create-$fixture"
+source="$base/source"
+app="$source/apps/gateway"
+project=orbit-instances
+workspace=/srv/workspace
+cd "$base"
+owner=$(cat owner)
+[[ $owner == php || $owner == rust ]]
+trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
+
+app_env() {
+    cd "$app"
+    export HOME="$base/home" ORBIT_HOME="$base/home" APP_ENV=local APP_DEBUG=false APP_URL=https://gateway.orbit
+    export APP_KEY="$(cat "$base/keys/laravel")" DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+    export LARAVEL_STORAGE_PATH="$base/storage" CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+    export ORBIT_GATEWAY_CHECKOUT="$app" ORBIT_AGENT_DELIVERY="$base/delivery.json"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/keys/identity.pub")"
+    export ORBIT_ENGINE_KINDS=instance.create INSTANCE_CONTAINER_ROOT_DISK_POOL=orbit-instances
+    export ORBIT_NATS_SEED= ORBIT_EXECUTOR_SIGNING_KEY=
+    if [[ -f $base/keys/executor-key ]]; then
+        export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+        export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock" ORBIT_RUST_INSTANCE_SOCKET="$base/work/engine.sock"
+            export ORBIT_RUST_RECEIPT_PLANS=instance.create
+            export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+        fi
+    fi
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+}
+php_fixture() { php "$base/fixture.php" "$1" "$base" "$fixture"; }
+proof_check() {
+    local label=$1
+    shift
+    if ! "$@"; then printf "fixture-check: %s\n" "$label" >&2; return 1; fi
+}
+wait_for() {
+    for ((attempt=0;attempt<120;attempt++)); do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    printf 'Service readiness failed: %s\n' "$1" >&2
+    return 1
+}
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://127.0.0.1:18431$1"; }
+guest() { incus exec --project "$project" "$@"; }
+field() {
+    python3 -c '
+import json, sys
+f = open(sys.argv[1]) if sys.argv[1] != "-" else sys.stdin
+value = json.load(f)
+for key in sys.argv[2:]:
+    value = value[key]
+assert isinstance(value, (str, int)) and not isinstance(value, bool) and value != ""
+print(value)
+' "$@"
+}
+
+
+mount_fixture() {
+    mount --make-rprivate /
+    mkdir -p "$base"/{run,tmp,orbit-data,orbit-etc,work,trust,ssl,storage,logs,homes}
+    chmod 1777 "$base/tmp"
+    chmod 0755 "$base/run" "$base/homes"
+    install -d -m 755 "$base/etc-upper" "$base/etc-work"
+    mount -t overlay overlay -o "lowerdir=/etc,upperdir=$base/etc-upper,workdir=$base/etc-work,userxattr" /etc
+    sed -i -E '/^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]*proxy[[:space:]]*=/Id' /etc/environment
+    mount --rbind "$base/run" /run
+    install -d -m 755 /run/sshd /run/orbit
+    mount --bind "$base/tmp" /tmp
+    mount --bind "$base/orbit-etc" /etc/orbit
+    mount --bind "$base/orbit-data" /var/lib/orbit
+    mount --bind "$base/homes" /home
+    install -d -o orbit -g orbit -m 755 /home/orbit
+    install -d -o orbit -g orbit -m 700 /home/orbit/.ssh
+    install -m 600 -o orbit -g orbit "$base/keys/identity.pub" /home/orbit/.ssh/authorized_keys
+    install -d -m 700 "$base/home/ssh"
+    install -m 600 "$base/keys/identity" "$base/home/ssh/id_ed25519"
+    install -m 600 "$base/keys/identity.pub" "$base/home/ssh/id_ed25519.pub"
+    { printf '127.0.0.2 '; cat "$base/keys/host.pub"; } >"$base/home/ssh/known_hosts"
+    printf '127.0.0.1 localhost\n127.0.0.5 git.create.test\n' >"$base/hosts"
+    chmod 644 "$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    install -m 644 /etc/ssl/certs/ca-certificates.crt "$base/ssl/ca-certificates.crt"
+    mount --bind "$base/trust" /usr/local/share/ca-certificates
+    mount --bind "$base/ssl" /etc/ssl/certs
+    install -d -m 755 /etc/orbit/agent
+    install -m 644 "$base/home/ca/root.pem" /etc/orbit/agent/ca.pem
+    install -m 644 "$base/home/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    update-ca-certificates >/dev/null
+    ip link set lo up
+    /usr/sbin/ufw --force enable >/dev/null
+    install -d -m 755 "$base/orbit-data/instance-repositories" "$base/orbit-data/app-instance-sources"
+    install -d -m 755 "$base/orbit-etc/executor" "$base/orbit-data/executor"
+}
+
+seed_guest() {
+    local name commit
+    name=$(field "$base/seed.json" seed_name)
+    commit=$(cat "$base/head")
+    [[ $name == instance-$((1000000000 + 16#${fixture:3:7})) ]]
+    ! incus info --project "$project" "$name" >/dev/null 2>&1
+    incus init --project "$project" orbit-instance "$name" -c "user.create_fixture=$fixture" -c security.idmap.isolated=true </dev/null
+    incus config device override --project "$project" "$name" eth0 ipv4.address=10.253.1.242
+    incus start --project "$project" "$name"
+    wait_for guest "$name" -- /usr/bin/test -d /home/agent
+    guest "$name" -- /usr/bin/install -d -o agent -g www-data -m 2775 "$workspace"
+    local bundle=/home/agent/.create-proof-input/source.bundle
+    guest "$name" --user 2750 --group 33 -- /usr/bin/install -d -m 0700 /home/agent/.create-proof-input
+    guest "$name" --user 2750 --group 33 -- /usr/bin/tee "$bundle" <"$base/repo.bundle" >/dev/null
+    proof_check seed_input_digest test "$(guest "$name" -- /usr/bin/sha256sum "$bundle" | cut -d ' ' -f1)" = "$(sha256sum "$base/repo.bundle" | cut -d ' ' -f1)"
+    guest "$name" --user 2750 --group 33 -- /usr/bin/git clone -q -b main "$bundle" "$workspace"
+    guest "$name" --user 2750 --group 33 -- /usr/bin/git -C "$workspace" remote set-url origin "https://git.create.test/$fixture.git"
+    printf 'SEED_KEEP=copy-fixture\n' | guest "$name" -- /usr/bin/tee "$workspace/.env" >/dev/null
+    guest "$name" -- /usr/bin/chown agent:www-data "$workspace/.env"
+    guest "$name" -- /usr/bin/chmod 0640 "$workspace/.env"
+    guest "$name" --user 2750 --group 33 -- /usr/bin/rm "$bundle"
+    guest "$name" --user 2750 --group 33 -- /usr/bin/rmdir /home/agent/.create-proof-input
+    incus file push --project "$project" "$source/swamp/ansible/instance_seed_files.py" "$name/root/create-seed-files.py" --mode 0600
+    php_fixture seed-files | guest "$name" -- /usr/bin/python3 /root/create-seed-files.py >/dev/null
+    guest "$name" -- /usr/local/libexec/orbit-app-user >/dev/null
+    printf '{"workspace":"%s"}' "$workspace" | guest "$name" -- /usr/bin/python3 /root/create-seed-files.py clean >/dev/null
+    guest "$name" -- /usr/bin/rm /root/create-seed-files.py
+    incus stop --project "$project" "$name"
+    incus snapshot create --project "$project" "$name" "seed-$commit"
+    incus start --project "$project" "$name"
+}
+
+serve() {
+    mount_fixture
+    install -d -m 755 "$base/git-root"
+    git init -q -b main "$base/git-work"
+    printf '%s\n' '/.env' >"$base/git-work/.gitignore"
+    printf 'disposable Create fixture\n' >"$base/git-work/README"
+    git -C "$base/git-work" add .
+    git -C "$base/git-work" -c user.email=proof@example.invalid -c user.name='Create proof' commit -qm fixture
+    git -C "$base/git-work" branch copy
+    git -C "$base/git-work" rev-parse HEAD >"$base/head"
+    git -C "$base/git-work" bundle create "$base/repo.bundle" --all
+    git clone --quiet --bare "$base/git-work" "$base/git-root/$fixture.git"
+    git -C "$base/git-root/$fixture.git" update-server-info
+    app_env
+    touch "$base/gateway.sqlite"
+    php artisan migrate --force --no-interaction
+    php_fixture seed >"$base/seed.json"
+    if ! field "$base/seed.json" seed_name >/dev/null 2>&1; then
+        grep -hoE 'Fixture [A-Za-z\\]+ at line [0-9]+ during [a-z_]+|SQLSTATE\[[A-Z0-9]+\]|CHECK constraint failed: [A-Za-z_.]+|NOT NULL constraint failed: [A-Za-z_.]+|UNIQUE constraint failed: [A-Za-z_. ,]+|An Instance [a-zA-Z ]{6,70}' "$base/seed.json" >&2 || :
+        exit 1
+    fi
+    seed_guest
+    php_fixture keys
+    app_env
+    php_fixture nats
+    declare -A services
+    start() {
+        local service=$1
+        shift
+        "$@" </dev/null >"$base/logs/$service.log" 2>&1 &
+        services[$!]=$service
+    }
+    start ssh bash -c 'umask 022; exec /usr/sbin/sshd "$@"' _ -D -e -f /dev/null -h "$base/keys/host" -o ListenAddress=127.0.0.2         -o AuthorizedKeysFile=.ssh/authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=no -o AllowUsers=orbit         -o UsePAM=yes -o 'Subsystem=sftp internal-sftp'
+    wait_for ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+        -o "UserKnownHostsFile=$base/home/ssh/known_hosts" -i "$base/home/ssh/id_ed25519" orbit@127.0.0.2 true
+    cat >"$base/origin.Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://git.create.test {
+    bind 127.0.0.5
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    root * $base/git-root
+    file_server
+}
+CADDY
+    start git /usr/bin/caddy run --config "$base/origin.Caddyfile" --adapter caddyfile
+    start nats "$base/nats-server" -c "$base/nats.conf"
+    wait_for grep -F 'Server is ready' "$base/logs/nats.log"
+    if [[ $owner == rust ]]; then
+        start rust "$base/rust-gateway" engine:worker
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    fi
+    start consumer php artisan orbit:engine-consume
+    wait_for grep -F 'consuming receipts and engine events' "$base/logs/consumer.log"
+    start node-bus python3 "$base/node-bus.py" 127.0.0.2
+    install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
+    install -m 600 "$base/keys/executor-public" /etc/orbit/executor/gateway.pub
+    printf 'host\ngit\nincus\nfirewall\ninstance\n' >/etc/orbit/executor/enabled
+    printf '2\n' >/etc/orbit/executor/node
+    printf '16\n' >/etc/orbit/executor/restore-threads
+    printf '{"url":"nats://127.0.0.2:4222"}\n' >/etc/orbit/executor/nats.json
+    start executor-2 sh -c 'umask 022; exec "$1" execute serve' _ "$base/executor"
+    wait_for grep -F 'serving /run/orbit-executor.sock' "$base/logs/executor-2.log"
+    wait_for php_fixture report
+    start api php -S 127.0.0.1:18431 -t public public/index.php
+    wait_for api /up
+    wait_for git ls-remote --exit-code "https://git.create.test/$fixture.git" refs/heads/copy
+    touch "$base/ready"
+    wait -n -p ended || :
+    printf 'Fixture service exited: %s\n' "${services[${ended:-0}]:-unknown}" >&2
+    exit 1
+}
+
+case "$phase" in
+    services) serve ;;
+    act)
+        app_env
+        project_id=$(field "$base/seed.json" project_id)
+        data=$(printf '{"project_id":%s,"node_id":2,"name":"copy"}' "$project_id")
+        status=$(curl --noproxy '*' -sS --max-time 15 -H 'Accept: application/json' -H 'Content-Type: application/json' --data "$data" \
+            -o "$base/accepted.json" -w '%{http_code}' "http://127.0.0.1:18431/api/v1/instances")
+        [[ $status == 202 ]]
+        [[ $(field "$base/accepted.json" data kind) == instance.create ]]
+        operation=$(field "$base/accepted.json" data id)
+        for ((attempt=0;attempt<250;attempt++)); do
+            php artisan queue:work gateway --queue=operation-starts --stop-when-empty --sleep=0 --tries=1 --timeout=150
+            php_fixture settle
+            api "/api/v1/operations/$operation" >"$base/terminal.json"
+            case "$(field "$base/terminal.json" data status)" in
+                succeeded)
+                    completion=$(field "$base/terminal.json" data result completion_operation_id)
+                    api "/api/v1/operations/$completion" >"$base/completion.json"
+                    case "$(field "$base/completion.json" data status)" in
+                        succeeded) exit 0 ;;
+                        failed|cancelled) exit 1 ;;
+                    esac
+                    ;;
+                failed|cancelled) exit 1 ;;
+            esac
+            sleep 1
+        done
+        exit 1
+        ;;
+    observe)
+        app_env
+        php_fixture observe >"$base/result.json"
+        name=$(field "$base/result.json" guest_name)
+        commit=$(cat "$base/head")
+        proof_check guest_hostname test "$(guest "$name" -- /usr/bin/hostname)" = "$(field "$base/result.json" hostname)"
+        proof_check guest_running test "$(incus query "/1.0/instances/$name/state?project=$project" | field - status)" = Running
+        proof_check checkout_commit test "$(guest "$name" --user 2750 --group 33 -- /usr/bin/git -C "$workspace" rev-parse HEAD)" = "$commit"
+        proof_check owner_mode test "$(guest "$name" -- /usr/bin/stat -c '%u:%g:%a' "$workspace/.env")" = 2750:33:640
+        proof_check seed_env guest "$name" -- /usr/bin/grep -Fqx 'SEED_KEEP=copy-fixture' "$workspace/.env"
+        guest "$name" -- /usr/bin/curl -fSs --max-time 4 http://127.0.0.1:3773/.well-known/t3/environment >"$base/conn.json"
+        proof_check conn_environment test "$(field "$base/conn.json" environmentId)" = "$(field "$base/result.json" conn_environment_id)"
+        proof_check conn_project_marker test "$(guest "$name" -- /usr/bin/stat -c '%u:%g:%a' /home/agent/.config/orbit/t3-project)" = 2750:2750:600
+        proof_check conn_project guest "$name" -- /usr/bin/python3 -c '
+import json, sys
+with open("/home/agent/.t3/userdata/projects.json") as f: entries = json.load(f)
+assert any(entry.get("workspaceRoot") == sys.argv[1] and entry.get("title") for entry in entries)
+' "$workspace"
+        python3 -c '
+import json, sys
+with open(sys.argv[1]) as f: value = json.load(f)
+value.pop("conn_environment_id")
+print(json.dumps(value | dict(guest_running=True, protected_environment=True, conn_environment_live=True, conn_project_registered=True), separators=(",", ":")))
+' "$base/result.json"
+        ;;
+    *) exit 2 ;;
+esac

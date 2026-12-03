@@ -193,6 +193,8 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 
 ### Network
 
+The Instance image masks `systemd-networkd-wait-online.service`. Provisioning installs the same mask before starting a stopped guest from a cached image or seed. Services ordered after `network-online.target` can start without waiting for networkd's interface and DNS checks.
+
 Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
 
 ### Private names of the access plan
@@ -491,6 +493,8 @@ Destroying an active default container Instance requires the Project ID to be li
 
 `instance:migrate` moves an existing host-checkout development Instance into a container while preserving branches, stashes, staging, untracked files, and verified file hashes.
 
+The Rust migration's checkout phases bind the local image fingerprint and source checkout inode before writing. A private archive on the Node supplies the guest's checkout. The executor verifies its digest and installed tree and returns the guest checkout's device and inode. [Archive primitives](/reference/executor#an-archive)
+
 #### Migration symlinks
 
 Migration validates all symlinks before downtime using the same resolver as the final copied tree, refusing unsafe external links.
@@ -570,6 +574,8 @@ If an ended deploy still holds the Instance lock because its executor result is 
 Refresh compares `orbit:node-converge-digest --base` digests and skips converging inner Nodes whose base inputs did not change.
 
 ### The seed on each CI Node
+
+The opt-in Rust seed copy checks the destination's WireGuard listener and pins its TLS certificate before copying. It sends the inner volume and stopped holder as separate orders, then checks the two snapshots and the remapped devices before recording the new seed. [Receipt-bound Instance plans](/reference/gateway-engine#receipt-bound-instance-plans-in-the-development-spike)
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
 

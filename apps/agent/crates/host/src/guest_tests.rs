@@ -152,7 +152,10 @@ impl System for Box {
         })
     }
 
-    fn exec(&self, _seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<Exit, String> {
+    fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        if argv.last().map(String::as_str) == Some("http://127.0.0.1:8080/api/auth/session") {
+            assert_eq!(stdin, Some(b"Authorization: Bearer disposable-session-token\n".as_slice()));
+        }
         let command = self.command.ok_or_else(|| format!("no incus exec call may run: {argv:?}"))?;
         self.calls.borrow_mut().push(argv.to_vec());
         command(self, argv)
@@ -636,6 +639,248 @@ fn guest_file_stat_reports_exact_change_time_and_lstat_size() {
 }
 
 #[test]
+fn guest_archive_publication_replaces_only_an_admitted_empty_workspace() {
+    let guest = Box::new();
+    let owner = std::fs::metadata(guest.guest("/srv")).expect("guest parent");
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", owner.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", owner.gid()).as_bytes());
+    guest.write("/source/marker", b"checkout bytes");
+    let source = serde_json::to_value(crate::directory_read(&guest, &json!({"path": "/source"})).unwrap()).unwrap();
+    let mut pack = json!({
+        "source": "/source", "archive": "/checkout.tar", "format": "tar", "mode": "0600",
+        "source_identity": source["identity"]
+    });
+    pack["source_identity"]["inode"] = json!(0);
+    assert_eq!(crate::archive_pack(&guest, &pack).unwrap_err().code, "archive.pack_failed");
+    assert!(!guest.path("/checkout.tar").exists());
+    pack["source_identity"] = source["identity"].clone();
+    let packed = crate::archive_pack(&guest, &pack).expect("pack fixture");
+    let input = json!({
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+        "archive": "/checkout.tar", "sha256": packed.sha256, "format": "tar",
+        "destination": "/srv/workspace", "owner": {"uid": 1000, "gid": 1001, "mode": "0770"}
+    });
+    let mut bad = input.clone();
+    bad["sha256"] = json!("0".repeat(64));
+    assert_eq!(crate::archive_unpack_new(&guest, &bad).unwrap_err().code, "archive.digest_mismatch");
+    assert!(!guest.guest("/srv/workspace").exists());
+    let placeholder = guest.guest("/srv/workspace");
+    std::fs::create_dir(&placeholder).expect("image workspace");
+    let placeholder_inode = std::fs::metadata(&placeholder).unwrap().ino();
+    assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.destination_occupied");
+    let mut input = input;
+    input["replace_empty"] = json!(true);
+    {
+        let _interrupt = crate::archive::Interrupt::before_commit();
+        assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.unpack_failed");
+        assert_eq!(std::fs::metadata(&placeholder).unwrap().ino(), placeholder_inode);
+        assert_eq!(std::fs::read_dir(guest.guest("/srv")).unwrap().count(), 1);
+    }
+    let result = crate::archive_unpack_new(&guest, &input).expect("install archive");
+    let evidence = serde_json::to_value(result).unwrap();
+    assert_eq!(std::fs::read(guest.guest("/srv/workspace/marker")).unwrap(), b"checkout bytes");
+    let installed = std::fs::metadata(guest.guest("/srv/workspace")).unwrap();
+    assert_eq!(installed.permissions().mode() & 0o777, 0o770);
+    assert_eq!(evidence["identity"]["inode"], installed.ino());
+    assert_ne!(installed.ino(), placeholder_inode);
+    assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.destination_occupied");
+}
+
+#[test]
+fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
+    fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(
+            argv.get(4..10),
+            Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
+        );
+        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&["/usr/bin/mv", "--no-copy", "-T", "--", "/srv/pending", "/srv/current"])));
+        std::fs::rename(guest.guest("/srv/pending"), guest.guest("/srv/current"))
+            .map_err(|error| error.to_string())?;
+        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(move_file);
+    guest.write("/proc/4242/root/srv/pending", b"v2");
+    guest.write("/proc/4242/root/srv/current", b"v1");
+    let info = guest.guest("/srv/pending").metadata().expect("metadata");
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", info.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", info.gid()).as_bytes());
+    let mut input = json!({"at": at(), "state": "move", "path": "/srv/current", "staged": "/srv/pending",
+        "sha256": crate::sha256(b"v2"), "uid": 1000, "gid": 1001});
+
+    input["sha256"] = json!(crate::sha256(b"wrong"));
+    assert_eq!(crate::file_ensure(&guest, &input).unwrap_err().code, "file.guest_move_failed");
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("old live"), b"v1");
+
+    input["sha256"] = json!(crate::sha256(b"v2"));
+    assert_eq!(crate::file_ensure(&guest, &input).expect("publish"), 1);
+    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("new live"), b"v2");
+    assert!(!guest.guest("/srv/pending").exists());
+    assert_eq!(crate::file_ensure(&guest, &input).expect("replay"), 0);
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/mv")).count(), 1);
+}
+
+#[test]
+fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use crypto_box::SecretKey;
+
+    const TOKEN: &str = "disposable-session-token";
+    fn conn(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        if argv.iter().any(|arg| arg == "/usr/bin/curl") {
+            assert!(argv.iter().any(|arg| arg == "@-"));
+            assert!(argv.iter().all(|arg| !arg.contains(TOKEN) && arg != "--disable-stdin"));
+            assert_eq!(argv.last().map(String::as_str), Some("http://127.0.0.1:8080/api/auth/session"));
+            let body = json!({"authenticated": guest.invocation.get() != 4,
+                "expiresAt": "2026-12-02T15:12:05.038Z", "scopes": ["access:read"]});
+            return Ok(Exit { code: Some(0), stdout: body.to_string().into_bytes(), stderr: Vec::new() });
+        }
+        if argv.get(4..10) != Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice()) ||
+            argv.get(11).map(String::as_str) != Some("local:copy-1") ||
+            !argv.ends_with(&strings(&["--base-dir", "/home/test"])) {
+            return Err("wrong execution account or state home".to_owned());
+        }
+        if argv.windows(2).any(|pair| pair == ["project", "add"]) {
+            guest.write("/proc/4242/root/home/test/userdata/projects.json",
+                br#"[{"workspaceRoot":"/srv","title":"Create fixture"}]"#);
+            return Ok(Exit { code: Some(0), stdout: b"Added project project:fixture (Create fixture) at /srv\n".to_vec(), stderr: Vec::new() });
+        }
+        let stdout = if argv.iter().any(|arg| arg == "list") {
+            if guest.invocation.get() == 2 { json!([{"subject": "request-1"}]) } else { json!([]) }
+        } else if argv.iter().any(|arg| arg == "issue") {
+            let subject = if guest.invocation.get() == 3 { "different-request" } else { "request-1" };
+            guest.invocation.set(2);
+            json!({"sessionId": "9d77ff10-6606-44f4-b5c3-927934dc8301", "token": TOKEN, "scopes": ["access:read"], "expiresAt": "2026-12-02T15:12:05.038Z", "subject": subject})
+        } else {
+            return Err("unexpected guest command".to_owned());
+        };
+        Ok(Exit { code: Some(0), stdout: stdout.to_string().into_bytes(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(conn);
+    let binary = guest.guest("/opt/conn-server");
+    std::fs::create_dir_all(binary.parent().expect("binary parent")).expect("binary directory");
+    std::fs::write(&binary, b"fixture").expect("binary");
+    for path in [&binary, binary.parent().expect("binary parent")] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("trusted permissions");
+    }
+    let meta = binary.metadata().expect("metadata");
+    guest.write("/proc/4242/uid_map", format!("0 {} 1\n1000 {} 1\n", meta.uid(), meta.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("0 {} 1\n1001 {} 1\n", meta.gid(), meta.gid()).as_bytes());
+    guest.write("/proc/4242/root/home/test/userdata/environment-id", b"fixture-env\n");
+    let key = SecretKey::from([9; 32]);
+    let input = json!({"at": at(), "binary": "/opt/conn-server", "home": "/home/test", "uid": 1000, "gid": 1001, "environment_id": "fixture-env", "verify_port": 8080,
+        "session": {"label": "test", "subject": "request-1", "scopes": ["access:read"], "ttl": "30d",
+            "seal_to": STANDARD.encode(key.public_key().as_bytes())}});
+    let session = crate::guest_session_issue(&guest, &input).expect("issue");
+    assert_eq!(session.session_id, "9d77ff10-6606-44f4-b5c3-927934dc8301");
+    assert!(!serde_json::to_string(&session).expect("receipt").contains(TOKEN));
+    let opening = key.unseal(&STANDARD.decode(session.sealed).expect("base64")).expect("decrypt");
+    assert_eq!(serde_json::from_slice::<Value>(&opening).expect("JSON"), json!({"token": TOKEN, "expires_at": "2026-12-02T15:12:05.038Z"}));
+    let project = json!({"at": at(), "workspace":"/srv", "title":"Create fixture", "marker":"/home/test/userdata/t3-project",
+        "server":{"binary":"/opt/conn-server", "home":"/home/test", "uid":1000, "gid":1001, "environment_id":"fixture-env"}});
+    assert_eq!(crate::project_ensure(&guest, &project), Ok(1));
+    assert_eq!(crate::project_ensure(&guest, &project), Ok(0));
+    assert_eq!(std::fs::read(guest.guest("/home/test/userdata/t3-project")).expect("marker"),
+        b"Added project project:fixture (Create fixture) at /srv\n");
+    let second = crate::guest_session_issue(&guest, &input);
+    assert_eq!(second.err().map(|error| error.code), Some("conn.session_issued"));
+
+    let wrong = { let mut input = input.clone(); input["environment_id"] = json!("another-env"); input };
+    let failed = crate::guest_session_issue(&guest, &wrong);
+    assert_eq!(failed.err().map(|error| error.code), Some("conn.environment_changed"));
+
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o666)).expect("make untrusted");
+    let bad = crate::guest_session_issue(&guest, &input);
+    assert_eq!(bad.err().map(|error| error.code), Some("conn.binary_untrusted"));
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "issue")).count(), 1);
+
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).expect("restore trusted permissions");
+    guest.invocation.set(3);
+    let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
+    assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
+    assert!(!wrong_subject.detail.contains(TOKEN));
+}
+
+#[test]
+fn stopped_guest_links_and_inventory_use_only_file_api() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        let success = |stdout: Vec<u8>| Ok(Exit { code: Some(0), stdout, stderr: Vec::new() });
+        let error = |detail: String| Ok(Exit { code: Some(1), stdout: Vec::new(), stderr: detail.into_bytes() });
+        let argv = if argv.first().is_some_and(|arg| arg == "/usr/bin/prlimit") {
+            &argv[3..]
+        } else {
+            argv
+        };
+        let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+        let guest_path = |target: &str| guest.guest(target.strip_prefix("copy-1").expect("target"));
+        match argv.as_slice() {
+            ["/usr/bin/incus", "query", "local:/1.0/instances/copy-1/files?project=copies&path=%2Fsrv"] => {
+                success(serde_json::to_vec(&["zeta", "link", "alpha"]).expect("names"))
+            }
+            ["/usr/bin/incus", "--project", "copies", "file", "pull", "--archive", target, dest] => {
+                let source = guest_path(target);
+                let metadata = match std::fs::symlink_metadata(&source) {
+                    Ok(metadata) => metadata,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return error("Error: file does not exist".into()),
+                    Err(err) => return Err(err.to_string()),
+                };
+                if metadata.is_dir() {
+                    return error(format!("Error: mkdir {dest}: no such file"));
+                }
+                if metadata.is_symlink() {
+                    if dest.contains("/none/held") {
+                        return error(format!("Error: symlink local {dest}: no such file"));
+                    }
+                    std::os::unix::fs::symlink(std::fs::read_link(source).expect("source target"), dest)
+                        .map_err(|err| err.to_string())?;
+                    return success(Vec::new());
+                }
+                error(format!("Error: open {dest}: no such file"))
+            }
+            ["/usr/bin/incus", "--project", "copies", "file", "create", "--type=symlink", rest @ ..] => {
+                let [target, link] = match rest {
+                    ["--", target, link] => [target, link],
+                    ["--force", "--", target, link] => {
+                        std::fs::remove_file(guest_path(target)).map_err(|err| err.to_string())?;
+                        [target, link]
+                    }
+                    _ => return Err("unexpected link operands".into()),
+                };
+                std::os::unix::fs::symlink(link, guest_path(target)).map_err(|err| err.to_string())?;
+                success(Vec::new())
+            }
+            _ => Err("unexpected file API call".into()),
+        }
+    }
+
+    let mut guest = Box::new();
+    guest.status = "Stopped";
+    guest.command = Some(command);
+    std::fs::create_dir(&guest.path("/tmp")).expect("scratch directory");
+    let mut input = json!({"at":at(),"state":"link","path":"/srv/link","target":"../not-followed"});
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(0));
+    input["target"] = json!("next");
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
+
+    let read = |path, entries: Value| {
+        let input = json!({"at":at(),"path":path,"entries":entries});
+        serde_json::to_value(crate::file_read(&guest, &input).expect("inventory")).expect("json")
+    };
+    assert_eq!(read("/srv/link", json!({"limit":1})), json!({"state":"present","type":"symlink",
+        "listing":{"state":"target","target":"next"}}));
+    assert_eq!(read("/srv", json!({"limit":1,"after":"alpha"})), json!({"state":"present","type":"directory",
+        "listing":{"state":"names","names":["link"],"truncated":true}}));
+    assert_eq!(read("/srv", json!({"limit":1,"after":"link"})), json!({"state":"present","type":"directory",
+        "listing":{"state":"names","names":["zeta"],"truncated":false}}));
+    assert_eq!(guest.states.get(), 0, "inventory and links need no running guest");
+}
+
+#[test]
 fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
     let guest = Box::new();
     guest.write("/proc/4242/root/srv/source", b"fixture");
@@ -687,205 +932,6 @@ fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
 }
 
 #[test]
-fn guest_line_prefix_reports_presence_without_returning_any_file_bytes() {
-    let guest = Box::new();
-    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\n VP_NODE_VERSION=ignored");
-    let mut order = json!({"at": at(), "path":"/srv/environment", "line_prefix":"VP_NODE_VERSION="});
-    let read = |order: &Value| crate::file_read(&guest, order).map(|answer| json!(answer));
-    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":false}));
-    guest.write("/proc/4242/root/srv/environment", b"OTHER=fixture-value\rVP_NODE_VERSION=24.22.1");
-    assert_eq!(read(&order).unwrap(), json!({"state":"line_prefix","found":true}));
-    std::os::unix::fs::symlink("environment", guest.guest("/srv/link")).unwrap();
-    order["path"] = json!("/srv/link");
-    assert_eq!(read(&order).unwrap_err().code, "file.read_failed");
-    order["path"] = json!("/srv/missing");
-    assert_eq!(read(&order).unwrap(), json!({"state":"absent"}));
-    order["content"] = json!({"offset":0,"length":10});
-    assert_eq!(read(&order).unwrap_err().code, "host.input_invalid");
-}
-
-#[test]
-fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert!(argv.windows(8).any(|fields| fields == strings(&[
-            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--", "/usr/bin/mv",
-        ])));
-        let move_at = argv.iter().position(|part| part == "/usr/bin/mv").unwrap();
-        let arguments = &argv[move_at + 1..];
-        assert_eq!(&arguments[1..4], strings(&["--no-copy", "--no-target-directory", "--"]));
-        let output = std::process::Command::new("/usr/bin/mv")
-            .args(&arguments[..4])
-            .args(arguments[4..].iter().map(|path| guest.guest(path)))
-            .output().unwrap();
-        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    guest.write("/proc/4242/root/srv/source/marker", b"private");
-    guest.write("/proc/4242/root/shared/marker", b"shared");
-    let folder = guest.guest("/srv").metadata().unwrap();
-    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
-    let live = guest.guest("/srv/live");
-    std::os::unix::fs::symlink("../shared", &live).unwrap();
-    let revision = |path| {
-        let input = json!({"at": at(), "revision": true, "metadata": true, "path": path});
-        json!(crate::file_stat(&guest, &input).unwrap())["metadata"]["revision"].clone()
-    };
-    let source = revision("/srv/source");
-    let old = revision("/srv/live");
-    let mut order = json!({"at": at(), "state":"publish_directory", "publication":{
-        "path":"/srv/live","staged":"/srv/source","from_revision":source,"replacing":source,"uid":1000,"gid":1001
-    }});
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
-    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"shared");
-    order["publication"]["replacing"] = old;
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
-    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"private");
-    assert_eq!(std::fs::read(guest.guest("/shared/marker")).unwrap(), b"shared");
-    assert_eq!(std::fs::read_link(guest.guest("/srv/source")).unwrap(), Path::new("../shared"));
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
-
-    order["publication"] = json!({"path":"/srv/new","staged":"/srv/live","from_revision":revision("/srv/live"),"uid":1000,"gid":1001});
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
-    assert!(!live.exists());
-    assert_eq!(std::fs::read(guest.guest("/srv/new/marker")).unwrap(), b"private");
-}
-
-#[test]
-fn guest_directory_copy_uses_an_absent_staging_name_and_the_admitted_account() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
-        assert!(argv.ends_with(&strings(&[
-            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
-            "/usr/bin/cp", "--archive", "--no-preserve=ownership", "--update=none-fail",
-            "--no-target-directory", "--", "/shared/version", "/srv/stage",
-        ])));
-        guest.write("/proc/4242/root/srv/stage/bin/node", b"fixture");
-        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    guest.write("/proc/4242/root/shared/version/bin/node", b"fixture");
-    let folder = guest.guest("/srv").metadata().unwrap();
-    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
-    let mut order = json!({"at": at(), "state":"copy_directory", "copy":{
-        "source":"/shared/version","path":"/srv/stage","uid":1000,"gid":1001
-    }});
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
-    assert_eq!(std::fs::read(guest.guest("/srv/stage/bin/node")).unwrap(), b"fixture");
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
-    std::os::unix::fs::symlink("version", guest.guest("/shared/link")).unwrap();
-    order["copy"]["source"] = json!("/shared/link");
-    order["copy"]["path"] = json!("/srv/new");
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
-    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/cp")).count(), 1);
-}
-
-#[test]
-fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
-    fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(
-            argv.get(4..10),
-            Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
-        );
-        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
-        assert!(argv.ends_with(&strings(&["/usr/bin/mv", "--no-copy", "-T", "--", "/srv/pending", "/srv/current"])));
-        std::fs::rename(guest.guest("/srv/pending"), guest.guest("/srv/current"))
-            .map_err(|error| error.to_string())?;
-        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(move_file);
-    guest.write("/proc/4242/root/srv/pending", b"v2");
-    guest.write("/proc/4242/root/srv/current", b"v1");
-    let info = guest.guest("/srv/pending").metadata().expect("metadata");
-    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", info.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", info.gid()).as_bytes());
-    let mut input = json!({"at": at(), "state": "move", "path": "/srv/current", "staged": "/srv/pending",
-        "sha256": crate::sha256(b"v2"), "uid": 1000, "gid": 1001});
-
-    input["sha256"] = json!(crate::sha256(b"wrong"));
-    assert_eq!(crate::file_ensure(&guest, &input).unwrap_err().code, "file.guest_move_failed");
-    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("old live"), b"v1");
-
-    input["sha256"] = json!(crate::sha256(b"v2"));
-    assert_eq!(crate::file_ensure(&guest, &input).expect("publish"), 1);
-    assert_eq!(std::fs::read(guest.guest("/srv/current")).expect("new live"), b"v2");
-    assert!(!guest.guest("/srv/pending").exists());
-    assert_eq!(crate::file_ensure(&guest, &input).expect("replay"), 0);
-    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/mv")).count(), 1);
-}
-
-#[test]
-fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use crypto_box::SecretKey;
-
-    const TOKEN: &str = "disposable-session-token";
-    fn conn(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        if argv.get(4..10) != Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice()) ||
-            argv.get(11).map(String::as_str) != Some("local:copy-1") ||
-            !argv.ends_with(&strings(&["--base-dir", "/home/test"])) {
-            return Err("wrong execution account or state home".to_owned());
-        }
-        let stdout = if argv.iter().any(|arg| arg == "list") {
-            if guest.invocation.get() == 2 { json!([{"subject": "request-1"}]) } else { json!([]) }
-        } else if argv.iter().any(|arg| arg == "issue") {
-            let subject = if guest.invocation.get() == 3 { "different-request" } else { "request-1" };
-            guest.invocation.set(2);
-            json!({"sessionId": "9d77ff10-6606-44f4-b5c3-927934dc8301", "token": TOKEN, "scopes": ["access:read"], "expiresAt": "2026-12-02T15:12:05.038Z", "subject": subject})
-        } else {
-            return Err("unexpected guest command".to_owned());
-        };
-        Ok(Exit { code: Some(0), stdout: stdout.to_string().into_bytes(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(conn);
-    let binary = guest.guest("/opt/conn-server");
-    std::fs::create_dir_all(binary.parent().expect("binary parent")).expect("binary directory");
-    std::fs::write(&binary, b"fixture").expect("binary");
-    for path in [&binary, binary.parent().expect("binary parent")] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("trusted permissions");
-    }
-    let meta = binary.metadata().expect("metadata");
-    guest.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
-    guest.write("/proc/4242/root/home/test/userdata/environment-id", b"fixture-env\n");
-    let key = SecretKey::from([9; 32]);
-    let input = json!({"at": at(), "binary": "/opt/conn-server", "home": "/home/test", "uid": 1000, "gid": 1001, "environment_id": "fixture-env",
-        "session": {"label": "test", "subject": "request-1", "scopes": ["access:read"], "ttl": "30d",
-            "seal_to": STANDARD.encode(key.public_key().as_bytes())}});
-    let session = crate::guest_session_issue(&guest, &input).expect("issue");
-    assert_eq!(session.session_id, "9d77ff10-6606-44f4-b5c3-927934dc8301");
-    assert!(!serde_json::to_string(&session).expect("receipt").contains(TOKEN));
-    let opening = key.unseal(&STANDARD.decode(session.sealed).expect("base64")).expect("decrypt");
-    assert_eq!(serde_json::from_slice::<Value>(&opening).expect("JSON"), json!({"token": TOKEN, "expires_at": "2026-12-02T15:12:05.038Z"}));
-    let second = crate::guest_session_issue(&guest, &input);
-    assert_eq!(second.err().map(|error| error.code), Some("conn.session_issued"));
-
-    let wrong = { let mut input = input.clone(); input["environment_id"] = json!("another-env"); input };
-    let failed = crate::guest_session_issue(&guest, &wrong);
-    assert_eq!(failed.err().map(|error| error.code), Some("conn.environment_changed"));
-
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o666)).expect("make untrusted");
-    let bad = crate::guest_session_issue(&guest, &input);
-    assert_eq!(bad.err().map(|error| error.code), Some("conn.binary_untrusted"));
-    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "issue")).count(), 1);
-
-    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).expect("restore trusted permissions");
-    guest.invocation.set(3);
-    let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
-    assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
-    assert!(!wrong_subject.detail.contains(TOKEN));
-}
-
-#[test]
 fn tcp_connect_at_refuses_a_guest_that_shares_the_hosts_network_namespace() {
     let rig = Box::new();
     rig.write("/proc/self/ns/net", b"host namespace identity");
@@ -901,217 +947,4 @@ fn tcp_connect_at_refuses_a_guest_that_shares_the_hosts_network_namespace() {
     let failure = crate::tcp_connect_read(&rig, &input).expect_err("shared namespace");
     assert_eq!(failure.code, "tcp.connect.read_failed");
     assert_eq!(rig.queries(), 3);
-}
-
-#[test]
-fn phpactor_index_runs_a_fixed_index_build_for_the_admitted_guest_account() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
-        if argv.ends_with(&strings(&["/usr/bin/getent", "--", "passwd", "1000"])) {
-            let uid = if guest.invocation.get() == 5 { 0 } else { 1000 };
-            let gid = if guest.invocation.get() == 4 { 1002 } else { 1001 };
-            return Ok(Exit { code: Some(0), stdout: format!("worker:x:{uid}:{gid}::/home/user:/bin/bash\n").into_bytes(), stderr: Vec::new() });
-        }
-        assert_eq!(argv.get(11..20), Some(strings(&[
-            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--", "/usr/bin/env", "-i",
-        ]).as_slice()));
-        let code = if argv.iter().any(|arg| arg == "/usr/bin/test") {
-            let flag = argv[argv.len()-2].as_str();
-            let path = argv.last().unwrap().as_str();
-            if guest.invocation.get() == 1 || path.ends_with("/php") || (guest.invocation.get() == 3 && flag == "-L") { 0 } else { 1 }
-        } else {
-            assert!(argv.ends_with(&strings(&[
-                "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "USER=worker", "LOGNAME=worker", "PATH=/runtime/bin:/usr/bin",
-                "/usr/bin/timeout", "--kill-after=10", "20", "/usr/bin/nice", "-n", "19", "/usr/bin/ionice", "-c", "3",
-                "/runtime/bin/phpactor", "index:build", "--no-interaction", "--no-ansi",
-            ])));
-            0
-        };
-        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    let mut input = json!({"at": at(), "user": "worker", "uid": 1000, "gid": 1001, "home": "/home/user", "checkout": "/workspace/app",
-        "php": "/runtime/bin/php", "phpactor": "/runtime/bin/phpactor", "phpactor_part": "/runtime/phpactor",
-        "search_path": ["/runtime/bin", "/usr/bin"], "seconds": 20});
-    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Updated);
-    guest.invocation.set(2);
-    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap(), crate::PhpactorIndex::Skipped);
-    guest.invocation.set(3);
-    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "phpactor.index_failed");
-    for mismatch in [4, 5] {
-        guest.invocation.set(mismatch);
-        assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().detail, "the admitted guest account does not match");
-    }
-    input["uid"] = json!(0);
-    assert_eq!(crate::phpactor_index_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
-    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "index:build")).count(), 1);
-}
-
-#[test]
-fn php_version_uses_a_fixed_non_root_call_and_returns_only_the_version() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
-        assert!(argv.ends_with(&strings(&[
-            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
-            "/usr/bin/env", "-i", "HOME=/home/user", "LC_ALL=C", "/runtime/bin/php", "-v",
-        ])));
-        let banner = if guest.invocation.get() == 1 { "PHP 8.5.2 (cli) (built)\nprivate later line" } else { "other output" };
-        Ok(Exit { code: Some(0), stdout: banner.as_bytes().to_vec(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    guest.invocation.set(1);
-    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "php": "/runtime/bin/php"});
-    let answer = crate::php_version_read(&guest, &input).unwrap();
-    assert_eq!(serde_json::to_value(answer).unwrap(), json!({"version":"8.5.2"}));
-    guest.invocation.set(2);
-    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "php.version_unavailable");
-    input["uid"] = json!(0);
-    assert_eq!(crate::php_version_read(&guest, &input).err().unwrap().code, "host.input_invalid");
-}
-
-#[test]
-fn vite_node_select_uses_one_guest_working_directory_and_bounds_the_selection() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
-        assert!(argv.ends_with(&strings(&[
-            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
-            "/usr/bin/env", "--chdir", "/workspace/app", "HOME=/home/user", "VP_HOME=/private/vite",
-            "TMPDIR=/private/cache", "VP_NO_UPDATE_CHECK=1", "PATH=/usr/bin:/bin", "VP_NODE_VERSION=24",
-            "/runtime/bin/vp", "env", "current", "node", "--json",
-        ])));
-        let bin = if guest.invocation.get() == 1 { "/private/vite-other/js_runtime/bin/node" }
-            else { "/private/vite/js_runtime/node/24.1.0/bin/node" };
-        Ok(Exit {
-            code: Some(0),
-            stdout: json!({"node": {"version":"24.1.0","bin_path":bin,"source":"VP_NODE_VERSION",
-                "source_path":null,"private": "suppressed"}}).to_string().into_bytes(),
-            stderr: if guest.invocation.get() == 2 { b"invalid Node version".to_vec() } else { Vec::new() },
-        })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    guest.invocation.set(0);
-    let mut input = json!({"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
-        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp", "version_hint": "24"});
-    let result = json!(crate::vite_node_select(&guest, &input).unwrap());
-    assert_eq!(result, json!({"version":"24.1.0","bin_path":"/private/vite/js_runtime/node/24.1.0/bin/node",
-        "source":"VP_NODE_VERSION","source_path":null}));
-    for rejected in [1, 2] {
-        guest.invocation.set(rejected);
-        assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "vite.node_unavailable");
-    }
-    input["uid"] = json!(0);
-    assert_eq!(crate::vite_node_select(&guest, &input).unwrap_err().code, "host.input_invalid");
-}
-
-#[test]
-fn vite_node_install_runs_only_for_an_absent_version_and_verifies_its_binary() {
-    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert!(argv.iter().any(|arg| arg == "--init-groups"));
-        let code = if argv.ends_with(&strings(&["/runtime/bin/vp", "env", "install", "24.1.0"])) {
-            assert!(argv.contains(&"HTTPS_PROXY=http://10.253.1.1:3128".to_owned()));
-            assert!(argv.contains(&"NO_PROXY=localhost,127.0.0.1,::1".to_owned()));
-            assert!(!argv.iter().any(|arg| arg.starts_with("LD_PRELOAD=")));
-            if guest.invocation.get() == 0 {
-                guest.invocation.set(1);
-            }
-            0
-        } else {
-            assert!(argv.ends_with(&strings(&["/usr/bin/test", "-f", "/private/vite/js_runtime/node/24.1.0/bin/node"])));
-            i32::from(guest.invocation.get() != 1)
-        };
-        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
-    }
-
-    let mut guest = Box::new();
-    guest.command = Some(command);
-    guest.invocation.set(0);
-    guest.config = json!({
-        "environment.HTTPS_PROXY": "http://10.253.1.1:3128",
-        "environment.NO_PROXY": "localhost,127.0.0.1,::1",
-        "environment.LD_PRELOAD": "/workspace/lib.so"
-    });
-    let mut input = json!({"context": {"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
-        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp"}, "version": "24.1.0"});
-    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 1);
-    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 0);
-    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "install")).count(), 1);
-    guest.invocation.set(2);
-    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "vite.node_unavailable");
-    input["version"] = json!("--help");
-    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "host.input_invalid");
-}
-
-#[test]
-fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
-    let guest = Box::new();
-    for name in ["a.php", "b.txt", "folder/nested.php"] {
-        guest.write(&format!("/proc/{PID}/root/srv/{name}"), b"proof");
-    }
-    std::os::unix::fs::symlink("/srv", guest.guest("/etc/linked")).unwrap();
-    let observe = |path, after: Option<&str>| {
-        let mut order = json!({"at": at(), "path": path, "entries": {"limit": 2}});
-        if let Some(after) = after {
-            order["entries"]["after"] = json!(after);
-        }
-        crate::file_read(&guest, &order).map(|answer| json!(answer))
-    };
-    assert_eq!(
-        observe("/srv", None).unwrap(),
-        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["a.php","b.txt"], "truncated":true}})
-    );
-    assert_eq!(
-        observe("/srv", Some("b.txt")).unwrap(),
-        json!({"state":"present", "type":"directory", "listing":{"state":"names", "names":["folder"], "truncated":false}})
-    );
-    assert_eq!(
-        observe("/etc/linked", None).unwrap(),
-        json!({"state":"present", "type":"symlink", "listing":{"state":"target", "target":"/srv"}})
-    );
-    assert_eq!(observe("/etc/linked/a.php", None).unwrap_err().code, "file.read_failed");
-    let swap = guest.states.get() + 2;
-    guest.hook.set(Some((swap, |guest| guest.pids.replace(vec![5151]).clear())));
-    assert_eq!(observe("/srv", None).unwrap_err().code, "file.read_failed");
-}
-
-#[test]
-fn guest_file_stat_reports_mapped_owner_and_acl_presence_without_following_links() {
-    let guest = Box::new();
-    let folder = guest.guest("/srv");
-    let metadata = folder.metadata().unwrap();
-    guest.write("/proc/4242/uid_map", format!("2750 {} 1\n", metadata.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("33 {} 1\n", metadata.gid()).as_bytes());
-    std::os::unix::fs::symlink("srv", guest.guest("/link")).unwrap();
-
-    let mut order = json!({"at": at(), "revision": true, "permissions": true, "path": "/srv"});
-    let read = |order: &Value| crate::file_stat(&guest, order).map(|answer| json!(answer));
-    let before = read(&order).unwrap();
-    assert_eq!(
-        before["permissions"],
-        json!({"uid": 2750, "gid": 33, "mode": format!("{:04o}", metadata.mode() & 0o7777),
-            "access_acl": false, "default_acl": false})
-    );
-
-    let mut acl = 2u32.to_le_bytes().to_vec();
-    for (tag, mode, id) in [(1u16, 7u16, u32::MAX), (2, 5, 123), (4, 5, u32::MAX), (16, 5, u32::MAX), (32, 0, u32::MAX)] {
-        acl.extend(tag.to_le_bytes());
-        acl.extend(mode.to_le_bytes());
-        acl.extend(id.to_le_bytes());
-    }
-    for name in [crate::acl::ACCESS, crate::acl::DEFAULT] {
-        rustix::fs::setxattr(&folder, name, &acl, rustix::fs::XattrFlags::empty()).unwrap();
-    }
-    let after = read(&order).unwrap();
-    assert_eq!(after["permissions"]["access_acl"], true);
-    assert_eq!(after["permissions"]["default_acl"], true);
-
-    order["path"] = json!("/link");
-    assert_eq!(read(&order).unwrap_err().code, "file.stat_failed");
-    order["path"] = json!("/srv/missing");
-    assert_eq!(read(&order).unwrap(), json!({"status":"absent"}));
 }

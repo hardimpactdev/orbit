@@ -2,7 +2,7 @@ use orbit_executor_core::seal;
 use orbit_nats::machine::OrderPayload;
 use serde_json::{Value, json};
 
-pub(super) fn recipient(node: i64) -> Option<String> {
+pub(in crate::families) fn recipient(node: i64) -> Option<String> {
     let keys: Value =
         serde_json::from_str(&std::env::var("ORBIT_DATABASE_RECIPIENTS").ok()?).ok()?;
     keys.get(node.to_string())?
@@ -11,7 +11,7 @@ pub(super) fn recipient(node: i64) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) struct Credential {
+pub(in crate::families) struct Credential {
     recipient: String,
     password: String,
     owner_password: Option<String>,
@@ -21,7 +21,7 @@ fn unavailable() -> laravel::Error {
     laravel::abort_with(503, "database.credential_unavailable")
 }
 
-pub(super) async fn admin(node: i64, intent: &Value) -> laravel::Result<Credential> {
+pub(in crate::families) async fn admin(node: i64, intent: &Value) -> laravel::Result<Credential> {
     let recipient = intent["recipient"]
         .as_str()
         .filter(|key| seal::contributory(key))
@@ -60,7 +60,7 @@ pub(super) async fn load(node: i64, intent: &Value) -> laravel::Result<Credentia
 }
 
 impl Credential {
-    pub(super) fn seal(self, order: &mut OrderPayload) -> laravel::Result<()> {
+    pub(in crate::families) fn seal(self, order: &mut OrderPayload) -> laravel::Result<()> {
         let binding = json!({
             "action": order.action,
             "operation": order.operation.as_str(),

@@ -35,7 +35,7 @@ final readonly class RustInstanceAdmission
 
     public static function select(Request $request, Route $route): void
     {
-        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register')) {
+        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register', 'instance:restore', 'instance:clone', 'instance:create', 'instance:transfer', 'instance:migrate')) {
             return;
         }
         if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan(self::CompletePlan)) {

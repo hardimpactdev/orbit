@@ -173,6 +173,10 @@ pub(crate) fn seconds(limit: std::time::Duration) -> String {
 }
 
 impl At {
+    pub(crate) fn named(project: &str, name: &str) -> Self {
+        Self { instance: Instance { project: project.to_owned(), name: name.to_owned() } }
+    }
+
     /// `incus --project <project> exec --disable-stdin <instance> -- /usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the
     /// fixed command runs as root inside the instance, with an empty environment and its own bound. `incus exec` answers the
     /// command's exit code.
@@ -208,15 +212,7 @@ impl At {
     /// `incus query /1.0/instances/<instance>/state?project=<project>`: `incus query` refuses `--project`, so the project goes
     /// in the request, percent-encoded. It reads and never starts the instance.
     pub(crate) fn state(&self) -> Vec<String> {
-        use std::fmt::Write as _;
-        let project = self.instance.project.bytes().fold(String::new(), |mut text, byte| {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                text.push(char::from(byte));
-            } else {
-                let _ = write!(text, "%{byte:02X}");
-            }
-            text
-        });
+        let project = query_value(&self.instance.project);
         [INCUS.to_owned(), "query".to_owned(), format!("/1.0/instances/{}/state?project={project}", self.instance.name)].to_vec()
     }
 
@@ -283,6 +279,44 @@ impl At {
     pub(crate) fn directory(&self, system: &impl System, path: &str, uid: u32, gid: u32, mode: u32) -> Result<(), String> {
         let (uid, gid, mode) = (uid.to_string(), gid.to_string(), format!("{mode:04o}"));
         self.call(system, &["create", "--type", "directory", "--uid", &uid, "--gid", &gid, "--mode", &mode, &self.target(path)], None).map(drop)
+    }
+
+    /// Creates or replaces a link using Incus file operations, without guest execution.
+    pub(crate) fn make_link(&self, system: &impl System, path: &str, target: &str, replace: bool) -> Result<(), String> {
+        let target_path = self.target(path);
+        let mut args = vec!["create", "--type=symlink"];
+        if replace {
+            args.push("--force");
+        }
+        args.extend(["--", &target_path, target]);
+        self.call(system, &args, None).map(drop)
+    }
+
+    /// The stored target of a final link. The staged entry is never dereferenced.
+    pub(crate) fn link(&self, system: &impl System, path: &str) -> Result<Option<String>, String> {
+        let scratch = Scratch::new(system)?;
+        let copy = scratch.0.join("held");
+        let target = self.target(path);
+        let destination = copy.display().to_string();
+        let pulled = self.call_within(system, &["pull", "--archive", &target, &destination], None, Some(4097));
+        if self.found(pulled)?.is_none() {
+            return Ok(None);
+        }
+        let stored = std::fs::read_link(&copy).map_err(|error| error.to_string())?;
+        let stored = stored.into_os_string().into_string().map_err(|_| "the link target is not UTF-8".to_owned())?;
+        Ok(Some(stored))
+    }
+
+    /// Direct child names from the Incus file API, without guest execution or content reads.
+    pub(crate) fn names(&self, system: &impl System, path: &str) -> Result<Vec<String>, String> {
+        let request = format!("local:/1.0/instances/{}/files?project={}&path={}",
+            self.instance.name, query_value(&self.instance.project), query_value(path));
+        let out = system.exec_bounded(30, &strings(&[INCUS, "query", &request]), 2 * 1024 * 1024)?;
+        if out.code != Some(0) {
+            return Err("the guest directory could not be listed".into());
+        }
+        serde_json::from_slice(&out.stdout)
+            .map_err(|_| "the directory listing did not contain names".to_owned())
     }
 
     /// Removes the file or the link itself at `path` with `incus file delete`; a link's target stays.
@@ -398,6 +432,18 @@ impl At {
             Err(error) => Err(format!("{}: {error}", self.instance.name)),
         }
     }
+}
+
+fn query_value(value: &str) -> String {
+    use std::fmt::Write as _;
+    value.bytes().fold(String::new(), |mut text, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            text.push(char::from(byte));
+        } else {
+            let _ = write!(text, "%{byte:02X}");
+        }
+        text
+    })
 }
 
 /// Whether Incus 7.0.2 admits `name` as an instance name: 1 to 63 ASCII letters, digits or `-`; no `-` at either end; not a

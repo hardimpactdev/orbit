@@ -72,6 +72,26 @@ async fn publish_bound_step(
     } else {
         sign(id, step, input).await
     };
+    publish_signed_step_with_fence(id, step, signed, fence, first_dispatch_deadline).await
+}
+
+pub(crate) async fn publish_signed_step(
+    id: i64,
+    step: &StepRow,
+    signed: laravel::Result<(String, String, u64)>,
+    fence: &str,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
+    publish_signed_step_with_fence(id, step, signed, Some(fence), first_dispatch_deadline).await
+}
+
+async fn publish_signed_step_with_fence(
+    id: i64,
+    step: &StepRow,
+    signed: laravel::Result<(String, String, u64)>,
+    fence: Option<&str>,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
     let (wire, nonce, expiry) = match signed {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,

@@ -33,6 +33,8 @@ The candidate must be active, have a recorded source profile, and have its recor
 
 Non-default container Instances, SQLite snapshots from containers, candidates with attached Database connections, and Projects with [`nested_fleet`](/reference/projects#nested-fleet-setting) enabled are refused with `operation.kind_unavailable`.
 
+Orbit checks recursive submodule status on the candidate. A nonempty report blocks the clone before it prepares the production checkout.
+
 ## Destination checks
 
 Orbit validates candidate and destination rules before reserving any record:

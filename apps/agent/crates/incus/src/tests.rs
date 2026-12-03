@@ -362,7 +362,8 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
             )
         }
         ("GET", ["instances", "seed", "snapshots", "base"]) if project == "seeds" => {
-            sync(&json!({"name": "base"}))
+            sync(&json!({"name": "base", "profiles": ["base-profile", "extra-profile"],
+                "config": {"security.idmap.isolated": "true"}}))
         }
         ("GET", ["instances", _, "snapshots", _]) => error(404, "Not Found"),
         ("GET", ["instances", name]) => match state.instances.get(&(project, (*name).to_owned())) {
@@ -1044,6 +1045,21 @@ fn without_config_a_copy_sends_the_same_requests_as_before() {
     fake.state.lock().expect("state").config.insert("copy-1".to_owned(), BTreeMap::from([("limits.memory".to_owned(), "1GiB".to_owned())]));
     assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(0));
     assert!(fake.changing().iter().all(|request| !request.starts_with("PATCH")), "{:?}", fake.changing());
+}
+
+#[test]
+fn copy_inherits_exact_snapshot_profiles_and_isolation() {
+    let fake = Fake::new();
+    let mut order = copy_order(&fake, "stopped");
+    order.as_object_mut().unwrap().remove("profiles");
+    order["inherit_snapshot_settings"] = json!(true);
+
+    assert_eq!(instance_ensure(&order), Ok(1));
+    let requests = fake.requests();
+    let copy = requests.iter().find_map(|line| line.strip_prefix("POST /1.0/instances?project=throwaway ")).unwrap();
+    let body: Value = serde_json::from_str(copy).unwrap();
+    assert_eq!(body["profiles"], json!(["base-profile", "extra-profile"]));
+    assert_eq!(body["config"]["security.idmap.isolated"], "true");
 }
 
 #[test]

@@ -6,8 +6,12 @@ namespace App\Domain\Operations;
 
 use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\InstanceMigration\RustInstanceMigrate;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
+use App\Domain\Instances\RustInstanceClone;
+use App\Domain\Instances\RustInstanceRestore;
+use App\Domain\Instances\RustInstanceTransfer;
 use App\Domain\Metrics\MetricsRoleInput;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
@@ -792,6 +796,24 @@ final class RoutePublicationHolds
             }
             try {
                 $this->refreshPublication($operation);
+                if ($operation->kind === RustInstanceClone::Kind && isset($operation->input['rust_clone'])) {
+                    app(RustInstanceClone::class)->promote($operation);
+
+                    continue;
+                }
+                if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
+                    app(RustInstanceRestore::class)->promote($operation);
+
+                    continue;
+                }
+                if ($operation->kind === 'instance.migrate' && RustInstanceMigrate::pending($operation)
+                    && app(RustInstanceMigrate::class)->promote($operation)) {
+                    continue;
+                }
+                if ($operation->kind === RustInstanceTransfer::Kind && ($operation->input['rust_transfer_candidate'] ?? false) === true
+                    && app(RustInstanceTransfer::class)->promote($operation)) {
+                    continue;
+                }
             } catch (Throwable $exception) {
                 // A failed render never dispatches a run and gives its Nodes back to the next waiter.
                 app(StartSwampRun::class)->refuse($operation, $exception instanceof ResourceOperationException ? $exception

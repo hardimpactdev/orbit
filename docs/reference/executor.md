@@ -141,9 +141,11 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `apt.index_refresh` | Refresh the configured APT sources or one system source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
-| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
+| `archive.checkout.read` | One checkout directory's Git layout and identity, read only | Built; [its contract](#an-archive) | Read the physical checkout before a transfer |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
+| `archive.unpack.new` | One new directory unpacked from a digest-checked local archive with the specified owner | Built; [its contract](#an-archive) | Publish the absent destination of a transfer and bind compensation to the installed inode |
+| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `bridge.link.read` | One Linux bridge with an exact local IPv4 address | Built | Qualify a bridge for a path observation |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
@@ -155,6 +157,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
+| `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
+| `directory.read` | One directory's device and inode, read only | Built; [its contract](#a-directory) | Bind a checkout's identity to retirement or discard |
+| `directory.retire` | One directory renamed to a vacant path by device and inode | Built; [its contract](#a-directory) | Preserve the previous host checkout during migration |
 | `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
@@ -169,6 +175,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `docker.volume.read` | One named Docker volume and its ordered ownership labels | Built. [Its contract](#dockervolumeread) | Retained-volume observation of `metrics.disable` |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `dotenv.guest.merge` | Merge one private render into an observed guest dotenv file | Built | Preserve unrelated lines and report key names only |
 | `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
@@ -201,22 +208,28 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.bridge_endpoint.ensure` | One network ACL endpoint and its confirmed generation record | Built | Shared bridge endpoint admission |
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.image.read` | One local container image alias and its full fingerprint | Built; [its contract](#incus-image-launch) | Read the image identity before checkout migration |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.launch` | One stopped container from a pinned local Incus image | Built; [its contract](#incus-image-launch) | Create the destination container before checkout migration |
+| `incus.instance.push` | One stopped Incus instance at a pinned remote | Built; [its contract](#incus-push) | The remote holder of `instance.seed_copy` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.listener.read` | One Incus listener's address and public TLS identity, read only | Built; [its contract](#incus-push) | Qualifying the destination of `instance.seed_copy` |
 | `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.profile.ensure` | One profile's description, configuration and devices, or its absence | Built; [its contract](#incusprofileensure) | The container-host default profile, merging the keys and device properties named |
 | `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
+| `incus.remote.read` | One remote Incus connection's TLS identity and client trust, read only | Built; [its contract](#incus-push) | Verify the pin and client before renaming any destination snapshots |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
 | `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
+| `incus.volume.push` | One custom volume at a pinned remote | Built; [its contract](#incus-push) | The remote holder volume of `instance.seed_copy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
+| `incus.volume.snapshot.rename` | One custom volume snapshot name | Built; [its contract](#incusvolumesnapshotrename) | Renaming one custom volume snapshot while preserving its creation time |
 | `ipv4.address.ensure` | One IPv4 host address on an owned veth in a pinned namespace | Built | Give a private network witness its source address |
-| `ipv4.route.ensure` | One direct IPv4 host route or an on-link default route in a pinned namespace | Built | Establish the private witness path and its bridge return route |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `laravel.config.cache` | One existing Laravel configuration cache in a running local guest | Built | Retained release preparation |
 | `laravel.config.clear` | One Laravel application's configuration cache in a running local guest | Built | The best-effort configuration clear before refreshing a guest web unit |
@@ -243,6 +256,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
 | `postgres.acl.restrict` | Converge one PUBLIC or owner privilege on an identified PostgreSQL database or schema | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
+| `postgres.database.availability.read` | The OIDs and availability of selected databases in one exact container run | Built | The availability check of `instance.restore` |
 | `postgres.database.create` | Create one fresh database for an OID-bound owner in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
@@ -913,6 +927,16 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### A directory
+
+`directory.read` takes one absolute `path`. It returns `state: absent` for a missing name under an existing parent, or `state: present` with `identity` containing the device and inode. Every ancestor and the named directory must be free of symlinks.
+
+`directory.create.private` takes an absolute `path` and an optional `parent_identity`. With an identity it verifies the opened parent's device and inode. Without an identity the executor must own the parent, and a group- or world-writable parent must have its sticky bit set. The action requires a vacant name, creates the directory with mode `0700` under the executor's account, and returns its device and inode for cleanup. The signed order runs at most once and its reply is journaled.
+
+`directory.retire` takes absolute paths `source` and `destination` with the observed source `identity`. The destination is either a sibling or a name inside a sibling directory. The latter requires `destination_parent` with the observed identity of an executor-owned directory with mode `0700`. The action opens that parent without following symlinks, moves the source atomically to the vacant name, and checks its identity there. When that directory already occupies the destination and the source is absent, a repeat answers zero changes.
+
+`directory.discard` takes `path`, a private sibling `staging` path and the observed `identity`. It claims the matching directory in the private stage, checks its identity, and removes it without descending into other mounts. A retry can finish removing a matching staged directory. An already absent directory and stage answer zero changes.
+
 #### An archive
 
 `archive.member.read` checks the digest before scanning. It bounds the compressed input to 128 MiB, expanded data to 256 MiB and the scan to 4096 entries. It accepts GNU long names up to 4096 bytes and refuses duplicate matches or other extended tar metadata.
@@ -920,6 +944,15 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 `archive.unpack` makes one directory from one local archive. The required inputs are `archive`, `sha256`, `destination` and `format`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Invalid inputs fail with `host.input_invalid` before any write.
 
 With `owner: {uid, gid}` (feature `archive.unpack_owner`), the archive and destination must be distinct names in one canonical directory owned by the executor and protected from group or other writes. Both entries must share that directory's mount. The executor assigns the positive numeric owner and group to the staged tree, including its root and links. An identical existing tree answers 0. A different existing tree is refused.
+`archive.checkout.read` takes the absolute checkout `source` and an optional admitted `common_dir` for a linked worktree. It reads the Git layout controls without invoking Git or following a symlink ancestor. It verifies both sides of a linked worktree's registration, then reports its `source`, `git_dir`, `common_dir` and checkout `identity`.
+
+`archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
+
+With `at` (feature `archive.unpack.new.at`), the archive stays on the Node and the destination is inside the specified running guest. The owner gives numeric guest `uid` and `gid` plus `mode`. The executor opens the destination parent through the verified guest root, without crossing mounts or following links. It checks the guest and parent again at publication, and reads back the installed tree against the digest-checked archive manifest.
+
+The guest order may set `replace_empty: true` (feature `archive.unpack.new.replace_empty`) for an empty workspace supplied by an image. The executor checks the empty directory's device and inode before the exchange and reads the displaced directory again before committing publication. A nonempty directory is refused.
+
+`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
 The executor opens the archive file and the destination parent, and proves those descriptors disjoint. It refuses when the two are the same location or one lies inside the other, including a bind of a descendant and a mount on the archive file. Higher ancestors are read from the opened directories. If a higher ancestor or a mount source cannot be proved disjoint, the executor refuses before it writes. Staging and the exchange use the opened parent. When that parent changes before publication, the unpack publishes into the opened directory and the original source entry stays.
 
@@ -948,7 +981,13 @@ The previous tree is kept until the destination reads back and the parent direct
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
-`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
+`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must sit outside the source. The primitive writes to the local path.
+
+The optional `source_identity` binds a full-directory pack to the device and inode observed by `directory.read` (feature `archive.pack.source_identity`). A mismatch fails before packing. This form returns the archive's path and byte length with its digest.
+
+The `archive.pack.checkout` feature accepts `checkout` with the absolute `git_dir` and `common_dir` and checkout `identity` from `archive.checkout.read`, plus the relative `environment` path to omit. A different device or inode causes the pack to refuse. The executor verifies the Git layout and refuses a standalone checkout that owns other worktrees or a repository that uses object alternates.
+
+The archive places the common Git directory at `.git`, omits worktree registrations and lock files, and overlays the linked worktree's own HEAD, index, ORIG_HEAD and HEAD reflog when present. An archived file that aliases the excluded environment causes the pack to refuse. The receipt adds the `archive` path and length in `bytes` for transfer.
 
 The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
 
@@ -1049,6 +1088,7 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
 | `postgres.acl.restrict` | `cluster`, `database`, `database_oid`, `owner`, `owner_oid`, optional `schema_oid`, and `restriction` | Administrative `password` | `cluster`, `database_oid`, `owner_oid`, and `schema_oid`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
+| `postgres.database.availability.read` | `databases`, a list of up to 128 distinct names. `run.user` is `postgres`. | `password` | `databases` in input order. Each item has `name`, `oid` and `allow_connections`. An absent database has null `oid` and `allow_connections`. |
 | `postgres.database.create` | `cluster`, `database`, `role`, `role_oid`, and optional `attempt` | Administrative `password` | `cluster`, `database_oid`, and `role_oid`. |
 | `postgres.database.drop` | `database`, `owner`, `identity`, and `fence_journal: {schema, table}` | `password` | `absent: true` and the admitted identity. |
 | `postgres.database.guard` | `database`, `owner`, optional `fence_before_check`, and optional `create_binding` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
@@ -1077,6 +1117,9 @@ The database drop journals the original `ALLOW_CONNECTIONS` setting under the ex
 Role drop locks the role catalogue and checks database absence. `confirm_role_absence` allows a fresh order to settle an already absent role after the Gateway has a prior database-drop receipt for the same identities. The order checks the role by both name and OID. For a definitively failed create, `create_binding` carries the attempt, optional cluster, and recorded role and database OIDs. A binding with a database OID goes to the guard (feature `postgres.database.guard_create_binding`). A binding without one goes to role drop (feature `postgres.role.drop_create_binding`), which verifies that the named database is absent and requires the recorded OID and attempt comment before dropping any role.
 
 These primitives act on one named PostgreSQL database or role. The SQL journal records the setting of that database only. The inputs describe PostgreSQL resources and use no Orbit names. The Gateway supplies the names, identities and journal location. Each drop changes a present resource and confirms its absence, including a verified repeat. Each order carries typed data and the executor selects fixed SQL statements.
+Journal clear locks the database catalogue in one transaction. It refuses missing databases with `postgres.database_missing` and closed databases with `postgres.database_closed`. It deletes only journal rows whose `oid` and `datname` match both the live database and the admitted name list. An absent journal clears zero rows.
+
+Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
 
 The plain loader opens the path as the named Node account and requires a regular file owned by that account. It reads up to 2 MiB of a plain dump from `pg_dump` in UTF-8. A dump can hold 1 to 128 ordinary `public` tables, with up to 32 columns per table and 10,000 rows in total. It accepts simple built-in column types and text COPY data. The executor reconstructs typed table creates and bound row loads. It rejects additional SQL shapes before opening the write transaction.
 
@@ -1845,6 +1888,8 @@ A request's members have one shape each. Only an omitted `at` selects the Node. 
 
 Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
 
+With `at` and `account: {uid, gid}` (feature `http.probe.guest_account`), a credential-free GET to `http://127.0.0.1:<port>/<path>` runs the guest's curl as that numeric account. This lets a guest's loopback policy admit the read without changing its firewall. The same budget and identity checks apply.
+
 The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 
 `method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 1 KiB of raw bytes, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses. An order with a 1 KiB body fits the 4096 bytes that `ExecutorOrderSigner` signs, which a Rust test checks; the `instance.fleet` flow sends `{}`.
@@ -1897,6 +1942,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
 | `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
+| `http.probe.guest_account` | `http.probe` | `account: {uid, gid}` runs a loopback GET as the guest account |
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
@@ -1935,6 +1981,14 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
 | `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
 | `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
+| `file.read_entries_at` | `file.read` | Set `entries.allow_stopped: true` to read bounded directory names or a symlink target through Incus file access, including on stopped instances |
+| `file.ensure.link_at` | `file.ensure` | One symlink created through Incus file access, with its exact target read back |
+| `file.ensure.private_at` | `file.ensure` | A `0600` guest file with `private: true`, supplied to the Node without writing the content to the executor cache |
+| `ca.trust.ensure_guest_bundle` | `ca.trust.ensure` | A certificate appended to one existing guest bundle under a digest guard, with numeric ownership preserved |
+| `ca.trust.ensure_guest_nss` | `ca.trust.ensure` | One NSS module block in a stopped guest with the admitted package version |
+| `json.ensure_stopped` | `json.ensure` | One stopped guest JSON file merged through Incus file access, optionally carrying its intended keys in private content |
+| `conn.project.guest` | `conn.project.ensure` | One workspace registered in the verified guest environment under its admitted numeric account |
+| `conn.guest_session.verify` | `conn.guest_session.issue` | `verify_port` verifies the issued session against the guest’s loopback endpoint with its bearer on stdin |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `dotenv.ensure_guest_report` | `dotenv.ensure` | `content`: a private blob of rendered lines, with a receipt of key names and status |
@@ -1966,6 +2020,14 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
 | `git.export.scan` | `root`, `repository`, `head`, `start`, `user`, `objects_sha256`, `sources`, optional `body`, optional `discover` | `{"verdict", "count"}` |
+
+With features `git.fetch.host_user` and `git.checkout.host_user`, a host fetch or checkout can name a non-root identity as `user: {uid, gid}`. Git runs with those IDs and without the account's global Git configuration. This option takes no `at` and applies to an existing work tree for checkout.
+
+With feature `git.fetch.private_credential`, an HTTPS source can use `private_credential` in place of its ordinary `credential` blob reference. The Node verifies the digest and holds the bytes in memory for the signed order. The fetch checks the credential against the requested HTTPS host and delivers it through Git askpass.
+
+`tracking_heads: true` (feature `git.fetch.tracking_heads`) mirrors the HTTPS remote's heads atomically into `refs/remotes/origin/` and prunes missing tracking refs. It takes a host `user` and a matching selected `ref` and `into`, and returns the selected commit after the mirror. With `create` it initializes a work tree in the remote's object format.
+
+`git.config.file_origin` permits a file-scoped `present` order for `remote.origin.url`. It takes one plain HTTPS URL, `keep_existing: true` and a host `user` to initialize the missing key. A different existing value refuses without exposing that value.
 
 `git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
@@ -2093,6 +2155,8 @@ Each named value is removed with `config --file <file> --unset-all --fixed-value
 Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `update-ref --no-deref -d <ref> <old>`, Git's compare-and-swap under the ref's lock. A ref that holds neither value fails `git.ref_conflict` and stays as it is.
 
 No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified. Only the implicit `--remotes` of `not_remotes`, in `count_set` and `reachable`, reads through one: it names no ref, and excludes what every ref under `refs/remotes/` reaches, a symbolic `refs/remotes/origin/HEAD` included. A symbolic ref named in a list, under `refs/heads/` for `tips_refs`, or at `refs/stash`, still refuses.
+
+`source_identity` (feature `git.worktree.source_identity`) requires `counts_only`. It takes the expected repository identity as `host/path` and adds `origin_matches` and `has_gitlinks` to the receipt. An absent, invalid or credential-bearing origin returns `origin_matches: false`. The receipt contains neither the configured URL nor its Git diagnostics. Any index entry for a submodule sets `has_gitlinks: true`, including an uninitialized submodule.
 
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
 
@@ -2449,7 +2513,7 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` or `inherit_snapshot_settings` and optional `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
@@ -2501,6 +2565,8 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 It holds the id-map shift of a copy's root behind its own option: see [The id-map shift](#the-id-map-shift). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 #### Instance configuration
+
+With `inherit_snapshot_settings: true` (feature `incus.instance.inherit_snapshot_settings`), the copy uses the ordered profile list read from the exact source snapshot and keeps its isolated ID map policy when set. It refuses a simultaneous explicit profile list or a snapshot without an admitted profile list.
 
 `incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values from the Gateway. The keys form a closed list, each with its value grammar:
 
@@ -2886,11 +2952,35 @@ It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>
 
 A snapshot row that is already there is not converged by that GET. Incus 7.0.2 inserts the row before the storage driver and removes it if that driver fails. A recovered order lists `GET /1.0/operations?project=<project>&recursion=1` and waits for a running `Creating storage volume snapshot` whose resources name this snapshot. The project in that query is percent-encoded once. One that fails answers `incus.api_failed`. One still running at the deadline answers `incus.operation_timeout`. When no such operation is running, the action answers 0. A waited create that succeeds, and whose read-back still names this snapshot, also answers 0.
 
-This action creates or deletes one custom volume snapshot. Deleting one and creating the same name again stores the volume as it is now. That new snapshot does not hold the bytes the deleted one saved. The delete can also remove the only recovery point. Rename and restore are separate operations, and neither is built here.
+Deleting a snapshot and creating the same name again stores the volume as it is now and can remove the only recovery point. To preserve the saved bytes under another name, use [snapshot rename](#incusvolumesnapshotrename).
 
 The seed phase stages a new volume snapshot under another name when the seed name is taken, and renames that pair only after both the container snapshot and the volume snapshot exist. `incus.volume.read` already lists snapshot names and creation times. A container volume's snapshot is not this resource.
 
 It meets the [five conditions](#what-a-primitive-may-be): one custom volume snapshot, no Orbit name, the project, pool, volume and name from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.volume.snapshot.rename
+
+`incus.volume.snapshot.rename` takes `project`, `pool`, `volume`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.volume.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks that the project owns its volumes before reading either name. It returns `incus.snapshot_conflict` if the destination is occupied or the source creation time has changed.
+
+The executor waits for the rename and verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes.
+
+#### Incus image launch
+
+`incus.image.read` takes the `project`, local image `alias`, `timeout_ms` and optional Incus `socket`. It returns the alias and full fingerprint after checking the referenced local container image.
+
+`incus.instance.launch` takes the `project`, container `name`, local image `fingerprint`, exact `profiles`, creation `identity`, `timeout_ms` and optional local Incus `socket`. The admitted `root` supplies the disk `device`, `pool` and optional `size`. An optional `nic` supplies a `device`, `network`, IPv4 `address` and an ordered list of `acls`. Its address and MAC filters are enabled, with reject as the ingress and egress defaults. Optional `config` takes the same resource limits, boot flag and proxy keys as `incus.instance.ensure`.
+
+The container is initialized stopped, non-ephemeral and with an isolated ID map. The executor verifies its pinned base image, creation identity and supplied configuration and devices. A repeat answers zero changes when the container still satisfies the order. The Gateway prepares runtime resources before ordering the start.
+
+#### Incus push
+
+`incus.listener.read` takes the expected socket `address`, `timeout_ms` and optional local Incus `socket`. It reads the local daemon and returns the address and public server certificate when the configured listener matches.
+
+`incus.remote.read` takes `remote`, `address`, `certificate`, `client_config` and `project`. It uses the same temporary configuration as a push and performs an authenticated TLS probe. A successful response contains the admitted address and `trusted: true`.
+
+Each push takes a `destination` with `remote`, `address`, `certificate`, `client_config` and `project`, plus `source_project`, `source_name` and `target_name`. The client uses its own temporary remote configuration, with the supplied certificate as its TLS trust root and the existing local client credentials from `client_config`. It verifies the authenticated server identity before it sends a copy. Both actions push and refresh snapshots.
+
+`incus.volume.push` also takes `source_pool` and `target_pool`. The destination project must own its custom volumes. The executor retries only Incus filesystem freeze contention. `incus.instance.push` refuses a running destination. It takes the `nic` and `nic_acl` for the NIC address and ACL override, and an optional `disk` with its `name` and replacement `source`.
 
 #### Caller steps
 
@@ -3246,6 +3336,8 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.checkout` | Checks out the branch inside the copy, merges `.env` from the seed and Gateway render, and excludes `.env` in `info/exclude` |
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
 | `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent`; answers the reader's JSON. Sent only where [the composed read](/reference/gateway-engine#the-workspace-read) is not reported |
+
+`instance.prepare` masks the guest network wait by linking `/etc/systemd/system/systemd-networkd-wait-online.service` to `/dev/null` on a stopped copy. This also covers seed snapshots made before the image mask was added.
 
 `instance.prepare` writes a link only when it is missing or names another file, compared by the resolved target, and a failed inspection fails the order. It takes no agent folder: an order that names one is refused (`instance.prepare_input_invalid`), because a clone inherits the folder from its seed ([Agent instructions](/reference/development-containers#agent-instructions)).
 

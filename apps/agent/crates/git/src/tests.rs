@@ -5904,24 +5904,84 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
 }
 
 #[test]
-fn counts_only_reports_hidden_index_flags_when_asked() {
+fn source_identity_matches_origin_without_disclosing_it_and_counts_gitlinks() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    let read = || {
+        let input = json!({
+            "worktree": tree,
+            "counts_only": true,
+            "source_identity": "github.com/Example/Repo",
+        });
+        serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+    };
+
+    assert_eq!(read()["origin_matches"], false);
+    git(
+        &tree,
+        &["remote", "add", "origin", "git@GitHub.com:Example/Repo.git"],
+    );
+    let observed = read();
+    assert_eq!(observed["origin_matches"], true);
+    assert_eq!(observed["has_gitlinks"], false);
+
+    git(
+        &tree,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://git:fixture-private@github.com/Example/Repo.git",
+        ],
+    );
+    git(
+        &tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{first},sub"),
+        ],
+    );
+    let observed = read();
+    assert_eq!(observed["origin_matches"], false);
+    assert_eq!(observed["has_gitlinks"], true);
+    assert!(!observed.to_string().contains("fixture-private"));
+    assert!(!observed.to_string().contains("github.com"));
+    assert!(!counted_json(&s, &tree, None)
+        .as_object()
+        .unwrap()
+        .contains_key("origin_matches"));
+}
+
+#[test]
+fn file_origin_initializes_as_the_owner_and_refuses_a_different_origin() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let s = scratch();
     let (tree, _, _) = work(&s);
-    let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
-    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
-
-    assert_eq!(read()["hidden_index_flags"], false);
-    for (set, clear) in [
-        ("--skip-worktree", "--no-skip-worktree"),
-        ("--assume-unchanged", "--no-assume-unchanged"),
-    ] {
-        git(&tree, &["update-index", set, "--", "a.txt"]);
-        assert_eq!(read()["hidden_index_flags"], true, "{set}");
-        git(&tree, &["update-index", clear, "--", "a.txt"]);
+    let config = tree.join(".git/config");
+    let metadata = std::fs::metadata(&config).expect("config metadata");
+    if metadata.uid() == 0 || metadata.gid() == 0 {
+        return;
     }
-    assert_eq!(read()["hidden_index_flags"], false);
-    assert!(counted_json(&s, &tree, None).get("hidden_index_flags").is_none());
-    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
+    let url = "https://example.test/repo.git";
+    let mut input = json!({
+        "scope": "file",
+        "file": config,
+        "key": "remote.origin.url",
+        "state": "present",
+        "keep_existing": true,
+        "values": [url],
+        "user": {"uid": metadata.uid(), "gid": metadata.gid()},
+    });
+    let changes = |input| config_ensure(&s.system, input).expect("origin").changes;
+    assert_eq!(changes(&input), 1);
+    assert_eq!(changes(&input), 0);
+    assert_eq!(git(&tree, &["config", "--get", "remote.origin.url"]), url);
+    input["values"][0] = json!("https://example.test/different.git");
+    assert_eq!(code(config_ensure(&s.system, &input)), "git.config_failed");
+    assert_eq!(git(&tree, &["config", "--get", "remote.origin.url"]), url);
 }
 
 /// What main's `tasks.sync` reads of a copy (`kept` and `work` in `instance/src/sync.rs`), with its own Git commands: the
@@ -8413,4 +8473,25 @@ fn guarded_cleanup_applies_only_to_the_observed_untracked_entry() {
     assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_changed");
     assert!(tree.join("nested/retained").is_file());
     assert!(tree.join("sentinel").is_file());
+}
+
+#[test]
+fn counts_only_reports_hidden_index_flags_when_asked() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
+    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
+
+    assert_eq!(read()["hidden_index_flags"], false);
+    for (set, clear) in [
+        ("--skip-worktree", "--no-skip-worktree"),
+        ("--assume-unchanged", "--no-assume-unchanged"),
+    ] {
+        git(&tree, &["update-index", set, "--", "a.txt"]);
+        assert_eq!(read()["hidden_index_flags"], true, "{set}");
+        git(&tree, &["update-index", clear, "--", "a.txt"]);
+    }
+    assert_eq!(read()["hidden_index_flags"], false);
+    assert!(counted_json(&s, &tree, None).get("hidden_index_flags").is_none());
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
 }

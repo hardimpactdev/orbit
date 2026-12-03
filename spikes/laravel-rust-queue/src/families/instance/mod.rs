@@ -1,3 +1,10 @@
+pub(crate) mod clone;
+pub(crate) mod create;
+pub(crate) mod migrate;
+pub(crate) mod restore;
+pub(crate) mod seed_copy;
+pub(crate) mod transfer;
+
 mod connection_environment;
 mod deploy;
 mod mail_update;
@@ -48,4 +55,5 @@ pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
     handler!("instance.rollback", rollback),
     handler!("instance.server_switch", server_switch),
     handler!("instance.start", start),
+    seed_copy::HANDLER, clone::HANDLER, create::HANDLER, migrate::HANDLER, restore::HANDLER, transfer::HANDLER,
 ];

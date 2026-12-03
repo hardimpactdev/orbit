@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Launch the persistent stock proof on the disposable nested fleet.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+owner=${MIG_SEED_COPY_OWNER:-php}
+scenario=${MIG_SEED_COPY_SCENARIO:-fresh}
+[[ $owner =~ ^(php|rust)$ && $scenario =~ ^(fresh|refresh)$ ]]
+if [[ $owner == rust ]]; then
+    : "${MIG_SEED_COPY_RUST:?Path to the rebuilt Rust Gateway}"
+    : "${MIG_SEED_COPY_EXECUTOR:?Path to the rebuilt orbit-executor}"
+    : "${MIG_SEED_COPY_NATS:?Path to the pinned nats-server}"
+fi
+revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-845c1e18a2}^{commit}")
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 600 9
+check_disk() { awk 'NR > 1 {sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1}'; }
+df -P / /srv/inner-pool | check_disk
+for node in nested-gateway nested-app-dev nested-app-prod; do
+    incus exec "$node" -- df -P / | check_disk
+done
+fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+node_id=$((1000000000 + 16#${fixture:3:7}))
+remote=proof-node-$node_id
+base="/home/orbit/mig-seed-copy-$fixture"
+relay=
+physics=
+ssh_ready=
+executor_dir=
+worker_sha=
+executor_sha=
+nats_sha=
+phase=staging
+gateway() { incus exec nested-gateway -- "$@"; }
+orbit() {
+    gateway runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno" "$@"
+}
+script=$(cat "$here/incus-fixture")
+node_fixture() { incus exec "$1" -- bash -c "$script" _ "$2" "$fixture" "${3:-}"; }
+orbit mkdir -m 700 "$base"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    gateway bash -ec '
+        base=$1; unit=$2
+        if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then
+            systemctl stop "$unit"
+            systemctl reset-failed "$unit" 2>/dev/null || :
+        fi
+        [[ $(systemctl show -p MainPID --value "$unit") == 0 ]]
+        [[ ! -d /sys/fs/cgroup/system.slice/$unit ]]
+        rm -rf -- "$base"
+        [[ ! -e $base ]]
+    ' _ "$base" "mig-seed-copy-$fixture.service" || status=1
+    if [[ $owner == rust ]]; then
+        for node in nested-app-prod nested-app-dev; do
+            incus exec "$node" -- bash -ec '
+                unit=$1; directory=$2
+                if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then
+                    systemctl stop "$unit"
+                    systemctl reset-failed "$unit" 2>/dev/null || :
+                fi
+                [[ $(systemctl show -p MainPID --value "$unit") == 0 ]]
+                [[ ! -d /sys/fs/cgroup/system.slice/$unit ]]
+                rm -rf -- "$directory"
+                [[ ! -e $directory ]]
+            ' _ "mig-seed-copy-$fixture.service" "/var/tmp/mig-seed-copy-$fixture" || status=1
+        done
+        if [[ -n $executor_dir ]]; then rm -rf -- "$executor_dir" || status=1; fi
+    fi
+    if [[ -n $ssh_ready ]]; then
+        node_fixture nested-app-prod revoke-gateway || status=1
+        node_fixture nested-app-dev revoke-gateway || status=1
+    fi
+    if [[ -n $physics ]]; then
+        node_fixture nested-app-prod cleanup-target || status=1
+        node_fixture nested-app-dev cleanup-source "$remote" || status=1
+    fi
+    if [[ -n $relay ]]; then
+        incus config device remove nested-gateway "$relay" >/dev/null || status=1
+    fi
+    if [[ $status == 0 && -n ${summary:-} ]]; then
+        jq -ce --arg revision "$revision" --arg owner "$owner" --arg scenario "$scenario" \
+            --arg worker "$worker_sha" --arg executor "$executor_sha" --arg nats "$nats_sha" '
+                . + {leftovers:0,owner:$owner,scenario:$scenario,gateway_base_commit:$revision}
+                + (if $owner == "rust" then {rust_worker_sha256:$worker,executor_sha256:$executor,nats_sha256:$nats} else {} end)
+            ' <<<"$summary"
+    elif [[ $status != 0 ]]; then
+        printf 'Seed Copy stock fixture %s failed during %s\n' "$fixture" "$phase" >&2
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+incus config device add nested-gateway "$fixture-egress" proxy bind=instance \
+    listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+relay=$fixture-egress
+tar -C "$here" -cf - driver fixture.php runtime incus-fixture proof.yaml | orbit tar -xf - -C "$base"
+orbit mkdir -m 700 "$base/source" "$base/keys"
+orbit sh -c 'printf "%s\n" "$2" > "$1/owner"; printf "%s\n" "$3" > "$1/scenario"' _ "$base" "$owner" "$scenario"
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
+    orbit tar -xf - -C "$base/source"
+if [[ $owner == rust ]]; then
+    executor_dir=$(mktemp -d /home/agent/seed-copy-build.XXXXXXXX)
+    install -m 700 "$MIG_SEED_COPY_RUST" "$executor_dir/rust-gateway"
+    install -m 700 "$MIG_SEED_COPY_EXECUTOR" "$executor_dir/executor"
+    install -m 700 "$MIG_SEED_COPY_NATS" "$executor_dir/nats-server"
+    strip --strip-debug "$executor_dir/"{rust-gateway,executor}
+    worker_sha=$(sha256sum "$executor_dir/rust-gateway" | cut -d ' ' -f1)
+    executor_sha=$(sha256sum "$executor_dir/executor" | cut -d ' ' -f1)
+    nats_sha=$(sha256sum "$executor_dir/nats-server" | cut -d ' ' -f1)
+    df -P / /srv/inner-pool | check_disk
+    tar -C "$executor_dir" -cf - rust-gateway nats-server | orbit tar -xf - -C "$base"
+    tar -C "$here" -cf - rust-bus rust-bus.php | orbit tar -xf - -C "$base"
+    for patch in \
+        app/Domain/Executor/ExecutorOrderSigner.php \
+        app/Domain/Proof/ProofSeedCopyProjection.php \
+        app/Domain/Proof/ProofSeeds.php \
+        app/Domain/Proof/RustSeedCopy.php \
+        app/Infrastructure/Engine/RustReceiptPlan.php \
+        app/Infrastructure/Engine/RustReceiptSettlement.php \
+        app/Infrastructure/Executor/ExecutorJournalLookup.php; do
+        orbit tee "$base/source/apps/gateway/$patch" <"$repo/apps/gateway/$patch" >/dev/null
+    done
+    for node in nested-app-dev nested-app-prod; do
+        node_base="/var/tmp/mig-seed-copy-$fixture"
+        incus exec "$node" -- install -d -m 700 "$node_base"
+        tar -C "$executor_dir" -cf - executor | incus exec "$node" -- tar -xf - -C "$node_base"
+        incus exec "$node" -- tee "$node_base/rust-node" <"$here/rust-node" >/dev/null
+        incus exec "$node" -- chmod 700 "$node_base/rust-node"
+    done
+fi
+orbit bash -euo pipefail -c '
+    base=$1
+    cd /home/orbit/orbit
+    for package in apps/gateway packages/php-sdk; do
+        cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+        cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+    done
+    cd "$base"
+    mkdir -m 700 deno
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} deno/
+    ssh-keygen -q -t ed25519 -N "" -f keys/identity
+    php -r '\''echo "base64:",base64_encode(random_bytes(32));'\'' >keys/laravel
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=Seed Copy fixture CA" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -keyout keys/ca.key -out keys/ca.pem >/dev/null 2>&1
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=swamp.orbit \
+        -keyout keys/tls.key -out keys/tls.csr >/dev/null 2>&1
+    printf "%s\n" "subjectAltName=DNS:swamp.orbit" "basicConstraints=critical,CA:FALSE" "extendedKeyUsage=serverAuth" >keys/tls.ext
+    openssl x509 -req -in keys/tls.csr -CA keys/ca.pem -CAkey keys/ca.key -set_serial 1 \
+        -days 1 -extfile keys/tls.ext -out keys/tls.pem >/dev/null 2>&1
+    swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
+    cp proof.yaml repo/workflows/workflow-stock.yaml
+    swamp workflow validate php-stock-seed-copy --repo-dir repo --json >validate.out 2>validate.err
+' _ "$base" || { echo 'Stock source or Swamp repo staging failed' >&2; exit 1; }
+for leg in dev prod; do
+    incus exec "nested-app-$leg" -- cat /etc/ssh/ssh_host_ed25519_key.pub |
+        orbit tee "$base/keys/$leg-host.pub" >/dev/null
+done
+orbit bash -ec '
+    cd "$1/keys"
+    { printf "10.45.0.2 "; cat dev-host.pub; printf "10.45.0.3 "; cat prod-host.pub; } >known_hosts
+' _ "$base"
+phase=node-preparation
+physics=yes
+node_fixture nested-app-dev prepare-source "$scenario"
+node_fixture nested-app-prod prepare-target 10.45.0.3:8444
+node_fixture nested-app-dev prepare-client "$remote" | node_fixture nested-app-prod trust-source
+if [[ $scenario == refresh ]]; then
+    node_fixture nested-app-prod certificate | node_fixture nested-app-dev prepare-refresh "$remote"
+    node_fixture nested-app-prod remember-previous
+fi
+phase=ssh-authorization
+ssh_ready=yes
+for node in nested-app-dev nested-app-prod; do
+    orbit cat "$base/keys/identity.pub" | node_fixture "$node" authorize-gateway
+done
+phase=swamp-provisioning
+orbit timeout 90 "$base/runtime" "$fixture" provision >/dev/null 2>&1 || { echo 'Swamp runtime provisioning failed' >&2; exit 1; }
+phase=swamp-workflow
+started_at=$(date +%s%3N)
+status=0
+run_id=$(orbit bash -ec '
+    cd "$1/repo"
+    exec swamp workflow run php-stock-seed-copy --input "fixture=$2" --skip-reports --timeout 12m --json
+' _ "$base" "$fixture" 2>/dev/null | jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))') || status=$?
+if (( status != 0 )) || [[ -z $run_id ]]; then
+    if [[ -z $run_id ]]; then
+        printf '%s\n' 'Swamp did not return a workflow run ID' >&2
+        exit 1
+    fi
+fi
+history=$(orbit swamp workflow history get "$run_id" --repo-dir "$base/repo" --json 2>/dev/null | jq -ce '
+    {status, stock: [.jobs[] | select(.name == "stock") | .steps[] | select(.name | startswith("check-")) | .status],
+     cleanup: [.jobs[] | select(.name == "cleanup") | .steps[] | select(.name == "check-cleanup") | .status], steps: [.jobs[].steps[] | {name,status,error:(.error | if type == "string" and test("^Command exited with code -?[0-9]+$") then . else null end)}]}')
+if ! jq -e '.status == "succeeded" and .stock == ["succeeded","succeeded","succeeded"] and .cleanup == ["succeeded"]' <<<"$history" >/dev/null; then
+    printf '%s %s\n' "$run_id" "$history" >&2
+    orbit bash -c '
+        base=$1
+        test ! -f "$base/stage" || cat "$base/stage"
+        grep -hoE "fixture-check: [a-z_]+|SQLSTATE\[[A-Z0-9]+\]|constraint failed: [a-z_.]+|FOREIGN KEY constraint failed|constraint violation: [0-9]+ [^\(]{1,100}|admitted_target|Proof seed copy not admitted|operation\.[a-z_]+|RuntimeException|Connection refused|Permission denied|bind: address already in use|unknown option|not found|not permitted|Failed to connect|handshake|certificate|Authorization|not enrolled|no such file|Unauthorized|Invalid token|enrollment" \
+            "$base"/{services.err,act.err,observe.err,serve.log,worker.log,queue.log} 2>/dev/null | sort -u
+    ' _ "$base" >&2 || :
+    orbit cat "$base/terminal.json" 2>/dev/null |
+        jq -ce '.data | {status,error_code,failed_step}' >&2 || :
+    orbit bash -c 'cd "$1/source/swamp"; exec swamp workflow history get operation-instance-seed-copy --json' _ "$base" 2>/dev/null |
+        jq -ce '[.jobs[].steps[] | {name,status,error:(.error | if type == "string" and test("^Command exited with code -?[0-9]+$") then . else null end)}]' >&2 || :
+    orbit bash -c 'cd "$1/source/swamp"; exec swamp workflow history outputs operation-instance-seed-copy --json' _ "$base" 2>/dev/null |
+        grep -ioE 'permission denied|not found|unreachable|no module named [a-z_.]+|invalid certificate|connection refused|cannot resolve|no such file|decode error|extension unavailable' |
+        sort -u >&2 || :
+    exit 1
+fi
+orbit test -f "$base/cleaned"
+elapsed_ms=$(( $(date +%s%3N) - started_at ))
+summary=$(orbit cat "$base/observed.json" |
+    jq -ce --arg run_id "$run_id" --argjson elapsed_ms "$elapsed_ms" '
+        {scenario_id:"proof-seed-copy",admission:"proof-seeds-admit",
+         run_id:$run_id,elapsed_ms:$elapsed_ms,job:"stock",
+         assert_step:"check-observe",cleanup_job:"cleanup",cleanup_assert_step:"check-cleanup",observed:.}
+    ')

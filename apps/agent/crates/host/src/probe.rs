@@ -88,6 +88,8 @@ struct Request {
     /// Run a plain loopback GET with the guest's own curl through Incus.
     #[serde(default)]
     guest_exec: bool,
+    /// Run a public loopback GET as this numeric guest account.
+    account: Option<GuestAccount>,
     method: Option<Method>,
     /// What a `POST` sends, on curl's standard input.
     body: Option<String>,
@@ -119,6 +121,13 @@ enum ExpectedStatus {
 enum StatusMode {
     Any,
     Non5xx,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestAccount {
+    uid: u32,
+    gid: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -224,7 +233,7 @@ fn admitted(url: &str, budget_ms: u64, texts: &[&String]) -> bool {
 /// and each header is an object. serde's derive also fills a struct from a positional array, reads `null` as an omitted
 /// option, and an enum from a one-key object.
 fn shaped(input: &Value) -> bool {
-    crate::at::objects(input, &[&["at"], &["at", "instance"], &["namespace"]])
+    crate::at::objects(input, &[&["at"], &["at", "instance"], &["namespace"], &["account"]])
         && TEXTS
             .iter()
             .all(|key| input.get(key).is_none_or(Value::is_string))
@@ -267,6 +276,20 @@ impl Request {
                     && !at.instance.project.contains('\0')
             })
             && (!self.guest_exec || self.guest_get())
+            && self.account.as_ref().is_none_or(|_| {
+                self.at.is_some() && !self.guest_exec
+                    && self.method.is_none_or(|method| method == Method::Get)
+                    && self.headers.is_empty()
+                    && self.ca.is_none()
+                    && self.resolve.is_none()
+                    && !self.insecure
+                    && self.url.strip_prefix("http://127.0.0.1:").is_some_and(|rest| {
+                        rest.split_once('/').is_some_and(|(port, _)| {
+                            port.bytes().all(|byte| byte.is_ascii_digit())
+                                && port.parse::<u16>().is_ok_and(|port| port > 0)
+                        })
+                    })
+            })
             && self
                 .body
                 .as_ref()
@@ -314,7 +337,7 @@ impl Request {
     }
 
     /// curl's command line: the fixed flags, then the request's own.
-    fn argv(&self, pid: Option<u32>, seconds: &str) -> Vec<String> {
+    fn argv(&self, pid: Option<u32>, seconds: &str, limit: u32) -> Vec<String> {
         let mut argv = Vec::new();
         if let Some(at) = self.at.as_ref().filter(|_| self.guest_exec) {
             argv.extend(strings(&[
@@ -329,7 +352,7 @@ impl Request {
                 "-i",
                 CURL,
             ]));
-        } else if let Some(pid) = pid {
+        } else if let Some(pid) = pid.filter(|_| self.account.is_none()) {
             argv.extend([
                 NSENTER.to_owned(),
                 format!("--net=/proc/{pid}/ns/net"),
@@ -382,6 +405,10 @@ impl Request {
             argv.extend(strings(&["--data-binary", "@-"]));
         }
         argv.extend(strings(&["--max-time", seconds, "--", &self.url]));
+        if let Some((at, account)) = self.at.as_ref().zip(self.account.as_ref()) {
+            return crate::at::At::named(&at.instance.project, &at.instance.name)
+                .exec_account(Duration::from_secs(u64::from(limit)), account.uid, account.gid, &argv);
+        }
         argv
     }
 }
@@ -558,7 +585,7 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         .saturating_add(2);
     let stdin = (request.method == Some(Method::Post))
         .then(|| request.body.as_deref().unwrap_or_default().as_bytes());
-    let mut argv = request.argv(pid, &seconds);
+    let mut argv = request.argv(pid, &seconds, outer);
     if let Some(namespace) = &namespace {
         argv.splice(
             0..0,
@@ -629,7 +656,7 @@ mod guest_exec_tests {
         });
         let request: Request = serde_json::from_value(admitted.clone()).unwrap();
         assert!(request.valid());
-        let argv = request.argv(Some(42), "1.5");
+        let argv = request.argv(Some(42), "1.5", 2);
         assert_eq!(
             &argv[..10],
             [
@@ -973,3 +1000,37 @@ const CURL_FILESIZE_EXCEEDED: i32 = 63;
 
 /// The digits `--write-out %{http_code}` appends.
 const STATUS_DIGITS: usize = 3;
+
+#[cfg(test)]
+mod guest_account_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guest_account_reads_loopback_as_the_admitted_numeric_identity() {
+        let request = json!({
+            "at":{"instance":{"project":"copies","name":"instance-9"}},
+            "account":{"uid":2750,"gid":2750},
+            "url":"http://127.0.0.1:3773/.well-known/t3/environment",
+            "budget_ms":3000,"answer":"body"
+        });
+        let decode = |row: &Value| serde_json::from_value::<Request>(row.clone()).unwrap();
+        let admitted = decode(&request);
+        assert!(admitted.valid());
+        let argv = admitted.argv(Some(42), "2.900", 4);
+        assert_eq!(argv[0], INCUS);
+        assert!(argv.windows(4).any(|fields| fields == ["--user", "2750", "--group", "2750"]));
+        assert!(argv.windows(2).any(|fields| fields == ["--noproxy", "*"]));
+        assert!(argv.iter().all(|arg| arg != NSENTER));
+
+        for url in [
+            "http://127.0.0.1:3773@example.test/",
+            "http://127.0.0.1:0/",
+            "https://127.0.0.1:3773/",
+        ] {
+            let mut refused = request.clone();
+            refused["url"] = json!(url);
+            assert!(!decode(&refused).valid());
+        }
+    }
+}

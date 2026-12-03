@@ -68,7 +68,7 @@ fn now_text() -> String {
     now()
 }
 
-fn zulu(ms: i64) -> String {
+pub(crate) fn zulu(ms: i64) -> String {
     laravel::time::Timestamp::from_millisecond(ms).map_or_else(|_| String::new(), |t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 

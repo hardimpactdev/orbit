@@ -96,9 +96,11 @@ enum InInput {
         expect_absent: bool,
         #[serde(default)]
         require_stopped: bool,
+        #[serde(default)]
+        private: bool,
     },
     /// Converge a link without replacing an entry of another kind.
-    Link { at: At, path: String, target: Option<String>, uid: u32, gid: u32 },
+    Link { at: At, path: String, target: Option<String>, uid: Option<u32>, gid: Option<u32> },
     /// Atomically publish one staged file under a sibling name as a numeric guest account.
     Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
     /// Converge ownership or mode on the observed guest inode without replacing it.
@@ -343,7 +345,7 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
     };
     match input {
-        InInput::File { at, path, content, source_sha256, owner, from_revision, expect_absent, require_stopped } => {
+        InInput::File { at, path, content, source_sha256, owner, from_revision, expect_absent, require_stopped, private } => {
             if require_stopped && (from_revision.is_some() || expect_absent) {
                 return Err(invalid("stopped file writes cannot use running guest revision guards"));
             }
@@ -352,8 +354,9 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
                 return Err(invalid("file"));
             };
             let bytes = match content {
-                InContent::Blob(blob) if source_sha256.is_none() => blob.bytes(system)?,
-                InContent::Node(NodeFile { node_file }) if absolute(&node_file) => {
+                InContent::Blob(blob) if private && source_sha256.is_none() && mode == 0o600 => blob.private_bytes(system)?,
+                InContent::Blob(blob) if !private && source_sha256.is_none() => blob.bytes(system)?,
+                InContent::Node(NodeFile { node_file }) if !private && absolute(&node_file) => {
                     let (bytes, _) = source(&system.path(&node_file), &node_file)?;
                     if source_sha256.as_ref().is_some_and(|expected| sha256(&bytes) != *expected) {
                         return Err(Failure::new("file.source_mismatch", format!("{node_file} does not hash to source_sha256")));
@@ -387,9 +390,6 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             }
             Ok(1)
         }
-        InInput::Link { at, path, target, uid, gid } => {
-            ensure_guest_link(system, &at, &path, target.as_deref(), uid, gid)
-        }
         InInput::Move { at, path, staged, sha256, uid, gid } => {
             crate::guest_file_move::publish(system, &at, &path, &staged, &sha256, uid, gid)
         }
@@ -398,6 +398,31 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
         InInput::PublishDirectory { at, publication } => crate::guest_directory::publish(system, &at, publication),
         InInput::CopyDirectory { at, copy } => crate::guest_directory::copy(system, &at, copy),
+        InInput::Link { at, path, target, uid, gid } => {
+            let target = match (uid, gid, target) {
+                (Some(uid), Some(gid), target) => return ensure_guest_link(system, &at, &path, target.as_deref(), uid, gid),
+                (None, None, Some(target)) => target,
+                _ => return Err(invalid("guest link owner and target")),
+            };
+            if !at.valid() || !crate::bounded(&path) || !stored_link_target(&target) {
+                return Err(invalid("link"));
+            }
+            let replace = match at.kind(system, &path).map_err(failed)? {
+                Some(Kind::Link) => true,
+                None => false,
+                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a link"))),
+            };
+            let wanted = Some(target.as_str());
+            if replace && at.link(system, &path).map_err(failed)?.as_deref() == wanted {
+                return Ok(0);
+            }
+            parent(&at, &path)?;
+            at.make_link(system, &path, &target, replace).map_err(failed)?;
+            if at.link(system, &path).map_err(failed)?.as_deref() != wanted {
+                return Err(failed(format!("{path} read-back")));
+            }
+            Ok(1)
+        }
         InInput::Directory { at, path, owner, require_stopped } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
                 return Err(invalid("directory"));
@@ -592,6 +617,26 @@ fn guarded_guest_file(
         return Err(conflict());
     }
     Ok(1)
+}
+
+/// Incus normalizes link targets. Accept paths that retain their spelling when written.
+fn stored_link_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > 4096 || target.contains(['\0', '\n']) {
+        return false;
+    }
+    if target == "/" || target == "." {
+        return true;
+    }
+    let absolute = target.starts_with('/');
+    let mut named = false;
+    target.strip_prefix('/').unwrap_or(target).split('/').all(|part| match part {
+        "" | "." => false,
+        ".." => !absolute && !named,
+        _ => {
+            named = true;
+            true
+        }
+    })
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

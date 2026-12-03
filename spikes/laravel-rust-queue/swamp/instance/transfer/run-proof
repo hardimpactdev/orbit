@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+# Launch a stock Transfer proof with real systemd and Caddy on disposable Nodes.
+set -Eeuo pipefail
+trap 'printf "Transfer launcher failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+revision=$(git -C "$repo" rev-parse --verify "${MIG_TRANSFER_STOCK_REVISION:-845c1e18a2}^{commit}")
+owner=${1:-php}
+[[ $owner == php || $owner == rust ]]
+if [[ $owner == rust ]]; then
+    : "${MIG_TRANSFER_GATEWAY:?Path to rebuilt Rust Gateway}"
+    : "${MIG_TRANSFER_AGENT:?Path to rebuilt orbit-agent}"
+    : "${MIG_TRANSFER_NATS:?Path to pinned nats-server}"
+fi
+fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+base="/var/tmp/mig-transfer-$fixture"
+src="$fixture-source"
+dst="$fixture-destination"
+ctl="$fixture-gateway"
+bridge="tr${fixture:3:8}"
+network=10.237.27
+created=()
+bridge_created=
+staging=$(mktemp -d)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for node in "${created[@]}"; do
+        incus delete "$node" --force >/dev/null || status=1
+        if incus info "$node" >/dev/null 2>&1; then status=1; fi
+    done
+    if [[ -n $bridge_created ]]; then
+        incus network delete "$bridge" >/dev/null || status=1
+        if incus network show "$bridge" >/dev/null 2>&1; then status=1; fi
+    fi
+    rm -rf -- "$staging"
+    if (("$status" == 0)) && [[ -n ${summary:-} ]]; then
+        printf '%s\n' "$summary"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 600 9
+check_disk() { df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1}'; }
+check_disk
+incus network create "$bridge" ipv4.address="$network.1/24" ipv4.nat=false ipv6.address=none >/dev/null
+bridge_created=yes
+
+clone_node() {
+    local source=$1 name=$2 address=$3
+    incus copy "$source" "$name" --instance-only         -c boot.autostart=false         -d "eth0,network=$bridge"         -d "eth0,ipv4.address=$address"         -d "eth0,hwaddr=02:00:00:${fixture:3:2}:${fixture:5:2}:$(printf '%02x' "${address##*.}")"
+    created+=("$name")
+    incus config device remove "$name" checkout >/dev/null
+    for unit in orbit-agent.service orbit-agent-view.service orbit-instance-egress.service \
+        orbit-gateway-horizon.service orbit-gateway-schedule.service orbit-private-dns.service \
+        orbit-swamp-serve.service orbit-swamp-worker@.service orbit-websocket.service \
+        orbit-runtime-hibernator.timer orbit-swamp-token-renewal.timer docker.service incus.service cron.service; do
+        incus file push /dev/null "$name/etc/systemd/system/$unit" --mode=0644
+    done
+    incus start "$name"
+    check_disk
+    for ((attempt=0;attempt<30;attempt++)); do
+        if incus exec "$name" -- systemctl start ssh.service 2>/dev/null; then return; fi
+        sleep 1
+    done
+    printf 'Fixture Node SSH did not start: %s\n' "$name" >&2
+    return 1
+}
+clone_node nested-app-dev "$src" "$network.3"
+clone_node nested-app-dev "$dst" "$network.4"
+clone_node nested-gateway "$ctl" "$network.2"
+
+# The copied firewall only admits Orbit traffic on its original WireGuard
+# interface. Admit the fixture's three service ports on its isolated bridge.
+for node in "$src" "$dst" "$ctl"; do
+    incus exec "$node" -- iptables -w 5 -I INPUT 1 -i eth0 -s "$network.0/24" \
+        -p tcp -m multiport --dports 22,443,14227 -j ACCEPT
+done
+
+# Enrollment is scoped to the isolated bridge. All SSH keys are fixture-owned.
+ssh-keygen -q -t ed25519 -N '' -f "$staging/client"
+for role in gateway source destination; do
+    case "$role" in gateway) node=$ctl ;; source) node=$src ;; destination) node=$dst ;; esac
+    incus exec "$node" -- rm -f /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub
+    incus exec "$node" -- ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+    incus exec "$node" -- sed -i -E '/^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]*proxy[[:space:]]*=/Id' /etc/environment
+    incus exec "$node" -- systemctl restart ssh
+    incus file pull "$node/etc/ssh/ssh_host_ed25519_key.pub" "$staging/$role.pub"
+    incus exec "$node" -- install -d -o orbit -g orbit -m 700 /home/orbit/.ssh
+    incus file push "$staging/client.pub" "$node/home/orbit/.ssh/authorized_keys" --mode=0600
+    incus exec "$node" -- chown orbit:orbit /home/orbit/.ssh/authorized_keys
+done
+incus exec "$ctl" -- install -d -m 700 "$base/source" "$base/keys" "$base/home/ca"
+incus file push "$staging/client" "$ctl$base/keys/identity" --mode=0600
+for role in gateway source destination; do
+    incus file push "$staging/$role.pub" "$ctl$base/keys/$role.pub" --mode=0644
+done
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
+    incus exec "$ctl" -- tar -xf - -C "$base/source"
+for package in apps/gateway packages/php-sdk; do
+    incus exec nested-gateway -- tar -C "/home/orbit/orbit/$package" -cf - vendor |
+        incus exec "$ctl" -- tar -xf - -C "$base/source/$package"
+done
+if [[ $owner == rust ]]; then
+    git -C "$repo" diff --binary "$revision" -- apps/gateway packages/php-sdk |
+        incus exec "$ctl" -- bash -ec 'cd "$1/source"; git apply -' _ "$base"
+    while IFS= read -r -d '' path; do
+        tar -C "$repo" -cf - "$path" | incus exec "$ctl" -- tar -xf - -C "$base/source"
+    done < <(git -C "$repo" ls-files --others --exclude-standard -z -- apps/gateway packages/php-sdk)
+    install -m 700 "$MIG_TRANSFER_GATEWAY" "$staging/rust-gateway"
+    install -m 700 "$MIG_TRANSFER_AGENT" "$staging/orbit-agent"
+    strip --strip-debug "$staging/"{rust-gateway,orbit-agent}
+    worker_sha=$(sha256sum "$staging/rust-gateway" | cut -d ' ' -f1)
+    agent_build_sha=$(sha256sum "$staging/orbit-agent" | cut -d ' ' -f1)
+    nats_sha=$(sha256sum "$MIG_TRANSFER_NATS" | cut -d ' ' -f1)
+    check_disk
+    incus file push "$staging/rust-gateway" "$ctl$base/rust-gateway" --mode=0700
+    incus file push "$MIG_TRANSFER_NATS" "$ctl$base/nats-server" --mode=0700
+    incus file push "$here/rust-bus" "$ctl$base/rust-bus" --mode=0700
+    incus file push "$here/rust-bus.php" "$ctl$base/rust-bus.php" --mode=0600
+    for node in "$src" "$dst"; do
+        incus exec "$node" -- install -d -m 700 "$base"
+        incus file push "$staging/orbit-agent" "$node$base/orbit-agent" --mode=0700
+        incus file push "$here/rust-node" "$node$base/rust-node" --mode=0700
+    done
+fi
+incus file push "$here/fixture.php" "$ctl$base/fixture.php"
+root="/home/orbit/transfer-$fixture"
+source="$root/source"
+incus exec "$src" -- runuser -u orbit -- bash -ec '
+    mkdir -p "$1/public"
+    cd "$1"
+    git init -q -b main
+    printf "Transfer fixture\n" >public/index.html
+    printf "/.env\n" >.gitignore
+    git add .
+    git -c user.email=transfer@example.invalid -c user.name="Transfer proof" commit -qm fixture
+    git remote add origin "https://git.transfer.test/$2.git"
+    printf "PROTECTED_STOCK_ARCHIVE_SENTINEL=yes\n" >.env
+    printf "Untracked fixture bytes\n" >untracked.txt
+' _ "$source" "$fixture"
+incus exec "$dst" -- install -d -o orbit -g orbit -m 750 "$root/apps/transfer-proof"
+head=$(incus exec "$src" -- runuser -u orbit -- git -C "$source" rev-parse HEAD)
+jq -n --arg head "$head" --arg network "$network" '
+    {head:$head,addresses:{gateway:($network+".2"),source:($network+".3"),destination:($network+".4")}}
+' | incus exec "$ctl" -- tee "$base/checkout.json" >/dev/null
+incus exec "$ctl" -- bash -ec '
+    umask 077
+    cd "$1"
+    printf "base64:%s\n" "$(openssl rand -base64 32)" >keys/laravel
+    openssl rand -hex 24 >keys/env-value
+    openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj "/CN=Transfer fixture CA" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+      -keyout home/ca/root.key -out home/ca/root.pem >/dev/null 2>&1
+    printf "%s\n" "$3" >owner
+    touch gateway.sqlite
+    export APP_ENV=local APP_KEY="$(cat keys/laravel)" DB_CONNECTION=sqlite DB_DATABASE="$1/gateway.sqlite"
+    export LARAVEL_STORAGE_PATH="$1/storage" CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+    cd source/apps/gateway
+    php artisan migrate --force --no-interaction >/dev/null
+    php "$1/fixture.php" seed "$1" "$2" >"$1/seed.json"
+' _ "$base" "$fixture" "$owner"
+incus exec "$ctl" -- cat "$base/seed.json" | jq -e '.instance > 0 and .route > 0' >/dev/null
+incus file pull "$ctl$base/seed.json" "$staging/seed.json"
+domain=$(jq -er '.domain' "$staging/seed.json")
+instance=$(jq -er '.instance' "$staging/seed.json")
+incus file pull "$ctl$base/home/ca/root.pem" "$staging/root.pem"
+incus file push "$staging/root.pem" "$ctl/usr/local/share/ca-certificates/orbit-managed-root-ca.crt" --mode=0644
+for role in source destination; do
+    case "$role" in source) node=$src ;; destination) node=$dst ;; esac
+    incus file push "$staging/root.pem" "$node/usr/local/share/ca-certificates/orbit-managed-root-ca.crt" --mode=0644
+    incus exec "$node" -- update-ca-certificates --fresh >/dev/null
+    incus exec "$node" -- bash -ec '
+        cert=/usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+        hash=$(openssl x509 -in "$cert" -noout -subject_hash)
+        openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt "$cert" >/dev/null
+        for link in /etc/ssl/certs/"$hash".*; do
+            if cmp -s "$cert" "$link"; then exit 0; fi
+        done
+        exit 1
+    '
+    incus file pull "$ctl$base/$role.Caddyfile" "$staging/$role.Caddyfile"
+    incus file push "$staging/$role.Caddyfile" "$node/etc/caddy/Caddyfile" --mode=0640
+    incus exec "$node" -- chgrp caddy /etc/caddy/Caddyfile
+done
+incus exec "$ctl" -- bash -ec '
+    cd "$1"
+    for host in "$2" gateway.orbit swamp.orbit; do
+        openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$host" \
+            -keyout "keys/$host.key" -out "keys/$host.csr" >/dev/null 2>&1
+        printf "subjectAltName=DNS:%s\n" "$host" >"keys/$host.ext"
+        openssl x509 -req -in "keys/$host.csr" -CA home/ca/root.pem -CAkey home/ca/root.key \
+            -days 1 -extfile "keys/$host.ext" -out "keys/$host.pem" >/dev/null 2>&1
+    done
+' _ "$base" "$domain"
+incus file pull "$ctl$base/keys/$domain.key" "$staging/leaf.key"
+incus file pull "$ctl$base/keys/$domain.pem" "$staging/leaf.pem"
+cert="/etc/caddy/orbit-certificates/app-instance-$instance/current"
+incus exec "$src" -- install -d -o root -g caddy -m 750 "$cert"
+incus file push "$staging/leaf.key" "$src$cert/key.pem" --mode=0640
+incus file push "$staging/leaf.pem" "$src$cert/cert.pem" --mode=0644
+incus exec "$src" -- chgrp caddy "$cert/key.pem"
+cat >"$staging/caddy" <<'CADDY_WRAPPER'
+#!/usr/bin/env bash
+if [[ $1 == validate ]]; then
+    exec /usr/bin/caddy-proof-real "$@" 2> >(tee -a /var/lib/caddy/transfer-validation.log >&2)
+fi
+exec /usr/bin/caddy-proof-real "$@"
+CADDY_WRAPPER
+for node in "$src" "$dst"; do
+    incus exec "$node" -- mv /usr/bin/caddy /usr/bin/caddy-proof-real
+    incus file push "$staging/caddy" "$node/usr/bin/caddy" --uid=0 --gid=0 --mode=0755
+done
+for node in "$src" "$dst"; do
+    incus exec "$node" -- systemctl restart caddy
+done
+
+# Swamp's external license check uses the dedicated egress relay. The
+# fixture traffic itself stays on the private bridge.
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+):([0-9]+)/?$ ]]
+incus config device add "$ctl" proof-egress proxy bind=instance listen=tcp:127.0.0.1:38081 \
+    "connect=tcp:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}" >/dev/null
+incus exec "$ctl" -- runuser -u orbit -- test -f /home/orbit/.config/swamp/club/swamp-club-api-key
+incus exec "$ctl" -- systemctl stop caddy
+incus exec "$ctl" -- sh -ec '
+    sed -i -E "/(^|[[:space:]])(gateway|swamp)[.]orbit([[:space:]]|$)/d" /etc/hosts
+    printf "127.0.0.1 gateway.orbit swamp.orbit\n" >>/etc/hosts
+    install -d -m 755 /etc/orbit/swamp-role-worker
+    install -o orbit -g orbit -m 600 "$1/keys/identity" /etc/orbit/swamp-role-worker/ssh-identity
+    ssh-keygen -y -f "$1/keys/identity" >/etc/orbit/swamp-role-worker/ssh-identity.pub
+    install -d -m 700 "$1/deno" "$1/source/swamp/.swamp/pulled-extensions/@swamp"
+' _ "$base"
+incus exec nested-gateway -- tar -C /home/orbit/.swamp/deno-cache -cf - npm remote |
+    incus exec "$ctl" -- tar -xf - -C "$base/deno"
+incus exec nested-gateway -- tar -C /home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp -cf - ssh cfgmgmt |
+    incus exec "$ctl" -- tar -xf - -C "$base/source/swamp/.swamp/pulled-extensions/@swamp"
+agent_sha=$(incus exec "$src" -- sha256sum /usr/local/bin/orbit-agent | cut -d ' ' -f1)
+jq -n --arg sha "$agent_sha" --arg commit "$revision" '
+    {commit:$commit,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$sha,path:"/usr/local/bin/orbit-agent"}}}
+' | incus exec "$ctl" -- tee "$base/delivery.json" >/dev/null
+for role in source destination; do
+    case "$role" in source) address=$network.3 ;; destination) address=$network.4 ;; esac
+    printf '%s %s\n' "$address" "$(cut -d ' ' -f1-2 "$staging/$role.pub")"
+done | incus exec "$ctl" -- tee "$base/known_hosts" >/dev/null
+incus exec "$ctl" -- sh -ec '
+    install -d -m 700 "$1/home/ssh"
+    install -m 600 "$1/keys/identity" "$1/home/ssh/id_ed25519"
+    install -m 600 "$1/known_hosts" "$1/home/ssh/known_hosts"
+' _ "$base"
+cat <<CADDY | incus exec "$ctl" -- tee "$base/gateway.Caddyfile" >/dev/null
+{
+    admin off
+    auto_https disable_redirects
+}
+https://gateway.orbit {
+    bind 127.0.0.1
+    tls $base/keys/gateway.orbit.pem $base/keys/gateway.orbit.key
+    reverse_proxy 10.237.27.2:18431
+}
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/keys/swamp.orbit.pem $base/keys/swamp.orbit.key
+    reverse_proxy 127.0.0.1:9418
+}
+CADDY
+incus file push "$here/runtime" "$ctl$base/runtime" --mode=0700
+incus file push "$here/driver" "$ctl/run/orbit-instance-proof/$fixture/driver" --create-dirs --mode=0755
+incus file push "$here/proof.yaml" "$ctl$base/proof.yaml"
+incus exec "$ctl" -- chmod 711 "$base"
+incus exec "$ctl" -- install -d -o orbit -g orbit -m 700 "$base/controller"
+incus file push "$here/proof.yaml" "$ctl$base/controller/proof.yaml" --mode=0644
+if [[ $owner == rust ]]; then
+    incus exec "$ctl" -- systemd-run --quiet --unit="mig-transfer-$fixture.service" --property=RuntimeMaxSec=15min \
+        --property=StandardOutput="append:$base/services.out" --property=StandardError="append:$base/services.err" \
+        "$base/runtime" services "$fixture"
+    for ((attempt=0;attempt<30;attempt++)); do
+        if incus exec "$ctl" -- test -f "$base/bus-ready"; then break; fi
+        sleep 1
+    done
+    incus exec "$ctl" -- test -f "$base/bus-ready"
+    incus file pull "$ctl$base/keys/executor-public" "$staging/gateway.pub"
+    for node in "$src" "$dst"; do
+        incus file push "$staging/gateway.pub" "$node$base/gateway.pub" --mode=0600
+        incus exec "$node" -- systemd-run --quiet --unit="mig-transfer-$fixture-executor.service" --property=RuntimeMaxSec=15min \
+            "$base/rust-node" "$fixture"
+    done
+fi
+controller() {
+    incus exec "$ctl" -- runuser -u orbit -- env BASE="$base/controller" FIXTURE="$fixture" HTTPS_PROXY=http://127.0.0.1:38081 \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/club/swamp-club-api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        SWAMP_HOME="$base/controller/home" SWAMP_CONFIG_DIR="$base/controller/config" HOME=/home/orbit "$@"
+}
+start_ms=$(date +%s%3N)
+run_status=0
+history=null
+run_id=$(controller bash -ec '
+        cd "$BASE"
+        swamp repo init proof --tool none --no-vault --json >init.out 2>init.err
+        cp proof.yaml proof/workflows/workflow-proof.yaml
+        cd proof
+        status=0
+        swamp workflow run php-stock-transfer --input "fixture=$FIXTURE" --skip-reports --timeout 12m --json >run.out 2>run.err || status=$?
+        cat run.out
+        exit "$status"
+    ' 2>/dev/null | jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))') || run_status=$?
+if [[ -n $run_id ]]; then
+    history=$(controller swamp workflow history get "$run_id" --repo-dir "$base/controller/proof" --json 2>/dev/null |
+        jq -ce '{status, checks: [.jobs[].steps[] | select(.name | startswith("check-")) | .status], steps: [.jobs[].steps[] | {name,status}]}') || run_status=1
+fi
+if ((run_status != 0)) || ! jq -e '.status == "succeeded" and (.checks | length == 4 and all(. == "succeeded"))' <<<"$history" >/dev/null; then
+    printf '%s %s\n' "$run_id" "$history" >&2
+    incus exec "$ctl" -- bash -c '
+        grep -hoE "Transfer (readiness failed|fixture|launcher failed|executor|queue refusal)[A-Za-z0-9_ :.()]+|No such file or directory|Permission denied|Connection refused|Swamp [A-Za-z ]{1,70}|operation[.][a-z_]+|swamp[.][a-z_]+|route[.][a-z_]+|instance[.][a-z_]+|Runtime failed at line [0-9]+|curl: [(][0-9]+[)]|Queue empty|engine.bus_peer_refused|engine.connection_refused|peer.identity_unknown|403 Forbidden|swamp workflow [A-Za-z ]+ failed|Missing.*SWAMP_API_KEY|certificate signed by unknown authority|invalid workflow" \
+            "$1"/{services.err,act.err,logs/*.log,controller/init.err,controller/proof/run.err} 2>/dev/null | sort -u
+    ' _ "$base" >&2 || :
+    incus exec "$ctl" -- bash -c '
+        grep -hoE "[A-Za-z]+Exception|TypeError|ArgumentCountError|Call to undefined method [A-Za-z0-9_\\:]+|/app/[A-Za-z0-9_/-]+\.php:[0-9]+|app/[A-Za-z0-9_/-]+\.php\([0-9]+\)" \
+            "$1"/{act.err,act.out,logs/api.log,logs/engine-consume.log,logs/rust-worker.log} 2>/dev/null | awk "!seen[\$0]++" | head -35
+    ' _ "$base" >&2 || :
+    if [[ $owner == rust ]]; then
+        for node in "$src" "$dst"; do
+            incus exec "$node" -- journalctl --no-pager -u "mig-transfer-$fixture-executor.service" -o cat |
+                grep -oEi 'serving /run/orbit-executor.sock|capability report failed|nats bus joined|nats bus ended: [a-zA-Z0-9 ._():-]{1,120}|nats bus waits for consumer|authorization violation|connection refused|connection timed out|permission denied' >&2 || :
+        done
+    fi
+    for node in "$src" "$dst"; do
+        incus exec "$node" -- bash -c '
+            grep -hoEi "permission denied|no such file or directory|invalid [a-z_]+|unrecognized directive|certificates?[ a-z_]{0,40}missing|not trusted|unable to read|failed to load|wrong argument count|file exists" \
+                /var/lib/caddy/transfer-validation.log 2>/dev/null | sort -u
+            grep -hoE "(open|stat|mkdir) /(etc/caddy|var/lib/caddy|etc/ssl|usr/local/share/ca-certificates)[A-Za-z0-9_./-]*: (permission denied|no such file or directory)" \
+                /var/lib/caddy/transfer-validation.log 2>/dev/null | sort -u
+            stat -c "%n %U:%G %a" /etc/caddy /var/lib/caddy /etc/caddy/orbit-certificates 2>/dev/null || :
+        ' >&2 || :
+    done
+    incus exec "$ctl" -- python3 -c '
+import json, pathlib, re, sqlite3, sys
+base = pathlib.Path(sys.argv[1])
+database = base / "gateway.sqlite"
+if database.is_file():
+    with sqlite3.connect("file:" + str(database) + "?mode=ro", uri=True) as db:
+        for name, status, code in db.execute(
+            "select name, status, error_code from operation_engine_steps where status in (?, ?) order by id",
+            ("sent", "failed"),
+        ):
+            print("Transfer step", name, status, code)
+for label in ("controller/init", "controller/proof/run"):
+    for suffix in (".out", ".err"):
+        path = base / (label + suffix)
+        if path.is_file():
+            text = path.read_text()
+            print(label + suffix, len(text), "bytes")
+            words = re.findall(r"[A-Za-z]+", text.lower())
+            known = {"error", "club", "membership", "proxy", "network", "egress", "license", "runtime",
+                     "configuration", "config", "filesystem", "repository", "trust", "permission", "timeout",
+                     "authentication", "denied", "refused", "unavailable", "init", "json", "unable", "certificate",
+                     "gateway", "swamp", "bridge", "identity", "https", "http", "access", "root", "duplicate"}
+            print("diagnostic terms", " ".join(word for word in words if word in known)[:120])
+            for pattern in (
+                r"permission denied", r"connection refused", r"timed out", r"certificate[^\n]{0,40}",
+                r"cannot [a-z]+", r"failed to [a-z]+", r"missing [A-Za-z_]+", r"license[^\n]{0,12}",
+                r"no such file or directory", r"already exists", r"invalid workflow", r"unknown [a-z_]+",
+            ):
+                if re.search(pattern, text, re.I):
+                    print("diagnostic category", pattern.split("[")[0].replace(r"\n", ""))
+for filename in ("accepted.json", "terminal.json", "observed.json"):
+    path = base / filename
+    if path.is_file():
+        row = json.loads(path.read_text())
+        data = row.get("data") or row.get("error") or row
+        print(filename, {key: data.get(key) for key in "code status error_code failed_step".split()})
+        reason = (data.get("details") or {}).get("reason")
+        if reason in ("unreachable", "timed_out", "failed", "invalid_result", "refused"):
+            print("reason", reason)
+' "$base" >&2 || :
+    exit 1
+fi
+elapsed_ms=$(( $(date +%s%3N) - start_ms ))
+summary=$(incus exec "$ctl" -- cat "$base/observed.json" |
+    jq -ce --arg run_id "$run_id" --arg revision "$revision" --arg owner "$owner" --arg worker "${worker_sha:-}" --arg executor "${agent_build_sha:-}" --arg nats "${nats_sha:-}" --argjson elapsed_ms "$elapsed_ms" '
+        {scenario_id:"host-checkout-transfers-private-route",run_id:$run_id,owner:$owner,gateway_base_commit:$revision,
+         elapsed_ms:$elapsed_ms,leftovers:0,observed:.}
+        + (if $owner == "rust" then {rust_worker_sha256:$worker,executor_sha256:$executor,nats_sha256:$nats} else {} end)
+    ')

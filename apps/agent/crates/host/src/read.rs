@@ -65,6 +65,8 @@ struct Guard {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entries {
+    #[serde(default)]
+    allow_stopped: bool,
     limit: u32,
     /// The last directory name already returned. Absent on the first read.
     #[serde(default)]
@@ -376,6 +378,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
             (None, None) => read_node(system, &input.path, range.as_ref(), None, false),
+            (Some(at), Some(entries)) if entries.allow_stopped => read_in_listed(system, &at, &input.path, &entries),
             (Some(at), Some(entries)) => read_guest_listed(system, &at, &input.path, &entries),
         };
     };
@@ -732,6 +735,50 @@ fn one_name(name: &str) -> bool {
 /// The answer's JSON string, escapes included, fits the relay's output bound.
 fn listing_fits(read: &Read) -> bool {
     orbit_executor_core::relay::output_fits(&serde_json::json!(read).to_string())
+}
+
+fn read_in_listed(system: &impl System, at: &At, path: &str, entries: &Entries) -> Result<Read, Failure> {
+    let failed = |detail: String| Failure::new("file.read_failed", format!("{path}: {detail}"));
+    match at.kind_within(system, path, Some(STAGED)).map_err(failed)? {
+        None => Ok(Read::Absent),
+        Some(Kind::Link) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            let Some(target) = at.link(system, path).map_err(failed)? else {
+                return Ok(Read::Absent);
+            };
+            let listing = if target.len() > TARGET_BOUND { Listing::Truncated } else { Listing::Target { target } };
+            Ok(Read::ListedInside { kind: "symlink", listing })
+        }
+        Some(Kind::File) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            Ok(Read::ListedInside { kind: "file", listing: Listing::Absent })
+        }
+        Some(Kind::Folder) => {
+            let mut names = at.names(system, path).map_err(failed)?;
+            if names.iter().any(|name| !one_name(name)) {
+                return Err(failed("invalid name in the directory listing".into()));
+            }
+            names.sort_unstable();
+            names.retain(|name| entries.after.as_ref().is_none_or(|after| name > after));
+            let limit = entries.limit as usize;
+            let mut truncated = names.len() > limit;
+            names.truncate(limit);
+            loop {
+                let read = Read::ListedInside { kind: "directory", listing: Listing::Names { names: names.clone(), truncated } };
+                if listing_fits(&read) {
+                    return Ok(read);
+                }
+                if names.pop().is_none() {
+                    return Err(failed("the directory listing does not fit the reply".into()));
+                }
+                truncated = true;
+            }
+        }
+    }
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or

@@ -2,12 +2,12 @@
 title: "Gateway engine"
 description: "How the Gateway runs an Operation kind as an event-driven state machine over NATS JetStream, including routing, steps, deadlines, and authentication."
 covers:
-  - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation,RustInstanceAdmission,RustInstanceSettlement}.php,Domain/Tasks/TaskSyncEngineFlow.php}
+  - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation,RustDevelopmentInstanceCreate,RustInstanceAdmission,RustInstanceSettlement}.php,Domain/Tasks/TaskSyncEngineFlow.php}
   - apps/gateway/app/Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php}
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes,2027_04_03_000003_create_fleet_publication_leases}.php
   - apps/gateway/database/migrations/{2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts},2027_04_03_000100_create_rust_cluster_router_unset_notices}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{fleet/{rollout,cli_converge}.rs,core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,instance_finalize,instance_php_index,instance_php_index_policy,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/{run_steps/fixture.php,complete/default-fixture.php},database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
+  - spikes/laravel-rust-queue/{src/families/{fleet/{rollout,cli_converge}.rs,core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,instance_finalize,instance_php_index,instance_php_index_policy,power,run_steps,unregister}.rs,instance/{clone,create,migrate,restore,seed_copy,transfer}.rs,conn_tasks/project/settlement.rs,node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/{run_steps/fixture.php,complete/default-fixture.php},database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -85,6 +85,27 @@ The local `metrics.credentials_reset` plan uses the Metrics role fence and promo
 Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and the `orbit-node-tool-writer` process. Both use the same canonical SQLite file in WAL mode and the same `ORBIT_HOME` lock directory. Start the writer under the Gateway account after database migration. Selection covers keyed requests for an inactive, Route-free Cluster with a null TLD and one stable Router whose removal requires no Node work.
 
 PHP authenticates the request and hands a duplicate of the held Cluster lock to the writer. Rust reserves the SQLite writer before PHP captures and validates the input. Rust records the terminal Operation, assignment deletion and notice snapshots together. The Gateway's existing subscriber recovers a committed notice batch on its idle tick, including after the writer stops or the setting is removed.
+
+## Receipt-bound Instance plans in the development spike
+
+Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore` or `instance.clone` on the private worker. PHP records the admitted Instance, Nodes, Operation version and locks. Seed copy binds the destination listener's certificate and WireGuard address before any copy. Each target gets its own result, and the worker retains the seed hold until outstanding signed mutation receipts settle.
+
+A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
+
+Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. Set `ORBIT_DATABASE_RECIPIENTS` to enroll the database executor's public key. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
+
+| Step code | Meaning |
+| --- | --- |
+| `engine.receipt_invalid` | A receipt has no result matching its admitted step. |
+| `engine.step_budget_exceeded` | The step ended without a matched receipt within its budget. |
+| `instance.migrate_checkout_binding_invalid` | A checkout migration cannot bind the observed image fingerprint, host inode or archive digest to its next step. |
+| `instance.migrate_guest_boot_timeout` | The guest did not reach systemd readiness before the bootstrap budget expired. |
+| `instance.migrate_restoration_unverified` | The worker could not verify the Route, host Process, or guest cleanup on rollback. |
+| `instance.transfer_workload_preparation_failed` | A Transfer workload preparation step could not establish its admitted account, trust or access evidence. |
+| `instance.seed_evidence_mismatch` | The copy's observed snapshot or device evidence differed from the admitted seed and holder. |
+| `instance.create_evidence_mismatch` | The development copy's observed seed, devices, workspace or live Conn sessions differed from the admitted create. |
+
+The `instance.create` receipt plan covers a new non-web, same-Node development copy from a prepared non-nested default. It checks the copied seed before converging guest files and devices, then starts the verified copy. The worker verifies its branch and commit, merges the private environment and authenticates two independently issued Conn sessions. The stock projection records the workspace baseline and admits the completion Operation.
 
 ## Receipt-bound database operations in the development spike
 

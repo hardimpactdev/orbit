@@ -59,6 +59,7 @@ mod guest_conn_message;
 mod guest_conn_project;
 mod guest_conn_transport;
 mod guest_file_move;
+mod guest_dotenv_merge;
 mod guest_task;
 mod busy;
 mod tcp_connect;
@@ -123,6 +124,7 @@ mod postgres_plain;
 mod postgres_acl;
 mod postgres_create;
 mod postgres_login;
+mod postgres_availability;
 mod postgres_removal;
 mod valkey;
 mod snapshot;
@@ -180,7 +182,8 @@ pub use account::{account_read, Account};
 pub use nft::{nft_chain_read, nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
-pub use archive::{archive_member_read, archive_pack, archive_unpack, Packed};
+pub use archive::{archive_checkout_read, archive_member_read, archive_pack, archive_unpack, archive_unpack_new, CheckoutLayout, Packed, Unpacked};
+pub use directory::{directory_create_private, directory_discard, directory_read, directory_retire, DirectoryIdentity, DirectoryRead};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, tcp_send_queue_read, user_tty_read};
 pub use bridge_endpoint::bridge_endpoint_ensure;
@@ -195,11 +198,13 @@ pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_res
 pub use dotenv::{dotenv_ensure, dotenv_ensure_report};
 pub use download::download_ensure;
 pub use file_version::file_version_check;
+pub use guest_dotenv_merge::guest_dotenv_merge;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat, GuestMetadata, GuestPermissions, GuestRevision};
 pub use apt::{apt_apply, apt_candidates_install, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
-pub use directory::publish_directory;
+mod directory_publish;
+pub use directory_publish::publish_directory;
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use guest_conn_message::{guest_thread_read, guest_thread_recipient, guest_thread_send};
 pub use guest_conn_project::guest_project_inspect;
@@ -223,6 +228,7 @@ pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_executable::{unit_exec_start_read, unit_executable_read};
 pub use unit_parity::{unit_read, Attempt};
+pub use postgres_availability::{postgres_database_availability_read, postgres_database_journal_clear};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
 pub use unit_transient_launch::{transient_exec_identity, transient_exec_start};
 pub use postgres_acl::{
@@ -602,6 +608,16 @@ impl NodeSystem {
         Self { blobs: blobs.into() }
     }
 
+    /// Reads the private content provided for the current blocking order.
+    pub fn private_order_blob(digest: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        PRIVATE_BLOB.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(held, _)| held == digest)
+                .map(|(_, bytes)| bytes.clone())
+        })
+    }
+
     /// Make one private blob available to this blocking order without writing it to the content cache.
     pub fn with_private_blob<T>(digest: String, bytes: Vec<u8>, run: impl FnOnce() -> T) -> T {
         struct Clear;
@@ -897,6 +913,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "account.ensure", &["account.ensure_assigned"]),
         (5, "account.ensure", &["account.ensure_guest_member"]),
         (5, "account.read", &["account.read_group"]),
+        (5, "archive.pack", &["archive.pack.checkout", "archive.pack.source_identity"]),
+        (5, "archive.unpack.new", &["archive.unpack.new.at", "archive.unpack.new.replace_empty"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
@@ -928,6 +946,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
         (5, "tcp.connect.read", &["tcp.connect.read_at", "tcp.connect.read_namespace"]),
         (5, "http.probe", &["http.probe.guest_exec"]),
+        (5, "http.probe", &["http.probe.guest_account"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
@@ -970,7 +989,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.line.ensure", &["file.line.ensure_section_insert"]),
         (5, "wireguard.dns_hook.ensure", &["wireguard.dns_hook.insert"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
-        (5, "json.ensure", &["json.ensure_at"]),
+        (5, "json.ensure", &["json.ensure_at", "json.ensure_stopped"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
@@ -996,6 +1015,11 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read.guest_entries"]),
         (5, "file.read", &["file.read.guest_line_prefix"]),
         (5, "vite.node.install", &["vite.node.guest_proxy"]),
+        (5, "conn.project.ensure", &["conn.project.guest"]),
+        (5, "conn.guest_session.issue", &["conn.guest_session.verify"]),
+        (5, "ca.trust.ensure", &["ca.trust.ensure_guest_bundle", "ca.trust.ensure_guest_nss"]),
+        (5, "file.ensure", &["file.ensure.link_at", "file.ensure.private_at"]),
+        (5, "file.read", &["file.read_entries", "file.read_entries_at"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         (5, "file.stat", &["file.stat.guest_permissions"]),
         (5, "file.stat", &["file.stat.guest_metadata"]),

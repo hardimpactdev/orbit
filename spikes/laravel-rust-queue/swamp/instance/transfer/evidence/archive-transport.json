@@ -1,0 +1,11 @@
+{
+  "scenario": "private-archive-transport",
+  "fixture": "p1-f28496eb232ed060",
+  "observed_at": "2026-12-03T00:03:21Z",
+  "worker_test_elf_source_sha256": "e3ae82421aa1f9daa598b894540fa0cfbe3ee47212348dbe612878e4b548b9ca",
+  "staged_bytes": 10240,
+  "exact_digest": true,
+  "private_destination": true,
+  "leftovers": 0,
+  "php_vs_rust_parity": false
+}

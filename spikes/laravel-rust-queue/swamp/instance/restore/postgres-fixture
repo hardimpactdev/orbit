@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Provision and inspect only the exact PostgreSQL Docker run admitted by the Restore fixture.
+set -euo pipefail
+umask 077
+phase=${1:?}
+base=${2:?}
+fixture=${base#/var/tmp/mig-restore-}
+[[ $EUID == 0 && $(hostname -s) == nested-app-dev && $fixture =~ ^p1-[a-f0-9]{16}$ && $base == "/var/tmp/mig-restore-$fixture" ]]
+[[ $(realpath -- "$base") == "$base" ]]
+image=localhost/restore-proof:18.6-bookworm
+container=""
+
+if [[ -f $base/seed.json ]]; then
+    container=$(python3 - "$base/seed.json" "$fixture" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+row = json.loads(Path(sys.argv[1]).read_text())
+assert type(row["process"]) is int and row["process"] > 0
+assert re.fullmatch(r"orbit-process-[1-9][0-9]*-restore-p1-[a-f0-9]{16}", row["container"])
+assert row["container"] == f"orbit-process-{row['process']}-restore-{sys.argv[2]}"
+print(row["container"])
+PY
+    )
+fi
+
+owned() {
+    [[ -n $container ]] && [[ $(docker inspect --format '{{index .Config.Labels "orbit.restore-proof"}}' "$container" 2>/dev/null) == "$fixture" ]]
+}
+sql() {
+    docker exec -i --user postgres "$container" psql --no-psqlrc --set ON_ERROR_STOP=1 --no-align --quiet --tuples-only
+}
+catalogue() {
+    sql <<<"SELECT datname, oid, datallowconn FROM pg_database
+        WHERE datname IN ('restore_fixture_live','restore_fixture_sibling') ORDER BY datname;"
+}
+
+case "$phase" in
+    setup)
+        [[ -n $container ]]
+        ! docker inspect "$container" >/dev/null 2>&1
+        docker image inspect "$image" >/dev/null
+        process=${container#orbit-process-}
+        process=${process%%-*}
+        install -o 999 -g 999 -m 0400 "$base/keys/database-password" "$base/docker-password"
+        docker run --detach --name "$container" --network bridge --tmpfs /var/lib/postgresql:rw,size=192m \
+            --label "orbit.restore-proof=$fixture" --label orbit.managed=true --label orbit.container.kind=process \
+            --label "orbit.process.id=$process" --mount "type=bind,source=$base/docker-password,target=/run/database-password,readonly" \
+            --env POSTGRES_PASSWORD_FILE=/run/database-password "$image" postgres -c log_min_error_statement=panic >/dev/null
+        owned
+        for _ in {1..120}; do
+            if docker exec --user postgres "$container" pg_isready -q -h 127.0.0.1; then break; fi
+            sleep .25
+        done
+        docker exec --user postgres "$container" pg_isready -q -h 127.0.0.1
+        password=$(cat "$base/keys/connection-password")
+        [[ $password =~ ^[a-f0-9]{48}$ ]]
+        {
+            printf "CREATE ROLE restore_fixture_app LOGIN PASSWORD '%s';\n" "$password"
+            cat <<'SQL'
+CREATE DATABASE restore_fixture_live OWNER restore_fixture_app;
+CREATE DATABASE restore_fixture_sibling;
+CREATE SCHEMA orbit_admin;
+CREATE TABLE orbit_admin.database_removal_fences (
+    oid oid PRIMARY KEY, datname name NOT NULL, allow_connections boolean NOT NULL
+);
+INSERT INTO orbit_admin.database_removal_fences
+    SELECT oid, datname, datallowconn FROM pg_database
+    WHERE datname IN ('restore_fixture_live', 'restore_fixture_sibling');
+INSERT INTO orbit_admin.database_removal_fences VALUES
+    (1234, 'restore_fixture_live', false),
+    (1235, 'restore_fixture_missing', false);
+SQL
+        } | sql >/dev/null
+        unset password
+        [[ $(sql <<<"SELECT count(*) FROM orbit_admin.database_removal_fences;") == 4 ]]
+        catalogue >"$base/catalogue-before"
+        [[ $(wc -l <"$base/catalogue-before") == 2 ]]
+        ;;
+    observe)
+        owned
+        [[ $(catalogue) == "$(cat "$base/catalogue-before")" ]]
+        [[ $(sql <<<"SELECT count(*) = 2 AND bool_and(datallowconn) FROM pg_database WHERE datname IN ('restore_fixture_live','restore_fixture_sibling');") == t ]]
+        [[ $(sql <<<"SELECT count(*) FROM orbit_admin.database_removal_fences;") == 3 ]]
+        [[ $(sql <<<"SELECT count(*) FROM orbit_admin.database_removal_fences WHERE datname = 'restore_fixture_live' AND oid = 1234;") == 1 ]]
+        [[ $(sql <<<"SELECT count(*) FROM orbit_admin.database_removal_fences WHERE datname = 'restore_fixture_missing';") == 1 ]]
+        [[ $(sql <<<"SELECT count(*) FROM orbit_admin.database_removal_fences WHERE datname = 'restore_fixture_sibling';") == 1 ]]
+        printf '%s\n' '{"databases_available":true,"matching_fence_cleared":true,"unrelated_fences_preserved":true}'
+        ;;
+    cleanup)
+        if [[ -n $container ]] && docker inspect "$container" >/dev/null 2>&1; then
+            owned
+            docker rm --force --volumes "$container" >/dev/null
+        fi
+        if [[ -f $base/docker-password ]]; then unlink "$base/docker-password"; fi
+        if [[ -n $container ]] && docker inspect "$container" >/dev/null 2>&1; then exit 1; fi
+        ;;
+    *) exit 2 ;;
+esac

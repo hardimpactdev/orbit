@@ -333,9 +333,9 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                let blob = if needs_private_blob(verified.action(), verified.input()) {
+                let blob = if let Some(field) = private_blob_field(verified.action(), verified.input()) {
                     let left = verified.expires_ms().saturating_sub(server::now_ms());
-                    tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input())).await
+                    tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input(), field)).await
                         .unwrap_or(Err(orbit_executor_core::executor::ORDER_EXPIRED))
                         .map(Some)
                 } else {
@@ -481,8 +481,8 @@ impl Job {
         Ok(())
     }
 
-    async fn fetch_private_blob(&self, input: &serde_json::Value) -> Result<(String, Vec<u8>), &'static str> {
-        let digest = input.pointer("/content/blob/sha256").and_then(serde_json::Value::as_str)
+    async fn fetch_private_blob(&self, input: &serde_json::Value, field: &str) -> Result<(String, Vec<u8>), &'static str> {
+        let digest = input.pointer(field).and_then(serde_json::Value::as_str)
             .filter(|value| valid_digest(value)).ok_or("blob.input_invalid")?;
         let reply = self.client.request(subjects::content_get_subject(&self.node, digest), "".into())
             .await.map_err(|_| "blob.fetch_failed")?;
@@ -524,10 +524,23 @@ fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::V
     action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
 }
 
-fn needs_private_blob(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
+fn private_blob_field(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> Option<&'static str> {
     use orbit_executor_core::action::Action;
-    (action == Action::FileEnsure && input["state"] == "account_file")
-        || (action == Action::DotenvEnsure && input.get("content").is_some())
+    match action {
+        Action::FileEnsure if input["state"] == "account_file" => Some("/content/blob/sha256"),
+        Action::DotenvEnsure if input.get("content").is_some() => Some("/content/blob/sha256"),
+        Action::DotenvGuestMerge => Some("/content/blob/sha256"),
+        Action::JsonEnsure if input["stopped"] == true && input.get("private_keys").is_some() => {
+            Some("/private_keys/blob/sha256")
+        }
+        Action::FileEnsure if input["state"] == "file" && input["at"].is_object() && input["private"] == true => {
+            Some("/content/blob/sha256")
+        }
+        Action::GitFetch if input.pointer("/source/url/private_credential").is_some() => {
+            Some("/source/url/private_credential/blob/sha256")
+        }
+        _ => None,
+    }
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -819,6 +832,7 @@ mod tests {
             "tcp.connect.read_namespace",
             "systemd.unit.read_guest_diagnostics",
             "http.probe.guest_exec",
+            "http.probe.guest_account",
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
@@ -853,6 +867,7 @@ mod tests {
             "file.line.ensure_section_insert",
             "wireguard.dns_hook.insert",
             "json.ensure_at",
+            "json.ensure_stopped",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_activity_at",
             "systemd.unit.ensure_preserve_enabled",
@@ -870,6 +885,13 @@ mod tests {
             "file.read.guest_line_prefix",
             "vite.node.guest_proxy",
             "file.read_guest_entries",
+            "file.read_entries_at",
+            "file.ensure.link_at",
+            "file.ensure.private_at",
+            "ca.trust.ensure_guest_bundle",
+            "ca.trust.ensure_guest_nss",
+            "conn.project.guest",
+            "conn.guest_session.verify",
             "file.stat.guest_revision",
             "file.stat.guest_permissions",
             "file.stat.guest_metadata",
@@ -925,11 +947,18 @@ mod tests {
             "git.checkout.recreate",
             "git.checkout.clean_excludes",
             "git.worktree.excludes_file",
+            "git.worktree.source_identity",
+            "git.worktree.host_user",
             "git.checkout.detach",
             "git.checkout.worktree",
             "git.checkout.guarded_rename",
             "git.fetch.init",
+            "git.fetch.host_user",
+            "git.fetch.private_credential",
+            "git.fetch.tracking_heads",
+            "git.checkout.host_user",
             "git.config.file",
+            "git.config.file_origin",
             "git.at_overridden_keys",
         ]),
         ("incus", &[
@@ -944,6 +973,7 @@ mod tests {
             "incus.socket_root",
             "incus.instance.unshift",
             "incus.instance.ensure_config",
+            "incus.instance.inherit_snapshot_settings",
             "incus.instance.read_devices",
             "incus.snapshot.ensure_created_at",
             "incus.instance.read_ipv4",

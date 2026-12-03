@@ -67,9 +67,9 @@ final readonly class RustReceiptPlan
     }
 
     /** @param array<string, array<string, mixed>> $steps */
-    public function bind(Operation $operation, array $steps, bool $dynamic = false): void
+    public function bind(Operation $operation, array $steps, bool $dynamic = false, bool $promoted = false): void
     {
-        if (! $operation->wasRecentlyCreated) {
+        if (! $operation->wasRecentlyCreated && ! $promoted) {
             return;
         }
         $this->bindSteps($operation, $steps, null, dynamic: $dynamic);
@@ -181,16 +181,18 @@ final readonly class RustReceiptPlan
         }
         $after = [];
         foreach ($steps as $name => $spec) {
-            $node = $spec['node'] ?? $operation->node_id;
-            if (! is_int($node)) {
-                throw new RuntimeException('engine.plan_mismatch');
-            }
+            $node = ValidatedData::integer($spec['node'] ?? $operation->node_id);
             $steps[$name]['node'] = $node;
             OperationEngineStep::query()->create([
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $node,
-                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $after,
-                'budget_ms' => 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000, 'optional' => $spec['optional'] ?? false,
-                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) ? 'output' : 'applied',
+                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $spec['after'] ?? $after,
+                'budget_ms' => $spec['budget_ms'] ?? 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000,
+                'optional' => $spec['optional'] ?? false,
+                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? $spec['clone'] ?? $spec['create'] ?? null) === 'output'
+                    || data_get($spec, 'transfer_preparation.mode') === 'output'
+                    || in_array($spec['migrate'] ?? null, ['image', 'checkout', 'stage', 'retention-root', 'pack', 'unpack', 'recheck', 'source-git', 'guest-git',
+                        'runtime-source', 'runtime-pack', 'runtime-unpack', 'seed-read', 'seed-inventory'], true)
+                    || in_array($spec['transfer'] ?? null, ['layout', 'stage', 'pack', 'unpack'], true) ? 'output' : 'applied',
             ]);
             $after = [$name];
         }

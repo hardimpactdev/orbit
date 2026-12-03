@@ -84,9 +84,11 @@ impl Run for Families {
             Action::AptIndexRefresh => host(order, orbit_executor_host::apt_index_refresh, applied),
             Action::AptManagerVersion => host(order, orbit_executor_host::apt_manager_version, json),
             Action::AptPlan => host(order, orbit_executor_host::apt_plan, apt_plan_output),
-            Action::ArchiveMemberRead => host(order, orbit_executor_host::archive_member_read, output),
+            Action::ArchiveCheckoutRead => host(order, orbit_executor_host::archive_checkout_read, json),
             Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
+            Action::ArchiveUnpackNew => host(order, orbit_executor_host::archive_unpack_new, json),
+            Action::ArchiveMemberRead => host(order, orbit_executor_host::archive_member_read, output),
             Action::BridgeLinkRead => host(order, orbit_executor_host::bridge_link_read, json),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
@@ -99,6 +101,10 @@ impl Run for Families {
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
             Action::DirectoryPublishIfAbsent => directory_publish(order, &|_| Err("no journal".to_owned())),
+            Action::DirectoryDiscard => host(order, orbit_executor_host::directory_discard, applied),
+            Action::DirectoryCreatePrivate => host(order, orbit_executor_host::directory_create_private, json),
+            Action::DirectoryRead => host(order, orbit_executor_host::directory_read, json),
+            Action::DirectoryRetire => host(order, orbit_executor_host::directory_retire, applied),
             Action::Discard => self.discard(order),
             Action::DnsPrivateQuery => host(order, orbit_executor_host::private_dns_query, json),
             Action::DockerContainerConfiguredCreate => orbit_executor_docker::container_configured_create(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
@@ -117,6 +123,7 @@ impl Run for Families {
                 host(order, orbit_executor_host::dotenv_ensure_report, json)
             }
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::DotenvGuestMerge => host(order, orbit_executor_host::guest_dotenv_merge, json),
             Action::ExecutableInspect => host(order, orbit_executor_host::executable_inspect, json),
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
@@ -136,7 +143,9 @@ impl Run for Families {
             Action::GitConfigRead => git(order, orbit_executor_git::config_read),
             // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
             Action::GitExportScan => scan_export(order),
-            Action::GitFetch => git(order, orbit_executor_git::fetch),
+            Action::GitFetch => git(order, |system, input| {
+                orbit_executor_git::fetch_with_private(system, input, orbit_executor_host::NodeSystem::private_order_blob)
+            }),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
@@ -150,21 +159,30 @@ impl Run for Families {
             Action::IncusBridgeEndpointEnsure => host(order, orbit_executor_host::bridge_endpoint_ensure, json),
             Action::IncusConfigEnsure => incus(order, orbit_executor_incus::config_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
+            Action::IncusImageRead => incus_read(order, orbit_executor_incus::image_read),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
+            Action::IncusInstanceLaunch => incus(order, orbit_executor_incus::instance_launch),
+            Action::IncusInstancePush => incus(order, orbit_executor_incus::instance_push),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusListenerRead => incus_read(order, orbit_executor_incus::listener_read),
             Action::IncusNetworkEnsure => incus(order, orbit_executor_incus::network_ensure),
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
             Action::IncusProfileEnsure => incus(order, orbit_executor_incus::profile_ensure),
             Action::IncusProfileRead => incus_read(order, orbit_executor_incus::profile_read),
             Action::IncusProjectEnsure => incus(order, orbit_executor_incus::project_ensure),
             Action::IncusProjectRead => incus_read(order, orbit_executor_incus::project_read),
+            Action::IncusRemoteRead => incus_read(order, orbit_executor_incus::remote_read),
             Action::IncusSnapshotEnsure => incus(order, orbit_executor_incus::snapshot_ensure),
             Action::IncusSnapshotRename => incus(order, orbit_executor_incus::snapshot_rename),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
+            Action::IncusVolumePush => incus(order, orbit_executor_incus::volume_push),
             Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
             Action::IncusVolumeSnapshotEnsure => {
                 incus(order, orbit_executor_incus::volume_snapshot_ensure)
+            }
+            Action::IncusVolumeSnapshotRename => {
+                incus(order, orbit_executor_incus::volume_snapshot_rename)
             }
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
@@ -206,9 +224,11 @@ impl Run for Families {
             Action::PostgresAclEnsure => database(order, |key| orbit_executor_host::postgres_acl_ensure(order, key)),
             Action::PostgresAclRead => database(order, |key| orbit_executor_host::postgres_acl_read(order, key)),
             Action::PostgresCatalogRead => database(order, |key| orbit_executor_host::postgres_catalog_read(order, key)),
+            Action::PostgresDatabaseAvailabilityRead => database(order, |key| orbit_executor_host::postgres_database_availability_read(order, key)),
             Action::PostgresDatabaseDrop => database(order, |key| orbit_executor_host::postgres_database_drop(order, key, &|_| Err("no journal".to_owned()))),
             Action::PostgresDatabaseEnsure => host(order, orbit_executor_host::postgres_database_ensure, applied),
             Action::PostgresDatabaseGuard => database(order, |key| orbit_executor_host::postgres_database_guard(order, key)),
+            Action::PostgresDatabaseJournalClear => database(order, |key| orbit_executor_host::postgres_database_journal_clear(order, key)),
             Action::PostgresDump => host(order, orbit_executor_host::postgres_dump, json),
             Action::PostgresGrantEnsure => host(order, orbit_executor_host::postgres_grant_ensure, applied),
             Action::PostgresLoginRead => database(order, |key| orbit_executor_host::postgres_login_read(order, key)),

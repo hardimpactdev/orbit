@@ -7,6 +7,7 @@ covers:
   - apps/gateway/app/Console/Commands/ReapFailedInstanceRemovalsCommand.php
   - apps/gateway/app/{Http/Requests/Instances/RemoveInstanceRequest,Models/InstanceRemoval,Models/InstanceRemovalMember}.php
   - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_03_01_000000_add_kind_to_instance_removals,2027_03_02_000000_allow_ci_only_proof_copy_removals,2027_03_04_000000_add_reaper_retries_to_instance_removals,2027_03_05_000000_add_start_refusal_to_instance_removals}.php
+  - spikes/laravel-rust-queue/swamp/instance/restore/fixture.php
   - apps/cli/app/Commands/Instances/{DestroyInstanceCommand,UnregisterInstanceCommand}.php
   - swamp/{workflows/workflow-operation-instance-destroy.yaml,workflows/workflow-operation-instance-unregister.yaml,ansible/instance-container-destroy.yml}
 ---
@@ -103,7 +104,7 @@ A removal record is `removing`, `failed`, `completed`, or `abandoned`. Completed
 
 ## Restore a failed removal
 
-[`instance:restore`](/cli/instance/restore) abandons a failed host-checkout `destroy` and brings the Instance and its Route back to `active` when no destructive step (source, container, Processes, teardown, or SQLite deletion) ran. It uses a 900-second run budget and holds the Instance and Route locks.
+[`instance:restore`](/cli/instance/restore) abandons a failed host-checkout `destroy` and brings the Instance and its Route back to `active` when no destructive step (source, container, Processes, teardown, or SQLite deletion) ran. It uses a 900-second run budget and holds the Instance and Route locks. A removal that records `instance.removal_incomplete` retains its progress so restore can tell which destructive steps ran.
 
 Orbit refuses restore before changing anything (`instance.restore_unsupported`, `instance.restore_state_invalid`, `instance.restore_already_removed`, `instance.restore_busy`, `instance.restore_source_changed`) if the removal is still running, timed out unconfirmed, or targets a container or non-PostgreSQL server database. Restore is also refused if the removal had saved Schedules or SQLite files, lacks a single retiring Route, or if the checkout or Route changed.
 
