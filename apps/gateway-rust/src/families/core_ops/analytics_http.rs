@@ -286,6 +286,9 @@ async fn prepare_enable(
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let instance = target.id;
     let db = gateway_db()?;
     let replay = match public_http::operation_identity(
@@ -427,6 +430,9 @@ async fn prepare_disable(
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let instance = target.id;
     let db = gateway_db()?;
     let replay = match public_http::operation_identity(

@@ -150,6 +150,29 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
             unexpected.push(format!("{method} {path}: {status}"));
         }
     }
+    // Also refuse a keyed non-empty multipart body (e.g. caller-submitted goals) before replay or admission.
+    let body = "--fixture\r\nContent-Disposition: form-data; name=\"goals[0][goal_type]\"\r\n\r\nGoal.Pageview\r\n--fixture--\r\n";
+    let mut client = gateway.connect().await;
+    let request = format!(
+        "POST /api/v1/instances/1/analytics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+         Idempotency-Key: multipart-goals\r\nContent-Type: MULTIPART/FORM-DATA; boundary=fixture\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = response.lines().next().unwrap();
+    if !status.starts_with("HTTP/1.1 415 ")
+        && !(status.starts_with("HTTP/1.1 422 ") && response.to_lowercase().contains("multipart"))
+    {
+        unexpected.push(format!(
+            "POST /api/v1/instances/1/analytics (keyed): {status}"
+        ));
+    }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM operations")
         .fetch_one(&mut gateway.db)
         .await

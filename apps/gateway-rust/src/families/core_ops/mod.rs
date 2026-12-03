@@ -36,6 +36,31 @@ use laravel::routing::Routing;
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};
 
+/// PHP-FPM can consume a multipart body before the Unix handoff while preserving its Content-Type.
+fn reject_multipart(
+    headers: &laravel::axum::http::HeaderMap,
+) -> Result<(), crate::activity_http::Answer> {
+    if headers.get_all("content-type").iter().any(|value| {
+        let media = value
+            .as_bytes()
+            .split(|&byte| byte == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        media
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+    }) {
+        return Err(crate::activity_http::error(
+            laravel::axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            serde_json::json!({"body": ["Multipart form data is not supported on this route."]}),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/analytics/update", analytics_http::update);
@@ -264,6 +289,52 @@ mod container_schedule_dispatch_tests {
             r#"{"container_schedule":true}"#,
             &state
         ));
+    }
+
+    #[test]
+    fn reject_multipart_refuses_multipart_media_types_and_allows_json_or_empty() {
+        use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+        let mut headers = HeaderMap::new();
+        assert!(super::reject_multipart(&headers).is_ok());
+
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        assert!(super::reject_multipart(&headers).is_ok());
+
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("application/x-www-form-urlencoded; charset=utf-8"),
+        );
+        assert!(super::reject_multipart(&headers).is_ok());
+
+        for value in [
+            HeaderValue::from_static("multipart/form-data; boundary=fixture"),
+            HeaderValue::from_static(" MULTIPART/FORM-DATA ; boundary=fixture"),
+            HeaderValue::from_static("multipart/mixed; boundary=fixture"),
+            HeaderValue::from_bytes(b"multipart/form-data; boundary=\xff").unwrap(),
+        ] {
+            let mut multipart = HeaderMap::new();
+            multipart.insert("content-type", value);
+            let (status, body, code) = super::reject_multipart(&multipart).unwrap_err();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(code, Some("validation.failed"));
+            assert_eq!(body["error"]["code"], "validation.failed");
+            assert!(
+                body["error"]["details"]["body"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("multipart")
+            );
+        }
+
+        let mut multiple = HeaderMap::new();
+        multiple.append("content-type", HeaderValue::from_static("application/json"));
+        multiple.append(
+            "content-type",
+            HeaderValue::from_static("multipart/form-data; boundary=fixture"),
+        );
+        assert!(super::reject_multipart(&multiple).is_err());
     }
 }
 pub(crate) mod analytics_enable;

@@ -139,6 +139,9 @@ async fn prepare_enable(
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
         return Ok(answer);
     }
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let replay = match public_http::operation_identity(headers, bytes, &json!([])) {
         Ok(identity) => identity,
         Err(answer) => return Ok(answer),
@@ -309,6 +312,9 @@ async fn prepare_disable(
         Err(answer) => return Ok(answer),
     };
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
+        return Ok(answer);
+    }
+    if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
     let replay = match public_http::operation_identity(headers, bytes, &json!([])) {
@@ -525,6 +531,9 @@ async fn prepare_exporter(
     };
     *target_node = Some(node.id);
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
+        return Ok(answer);
+    }
+    if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
     let replay = match public_http::operation_identity(headers, bytes, &json!({"node": node.id})) {
