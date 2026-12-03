@@ -107,7 +107,7 @@ for name, status, code in db.execute("SELECT name, status, error_code FROM opera
 ' "$base" >&2 2>/dev/null || true
             for name in "${owned_nodes[@]}"; do
                 incus exec "$name" -- journalctl -u orbit-executor --no-pager -o cat -n 100 2>/dev/null |
-                    grep -Eo '(systemd.unit.exec_start.read|archive.member.read|http.probe) [0-9]+:[a-z0-9_.-]+ failed: [a-z0-9_.-]+' >&2 || true
+                    grep -Eo '(systemd.unit.exec_start.read|archive.member.read|http.probe) [0-9]+:[a-z0-9_.-]+ failed: [a-z0-9_.-]+( (system bus connection failed|systemd manager unavailable|loaded unit lookup failed|loaded ExecStart property unreadable|expected one loaded command|expected one numeric address in the loaded command|system bus read expired))?' >&2 || true
             done
             for phase in create before request terminal observe cleanup; do
                 orbit grep -E '^Conn Server fixture [a-z]+ failed at line [0-9]+$' "$base/$phase.log" >&2 2>/dev/null || true

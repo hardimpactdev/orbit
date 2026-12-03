@@ -218,54 +218,55 @@ pub fn unit_exec_start_read(_system: &impl System, input: &Value) -> Result<Stri
     {
         return Err(invalid("unit exec start read"));
     }
-    let failure = || {
-        Failure::new(
-            "unit.exec_start_unreadable",
-            "loaded command could not be verified",
-        )
-    };
+    let failure = |detail| Failure::new("unit.exec_start_unreadable", detail);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| failure())?;
+        .map_err(|_| failure("system bus runtime unavailable"))?;
     runtime
         .block_on(async {
             tokio::time::timeout(Duration::from_millis(input.budget_ms), async {
-                use zbus::{
-                    proxy::{Builder, CacheProperties},
-                    zvariant::OwnedObjectPath,
-                    Error, Proxy,
-                };
+                use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Proxy};
 
                 let connection =
-                    zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
+                    zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
+                        .map_err(|_| failure("invalid system bus address"))?
                         .build()
-                        .await?;
-                let manager = crate::unit_transient_launch::manager_proxy(&connection).await?;
-                let path: OwnedObjectPath =
-                    manager.call("GetUnit", &(input.unit.as_str(),)).await?;
-                let service: Proxy<'_> = Builder::new(&connection)
-                    .destination("org.freedesktop.systemd1")?
-                    .path(path.as_str())?
-                    .interface("org.freedesktop.systemd1.Service")?
+                        .await
+                        .map_err(|_| failure("system bus connection failed"))?;
+                let manager = crate::unit_transient_launch::manager_proxy(&connection)
+                    .await
+                    .map_err(|_| failure("systemd manager unavailable"))?;
+                let path: OwnedObjectPath = manager
+                    .call("GetUnit", &(input.unit.as_str(),))
+                    .await
+                    .map_err(|_| failure("loaded unit lookup failed"))?;
+                let service = zbus::proxy::Builder::<Proxy<'_>>::new(&connection)
+                    .destination("org.freedesktop.systemd1")
+                    .and_then(|builder| builder.path(path.as_str()))
+                    .and_then(|builder| builder.interface("org.freedesktop.systemd1.Service"))
+                    .map_err(|_| failure("invalid loaded service path"))?
                     .cache_properties(CacheProperties::No)
                     .build()
-                    .await?;
+                    .await
+                    .map_err(|_| failure("loaded service unavailable"))?;
 
                 // systemd's ExecStart property has signature a(sasbttttuii).
                 type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
-                let commands: Vec<Command> = service.get_property("ExecStart").await?;
+                let commands: Vec<Command> = service
+                    .get_property("ExecStart")
+                    .await
+                    .map_err(|_| failure("loaded ExecStart property unreadable"))?;
                 let [(program, args, ..)] = commands.as_slice() else {
-                    return Err(Error::Failure("expected one loaded command".into()));
+                    return Err(failure("expected one loaded command"));
                 };
                 let address = exec_start_address(program, args, &input.address_option)
-                    .ok_or_else(|| Error::Failure("expected one numeric address".into()))?;
+                    .ok_or_else(|| failure("expected one numeric address in the loaded command"))?;
                 Ok(json!({"program": program, "address": address}).to_string())
             })
             .await
         })
-        .map_err(|_| failure())?
-        .map_err(|_| failure())
+        .map_err(|_| failure("system bus read expired"))?
 }
 
 fn exec_start_address(program: &str, args: &[String], option: &str) -> Option<std::net::IpAddr> {
