@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::instance_admission::CopyOwner;
-use crate::families::instance::native_destroy;
+use crate::families::instance::{alias_intents::withdrawal, native_destroy};
 
 #[derive(Debug, Serialize)]
 pub struct ContainerRemoval {
@@ -95,7 +95,7 @@ pub async fn record_databases(
 }
 
 pub(super) struct RouteWithdrawal {
-    pub mutations: Value,
+    pub capture: withdrawal::Capture,
     pub execution_secrets: Value,
     pub publication_nodes: Vec<i64>,
 }
@@ -185,7 +185,7 @@ pub(super) async fn record_intent(
             runtime: runtime.runtime,
             native_processes: runtime.native_processes,
             teardown: runtime.teardown,
-            route_mutations: route.mutations,
+            route_mutations: withdrawal::assemble(route.capture)?,
             execution_secrets: route.execution_secrets,
             publication_nodes: route.publication_nodes,
             database,

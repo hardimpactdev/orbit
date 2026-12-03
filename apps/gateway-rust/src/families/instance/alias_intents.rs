@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 pub(crate) mod branch;
 pub(crate) mod destruction;
+pub(crate) mod withdrawal;
 
 use laravel::db::AnyTransaction;
 use serde_json::{Map, Value, json};

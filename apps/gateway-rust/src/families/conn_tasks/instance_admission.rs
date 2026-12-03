@@ -937,7 +937,11 @@ mod tests {
                 json!({"instance_id":41,"node_id":3,"project_id":2,"members":[{"route_id":null}],"additional_route_ids":[]}),
                 json!({"target":{"node_id":3,"user":"agent"}}),
                 RouteWithdrawal {
-                    mutations: json!({"restore":{"routes":[]}}),
+                    capture: crate::families::instance::alias_intents::withdrawal::Capture {
+                        publications: vec![],
+                        forward: serde_json::Map::new(),
+                        restore: serde_json::Map::from_iter([("routes".into(), json!([]))]),
+                    },
                     execution_secrets: json!({}),
                     publication_nodes: vec![],
                 },
