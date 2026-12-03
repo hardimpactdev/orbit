@@ -989,8 +989,14 @@ pub(super) const HANDLER: crate::families::EngineHandler = crate::families::Engi
 pub(crate) async fn plan(
     laravel::axum::Json(input): laravel::axum::Json<Value>,
 ) -> Result<laravel::axum::Json<Value>, laravel::axum::http::StatusCode> {
+    qualified_steps(&input).await.map(laravel::axum::Json)
+}
+
+pub(crate) async fn qualified_steps(
+    input: &Value,
+) -> Result<Value, laravel::axum::http::StatusCode> {
     use laravel::axum::http::StatusCode;
-    let graph = build(&input).map_err(|_| StatusCode::PRECONDITION_FAILED)?;
+    let graph = build(input).map_err(|_| StatusCode::PRECONDITION_FAILED)?;
     let first = graph.first().ok_or(StatusCode::PRECONDITION_FAILED)?;
     let report = crate::engine::node_report(first.node_id)
         .await
@@ -1066,7 +1072,7 @@ pub(crate) async fn plan(
             "cleanup_after":cleanup})
         })
         .collect::<Vec<_>>();
-    Ok(laravel::axum::Json(json!({"steps":body})))
+    Ok(json!({"steps":body}))
 }
 
 pub(in crate::families) async fn execute(
