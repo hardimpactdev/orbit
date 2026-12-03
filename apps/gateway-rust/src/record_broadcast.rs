@@ -110,7 +110,7 @@ struct Schedule {
     target_id: i64,
     name: String,
     calendar: String,
-    command: String,
+    command: crate::schedule_material::Command,
     timeout_seconds: i64,
     desired_timer_state: String,
     status: String,

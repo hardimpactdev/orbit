@@ -231,12 +231,18 @@ async fn stage_schedule_update(tx: &mut AnyTransaction<'_>, id: &str) -> laravel
     tx.query(
         "insert into rust_broadcast_outbox(event, channel, snapshot)
          select 'schedule.updated', 'orbit', json_object(
-            'id', id, 'target_type', 'node', 'target_id', target_id, 'name', name,
-            'calendar', calendar, 'command', command, 'timeout_seconds', timeout_seconds,
-            'desired_timer_state', desired_timer_state, 'status', status, 'failed_step', failed_step,
-            'error_code', error_code, 'last_run_at', strftime('%Y-%m-%dT%H:%M:%S',last_run_at)||'+00:00',
-            'last_run_status', last_run_status
-         ) from schedules where id=?",
+            'id', s.id, 'target_type', 'node', 'target_id', s.target_id, 'name', s.name,
+            'calendar', s.calendar, 'command', case when s.runtime_owner='rust_schedule_v1' then json_object(
+                'uuid', s.id, 'node', s.host_node_id, 'owner', s.target_type, 'owner_id', s.target_id,
+                'revision', m.revision, 'wrapped_key', m.wrapped_key, 'content', m.content,
+                'digest', d.command_sha256
+            ) else s.command end, 'timeout_seconds', s.timeout_seconds,
+            'desired_timer_state', s.desired_timer_state, 'status', s.status, 'failed_step', s.failed_step,
+            'error_code', s.error_code, 'last_run_at', strftime('%Y-%m-%dT%H:%M:%S',s.last_run_at)||'+00:00',
+            'last_run_status', s.last_run_status
+         ) from schedules s left join schedule_native_definitions d on d.schedule_id=s.id
+          left join schedule_native_material m on m.schedule_id=d.schedule_id and m.revision=d.material_revision
+          where s.id=?",
     )
     .bind(id)
     .statement()

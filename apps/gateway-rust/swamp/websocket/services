@@ -17,6 +17,7 @@ if [[ $action == setup ]]; then
     touch "$DB_DATABASE"
 fi
 export APP_KEY="base64:$(cat "$dir/app-key")"
+export ORBIT_SCHEDULE_MATERIAL_KEY_FILE="$dir/schedule-material.key"
 case $action in
     setup)
         php artisan migrate --force --no-interaction >"$dir/migrate.log" 2>&1 || { tail -n 8 "$dir/migrate.log"; exit 1; }
@@ -119,7 +120,11 @@ CADDY
         launch subscriber php -d "curl.cainfo=$dir/ca/root.pem" "$bundle/subscriber.php" \
             "$capture" https://gateway.orbit 10.232.0.2 10.232.0.2 "$dir/ca/root.pem" --wireguard-only
         timeout 12 bash -c 'until [[ -f $1/subscribed-private-orbit ]]; do sleep .1; done' _ "$capture"
-        php "$bundle/probe.php" "$dir" "$backend" "$4"
+        if [[ $4 == schedule_record ]]; then
+            php "$bundle/schedule-record.php" "$dir" "$backend"
+        else
+            php "$bundle/probe.php" "$dir" "$backend" "$4"
+        fi
         ;;
     *) exit 2 ;;
 esac

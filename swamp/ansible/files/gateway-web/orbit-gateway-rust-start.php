@@ -112,6 +112,7 @@ try {
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
+        'ORBIT_SCHEDULE_MATERIAL_KEY_FILE' => config()->string('orbit.schedule_material_key_file'),
         'ORBIT_EXECUTOR_SIGNING_KEY' => $signingKey,
         'SPIKE_NATS_URL' => 'nats://'.$address.':'.GatewayBus::port(),
         'SPIKE_NATS_SEED_FILE' => $runtime.'/nats.seed',

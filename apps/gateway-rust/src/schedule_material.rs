@@ -1,0 +1,111 @@
+//! Open an immutable Schedule command snapshot only when encoding its record event.
+
+use std::{
+    io::Read as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    path::Path,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use crypto_secretbox::{
+    XSalsa20Poly1305,
+    aead::{Aead as _, KeyInit as _},
+};
+use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Command {
+    Plain(String),
+    Sealed(Sealed),
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Sealed {
+    #[serde(flatten)]
+    identity: Identity,
+    wrapped_key: String,
+    content: String,
+    digest: String,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct Identity {
+    uuid: String,
+    node: i64,
+    owner: String,
+    owner_id: i64,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct Material {
+    #[serde(flatten)]
+    identity: Identity,
+    command: String,
+}
+
+impl Serialize for Command {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Plain(command) => serializer.serialize_str(command),
+            Self::Sealed(sealed) => {
+                let key = std::env::var_os("ORBIT_SCHEDULE_MATERIAL_KEY_FILE")
+                    .and_then(|path| read_key(Path::new(&path)))
+                    .ok_or_else(|| {
+                        serde::ser::Error::custom("Schedule material key unavailable")
+                    })?;
+                let command = sealed
+                    .open(&key)
+                    .ok_or_else(|| serde::ser::Error::custom("Schedule command unavailable"))?;
+                serializer.serialize_str(&command)
+            }
+        }
+    }
+}
+
+fn read_key(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.mode() & 0o177777 != 0o100600 || metadata.nlink() != 1 || metadata.uid() != uid {
+        return None;
+    }
+    let mut encoded = Zeroizing::new(Vec::new());
+    file.take(46).read_to_end(&mut encoded).ok()?;
+    let bytes = encoded.strip_suffix(b"\n").unwrap_or(&encoded);
+    let key = Zeroizing::new(STANDARD.decode(bytes).ok()?);
+    (key.len() == 32 && Zeroizing::new(STANDARD.encode(&*key)).as_bytes() == bytes).then_some(key)
+}
+
+impl Sealed {
+    fn open(&self, key: &[u8]) -> Option<Zeroizing<String>> {
+        let data_key = open(&self.wrapped_key, key)?;
+        let body = open(&self.content, &data_key)?;
+        let Material { identity, command } = serde_json::from_slice(&body).ok()?;
+        let command = Zeroizing::new(command);
+        (identity == self.identity
+            && hex::encode(Sha256::digest(command.as_bytes())) == self.digest)
+            .then_some(command)
+    }
+}
+
+fn open(ciphertext: &str, key: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let bytes = STANDARD.decode(ciphertext).ok()?;
+    let (nonce, payload) = bytes.split_at_checked(24)?;
+    let cipher = XSalsa20Poly1305::new_from_slice(key).ok()?;
+    cipher
+        .decrypt(nonce.into(), payload)
+        .ok()
+        .map(Zeroizing::new)
+}
