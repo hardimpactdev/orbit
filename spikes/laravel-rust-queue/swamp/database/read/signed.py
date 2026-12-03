@@ -32,6 +32,34 @@ def fixture(runtime, allocate=False):
                  "nested-app-dev", label, port)
 
 
+def stock_scope(proof, listener, connection):
+    original = proof.base
+    proof.base = listener + "/api/v1/"
+    try:
+        count = proof.operation_count(connection["id"])
+        listed = proof.request("GET", "database-connections")
+        require(any(row["slug"] == proof.fixture for row in listed), "stock list contains the fixture")
+        detail = proof.request("GET", proof.connection)
+        require(detail == connection and "password" not in detail, "stock detail and redaction")
+        require(proof.operation_count(connection["id"]) == count, "list and detail leave Operation count unchanged")
+        output = {"list_status": 200, "detail_status": 200, "read_only_operation_delta": 0}
+        for label, method, suffix, kind, body in (
+            ("schema", "GET", "/schema", "database.read", None),
+            ("describe", "GET", "/describe/alpha", "database.read", None),
+            ("query_read", "POST", "/query", "database.read", {"sql": "SELECT 1 AS one"}),
+            ("query_outside_write_shape", "POST", "/query", "database.write",
+             {"sql": "UPDATE public.alpha SET id = 1", "write": True}),
+        ):
+            result, operation = proof.operation(method, proof.connection + suffix, kind, body)
+            owner = db.execute("select json_extract(state,'$.engine.owner') from operations where id=?",
+                               (operation,)).fetchone()[0]
+            require(owner is None, f"{label} keeps PHP ownership")
+            output[label] = {"owner": "php", "result": result}
+        return output
+    finally:
+        proof.base = original
+
+
 def exercise(runtime):
     proof = fixture(runtime, allocate=True)
     proof.setup(case)
@@ -59,6 +87,7 @@ def exercise(runtime):
     observation = {"result": result, "keyed_replay": True}
     if case == "read":
         require(result == {"tables": ["alpha", "zebra"]}, "only ordered current-schema tables")
+        observation["php_scope"] = stock_scope(proof, listen, before)
     elif case == "write":
         require(result == {"backend": "active", "row_count": 1, "truncated": False}, "affected row parity")
         same, _ = selected(payload)

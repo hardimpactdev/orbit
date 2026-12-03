@@ -14,6 +14,7 @@ use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Tasks\TaskRustForge;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -129,6 +130,9 @@ final readonly class RustEngineWorker
             if (RustReceiptPlan::owns($operation)) {
                 app(RustReceiptSettlement::class)->observeJournal($operation);
             }
+        }
+        if ($endpoint === 'event') {
+            app(TaskRustForge::class)->prepare($operation);
         }
         try {
             $reply = $this->client($socket)->timeout(match (true) {

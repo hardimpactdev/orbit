@@ -9,6 +9,7 @@ use App\Domain\GitHub\GitHubRepository;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskRustMaintenance;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
@@ -77,7 +78,7 @@ final readonly class ProjectMaintenanceIntent
             }
 
             $rustProvider = ($kind === 'project.detect' && ! $open
-                || $kind === 'project.observe' && $groups->every(static fn (Task $group): bool => $group->maintenance === null))
+                || $kind === 'project.observe' && $groups->every(TaskRustMaintenance::selected(...)))
                 && ProjectRustSettlement::enabled($kind);
             $operation = $this->start->execute($kind, 'project', $project->id, $node, $input, 'project-maintenance', $requestId, start: ! $rustProvider);
             if ($rustProvider) {

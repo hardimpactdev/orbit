@@ -19,7 +19,11 @@ pub(super) fn outcome(line: &Value, run: &Run) -> Option<Outcome> {
     let outcome = serde_json::from_value::<Outcome>(result.clone()).ok()?;
     match &outcome {
         Outcome::Failed { code, .. }
-            if code == ORDER_EXPIRED || code == RUN_INTERRUPTED || code.starts_with("blob.") =>
+            if code == ORDER_EXPIRED
+                || (code == RUN_INTERRUPTED
+                    && !(run.op.kind == super::super::create::worker::KIND
+                        && super::super::create::worker::mutates(run.spec.action)))
+                || code.starts_with("blob.") =>
         {
             None
         }

@@ -10,7 +10,9 @@ use App\Domain\GitHub\GitHubRepository;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationRunBudgets;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Operation;
 use App\Models\Task;
@@ -35,8 +37,16 @@ final readonly class TaskCheckIntent
                 return $existing;
             }
             $intent = $this->capture($group, $input);
+            $node = ValidatedData::integer($intent['node_id']);
+            if (($steps = app(RustTaskCheck::class)->plan($intent)) !== null) {
+                $operation = $this->start->execute('tasks.check', 'task_group', $group->id, $node, $intent, $caller, $request,
+                    lockKey: OperationStore::lockKey('instance', ValidatedData::integer($intent['instance_id'])), start: false);
+                app(RustReceiptPlan::class)->bind($operation, $steps);
 
-            return $this->start->execute('tasks.check', 'task_group', $group->id, ValidatedData::integer($intent['node_id']), $intent, $caller, $request);
+                return $operation;
+            }
+
+            return $this->start->execute('tasks.check', 'task_group', $group->id, $node, $intent, $caller, $request);
         });
     }
 

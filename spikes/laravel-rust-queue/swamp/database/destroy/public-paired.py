@@ -46,15 +46,21 @@ if phase == "exercise":
         require(status == 201, f"{label} registration: {status} {response.get('error', {}).get('code')}")
         expected = response["data"]
         require(expected["server"] is None, f"{label} registered a managed record")
+        status, response = request(base, "PATCH", path(label), {"port": 6380, "database": "1"})
+        require(status == 202 and response["data"]["kind"] == "database.update", f"{label} record-only patch: {status}")
+        status, response = request(stock, "GET", path(label))
+        require(status == 200 and response["data"]["port"] == 6380 and response["data"]["database"] == "1",
+                f"{label} record-only patch did not persist")
+        expected = {key: value for key, value in response["data"].items() if key != "users_count"}
         status, response = request(base, "DELETE", path(label))
         require(status == 200 and response.get("data") == expected, f"{label} deletion: {status}")
         require(bool(response["meta"]["request_id"]), f"{label} missing request id")
-        projections.append({key: value for key, value in expected.items() if key not in {"id", "slug"}})
+        projections.append({key: value for key, value in expected.items() if key not in {"id", "slug", "created_at", "updated_at"}})
         require(request(stock, "GET", path(label))[0] == 404, f"{label} record remains")
     require(projections[0] == projections[1], "the projected connection fields differ")
     status, response = request(routed, "DELETE", path("routed"))
-    require(status == 503 and response["error"]["code"] == "database.gateway_unavailable",
-            "the absent-target control did not reach the configured socket")
+    require(status == 404 and response["error"]["code"] == "http.404",
+            "PHP must report the absent connection despite the configured unavailable socket")
     print("paired-record-removal=passed routing-control=passed")
 elif phase == "cleanup":
     for label in ("stock", "routed"):

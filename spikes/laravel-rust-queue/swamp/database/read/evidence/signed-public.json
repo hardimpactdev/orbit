@@ -1,5 +1,5 @@
 {
-  "case_id": "migration-database-connection-signed",
+  "case_id": "migration-database-connection-signed-read",
   "run_id": "e430ebeb-c530-4ab6-9458-f7d97a090e4c",
   "fixture": "mdbd-736b9ffcba875f70",
   "status": "succeeded",

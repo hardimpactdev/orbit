@@ -66,7 +66,7 @@ managed bash -ec '
     printf "subjectAltName=DNS:swamp.orbit,DNS:gateway.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n" >cert.ext
     openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
     mkdir cache
-    cp -a /home/orbit/.cache/deno cache/
+    cp -a /home/orbit/.swamp/deno-cache cache/deno
 ' _ "$base" >/dev/null 2>&1
 if ! managed bash "$base/prepare" "$base"; then
     managed python3 - "$base" <<'PYTHON_DIAGNOSTIC'

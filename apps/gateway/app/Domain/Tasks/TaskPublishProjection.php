@@ -9,8 +9,11 @@ use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\NestedFleetClubKey;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
+use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\OperationStatus;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampLockTimeout;
 use App\Models\Instance;
@@ -21,8 +24,24 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 /** Projects native publication metadata onto the board. No GitHub calls or execution. */
-final readonly class TaskPublishProjection implements DirectOperationProjection, DirectOperationWorkflowInput
+final readonly class TaskPublishProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationWorkflowChoice, DirectOperationWorkflowInput
 {
+    public function workflow(Operation $operation): string
+    {
+        return TaskRustPublish::ownsProvider($operation) ? TaskRustPublish::Workflow : TaskRustPublish::StockWorkflow;
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (! $current->status->terminal() && RustReceiptPlan::owns($current)
+                && is_array(data_get($current->state, 'engine.receipt_outcome'))) {
+                $this->apply($current, app(TaskRustPublish::class)->outcome($current));
+            }
+        });
+    }
+
     /** The input key of why a publish of a named check opens no pull request: the Gateway's answer, never part of the run's intent. */
     public const string Withheld = 'pull_request_withheld';
 
@@ -130,6 +149,10 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
 
     public function apply(Operation $operation, array $data): Operation
     {
+        if (! $operation->status->terminal() && TaskRustPublish::ownsProvider($operation) && ($data['status'] ?? null) === 'succeeded') {
+            return app(TaskRustPublish::class)->qualified($operation, $data);
+        }
+
         return DB::transaction(function () use ($operation, $data): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $terminal = $operation->status->terminal();
@@ -151,8 +174,8 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
                 // (docs/reference/tasks.md#the-base-of-a-copy-publish). Each names its items.
                 $refusal = in_array($step, ['Check the copy', 'Read the copy check'], true) && ! $locked ? self::copyCheck($detail)
                     : ($step === 'Check the base' && ! $locked ? self::refused($detail, 'tasks.publish_workflow_change') : null);
-                $code = $refusal !== null ? $refusal['error_code'] : ($locked ? TaskDonePublication::LockTimeoutCode : ($step === 'Check the base' && is_string($detail) && preg_match('/^tasks\.publish_conflict: /m', $detail) === 1 ? 'tasks.publish_conflict' : (in_array($detail, ['tasks.head_moved', 'tasks.not_fast_forward', 'tasks.workflows_permission', 'tasks.push_failed', 'tasks.publish_failed', 'tasks.repository_execution_unknown'], true)
-                    ? $detail : ($step === 'Check the environment file' ? 'tasks.publish_secret_path' : (in_array($step, ['Check the .env content', 'Read the .env check'], true) ? self::contentCode($detail) : ($step === 'Push the branch' ? 'tasks.push_failed' : (in_array($step, ['Init the bare repo', 'Import the bundle', 'Read bundle contents'], true) ? 'tasks.repository_execution_unknown' : 'tasks.publish_failed')))))));
+                $code = ($data['error_code'] ?? null) === 'operation.timed_out' ? 'operation.timed_out' : ($refusal !== null ? $refusal['error_code'] : ($locked ? TaskDonePublication::LockTimeoutCode : ($step === 'Check the base' && is_string($detail) && preg_match('/^tasks\.publish_conflict: /m', $detail) === 1 ? 'tasks.publish_conflict' : (in_array($detail, ['tasks.head_moved', 'tasks.not_fast_forward', 'tasks.workflows_permission', 'tasks.push_failed', 'tasks.publish_failed', 'tasks.repository_execution_unknown'], true)
+                    ? $detail : ($step === 'Check the environment file' ? 'tasks.publish_secret_path' : (in_array($step, ['Check the .env content', 'Read the .env check'], true) ? self::contentCode($detail) : ($step === 'Push the branch' ? 'tasks.push_failed' : (in_array($step, ['Init the bare repo', 'Import the bundle', 'Read bundle contents'], true) ? 'tasks.repository_execution_unknown' : 'tasks.publish_failed'))))))));
                 $data['error_code'] = $code;
                 // A conflict names its paths, as the check's one line lists them.
                 $result = ['error_code' => $code, ...($code === 'tasks.publish_conflict' ? self::conflict(ValidatedData::string($detail)) : []), ...array_diff_key($refusal ?? [], ['error_code' => true])];

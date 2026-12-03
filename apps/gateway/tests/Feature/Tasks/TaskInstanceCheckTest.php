@@ -22,6 +22,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use App\Models\ProjectLifecycleStep;
 use App\Models\Task;
@@ -76,6 +77,47 @@ function instanceCheckWorld(): array
 
     return [$group->refresh(), $subtask, $instance, $runtime];
 }
+
+it('projects a signed baseline only when both snapshots and the retired invocation match', function (bool $valid): void {
+    [$group, $subtask, $instance] = instanceCheckWorld();
+    $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Baseline), 'test', null);
+    $operation->forceFill([
+        'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id,
+        'state' => [
+            'swamp_run_id' => 'engine-'.$operation->id,
+            'engine' => ['owner' => 'rust', 'receipt_plan' => ['kind' => 'tasks.check'],
+                'started_ms' => 1000, 'finished_ms' => 2000, 'receipt_outcome' => ['status' => 'succeeded']],
+        ],
+    ])->save();
+    $snapshot = ['state' => 'present', 'branch' => 'proof-branch', 'modified' => 0, 'untracked' => 0,
+        'head' => str_repeat('c', 40), 'head_tree' => str_repeat('d', 40), 'toplevel' => '/srv/workspace'];
+    $id = str_repeat('a', 32);
+    foreach ([
+        'snapshot-before' => $snapshot,
+        'launch-check' => ['invocation' => $id],
+        'observe-check' => ['invocation' => $id, 'state' => 'finished', 'exit_code' => 0],
+        'remove-check' => ['invocation' => $valid ? $id : str_repeat('b', 32), 'state' => 'removed'],
+        'snapshot-after' => $snapshot,
+    ] as $name => $receipt) {
+        OperationEngineStep::query()->create([
+            'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
+            'action' => 'proof.noop', 'target' => (string) $operation->node_id, 'after' => [],
+            'status' => 'done', 'budget_ms' => 1000, 'resend_ms' => 1000, 'output' => json_encode($receipt, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    app(TaskCheckProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe($valid ? OperationStatus::Succeeded : OperationStatus::Failed)
+        ->and($operation->lock_key)->toBeNull();
+    $check = TaskCheck::query()->sole();
+    expect($check->status->value)->toBe($valid ? 'passed' : 'failed');
+    if ($valid) {
+        expect($check->head_after)->toBe($snapshot['head'])
+            ->and($check->tree_after)->toBe($snapshot['head_tree'])
+            ->and($check->output)->toBe('Task check PASSED');
+    }
+})->with([true, false]);
 
 it('admits a check in the recorded container Instance without a task VM', function (): void {
     [$group, $subtask, $instance, $runtime] = instanceCheckWorld();
@@ -166,11 +208,13 @@ it('mints the read token of a copy handoff check as the run starts, and none for
 
         public function receive(float $timeoutSeconds): array
         {
-            $frame = end($this->frames);
-            $this->puts[] = ['key' => $frame['payload']['key'], 'value' => (string) $frame['payload']['value']];
+            $frame = ValidatedData::object(end($this->frames));
+            $payload = ValidatedData::object($frame['payload']);
+            $key = ValidatedData::string($payload['key']);
+            $this->puts[] = ['key' => $key, 'value' => ValidatedData::string($payload['value'])];
 
             return [['id' => $frame['id'], 'type' => $frame['type'], 'payload' => ['data' => [
-                'vaultName' => $frame['payload']['vaultName'], 'secretKey' => $frame['payload']['key'], 'vaultType' => 'local_encryption']]]];
+                'vaultName' => $payload['vaultName'], 'secretKey' => $key, 'vaultType' => 'local_encryption']]]];
         }
 
         public function close(): void {}
@@ -195,7 +239,12 @@ it('mints the read token of a copy handoff check as the run starts, and none for
     $inputs = app(DirectOperation::class)->workflowInputs($handoff);
 
     // A Project without GitHub App source access fetches anonymously: the header is empty, but the run gets its own key.
-    $patterns = array_column(ValidatedData::object(app(DirectOperation::class)->definition('tasks.check'))['execution_copies'], 'key_pattern');
+    $definition = ValidatedData::object(app(DirectOperation::class)->definition('tasks.check'));
+    $copies = $definition['execution_copies'];
+    if (! is_array($copies)) {
+        throw new RuntimeException('Expected execution copies in the task check definition.');
+    }
+    $patterns = ValidatedData::stringList(array_column($copies, 'key_pattern'));
     expect($vault->puts)->toBe([['key' => $key, 'value' => '']])
         ->and(data_get($inputs, 'intent.copy_base.git_authorization'))->toBe(['vault' => 'orbit-control-inputs', 'key' => $key])
         ->and($inputs['execution_secrets'])->toEqual((object) [])

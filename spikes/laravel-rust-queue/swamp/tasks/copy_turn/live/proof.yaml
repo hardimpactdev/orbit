@@ -1,0 +1,31 @@
+id: 1550f6c6-9147-46ee-9108-68792d3378ac
+name: tasks-copy-turn-live
+version: 1
+description: Admit and observe a copy turn through the ordinary Gateway API.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-copy-turn-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: turn
+  steps:
+  - name: ordinary-turn
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-copy-turn-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 100000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: public-result-and-signed-effects
+    dependsOn:
+    - {step: ordinary-turn, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-turn"].outputs.stdout.contains("copy_turn_live=passed")'
+      message: The admitted thread settled once and projected the public turn result.
+      severity: high

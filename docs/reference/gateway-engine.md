@@ -80,19 +80,37 @@ The worker starts with a journaled Docker inspection and binds the remaining ste
 
 ## Fresh Valkey provisioning in the development spike
 
-Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` in PHP to select fresh private Valkey 8.1 creation on one Node. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved image digest and enroll the executor's recipient key. Existing servers, other image tags and SQL servers use their stock PHP admission.
+Set `ORBIT_RUST_DATABASE_SERVER_CREATE_SOCKET` and `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` in PHP to select fresh private Valkey 8.1 creation on one Node. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved image digest and enroll the executor's recipient key. Existing servers, other image tags and SQL servers use their stock PHP admission. Database Server lists and details always use PHP. For create, close and destroy, PHP resumes admission when the Rust listener declines candidate scope or reports that the executor is unavailable before admitting the Operation.
 
 The selected handler reserves the Server and Process and holds the Process fence until the signed receipts settle. The worker provisions the dedicated local volume and ACL, starts the configured container, and checks its exact run for health, NOAUTH on a fresh socket and authenticated PONG. The Gateway marks both records active after these receipts. [Configured Docker containers and dedicated volumes](/reference/executor#configured-docker-containers-and-dedicated-volumes)
 
+## Managed PostgreSQL creation in the development spike
+
+The PHP admission route selects the private Rust listener for a request containing only a connection slug and the configured PostgreSQL server slug. The worker holds the server fence, inspects the active Docker run, checks that the owner and database names are free, and creates both on the verified cluster. It seals credentials to the Node executor, applies the database and schema ACLs, and verifies a fresh owner login before activating the connection.
+
+A definitive failure releases the server fence. An uncertain mutation keeps the fence and can resume under the same Operation using the admitted attempt and verified PostgreSQL identities. Recovery keeps the fence if the worker cannot establish that the resources belong to the attempt.
+
 ## Managed PostgreSQL removal in the development spike
 
-`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server and binds an ordered Docker inspection, PostgreSQL identity and blocker read, database drop, and role drop. The worker completes role cleanup after receiving the database drop receipt, even if cancellation arrives. The Gateway deletes the connection record and publishes its deletion after both absence receipts.
+`ORBIT_RUST_DATABASE_SOCKET` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
+
+Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
 
 Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
 
 ## Managed PostgreSQL import in the development spike
 
 With `ORBIT_RUST_DATABASE_IMPORT_SOCKET` set, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
+
+## Task pull request plans
+
+PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
+
+A changed head can produce `tasks_pr.head_moved`. A deadline before the mutation claim produces `operation.timed_out`. An accepted mutation that lacks a definitive response still needs authoritative readback.
+
+Dependency merges run the existing dependency policy through a read-only provider. Its scoped read grant is revoked before the worker gets a write grant.
+
+The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
 
 ## Conn environment restart
 
@@ -838,6 +856,10 @@ The worker checks both published files and the DNS socket on each publisher. The
 
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
+
+#### Task publication receipt plan
+
+The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
 
 #### Process lifecycle receipt plans
 

@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$1
+owner=$2
+base=$bundle/$owner
+nats_port=$3
+gateway_port=$4
+swamp_port=$5
+pids=()
+printf '%s\n' "$$" >"$base/runtime.pid"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -f -- "$base/runtime.pid"
+    if ((status != 0)); then
+        printf 'turn leg failed: %s\n' "$owner" >&2
+        for log in "$base"/*.log; do
+            printf '%s\n' "${log##*/}" >&2
+            grep -oE 'AssertionError.{0,100}|[A-Za-z]+Exception at line [0-9]+|(NOT NULL|UNIQUE) constraint failed: [a-z_.]+|RuntimeException|TypeError|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|systemd\.[a-z_.]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
+        done
+        if [[ -f "$base/swamp-worker.log" ]]; then
+            grep -oE '[a-zA-Z0-9_./ -]{0,80}: (No such file or directory|Permission denied)|fatal: [[:alpha:] .-]{1,70}' "$base/swamp-worker.log" | sort -u >&2 || true
+            python3 - "$base/swamp-worker.log" <<'PY'
+import pathlib, re, sys
+for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
+    if "No such file or directory" in line:
+        for path in re.findall(r"open '([^']+)'", line):
+            name = pathlib.Path(path).name
+            if re.fullmatch(r"[a-zA-Z0-9_-]{1,30}\.(json|yaml|yml|cfg|txt)", name):
+                print("missing fixture file:", name, file=sys.stderr)
+PY
+        fi
+        python3 - "$base/gateway.sqlite" <<'PY' || true
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    for row in db.execute("SELECT kind, status, error_code, failed_step, current_step FROM operations"):
+        print(row, file=sys.stderr)
+    for row in db.execute("SELECT name, status, sends, error_code FROM operation_engine_steps"):
+        print(row, file=sys.stderr)
+PY
+        if [[ $owner == stock && -f "$base/gateway.sqlite" ]]; then
+            native=$(python3 - "$base/gateway.sqlite" <<'PY'
+import re, sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    row = db.execute("SELECT json_extract(state,'$.swamp_run_id') FROM operations WHERE kind='tasks.copy_turn'").fetchone()
+    if row and re.fullmatch(r"[a-f0-9-]{36}", row[0] or ""):
+        print(row[0])
+PY
+)
+            if [[ -n $native ]]; then
+                swamp workflow history logs "$native" --repo-dir "$base/repo" --json >"$base/native-history.json" 2>/dev/null || true
+                grep -oE 'ansible-playbook|UNREACHABLE|Permission denied|Invalid permissions|missing asset|No such file or directory|tasks\.[a-z_]+|unsupported [a-z_]+' "$base/native-history.json" | sort -u >&2 || true
+            fi
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+export DENO_DIR="$bundle/cache/deno"
+export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTION=gateway
+export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
+export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
+export ORBIT_TASKS_COPY_IMPLEMENTER_PROVIDER=codex ORBIT_TASKS_COPY_IMPLEMENTER_MODEL=gpt-5.2
+export ORBIT_RUST_TASK_TURN_RECIPIENTS="$(cat "$bundle/recipient.json")"
+export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
+export ORBIT_NATS_PORT="$nats_port" ORBIT_SWAMP_ADDRESS="127.0.0.1:$swamp_port"
+export ORBIT_SWAMP_CA_PATH="$bundle/ca.pem" ORBIT_SWAMP_SSH_PUBLIC_KEY="$(<"$bundle/ssh.pub")"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(<"$bundle/signing.key")"
+export NO_PROXY=127.0.0.1,10.45.0.1,swamp.orbit no_proxy=127.0.0.1,10.45.0.1,swamp.orbit
+export SWAMP_CA_CERT="$bundle/ca.pem"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+cp "$bundle/live.yaml" workflows/workflow-tasks-copy-turn-live.yaml
+if [[ $owner == stock ]]; then
+    for folder in ansible config extensions import-source.json manifest.yaml models proof scripts workflows; do
+        cp -a "$bundle/stock-workflows/$folder" .
+    done
+    printf '\ntrustedCollectives:\n  - swamp\n  - nckrtl\n' >>.swamp.yaml
+    swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+    swamp worker token create turn-fixture --duration 10m --json >"$base/enrollment.json" 2>"$base/enrollment.log"
+    swamp worker token reveal turn-fixture --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/worker.token"
+fi
+swamp access token mint proof --principal user:fixture --duration 10m --json >"$base/swamp-token.log" 2>&1
+swamp access token reveal proof --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/user.token"
+export SWAMP_SERVER_TOKEN_FILE="$base/user.token"
+export ORBIT_SWAMP_RUN_TOKEN="$(<"$base/user.token")" ORBIT_SWAMP_READ_TOKEN="$(<"$base/user.token")"
+swamp serve --repo-dir "$base/repo" --host 127.0.0.1 --port "$swamp_port" --trusted-hosts swamp.orbit     --cert-file "$bundle/forge.crt" --key-file "$bundle/forge.key" --auth-mode token --admins user:fixture     --club-api-key-file "$SWAMP_API_KEY_FILE" --no-schedule >"$base/serve.log" 2>&1 &
+pids+=("$!")
+timeout 25 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://"$ORBIT_SWAMP_ADDRESS"/ready; do sleep .2; done' >/dev/null
+if [[ $owner == stock ]]; then
+    mkdir -m 700 "$base/worker"
+    worker_options=(--token-file "$base/worker.token" --server-token-file "$base/user.token"
+        --label role=swamp --concurrency 1 --cache-dir "$base/worker" --ca-cert "$SWAMP_CA_CERT")
+    swamp worker connect "wss://$ORBIT_SWAMP_ADDRESS" "${worker_options[@]}" >"$base/swamp-worker.log" 2>&1 &
+    pids+=("$!")
+    worker_pid=$!
+fi
+cd "$bundle/apps/gateway"
+php=(php -d zend.exception_ignore_args=1 -d "curl.cainfo=$SWAMP_CA_CERT" -d "openssl.cafile=$SWAMP_CA_CERT")
+touch "$DB_DATABASE"
+"${php[@]}" artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+"${php[@]}" "$bundle/scenario.php" seed "$base" >"$base/seed.log" 2>&1
+export ORBIT_NATS_SEED="$(<"$base/nats.seed")"
+"${php[@]}" "$bundle/scenario.php" bus "$base" >"$base/bus.log" 2>&1
+"$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+pids+=("$!")
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/10.45.0.1/"$1") 2>/dev/null; do sleep .1; done' _ "$nats_port"
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_RECEIPT_PLANS=tasks.copy_turn
+    export SPIKE_NATS_URL="nats://10.45.0.1:$nats_port" SPIKE_NATS_SEED_FILE="$base/worker.seed" SPIKE_NATIVE_DB="$base/native.sqlite"
+    "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
+    pids+=("$!")
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+"${php[@]}" artisan orbit:engine-consume >"$base/engine.log" 2>&1 &
+pids+=("$!")
+"${php[@]}" artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+pids+=("$!")
+"${php[@]}" artisan schedule:work >"$base/scheduler.log" 2>&1 &
+pids+=("$!")
+"${php[@]}" -S "127.0.0.1:$gateway_port" -t public public/index.php >"$base/http.log" 2>&1 &
+pids+=("$!")
+timeout 10 bash -c 'until curl -sf "http://127.0.0.1:$1/up"; do sleep .1; done' _ "$gateway_port" >/dev/null
+touch "$base/gateway-ready"
+if [[ $owner == stock ]]; then
+    kill -0 "$worker_pid"
+    (
+        while true; do
+            "${php[@]}" "$bundle/scenario.php" reconcile "$base"
+            sleep 2
+        done
+    ) >"$base/reconcile.log" 2>&1 &
+    pids+=("$!")
+fi
+if [[ $owner == rust ]]; then
+    until "${php[@]}" "$bundle/scenario.php" capability "$base" >>"$base/capability.log" 2>&1; do
+        [[ -e "$base/abort" ]] && exit 1
+        sleep .25
+    done
+fi
+cd "$base/repo"
+swamp workflow validate tasks-copy-turn-live --json >"$base/validate.log" 2>&1
+swamp workflow run tasks-copy-turn-live --input "proof_root=$base" --json --timeout 120s >"$base/run.json"
+python3 - "$base" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+result = json.loads((root / "result.json").read_text())
+run = json.loads((root / "run.json").read_text())
+# Keep the sanitized operation result separate from the workflow's logs.
+print(json.dumps({"result": result, "workflow_run": run.get("runId") or run.get("id") or run.get("run_id")}))
+PY

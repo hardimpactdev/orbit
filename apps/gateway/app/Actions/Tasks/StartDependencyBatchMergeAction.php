@@ -12,6 +12,7 @@ use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\DependencyBatchMergeGuard;
 use App\Domain\Tasks\TaskExecutionLock;
+use App\Domain\Tasks\TaskRustDependencyMerge;
 use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
@@ -44,12 +45,20 @@ final readonly class StartDependencyBatchMergeAction
                 $secrets[$name] = ['vault' => 'orbit-control-inputs', 'key' => 'dependency-merge-'.str_replace('_token', '', $name).'-'.Str::uuid()];
             }
 
-            return DB::transaction(function () use ($group, $intent, $secrets, $caller, $request): Operation {
+            $rust = app(TaskRustDependencyMerge::class);
+            $provider = $rust->enabled();
+
+            return DB::transaction(function () use ($group, $intent, $secrets, $caller, $request, $rust, $provider): Operation {
                 Task::topLevel()->whereKey($group->id)->lockForUpdate()->firstOrFail();
 
-                return $this->operations->execute('tasks.dependency_merge', 'task_group', $group->id,
+                $operation = $this->operations->execute('tasks.dependency_merge', 'task_group', $group->id,
                     SwampNode::id(), [...$intent, 'execution_secrets' => $secrets], $caller, $request,
-                    lockKey: OperationStore::lockKey('task_group', $group->id));
+                    lockKey: OperationStore::lockKey('task_group', $group->id), start: ! $provider);
+                if ($provider) {
+                    $rust->startProvider($operation);
+                }
+
+                return $operation;
             });
         });
     }

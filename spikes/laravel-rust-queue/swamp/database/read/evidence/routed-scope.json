@@ -1,0 +1,247 @@
+{
+  "case_id": "migration-database-connection-signed",
+  "run_id": "ea36b481-3c76-4c3b-ad76-865643c77094",
+  "fixture": "mdbd-800657e3763e11c6",
+  "status": "succeeded",
+  "duration_ms": 115127,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "observation": {
+          "keyed_replay": true,
+          "php_scope": {
+            "describe": {
+              "owner": "php",
+              "result": {
+                "columns": [
+                  {
+                    "default": null,
+                    "name": "id",
+                    "nullable": true,
+                    "primary": false,
+                    "type": "integer"
+                  }
+                ],
+                "table": "alpha"
+              }
+            },
+            "detail_status": 200,
+            "list_status": 200,
+            "query_outside_write_shape": {
+              "owner": "php",
+              "result": {
+                "backend": "active",
+                "row_count": 0,
+                "truncated": false
+              }
+            },
+            "query_read": {
+              "owner": "php",
+              "result": {
+                "columns": [
+                  "one"
+                ],
+                "row_count": 1,
+                "rows": [
+                  {
+                    "one": "1"
+                  }
+                ],
+                "truncated": false
+              }
+            },
+            "read_only_operation_delta": 0,
+            "schema": {
+              "owner": "php",
+              "result": {
+                "tables": [
+                  {
+                    "columns": [
+                      {
+                        "default": null,
+                        "name": "id",
+                        "nullable": true,
+                        "primary": false,
+                        "type": "integer"
+                      }
+                    ],
+                    "name": "alpha"
+                  },
+                  {
+                    "columns": [
+                      {
+                        "default": null,
+                        "name": "id",
+                        "nullable": true,
+                        "primary": false,
+                        "type": "integer"
+                      }
+                    ],
+                    "name": "zebra"
+                  }
+                ]
+              }
+            }
+          },
+          "result": {
+            "tables": [
+              "alpha",
+              "zebra"
+            ]
+          }
+        },
+        "operation_id": 462,
+        "owner": "rust",
+        "receipted_actions": [
+          "docker.container.read",
+          "postgres.catalog.read"
+        ]
+      },
+      "matched": true,
+      "scenario": "read",
+      "stock": {
+        "observation": {
+          "keyed_replay": true,
+          "php_scope": {
+            "describe": {
+              "owner": "php",
+              "result": {
+                "columns": [
+                  {
+                    "default": null,
+                    "name": "id",
+                    "nullable": true,
+                    "primary": false,
+                    "type": "integer"
+                  }
+                ],
+                "table": "alpha"
+              }
+            },
+            "detail_status": 200,
+            "list_status": 200,
+            "query_outside_write_shape": {
+              "owner": "php",
+              "result": {
+                "backend": "active",
+                "row_count": 0,
+                "truncated": false
+              }
+            },
+            "query_read": {
+              "owner": "php",
+              "result": {
+                "columns": [
+                  "one"
+                ],
+                "row_count": 1,
+                "rows": [
+                  {
+                    "one": "1"
+                  }
+                ],
+                "truncated": false
+              }
+            },
+            "read_only_operation_delta": 0,
+            "schema": {
+              "owner": "php",
+              "result": {
+                "tables": [
+                  {
+                    "columns": [
+                      {
+                        "default": null,
+                        "name": "id",
+                        "nullable": true,
+                        "primary": false,
+                        "type": "integer"
+                      }
+                    ],
+                    "name": "alpha"
+                  },
+                  {
+                    "columns": [
+                      {
+                        "default": null,
+                        "name": "id",
+                        "nullable": true,
+                        "primary": false,
+                        "type": "integer"
+                      }
+                    ],
+                    "name": "zebra"
+                  }
+                ]
+              }
+            }
+          },
+          "result": {
+            "tables": [
+              "alpha",
+              "zebra"
+            ]
+          }
+        },
+        "operation_id": 450,
+        "owner": "php"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "candidate_revision": "b78de353be",
+  "gateway_binary_sha256": "1142f650bc4e09d9b87a0b558445ecfcb9903c46bd2d077bdc1f2879ccff3a22",
+  "staging_removed": true
+}

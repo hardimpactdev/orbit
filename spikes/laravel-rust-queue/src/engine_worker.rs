@@ -91,10 +91,14 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "conn.launch_dispatch.r1",
         "conn.environment_renew.r1",
         "conn.environment_restart.r1",
+        crate::families::conn_tasks::tasks_check::PLAN,
+        crate::families::conn_tasks::tasks_copy_turn::PLAN,
+        crate::families::conn_tasks::tasks_publish::PLAN,
     ]
     .into_iter()
     .chain(crate::families::node_tool::ssh_operations::plans())
     .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
+    .chain(crate::families::conn_tasks::tasks_pull_request::LOCAL_PLANS.iter().copied())
     .chain(crate::families::core_ops::PROCESS_LIFECYCLE_PLANS.iter().copied())
     .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({

@@ -30,7 +30,6 @@ for owner in stock rust; do
         }
         trap cleanup EXIT
         trap 'printf "runtime line=%s\n" "$LINENO" >&2' ERR
-        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/config"
         export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
         export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
         cd "$base/repo"
@@ -96,7 +95,7 @@ import sys
 
 bundle = Path(sys.argv[1])
 stock, rust = [json.loads((bundle / name / "verdict.json").read_text()) for name in ("stock", "rust")]
-assert stock.pop("public") == rust.pop("public")
+assert stock["public"] == rust["public"]
 assert stock["findings_refreshed"] and rust["findings_refreshed"]
 print(json.dumps([stock, rust]))
 PYTHON

@@ -204,6 +204,19 @@ def close(base, slug):
         evidence["receipted_actions"] = [action for action, _, _, _ in rows]
     else:
         assert owner is None
+    ready_http, ready = api(base, "PATCH", route, {"require_password": True}, key=f"{slug}-ready")
+    assert ready_http == 202, ("closed server admission", ready_http)
+    assert ready["id"] != admitted["id"]
+    readiness = operation(ready["id"])
+    assert readiness["kind"] == "database_server.close"
+    assert readiness["status"] == "succeeded", ("closed server receipt", readiness["error_code"])
+    assert readiness["result"] == {"default_open": False}
+    ready_owner = db.execute("select json_extract(state,'$.engine.owner') from operations where id=?",
+                             (ready["id"],)).fetchone()[0]
+    assert ready_owner is None
+    result["already_closed"] = {"http": ready_http, "kind": readiness["kind"],
+                                "status": readiness["status"], "result": readiness["result"],
+                                "owner": "php"}
     return evidence
 
 

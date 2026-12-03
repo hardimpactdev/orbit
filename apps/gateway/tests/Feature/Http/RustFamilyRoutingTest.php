@@ -18,6 +18,7 @@ use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
@@ -254,14 +255,57 @@ it('preserves a database creation hold after an ambiguous terminal result', func
     ]);
     $safety = app(DatabaseDestroySafety::class);
     expect(fn () => $safety->assertNoRustMutation(72))->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
-    $operation->update(['lock_key' => null]);
+    $operation->update(['status' => 'running', 'state' => ['engine' => ['owner' => 'rust']]]);
+    expect(fn () => $safety->assertNoRustMutation(72))->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
+    $operation->update(['status' => 'failed', 'lock_key' => null]);
     $safety->assertNoRustMutation(72);
+});
+
+it('refuses PHP deletion of a Rust create reservation with a foreign name', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $server = DatabaseServer::query()->create([
+        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
+        'tag' => '18', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
+    ]);
+    $connection = DatabaseConnection::query()->create([
+        'slug' => 'foreign', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'foreign', 'username' => 'foreign_owner',
+    ]);
+    $sibling = DatabaseConnection::query()->create([
+        'slug' => 'other', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'other', 'username' => 'other_owner',
+    ]);
+    Operation::query()->create([
+        'kind' => 'database.create', 'target_type' => 'database_server', 'target_id' => $server->id,
+        'node_id' => $this->target->id, 'status' => 'failed', 'error_code' => 'database.name_conflict',
+        'triggered_by' => 'operator', 'input' => ['connection_id' => $connection->id],
+        'state' => ['engine' => ['owner' => 'rust']],
+    ]);
+    $this->deleteJson('/api/v1/database-connections/foreign')
+        ->assertConflict()->assertJsonPath('error.code', 'database.ownership_unproven');
+    $this->assertDatabaseHas('database_connections', ['id' => $connection->id]);
+    $this->assertDatabaseMissing('operations', ['kind' => 'database.destroy']);
+    $safety = app(DatabaseDestroySafety::class);
+    $safety->assertAcceptsRemoval($server);
+    $safety->assertOwnsConnection($sibling);
 });
 
 it('sends an enabled database import through the authenticated family ingress', function (): void {
     config(['orbit.rust_family_sockets.database_import' => '/test/database.sock']);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    DatabaseConnection::query()->create(['slug' => 'sample', 'driver' => 'pgsql']);
+    $process = Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'isolated',
+        'runtime' => 'docker', 'runtime_config' => ['image' => 'postgres:17'],
+        'desired_state' => 'running', 'status' => 'active',
+    ]);
+    $server = DatabaseServer::query()->create([
+        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id, 'process_id' => $process->id,
+        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
+    ]);
+    DatabaseConnection::query()->create([
+        'slug' => 'sample', 'driver' => 'pgsql', 'database_server_id' => $server->id,
+        'database' => 'sample', 'username' => 'sample_owner', 'password' => 'test-credential',
+    ]);
     Http::fake(fn () => Http::response(['data' => ['kind' => 'database.import']], 202));
 
     $this->postJson('/api/v1/database-connections/sample/import', ['file' => []])->assertUnprocessable();
@@ -302,3 +346,51 @@ it('routes only fresh Valkey on the approved Node to the server creation worker'
         ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
     Http::assertSentCount(1);
 });
+
+it('serves database server reads in PHP with the Rust socket configured', function (): void {
+    config(['orbit.rust_family_sockets.database_server' => '/test/valkey.sock']);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake();
+    DatabaseServer::query()->create([
+        'slug' => 'cache', 'node_id' => $this->target->id, 'driver' => 'redis',
+        'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
+    ]);
+
+    $this->getJson('/api/v1/database-servers')->assertOk()->assertJsonPath('data.0.slug', 'cache');
+    $this->getJson('/api/v1/database-servers/cache')->assertOk();
+    Http::assertNothingSent();
+});
+
+it('returns database server mutations to PHP only for explicit pre-admission declines', function (string $code, int $status): void {
+    config([
+        'orbit.rust_family_sockets.database_server' => '/test/valkey.sock',
+        'orbit.rust_family_sockets.database_server_create' => '/test/valkey-create.sock',
+        'orbit.rust_database_server_create_node' => (string) $this->target->id,
+    ]);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake(fn () => Http::response(['error' => ['code' => $code, 'message' => 'Test reply.']], $status));
+    $path = '/api/v1/database-servers';
+
+    $responses = [
+        $this->postJson($path, ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis']),
+        $this->patchJson($path.'/missing', ['require_password' => true]),
+        $this->deleteJson($path.'/missing'),
+    ];
+
+    if ($status === 409 && $code !== 'operation.target_busy') {
+        $responses[0]->assertServiceUnavailable()->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
+        $responses[1]->assertNotFound();
+        $responses[2]->assertNotFound();
+    } else {
+        foreach ($responses as $response) {
+            $response->assertStatus($status)->assertJsonPath('error.code', $code);
+        }
+    }
+
+    Http::assertSentCount(3);
+})->with([
+    ['database.candidate_scope_unavailable', 409],
+    ['database.executor_unavailable', 409],
+    ['operation.target_busy', 409],
+    ['database.executor_unavailable', 503],
+]);

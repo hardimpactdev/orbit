@@ -1,0 +1,122 @@
+{
+  "case_id": "tasks-dependency-merge-sabre-composer-patch",
+  "coverage_limit": "The live pair proves ordinary success with a stable PR and base. It does not simulate cancellation, a lost response, or concurrent base movement.",
+  "fixture_cleanup": "staging_bundle_removed=yes",
+  "instance": "mig-tasks-sabre",
+  "keyed_replay": true,
+  "php_vs_rust_parity": true,
+  "proof_pins": {
+    "gateway_source": "bb57932c869851b4d3a522e340508dc940bdc9bd",
+    "gh_sha256": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+    "handler_source": "bb57932c869851b4d3a522e340508dc940bdc9bd",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "worker_sha256": "45a1ea7318eea559b64a16d96345131fd9708367df5666e8111c5d7acf6a3d16"
+  },
+  "rust": {
+    "assert_step": "forge-and-operation-results",
+    "calls": {
+      "dependency_merge": {
+        "elapsed_ms": 16971,
+        "id": 2,
+        "native_run": "engine-2",
+        "policy_run": "e581a725-02d3-47b1-a2a0-bec52ccadd52",
+        "polls": 31
+      }
+    },
+    "completed_at": "2026-12-02T22:52:09.373Z",
+    "forge_calls": {
+      "exact_contents_read": 3,
+      "exact_head_checks_read": 1,
+      "exact_head_runs_read": 1,
+      "files_read": 1,
+      "grant_scope_read": 2,
+      "head_guarded_squash": 1,
+      "independent_read": 2,
+      "policy_pr_read": 1,
+      "policy_read_grant": 1,
+      "policy_read_revoke": 1,
+      "registry_read": 1,
+      "repository_read": 1,
+      "squash_write_grant": 1,
+      "squash_write_revoke": 1,
+      "workflow_definitions_read": 1,
+      "write_pr_read": 2
+    },
+    "independent_forge": {
+      "dependency_merge": {
+        "base": "main",
+        "base_tip": "cccccccccccccccccccccccccccccccccccccccc",
+        "draft": false,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merged": true,
+        "number": 42,
+        "reviewers": []
+      }
+    },
+    "job": "pull-request",
+    "operations": {
+      "dependency_merge": {
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merged": true
+      }
+    },
+    "read_retired_before_write_grant": true,
+    "run_id": "97e025f8-7e33-49f4-97f6-8b661280bd9b"
+  },
+  "scope": "One composer.lock patch, acme/library 1.0.0 to 1.0.1, with exact head and base, green CI, active smoke, and a private registry.",
+  "signed_node_steps": 0,
+  "stock": {
+    "assert_step": "forge-and-operation-results",
+    "calls": {
+      "dependency_merge": {
+        "elapsed_ms": 17147,
+        "id": 2,
+        "native_run": "9c7de8ee-73d6-4509-a146-323569b932d4",
+        "policy_run": "9c7de8ee-73d6-4509-a146-323569b932d4",
+        "polls": 31
+      }
+    },
+    "completed_at": "2026-12-02T22:51:43.295Z",
+    "forge_calls": {
+      "exact_contents_read": 3,
+      "exact_head_checks_read": 1,
+      "exact_head_runs_read": 1,
+      "files_read": 1,
+      "grant_scope_read": 2,
+      "head_guarded_squash": 1,
+      "independent_read": 2,
+      "policy_pr_read": 1,
+      "policy_read_grant": 1,
+      "policy_read_revoke": 1,
+      "registry_read": 1,
+      "repository_read": 1,
+      "squash_write_grant": 1,
+      "squash_write_revoke": 1,
+      "workflow_definitions_read": 1
+    },
+    "independent_forge": {
+      "dependency_merge": {
+        "base": "main",
+        "base_tip": "cccccccccccccccccccccccccccccccccccccccc",
+        "draft": false,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merged": true,
+        "number": 42,
+        "reviewers": []
+      }
+    },
+    "job": "pull-request",
+    "operations": {
+      "dependency_merge": {
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "merged": true
+      }
+    },
+    "read_retired_before_write_grant": false,
+    "run_id": "ae2693a3-da9d-4060-befd-c88239dba1ca"
+  }
+}

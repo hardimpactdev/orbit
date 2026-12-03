@@ -16,6 +16,8 @@ covers:
 
 The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [conditional APT changes](/reference/executor#conditional-apt-change), [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks). The WireGuard peer action can guard the live peer revision and reconcile the interface port and firewall mark in the same order.
 
+The Git capability report includes `git.bundle.from_guest` for bounded guest exports and `git.ref.push_stable_base` for the expected-base read and private credential input. The Gateway checks both before selecting signed Task publication.
+
 The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) only for Nodes whose executor reports the actions and optional inputs each plan uses. A Conn Server dry run also needs the Node system bus to expose systemd’s loaded service command to the executor. See [the ExecStart read contract](/reference/executor#systemdunitread-and-restart-parity).
 
 The executor's authenticated PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key verifies order authority. The Valkey endpoint probe checks Docker's published TCP binding for the named run and sends PING over a fresh unauthenticated socket. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
@@ -25,6 +27,10 @@ Fresh Valkey provisioning requires the Docker and host actions for a dedicated v
 Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.database.drop` and `postgres.role.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
 
 For PostgreSQL reader creation, the host family also reports guarded role creation, credential assignment, ACL reads and grants, and fresh SCRAM login attestation. The executor checks the container PID and start time around these calls and suppresses PostgreSQL statement and parameter logging during credential assignment. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
+
+Managed PostgreSQL creation also needs the database read and create actions and the ACL restriction action. The executor verifies the inspected container run, cluster identity and resource OIDs before applying database and schema permissions. The Incus family reports the bounded guest service start, read and stop actions for an identified guest generation and systemd invocation. [Executor action contracts](/reference/executor#primitives)
+
+Managed PostgreSQL create recovery requires both `postgres.role.create_attempt` and `postgres.database.create_attempt` in the Node capability report. The executor checks the attempt and exact ownership before accepting a prior write as part of the current Operation.
 
 A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
 

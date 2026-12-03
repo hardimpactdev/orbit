@@ -70,7 +70,25 @@ final readonly class TaskPublishIntent
         $token = ['vault' => 'orbit-control-inputs', 'key' => 'task-publish-token-'.Str::uuid()];
         $authorization = ['vault' => 'orbit-control-inputs', 'key' => 'task-publish-token-'.Str::uuid()];
 
-        return DB::transaction(function () use ($group, $instance, $check, $repository, $base, $token, $authorization, $workspace, $input, $caller, $request, $doneCheck, $byItself, $withheld): Operation {
+        $branch = 'task-'.$group->id;
+        $commit = ValidatedData::string($check->commit_sha);
+        $tree = ValidatedData::string($check->tree_after);
+        $intent = [
+            ...$input->toArray(), 'group_id' => $group->id, 'instance_id' => $instance->id, 'node_id' => $instance->node_id,
+            'checkout_path' => TaskInstanceWorkspace::Root, 'commit' => $commit, 'tree' => $tree,
+            'repository' => $repository->owner.'/'.$repository->name, 'base' => $base, 'branch' => $branch,
+            'remote' => 'https://github.com/'.$repository->owner.'/'.$repository->name.'.git',
+            'refspec' => $commit.':refs/heads/'.$branch,
+            'object_format' => strlen($commit) === 64 ? 'sha256' : 'sha1',
+            'pull_head' => $repository->owner.':'.$branch, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node),
+            'execution_secrets' => ['github_token' => $token, 'git_authorization' => $authorization],
+            'workspace' => $workspace, ...($withheld === null ? [] : [TaskPublishProjection::Withheld => $withheld]),
+            ...($doneCheck === null ? [] : [TaskPublishProjection::DoneCheck => $doneCheck]),
+        ];
+        $rust = app(TaskRustPublish::class);
+        $draft = $rust->select($intent);
+
+        return DB::transaction(function () use ($group, $instance, $intent, $caller, $request, $doneCheck, $byItself, $rust, $draft): Operation {
             Task::topLevel()->whereKey($group->id)->lockForUpdate()->firstOrFail();
             if (($existing = $this->idempotency->replay('tasks.publish')) !== null) {
                 return $existing;
@@ -79,21 +97,11 @@ final readonly class TaskPublishIntent
             if ($doneCheck !== null) {
                 $this->assertStillDone($group->id, $doneCheck, $byItself);
             }
-            $branch = 'task-'.$group->id;
-            $commit = ValidatedData::string($check->commit_sha);
-            $tree = ValidatedData::string($check->tree_after);
-            $operation = $this->start->execute('tasks.publish', 'task_group', $group->id, $instance->node_id, [
-                ...$input->toArray(), 'group_id' => $group->id, 'instance_id' => $instance->id, 'node_id' => $instance->node_id,
-                'checkout_path' => TaskInstanceWorkspace::Root, 'commit' => $commit, 'tree' => $tree,
-                'repository' => $repository->owner.'/'.$repository->name, 'base' => $base, 'branch' => $branch,
-                'remote' => 'https://github.com/'.$repository->owner.'/'.$repository->name.'.git',
-                'refspec' => $commit.':refs/heads/'.$branch,
-                'object_format' => strlen($commit) === 64 ? 'sha256' : 'sha1',
-                'pull_head' => $repository->owner.':'.$branch, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node),
-                'execution_secrets' => ['github_token' => $token, 'git_authorization' => $authorization],
-                'workspace' => $workspace, ...($withheld === null ? [] : [TaskPublishProjection::Withheld => $withheld]),
-                ...($doneCheck === null ? [] : [TaskPublishProjection::DoneCheck => $doneCheck]),
-            ], $caller, $request, lockKey: OperationStore::lockKey('task_group', $group->id));
+            $operation = $this->start->execute('tasks.publish', 'task_group', $group->id, $instance->node_id,
+                $intent, $caller, $request, lockKey: OperationStore::lockKey('task_group', $group->id), start: $draft === null);
+            if ($draft !== null) {
+                $rust->startProvider($operation, $draft);
+            }
             // A publish that is admitted ends a refused automatic publish (docs/reference/tasks.md#a-refused-automatic-publish).
             Task::topLevel()->whereKey($group->id)->whereNotNull('publish_refusal')->update(['publish_refusal' => null]);
 

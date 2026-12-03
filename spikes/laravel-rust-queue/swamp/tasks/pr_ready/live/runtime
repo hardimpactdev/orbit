@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+bundle=$1
+export PATH="$bundle:$PATH" DENO_DIR="$bundle/cache/deno"
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+export NO_PROXY=127.0.0.1,127.0.0.2,gateway.orbit,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,gateway.orbit,swamp.orbit
+export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTION=gateway
+export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
+export ORBIT_SWAMP_ADDRESS=127.0.0.1
+[[ $3 != dependency ]] || export ORBIT_DEPENDENCY_DETECTION_SERVICES_NODE_ID=209
+
+owners=(stock)
+[[ $2 == stock ]] || owners+=(rust)
+for owner in "${owners[@]}"; do
+    (
+        base="$bundle/$owner"
+        mkdir -p "$base"/{repo,config,private}
+        pids=()
+        cleanup() {
+            local status=$?
+            trap - EXIT
+            if ((status != 0)); then
+                printf 'leg=%s\n' "$owner" >&2
+                for file in "$base"/*.log; do
+                    printf '%s\n' "${file##*/}" >&2
+                    grep -oE 'swamp\.[a-z_]+|project\.[a-z_]+|engine\.[a-z_]+|SQLSTATE\[[A-Z0-9]+\]|NOT NULL constraint failed: [a-z_.]+|CHECK constraint failed: [a-z_.]+|UNIQUE constraint failed: [a-z_.]+|Invalid [a-zA-Z ]{1,35} persistence contract|FOREIGN KEY constraint failed|QueryException|LogicException|ValueError|MassAssignmentException|RuntimeException|TypeError|Permission denied|Connection refused|No such file or directory|error TS[0-9]+|Module not found|Could not find a matching package|Module not cached|npm registry|jsr.io|does not provide an export|Certificate problem|Error: [a-zA-Z ]+' "$file" | sort -u >&2 || true
+                done
+                if [[ -s "$base/run.json" ]]; then
+                    python3 - "$base/run.json" "$base/gateway.sqlite" <<'PYTHON'
+import json, re, sqlite3, sys
+run = json.load(open(sys.argv[1]))
+print(run.get("id"), run.get("status"), file=sys.stderr)
+from pathlib import Path
+log = Path(sys.argv[1]).with_name("observe.log")
+if log.exists():
+    for line in log.read_text().splitlines():
+        # Include only source line numbers and fixed assertion codes from the proof.
+        if (match := re.search(r'line ([0-9]+), in (\w+)', line)):
+            print("observe line", match.group(1), match.group(2), file=sys.stderr)
+        if line.startswith("AssertionError"):
+            print(re.sub(r"[a-zA-Z0-9_.-]{34,}", "[redacted]", line)[:250], file=sys.stderr)
+with sqlite3.connect("file:" + sys.argv[2] + "?mode=ro", uri=True) as db:
+    for row in db.execute("SELECT kind, status, error_code, failed_step FROM operations"):
+        print(row, file=sys.stderr)
+PYTHON
+                fi
+            fi
+            for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+            for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+            exit "$status"
+        }
+        trap cleanup EXIT
+        trap 'printf "runtime line=%s\n" "$LINENO" >&2' ERR
+        export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
+        export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
+        cd "$base/repo"
+        export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN SWAMP_SERVER_TOKEN_FILE="$base/user.token"
+        ORBIT_SWAMP_RUN_TOKEN=$(<"$base/user.token")
+        ORBIT_SWAMP_READ_TOKEN=$ORBIT_SWAMP_RUN_TOKEN
+        export ORBIT_SWAMP_CA_PATH="$bundle/ca.pem"
+        swamp serve --repo-dir "$base/repo" --host 127.0.0.1 --port 443 --trusted-hosts swamp.orbit \
+            --cert-file "$bundle/cert.pem" --key-file "$bundle/tls.key" --auth-mode token --admins user:fixture \
+            --club-api-key-file "$SWAMP_API_KEY_FILE" --no-schedule --remote-only >"$base/serve.log" 2>&1 &
+        pids+=("$!")
+        timeout 25 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://127.0.0.1/ready; do sleep .2; done' >/dev/null
+        python3 "$bundle/forge.py" "$base/forge.port" "$bundle/forge.crt" "$bundle/forge.key" >"$base/forge.log" 2>&1 &
+        pids+=("$!")
+        timeout 5 bash -c 'until test -s "$1"; do sleep .1; done' _ "$base/forge.port"
+        export HTTPS_PROXY="http://127.0.0.1:$(<"$base/forge.port")"
+        export https_proxy="$HTTPS_PROXY" SSL_CERT_FILE="$base/trust.pem" CURL_CA_BUNDLE="$base/trust.pem"
+        cp "$bundle/ca.pem" "$base/trust.pem"
+        php=(php -d "curl.cainfo=$SSL_CERT_FILE" -d "openssl.cafile=$SSL_CERT_FILE")
+        swamp worker connect wss://127.0.0.1 --ca-cert "$bundle/ca.pem" --token-file "$base/enrollment.token" \
+            --server-token-file "$SWAMP_SERVER_TOKEN_FILE" --label role=swamp --label node=209 --cache-dir "$base/worker-cache" \
+            >"$base/worker.log" 2>&1 &
+        pids+=("$!")
+        timeout 15 bash -c 'until swamp worker list --server wss://127.0.0.1 --ca-cert "$ORBIT_SWAMP_CA_PATH" --token-file "$SWAMP_SERVER_TOKEN_FILE" --json | grep -q "swamp"; do sleep .25; done' >/dev/null 2>"$base/workers.log"
+        cd "$bundle/apps/gateway"
+        touch "$DB_DATABASE"
+        "${php[@]}" artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+        "${php[@]}" -d zend.exception_ignore_args=1 "$bundle/scenario.php" seed "$base" >"$base/seed.log" 2>&1
+        test -s "$base/nats.seed"
+        export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED
+        ORBIT_NATS_SEED=$(<"$base/nats.seed")
+        "${php[@]}" "$bundle/scenario.php" bus "$base" >"$base/bus.log" 2>&1
+        "$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+        pids+=("$!")
+        timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock" ORBIT_RUST_TASKS_FORGE_CA="$bundle/ca.pem"
+            if [[ $3 == dependency ]]; then
+                export ORBIT_ENGINE_KINDS=tasks.dependency_merge
+            else
+                export ORBIT_ENGINE_KINDS=tasks.pr_ready,tasks.pr_merge ORBIT_RUST_TASKS_PR_READY_REPOSITORIES=nckrtl/launch
+            fi
+            export SPIKE_NATS_URL=nats://127.0.0.1:14222 SPIKE_NATS_SEED_FILE="$base/worker.seed" SPIKE_NATIVE_DB="$base/native.sqlite"
+            "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
+            pids+=("$!")
+            timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+        fi
+        "${php[@]}" artisan orbit:engine-consume >"$base/engine.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" "$bundle/scenario.php" subscribe "$base" >"$base/subscriber.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" -S 127.0.0.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+        pids+=("$!")
+        "${php[@]}" "$bundle/tls-front.php" 127.0.0.2:443 127.0.0.1:18431 "$bundle/cert.pem" "$bundle/tls.key" >"$base/gateway-tls.log" 2>&1 &
+        pids+=("$!")
+        timeout 15 bash -c 'until curl -sf --cacert "$ORBIT_SWAMP_CA_PATH" https://gateway.orbit/up; do sleep .2; done' >/dev/null
+        cd "$base/repo"
+        swamp workflow validate tasks-pr-live --json >"$base/validate.log" 2>&1
+        swamp workflow run tasks-pr-live --input "proof_root=$base" --json --timeout 150s >"$base/run.json"
+        python3 "$bundle/summary.py" "$base" >"$base/verdict.json"
+    )
+done

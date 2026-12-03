@@ -29,6 +29,8 @@ pub(super) struct ObserveEvidence {
     pub project: Snapshot,
     pub readings: Vec<PullReading>,
     pub findings: FindingsRefresh,
+    #[serde(default)]
+    pub maintenance_finishes: Vec<super::super::tasks_maintenance_finish::Finish>,
 }
 
 #[derive(Deserialize)]
@@ -79,7 +81,7 @@ impl ObserveEvidence {
             || intent
                 .groups
                 .iter()
-                .any(|group| group.project_id != intent.project.id || group.maintenance.is_some())
+                .any(|group| group.project_id != intent.project.id)
         {
             return None;
         }

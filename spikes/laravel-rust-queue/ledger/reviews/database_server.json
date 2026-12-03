@@ -1,19 +1,10 @@
 {
   "schema_version": 1,
   "family": "database_server",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T22:47:54Z",
-  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
-  "blocking_findings": [
-    "database_server.close: RouteRustFamily forwards every PATCH database-servers/{slug} to Rust with no fallback. server_close.rs returns 409 database.candidate_scope_unavailable for known-closed, adopted or non-Docker servers and 409 database.executor_unavailable when the executor or recipient is missing, where stock PHP returns 202 (ready/close). Fall back to $next on these declines and add a test plus a candidate proof for a closed server.",
-    "database_server family routing: routes/api/database.php puts database:server:list and database:server:show on RouteRustFamily:database_server, but the Rust app registers no GET /v1/database-servers routes and has no fallback. With ORBIT_RUST_DATABASE_SERVER_SOCKET set, list and show return 404/405 with an empty body. Forward only database:server:update and database:server:destroy and keep the reads on PHP.",
-    "database_server.create/destroy: requests that Rust declines (missing SPIKE_VALKEY_81_DIGEST_<node>, executor or recipient not ready) get 409 database.candidate_scope_unavailable or database.executor_unavailable with no stock PHP fallback, where PHP returns 202. Fall back to $next in the database_server_create and database_server branches."
-  ],
-  "notes": [
-    "Close signed proof enabled the server socket for the candidate but only exercised an open server, and the fixtures only GET stock, so these routing regressions were not caught.",
-    "Create, destroy and record-only evidence have no php_checkout or binary-hash provenance. The destroy proofs came before later engine.rs refactors, which are kind-scoped and behavior-equivalent by inspection.",
-    "Secret custody is clean: sealed per-order secrets, no credentials in the evidence, and logs carry only Operation IDs.",
-    "Locking is sound: published orders hold their fence past the budget and past cancel, and the PHP guards for Rust-owned creates are present."
-  ]
+  "reviewed_at": "2026-12-02T23:59:03Z",
+  "commit": "923143e3025d4a88bb0cf897d11e826cb6b41eb7",
+  "blocking_findings": [],
+  "notes": "Re-review confirmed PHP reads and safe pre-admission fallback for create, close and destroy. All three live pairs matched with zero leftovers. The already-closed PATCH settled in PHP."
 }

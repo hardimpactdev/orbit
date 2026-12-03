@@ -51,8 +51,8 @@ def fixture(runtime, action):
     return loaded
 
 
-def destroy(db, f, endpoint, runtime, blocked=False):
-    key = f"{f.name}-{'blocked' if blocked else 'remove'}"
+def destroy(db, f, endpoint, runtime, case="remove"):
+    key = f"{f.name}-{case}"
     route = f"{f.connections}/{f.slug}"
     start = time.monotonic()
     status, admitted = f.request("DELETE", route, key=key, endpoint=endpoint)
@@ -65,8 +65,10 @@ def destroy(db, f, endpoint, runtime, blocked=False):
         "select json_extract(state,'$.engine.owner'),lock_key from operations where id=?", (identifier,)
     ).fetchone()
     assert lock is None
-    expected_status = "failed" if blocked else "succeeded"
-    expected_result = {"error_code": "database.in_use"} if blocked else {"backend": "absent"}
+    code = {"blocked": "database.in_use", "partial": "database.server_admin_failed",
+            "replacement": "database.ownership_unproven"}.get(case)
+    expected_status = "failed" if code else "succeeded"
+    expected_result = {"error_code": code} if code else {"backend": "absent"}
     assert receipt["status"] == expected_status, (receipt["status"], receipt["error_code"])
     assert receipt["result"] == expected_result
     if runtime == "rust":
@@ -75,13 +77,21 @@ def destroy(db, f, endpoint, runtime, blocked=False):
             "select action,status,first_order_expires_ms,output from operation_engine_steps where operation_id=? order by id",
             (identifier,),
         ).fetchall()
-        assert [row[0] for row in rows] == actions
-        assert [row[1] for row in rows] == (["done", "failed", "pending", "pending"] if blocked else ["done"] * 4)
-        assert all(row[2] is not None for row in rows[:2 if blocked else 4])
-        if not blocked:
-            inspected, guarded, removed, role = [json.loads(row[3]) for row in rows]
-            assert inspected["run"] == guarded["run"] == removed["run"] == role["run"]
-            assert guarded["identity"] == removed["identity"] == role["identity"]
+        expected_steps = {
+            "blocked": ["done", "done", "failed", "pending"],
+            "partial": ["done", "done", "done", "failed"],
+            "replacement": ["done", "failed"],
+            "resume": ["done", "done"],
+            "remove": ["done"] * 4,
+        }[case]
+        role_only_actions = ["docker.container.read", "postgres.role.drop"]
+        assert [row[0] for row in rows] == (role_only_actions if case in {"replacement", "resume"} else actions)
+        assert [row[1] for row in rows] == expected_steps
+        assert all((row[2] is not None) == (expected != "pending") for row, expected in zip(rows, expected_steps))
+        proofs = [json.loads(row[3]) for row in rows if row[1] == "done"]
+        assert all(proof["run"] == proofs[0]["run"] for proof in proofs)
+        identities = [proof["identity"] for proof in proofs if "identity" in proof]
+        assert all(identity == identities[0] for identity in identities)
     else:
         assert owner != "rust"
     replay, same = f.request("DELETE", route, key=key, endpoint=endpoint)
@@ -89,6 +99,46 @@ def destroy(db, f, endpoint, runtime, blocked=False):
     status, _ = f.request("DELETE", f"{route}-different", key=key, endpoint=endpoint)
     assert status == 409
     return {"http": 202, "status": expected_status, "result": expected_result, "replay": True}, identifier, round((time.monotonic() - start) * 1000)
+
+
+def exercise_recovery(db, f, endpoint):
+    command = f"sudo -n docker exec -i -u postgres {f.container()} psql -XAt -d postgres"
+    hold = b"BEGIN; LOCK TABLE pg_authid IN ROW EXCLUSIVE MODE; SELECT pg_sleep(120);\n"
+    with subprocess.Popen(f.ssh + [command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as session:
+        try:
+            session.stdin.write(hold)
+            session.stdin.flush()
+            for _ in range(10):
+                locked = f.sql("SELECT count(*) FROM pg_locks WHERE relation='pg_authid'::regclass "
+                               "AND mode='RowExclusiveLock' AND granted;")
+                if locked == "1":
+                    break
+                time.sleep(1)
+            assert locked == "1", "fixture role lock did not start"
+            partial, partial_id, _ = destroy(db, f, endpoint, "rust", "partial")
+        finally:
+            f.sql("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE relation='pg_authid'::regclass "
+                  "AND mode='RowExclusiveLock' AND granted AND pid<>pg_backend_pid();")
+            session.stdin.close()
+            session.wait(timeout=10)
+    assert f.request("GET", f"{f.connections}/{f.slug}")[0] == 200
+    assert f.sql(f"SELECT count(*) FROM pg_database WHERE datname='{f.target_db}';") == "0"
+    owner_before = f.sql(f"SELECT oid FROM pg_roles WHERE rolname='{f.target_db}';")
+    assert owner_before.isdigit()
+
+    f.sql(f'CREATE DATABASE "{f.target_db}" OWNER "{f.target_db}";')
+    replacement_oid = f.sql(f"SELECT oid FROM pg_database WHERE datname='{f.target_db}';")
+    try:
+        refused, refusal_id, _ = destroy(db, f, endpoint, "rust", "replacement")
+        assert f.sql(f"SELECT oid FROM pg_database WHERE datname='{f.target_db}';") == replacement_oid
+        assert f.sql(f"SELECT oid FROM pg_roles WHERE rolname='{f.target_db}';") == owner_before
+    finally:
+        f.sql(f'DROP DATABASE "{f.target_db}";')
+    return {"partial": partial, "operation_id": partial_id, "replacement_refused": refused,
+            "replacement_operation_id": refusal_id, "replacement_and_role_preserved": True,
+            "connection_remained_until_role_retry": True,
+            "role_only_actions": ["docker.container.read", "postgres.role.drop"]}
 
 
 def exercise(runtime, endpoint):
@@ -107,20 +157,27 @@ def exercise(runtime, endpoint):
                         break
                     time.sleep(1)
                 assert count == "1"
-                refused, refusal_id, refusal_ms = destroy(db, f, endpoint, runtime, blocked=True)
+                refused, refusal_id, refusal_ms = destroy(db, f, endpoint, runtime, "blocked")
                 assert f.request("GET", f"{f.connections}/{f.slug}")[0] == 200
                 assert f.sql(f"SELECT datallowconn FROM pg_database WHERE datname='{f.target_db}';") == "t"
+                assert f.sql("SELECT count(*) FROM orbit_admin.database_removal_fences "
+                             f"WHERE datname='{f.target_db}';") == "0"
             finally:
                 f.sql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{f.target_db}';")
                 session.stdin.close()
                 session.wait(timeout=10)
-        removed, removal_id, removal_ms = destroy(db, f, endpoint, runtime)
+        recovery = {}
+        if runtime == "rust":
+            recovery = exercise_recovery(db, f, endpoint)
+        removed, removal_id, removal_ms = destroy(db, f, endpoint, runtime, "resume" if recovery else "remove")
         assert f.request("GET", f"{f.connections}/{f.slug}")[0] == 404
         assert f.sql(f"""SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname='{f.target_db}')
             AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{f.target_db}');""") == "t"
         assert f.sql("SELECT id FROM public.sentinel;", f.sibling_db) == "19"
-    emit(f"{runtime}.json", {"observed": {"blocked": refused, "removed": removed, "sibling_unchanged": True},
-                            "operations": [refusal_id, removal_id], "elapsed_ms": [refusal_ms, removal_ms]})
+    emit(f"{runtime}.json", {"observed": {"blocked": refused, "removed": removed, "sibling_unchanged": True,
+                                         "connection_setting_restored": True, "fence_journal_cleared": True},
+                            "operations": [refusal_id, removal_id], "elapsed_ms": [refusal_ms, removal_ms],
+                            "partial_recovery": recovery})
 
 
 def refused_import(f, endpoint, route, key, expected):

@@ -14,12 +14,12 @@ Route::middleware([
     RequireNodeAccess::class,
 ])->group(function (): void {
     Route::get('database-connections', [DatabaseConnectionsController::class, 'index'])
-        ->middleware(RouteRustFamily::class.':database')->name('database:list');
+        ->name('database:list');
     Route::post('database-connections', [DatabaseConnectionsController::class, 'store'])
         ->middleware(RouteRustFamily::class.':database_create')->name('database:create');
     Route::get('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'show'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:show');
+        ->name('database:show');
     Route::get('database-connections/{database_connection}/users', [DatabaseConnectionsController::class, 'users'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_user')->name('database:user:list');
@@ -43,18 +43,18 @@ Route::middleware([
         ->middleware(RouteRustFamily::class.':database')->name('database:tables');
     Route::get('database-connections/{database_connection}/schema', [DatabaseConnectionsController::class, 'schema'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:schema');
+        ->name('database:schema');
     Route::get('database-connections/{database_connection}/describe/{table}', [DatabaseConnectionsController::class, 'describe'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->where('table', '[A-Za-z_][A-Za-z0-9_]*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:describe');
+        ->name('database:describe');
     Route::get('database-servers', [DatabaseServersController::class, 'index'])
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:list');
+        ->name('database:server:list');
     Route::post('database-servers', [DatabaseServersController::class, 'store'])
         ->middleware(RouteRustFamily::class.':database_server_create')->name('database:server:create');
     Route::get('database-servers/{database_server}', [DatabaseServersController::class, 'show'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:show');
+        ->name('database:server:show');
     Route::patch('database-servers/{database_server}', [DatabaseServersController::class, 'update'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database_server')->name('database:server:update');

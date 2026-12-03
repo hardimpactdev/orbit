@@ -6030,6 +6030,23 @@ fn counts_only_gives_the_branch_as_main_abbreviates_it_beside_a_tag_of_its_name(
 }
 
 #[test]
+fn head_tree_with_counts_binds_the_tree_to_the_observed_head_without_writing_the_index() {
+    let s = scratch();
+    let (tree, _, head) = work(&s);
+    let index = tree.join(".git/index");
+    let before = std::fs::read(&index).expect("index");
+    let answer = serde_json::to_value(worktree_read(
+        &s.system,
+        &json!({"worktree": tree, "counts_only": true, "head_tree": true}),
+    ).expect("read")).expect("serialize");
+    assert_eq!(answer["head"], head);
+    assert_eq!(answer["head_tree"], git(&tree, &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(std::fs::read(&index).expect("index"), before);
+    assert!(!counted_json(&s, &tree, Some(true)).as_object().unwrap().contains_key("head_tree"));
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "head_tree": true})).is_err());
+}
+
+#[test]
 fn counts_only_counts_renames_as_the_renames_option_does_and_main_sync_counts_them() {
     let s = scratch();
     let (tree, _, _) = work(&s);
@@ -6568,6 +6585,67 @@ fn blob_of(s: &Scratch, value: &serde_json::Value) -> serde_json::Value {
         });
     std::fs::write(s.at("blobs").join(&sha256), bytes).expect("blob");
     json!({"blob": {"sha256": sha256}})
+}
+
+#[test]
+fn guarded_push_refuses_a_non_fast_forward_before_transport() {
+    use sha2::Digest as _;
+
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let mut input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":first, "expected_remote":second, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":"0".repeat(64),
+    });
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_not_fast_forward"
+    );
+    input["head"] = json!(second);
+    input["expected_remote"] = json!(first);
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_object_set_mismatch"
+    );
+    input["ref"] = json!("refs/tags/task-1");
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.input_invalid");
+}
+
+#[test]
+fn guarded_push_does_not_send_when_the_remote_base_changed() {
+    use sha2::Digest as _;
+
+    let mut s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let range = format!("{first}..{second}");
+    let objects = git(&tree, &["rev-list", "--objects", "--no-object-names", &range]);
+    let ids = objects.lines().collect::<std::collections::BTreeSet<_>>();
+    let mut digest = sha2::Sha256::new();
+    for id in ids {
+        digest.update(id);
+        digest.update(b"\n");
+    }
+    s.system.script = Some(Script {
+        rules: vec![("ls-remote --refs -- https://push.example.invalid/fixture.git refs/heads/main".into(),
+            Some(0), format!("{second}\trefs/heads/main\n"), String::new())],
+        real: Some(vec![]),
+        ..Script::default()
+    });
+    let input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":second, "expected_remote":first, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":format!("{:x}", digest.finalize()),
+        "stable_base":{"ref":"refs/heads/main","commit":first},
+    });
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.push_base_changed");
+    assert!(calls(&s.system).iter().all(|argv| !argv.iter().any(|arg| arg == "push")));
 }
 
 #[test]

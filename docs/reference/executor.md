@@ -180,13 +180,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
 | `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
-| `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
+| `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
+| `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
@@ -225,13 +226,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
 | `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
-| `postgres.acl.restrict` | Converge one typed PUBLIC or owner privilege on an identified PostgreSQL resource | Built | |
+| `postgres.acl.restrict` | Converge one PUBLIC or owner privilege on an identified PostgreSQL database or schema | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
-| `postgres.database.create` | Create a fresh database for the identified PostgreSQL owner | Built | |
+| `postgres.database.create` | Create one fresh database for an OID-bound owner in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
-| `postgres.database.read` | Read a named PostgreSQL database's OID or verify its absence | Built | |
+| `postgres.database.read` | Read the OID or absence of one database in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
@@ -251,9 +252,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
-| `systemd.guest_service.read` | Read the exit facts of one transient guest service | Built | Bounded guest check observation for `tasks.check` |
-| `systemd.guest_service.start` | Start one bounded transient guest service as a non-privileged user | Built | Bounded guest check start for `tasks.check` |
-| `systemd.guest_service.stop` | Stop the identified invocation of one transient guest service | Built | Bounded guest check cancellation for `tasks.check` |
+| `systemd.guest_service.read` | Observe the invocation and exit state of one transient systemd service in an identified Incus guest | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check observation for `tasks.check` |
+| `systemd.guest_service.start` | Submit one bounded transient guest service as a non-privileged account | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check start for `tasks.check` |
+| `systemd.guest_service.stop` | Stop and remove one matching transient guest service invocation | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check cancellation for `tasks.check` |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
@@ -265,6 +266,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `t3.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -811,6 +815,18 @@ An `absent` order that also names a `gid` fails `host.input_invalid`. An older e
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one account and its primary group, or one standalone group. The name holds no Orbit path. The Gateway sends every name, path and numbered id. It reads, changes only a difference, and reads back. The shadow tools are fixed in Rust. When the order omits a number, the shadow tool assigns it and the read-back records that id.
 
+### Guest T3 thread actions
+
+These actions address a single thread in a running Incus instance. The input names the Incus project, instance and generation, the guest account, numeric UID and home, the workspace, and the paths of the installed Node and T3 programs. The executor checks the current generation and account before running a bundled client as that account. The client connects to the guest's loopback orchestration API with a scoped one-minute session and revokes it at exit. T3 still applies its managed runtime policy to every command.
+
+| Action | Additional input | Result |
+| --- | --- | --- |
+| `t3.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
+| `t3.thread.send` | The same request and a `sealed_text` content blob opened with the enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
+| `t3.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
+
+The sealed message binds the signed action, step, Node and complete input with `sealed_text` set to null. The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
+
 #### Bounded host reads
 
 | Action | Input | Answer |
@@ -975,14 +991,17 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | --- | --- | --- | --- |
 | `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
 | `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
+| `postgres.acl.restrict` | `cluster`, `database`, `database_oid`, `owner`, `owner_oid`, optional `schema_oid`, and `restriction` | Administrative `password` | `cluster`, `database_oid`, `owner_oid`, and `schema_oid`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
-| `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
-| `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.database.create` | `cluster`, `database`, `role`, `role_oid`, and optional `attempt` | Administrative `password` | `cluster`, `database_oid`, and `role_oid`. |
+| `postgres.database.drop` | `database`, `owner`, `identity`, and `fence_journal: {schema, table}` | `password` | `absent: true` and the admitted identity. |
+| `postgres.database.guard` | `database`, `owner`, optional `fence_before_check`, and optional `create_binding` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.database.read` | `cluster` and `database` | Administrative `password` | `cluster` and `database_oid`, with null recording absence. |
 | `postgres.login.read` | `database`, `schema`, `role`, `database_oid`, `owner_oid`, `schema_oid`, `role_oid`, and `epoch` | The named role's `password` | `database_oid`, `role_oid`, `epoch`, and `authenticated: true`. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
-| `postgres.role.create` | `cluster` and `role` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
+| `postgres.role.create` | `cluster`, `role`, and optional `attempt` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
 | `postgres.role.credential.ensure` | `cluster`, `role`, and `role_oid` | Administrative `password` and SCRAM `verifier` | `cluster`, `role_oid`, and `assigned: true`. |
-| `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
+| `postgres.role.drop` | `database`, `owner`, and `identity` with optional `confirm_role_absence`, or `create_binding` | `password` | `absent: true` and the admitted identity or creation binding. |
 | `postgres.role.read` | `role`. `run.user` is `postgres`. | `password` | `system_id`, postmaster `epoch` in microseconds, and `role_oid`. A null OID records absence at the time of the read. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
 | `postgres.schema_acl.read` | `cluster`, `database`, `owner`, and `schema` | `password` | `cluster`, `identity`, and at most 64 ordered `relations` with `oid`, `name`, and `kind`. |
@@ -991,12 +1010,17 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 
 PostgreSQL creation actions take a `cluster` with the PostgreSQL `system_id` as a decimal string and the postmaster start time as `epoch` in microseconds. The ACL `identity` contains `database_oid`, `owner_oid`, and `schema_oid`. The `resource.kind` selects `database` for CONNECT, `schema` for USAGE, `relation` with a `relation` object for SELECT, or `default` with `object` set to `table` or `sequence` for default SELECT. The schema inventory requires owner-controlled tables and sequences and refuses PUBLIC grants outside the supported scope. Run these actions with quiescent DDL and exclusive administrative writers.
 
-These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Role creation requires the name to be absent in its transaction. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
+These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
 
+A role creation with `attempt` (feature `postgres.role.create_attempt`) records the 32-character lowercase hex identity as a role comment in the same transaction. An exact repeat reads the marked unprivileged role and its OID. Database creation with `attempt` (feature `postgres.database.create_attempt`) requires that marked role and its admitted OID. It accepts an existing database only when that role owns it. A timeout once the write has been submitted returns `postgres.write_outcome_unknown`.
 
-The PostgreSQL guard, drops and plain load use the single IPv4 address of the inspected Docker container to reach PostgreSQL from its network namespace. The removal actions use the `postgres` login in the maintenance database. The guard checks the dedicated login role, live database ownership, active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The drop actions take the guard's `identity` fields `system_id`, `epoch`, `database_oid` and `role_oid`. Database drop uses PostgreSQL's native non-forced command, which refuses concurrent connections without changing the database's connection policy.
+The PostgreSQL guard, drops and plain load use the inspected container run. The guard checks the dedicated login role and live database ownership. With `fence_before_check: true`, it returns that identity before checking active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The database drop checks those blockers after it fences new connections.
 
-Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
+The database drop journals the original `ALLOW_CONNECTIONS` setting under the exact database name and OID, disables new connections, and then checks blockers and runs PostgreSQL's native non-forced drop. On refusal it restores the journaled setting for the same database. Once the database is confirmed absent, it clears the journal row. The schema and table for the journal come from `fence_journal`.
+
+Role drop locks the role catalogue and checks database absence. `confirm_role_absence` allows a fresh order to settle an already absent role after the Gateway has a prior database-drop receipt for the same identities. The order checks the role by both name and OID. For a definitively failed create, `create_binding` carries the attempt, optional cluster, and recorded role and database OIDs. A binding with a database OID goes to the guard (feature `postgres.database.guard_create_binding`). A binding without one goes to role drop (feature `postgres.role.drop_create_binding`), which verifies that the named database is absent and requires the recorded OID and attempt comment before dropping any role.
+
+These primitives act on one named PostgreSQL database or role. The SQL journal records the setting of that database only. The inputs describe PostgreSQL resources and use no Orbit names. The Gateway supplies the names, identities and journal location. Each drop changes a present resource and confirms its absence, including a verified repeat. Each order carries typed data and the executor selects fixed SQL statements.
 
 The plain loader opens the path as the named Node account and requires a regular file owned by that account. It reads up to 2 MiB of a plain dump from `pg_dump` in UTF-8. A dump can hold 1 to 128 ordinary `public` tables, with up to 32 columns per table and 10,000 rows in total. It accepts simple built-in column types and text COPY data. The executor reconstructs typed table creates and bound row loads. It rejects additional SQL shapes before opening the write transaction.
 
@@ -1279,6 +1303,14 @@ Real check after the round-3 review, 2026-11-30: the host primitives ran on the 
 Over 200 sealed reads, while a link and a file were swapped at the path, every sealed answer held the file's digest and none held the link target's. A hard link of the old `/etc/hostname` kept its bytes.
 
 Real check after the round-4 review, 2026-11-30, on the same guest: a regular file bind-mounted inside the container at a sealed path failed `file.read_failed`, and the same path read sealed once unmounted.
+
+#### Transient services in Incus guests
+
+Send all three guest service actions to the Node hosting the Incus guest. The shared `service` object names the Incus `project`, container `name`, exact `generation` from `volatile.uuid`, a unique 32-digit hexadecimal `token`, and a transient `unit` ending in `-<token>.service`. The executor checks the guest generation at admission and readback.
+
+Start also accepts numeric `uid` and `gid` of at least 1000, an absolute working `directory`, a bounded `argv` beginning with an absolute executable, and `seconds` from 1 to 3600. The order can submit the service at most once. Systemd bounds the service runtime and discards all three standard streams.
+
+Read accepts an optional `invocation` for recovery after an ambiguous start. It reports null for absence when the caller supplied no invocation. Start and read return the systemd invocation, service state, result and exit code when available. Stop requires the matching invocation and confirms the unit is gone.
 
 #### The systemd manager
 
@@ -1991,6 +2023,8 @@ These are the facts main's `tasks.sync` reads of a copy in `instance/src/sync.rs
 
 The last fact is the whole of `refs/heads/`, and no count stands for it: two reads can match in number while a branch moved. So it needs the listing, which the full read gives within its bound. `counts_only` answers only whether `HEAD`'s branch exists and the commit it names.
 
+`head_tree: true` (feature `git.worktree.head_tree`) extends a `counts_only` answer with the committed tree object ID of the observed head. The executor resolves the tree from that head’s full object ID. An unborn branch omits the tree.
+
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
 `"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref. Git checks the raw ref instead: when `symbolic-ref HEAD` through every level names another ref than `--no-recurse` does, the ref `HEAD` names is symbolic, existing or dangling, and the read refuses `git.ref_symbolic`.
@@ -2045,9 +2079,11 @@ On the Node, Git refuses a repository that the executor's user does not own (`sa
 
 #### Writing a bundle
 
-`git.bundle.ensure` runs on the Node only and takes no `at`. It writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
+`git.bundle.ensure` writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
 
-Git writes the bundle into a new private folder (mode 0700) in the target's own folder, so its bytes are never readable through that folder from the first write on. It is checked with `git bundle verify` against the repository, given exactly `mode`, and renamed over `path`.
+With `guest` (feature `git.bundle.from_guest`), send `at`, `expected_head`, `max_bytes` (1 to 16777216), and `budget_ms` (1 to 10000). Use Node file mode `0600`. Git runs in the named guest as the declared user and streams a bounded bundle to the executor. The executor verifies the exact ref and head before publishing the Node file and returns its SHA-256 digest.
+
+The executor stages the new bundle in a private folder (mode 0700), sets its final `mode`, and renames it over `path`. A Node-local export also runs `git bundle verify` before the rename.
 
 When `path` already holds the same bytes, the new file is removed, `path` takes exactly `mode` (any setuid, setgid or sticky bit is cleared), and the answer has `changes: 0`: `changes` counts bytes only. The header is read as bytes, and only its object ids and ref names are decoded, so a prerequisite whose subject is not UTF-8 is read. The answer names the file's `sha256` and `bytes`, the `heads` it carries (each `{"ref", "commit"}`) and the `prerequisites` a receiver must hold. A missing repository fails `git.repository_missing`, a symbolic `ref` `git.ref_symbolic`, a missing one `git.ref_missing`, and any other failure, such as an empty bundle, `git.bundle_failed`. `git.fetch` with a bundle source reads it back.
 
@@ -2198,6 +2234,16 @@ More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails 
 
 A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
 
+#### Push one remote Git branch
+
+`git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, the scan’s `start` and `objects_sha256`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It checks the scan covers the range through the expected remote commit and verifies the local object-set digest. It submits a push with an explicit lease on that branch, then reads the ref back independently.
+
+The `git.ref.push_stable_base` feature accepts `stable_base: {ref, commit}`, where the other branch's commit is the scan start. A receipt includes that `base_commit` after the executor independently observes it before pushing. If that commit differs, the executor refuses with `git.push_base_changed`. The branch lease still guards the named update.
+
+With that feature the order can use `credential_file: {path, sha256}` in place of its blob. The file sits beside the scratch repository in a root-owned 0700 directory and must be a single-link root-owned 0600 file of at most 8192 bytes. The executor opens it without following a link and verifies its digest. The Gateway uses sealed file placement and owns removal and token retirement. The action changes only the ordered branch. Its fixed Git calls get the repository, ref, expected head and credential binding from the order.
+
+A read that already observes the desired head succeeds with `submitted: false`. Both outcomes record `ref`, `head`, and `objects_sha256`. A push attempt returns `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
+
 #### Git inside an instance
 
 `at` is `{"instance": {"project", "name"}, "user"}`. Without it, nothing changes. With it, the primitive runs Git inside that Incus instance on this Node, as that user. Driver decision (a), 2026-11-28, holds that this is targeting ("the Node, or one Incus instance on it") and not a generic command: the argument list is fixed and the user is checked.
@@ -2260,6 +2306,8 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | --- | --- | --- |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
+| `git.worktree.head_tree` | `git.worktree.read` | `head_tree` with `counts_only` |
+| `git.bundle.from_guest` | `git.bundle.ensure` | Bounded `guest` stream with the exact admitted head |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |
 | `git.worktree.untracked_except` | `git.worktree.read` | `untracked_except` |
 | `git.worktree.heads_bound` | `git.worktree.read` | `heads_bound` |
@@ -3016,6 +3064,12 @@ The fenced `docker.volume.dedicated` order takes a `name` and exact ownership `l
 The fenced `docker.container.configured.create` order takes the container `name`, digest-pinned `image`, `command`, `working_directory`, dedicated `volume` identity, `volume_target`, TCP `ports`, `labels` and `health_command`. The process starts at a vacant name with private IPv4 bindings and the `unless-stopped` restart policy. The receipt gives the immutable container ID and the exact start timestamp.
 
 The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
+
+#### Docker validation and volume reads
+
+`docker.promtool.validate` accepts a validator container `name`, a digest-pinned `image`, an absolute regular file `path`, `timeout_seconds` greater than 5 and at most 600, and optional `socket`. The executor mounts the file read-only and runs the fixed configuration check without network access. It removes its validator after success or failure. A nonzero validator exit answers `docker.promtool_invalid_config`.
+
+`docker.volume.read` accepts the volume `name`, expected `labels`, `timeout_seconds`, and optional `socket`. It returns null for an absent volume and reports only the name and requested labels for a matching volume.
 
 #### docker.volume.ensure
 

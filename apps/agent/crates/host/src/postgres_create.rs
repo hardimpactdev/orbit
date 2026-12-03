@@ -1,5 +1,5 @@
 //! Guarded PostgreSQL creation and credential assignment.
-use std::path::Path;
+use std::{cell::Cell, future::Future, path::Path};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orbit_executor_core::order::VerifiedOrder;
@@ -9,7 +9,7 @@ use tokio_postgres::{error::SqlState, Client};
 use zeroize::Zeroize as _;
 
 use crate::database_run::{self, Login, Run, Target};
-use crate::postgres_managed::{query_failed, validate_names, within};
+use crate::postgres_managed::{query_failed, validate_names, within, within_or};
 use crate::postgres_removal::{admin, cluster, validate_role};
 use crate::{invalid, Failure};
 
@@ -37,6 +37,7 @@ struct Create {
     run: Target,
     cluster: Cluster,
     role: String,
+    attempt: Option<String>,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -60,6 +61,7 @@ struct CreateDatabase {
     role: String,
     role_oid: u32,
     database: String,
+    attempt: Option<String>,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -119,11 +121,36 @@ pub(crate) async fn commit(client: &Client, run: &Run<'_>) -> Result<(), Failure
     run.check().map_err(|_| unknown())
 }
 
+/// A timeout after a write was submitted cannot establish the transaction outcome.
+pub(crate) fn within_write<T>(
+    run: &Run<'_>,
+    submitted: &Cell<bool>,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    within_or(run.deadline, work, || if submitted.get() { unknown() } else { query_failed() })
+}
+
 fn unknown() -> Failure {
     Failure::new(
         "postgres.write_outcome_unknown",
         "the PostgreSQL transaction outcome could not be verified",
     )
+}
+
+pub(crate) fn attempt_tag(attempt: Option<&str>) -> Result<Option<&str>, Failure> {
+    if attempt.is_some_and(|tag| tag.len() != 32 || !tag.bytes().all(|byte|
+        byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))) {
+        return Err(invalid("invalid PostgreSQL creation attempt"));
+    }
+    Ok(attempt)
+}
+
+pub(crate) async fn tagged_role(client: &Client, role: &str, attempt: &str) -> Result<Option<u32>, Failure> {
+    client.query_opt(
+        "SELECT oid FROM pg_roles WHERE rolname=$1 AND shobj_description(oid, 'pg_authid')=$2",
+        &[&role, &attempt],
+    ).await.map_err(|_| query_failed())?
+        .map(|row| row.try_get(0).map_err(|_| query_failed())).transpose()
 }
 
 /// Reads the OID of a named database in the pinned cluster, if present.
@@ -161,6 +188,7 @@ pub fn postgres_database_create(order: &VerifiedOrder, key: &Path) -> Result<Val
     let input: CreateDatabase = database_run::input(order)?;
     validate_role(&input.run, &input.role)?;
     validate_names(&[&input.database])?;
+    let attempt = attempt_tag(input.attempt.as_deref())?;
     let name = input.database.to_ascii_lowercase();
     if matches!(
         name.as_str(),
@@ -171,11 +199,22 @@ pub fn postgres_database_create(order: &VerifiedOrder, key: &Path) -> Result<Val
     }
     let login: Login = database_run::secret(order, key)?;
     let run = Run::attach(&input.run)?;
-    within(run.deadline, async {
+    let submitted = Cell::new(false);
+    within_write(&run, &submitted, async {
         let client = admin(&run, &login.password).await?;
         input.cluster.check(&client).await?;
         check_role(&client, &input.role, input.role_oid).await?;
+        if let Some(attempt) = attempt {
+            if tagged_role(&client, &input.role, attempt).await? != Some(input.role_oid) {
+                return Err(stale());
+            }
+            if let Some(oid) = crate::postgres_removal::database_oid(&client, &input.database, input.role_oid).await? {
+                run.check()?;
+                return Ok(json!({"cluster": input.cluster, "database_oid": oid, "role_oid": input.role_oid}));
+            }
+        }
         run.check()?;
+        submitted.set(true);
         client
             .batch_execute(&format!(
                 "CREATE DATABASE \"{}\" OWNER \"{}\"",
@@ -206,12 +245,21 @@ pub fn postgres_database_create(order: &VerifiedOrder, key: &Path) -> Result<Val
 pub fn postgres_role_create(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
     let input: Create = database_run::input(order)?;
     validate_role(&input.run, &input.role)?;
+    let attempt = attempt_tag(input.attempt.as_deref())?;
     let login: Login = database_run::secret(order, key)?;
     let run = Run::attach(&input.run)?;
-    within(run.deadline, async {
+    let submitted = Cell::new(false);
+    within_write(&run, &submitted, async {
         let client = admin(&run, &login.password).await?;
         input.cluster.check(&client).await?;
         lock_roles(&client).await?;
+        if let Some(attempt) = attempt {
+            if let Some(oid) = tagged_role(&client, &input.role, attempt).await? {
+                check_role(&client, &input.role, oid).await?;
+                run.check()?;
+                return Ok(json!({"cluster": input.cluster, "role_oid": oid}));
+            }
+        }
         if client
             .query_opt(
                 "SELECT oid FROM pg_catalog.pg_roles WHERE rolname=$1",
@@ -230,9 +278,14 @@ pub fn postgres_role_create(order: &VerifiedOrder, key: &Path) -> Result<Value, 
             "CREATE ROLE \"{}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
             input.role,
         )).await.map_err(|_| query_failed())?;
+        if let Some(attempt) = attempt {
+            client.batch_execute(&format!("COMMENT ON ROLE \"{}\" IS '{attempt}'", input.role))
+                .await.map_err(|_| query_failed())?;
+        }
         let oid = crate::postgres_removal::owner_oid(&client, &input.role)
             .await?
             .ok_or_else(stale)?;
+        submitted.set(true);
         commit(&client, &run).await?;
         Ok(json!({"cluster": input.cluster, "role_oid": oid}))
     })
@@ -273,7 +326,8 @@ pub fn postgres_role_credential_ensure(
         return Err(invalid("invalid sealed PostgreSQL verifier"));
     }
     let run = Run::attach(&input.run)?;
-    within(run.deadline, async {
+    let submitted = Cell::new(false);
+    within_write(&run, &submitted, async {
         let client = admin(&run, &credential.password).await?;
         input.cluster.check(&client).await?;
         lock_roles(&client).await?;
@@ -348,6 +402,7 @@ pub fn postgres_role_credential_ensure(
                 return Err(stale());
             }
         }
+        submitted.set(true);
         commit(&client, &run).await?;
         Ok(json!({"cluster": input.cluster, "role_oid": input.role_oid, "assigned": true}))
     })

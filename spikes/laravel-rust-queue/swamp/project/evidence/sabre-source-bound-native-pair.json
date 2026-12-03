@@ -1,0 +1,137 @@
+{
+  "scenario_id": "project-sabre-source-bound-native-pair",
+  "source_commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
+  "source_tree": "c427605406b5d2af04e489394de4864cdf30bba4",
+  "rust_worker_sha256": "688305be13c788d1f6a20f7dd85e986c0380b2b87befe60816b9b5f1e2ffbb47",
+  "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+  "github_cli_sha256": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+  "recorded_at": "2026-12-02T23:38:28.572Z",
+  "php_vs_rust_parity": true,
+  "source_bound_workflows": {
+    "detect": {
+      "path": "swamp/workflows/workflow-project-maintenance-inspect.yaml",
+      "git_blob": "d051b6b4883990fa628b3bd270808f567b1108c9"
+    },
+    "observe": {
+      "path": "swamp/workflows/workflow-project-observe.yaml",
+      "git_blob": "7a6dcab723f7f9ae52b21425bda0331d50c28731"
+    },
+    "pr_merge": {
+      "path": "swamp/workflows/workflow-operation-task-pr-merge.yaml",
+      "git_blob": "be7e64e604824a0a4c757f778494b7dd599f606d"
+    }
+  },
+  "proof_script_sha256": {
+    "spikes/laravel-rust-queue/swamp/project/live/run": "8fe39d211d98c5d40ff864c1aa4afd377c3414f009d1c75227fb417baf1f258f",
+    "spikes/laravel-rust-queue/swamp/project/live/prepare": "da250d92adafb69443803776e100e30b72460f6ee953ad1b9e9c965ef17d5c69",
+    "spikes/laravel-rust-queue/swamp/project/live/runtime": "579c1e3c85927b452853cb92095cc05a037e1d6c5e7a6813f3a3c53adb30ee48",
+    "spikes/laravel-rust-queue/swamp/project/live/observe.py": "939ac60ecef3eb7fdfac95437f71a7fb6cc1b781c99adc91f5e1e69c99667fd3",
+    "spikes/laravel-rust-queue/swamp/project/live/scenario.php": "477d5f25b0175a60482e877854dfab123ad3e9e612ca8b20d374dece7319f13b",
+    "spikes/laravel-rust-queue/swamp/project/live/proof-seed.ts": "41d68d20aff317c2ab914320fea35a65f33e069b6a9810da1c3ab3486c2f657c"
+  },
+  "legs": {
+    "php": {
+      "owner": "stock",
+      "duration_ms": {
+        "detect": 4136,
+        "observe": 5485,
+        "pr_merge": 7177
+      },
+      "native_runs": {
+        "detect": "7f2dbed4-ae03-4d4d-bec3-8bbbe8739666",
+        "observe": "fb042a48-2db9-4da9-9403-798015ddc089",
+        "pr_merge": "e83e8ea6-dd05-498e-9248-7dc3f0a92016"
+      },
+      "findings_refreshed": true,
+      "public": {
+        "detect": {
+          "project_id": 32,
+          "source_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "changed_sources": 0,
+          "targets": 0,
+          "blocked": 0,
+          "requests": [],
+          "admitted_group_ids": []
+        },
+        "observe": {
+          "project_id": 32,
+          "observations": [
+            {
+              "group_id": 1,
+              "url": "https://github.com/nckrtl/launch/pull/43",
+              "state": "closed",
+              "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "resume_group_ids": [],
+          "requests": [],
+          "admitted_group_ids": []
+        },
+        "pr_merge": {
+          "pull_request_number": 42,
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "merged": true,
+          "merge_sha": "cccccccccccccccccccccccccccccccccccccccc"
+        }
+      }
+    },
+    "rust": {
+      "owner": "rust",
+      "duration_ms": {
+        "detect": 3598,
+        "observe": 5379,
+        "pr_merge": 4770
+      },
+      "native_runs": {
+        "detect": "59873d0e-5fe7-40c8-8d5f-5f346ef1af12",
+        "observe": "65b31605-80ea-420f-ae8c-c00cc50ae19c",
+        "pr_merge": "e938d529-85d8-4c3a-b1ea-9207d21bc3de"
+      },
+      "findings_refreshed": true,
+      "public": {
+        "detect": {
+          "project_id": 32,
+          "source_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "changed_sources": 0,
+          "targets": 0,
+          "blocked": 0,
+          "requests": [],
+          "admitted_group_ids": []
+        },
+        "observe": {
+          "project_id": 32,
+          "observations": [
+            {
+              "group_id": 1,
+              "url": "https://github.com/nckrtl/launch/pull/43",
+              "state": "closed",
+              "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "resume_group_ids": [],
+          "requests": [],
+          "admitted_group_ids": []
+        },
+        "pr_merge": {
+          "pull_request_number": 42,
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "merged": true,
+          "merge_sha": "cccccccccccccccccccccccccccccccccccccccc"
+        }
+      }
+    }
+  },
+  "assertions": {
+    "both_legs": [
+      "Terminal public results matched for all three operations",
+      "Detect persisted the expected source commit in the inspection",
+      "Observe persisted watched PR 43 as closed and published a new findings index with a later checked_at",
+      "PR merge 42 completed with the admitted head and matching merge SHA",
+      "Independent TLS forge trace showed one head read, one tree read, one watched-PR read, one write grant, one guarded merge, and one write revocation per leg"
+    ],
+    "cleanup": {
+      "staging_bundle_removed": true,
+      "private_pid_namespace_removed": true
+    }
+  }
+}

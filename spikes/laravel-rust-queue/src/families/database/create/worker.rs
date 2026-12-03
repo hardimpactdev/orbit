@@ -33,6 +33,31 @@ const fn step(
     }
 }
 
+pub(in crate::families::database) fn mutates(action: Action) -> bool {
+    matches!(
+        action,
+        Action::PostgresRoleCreate
+            | Action::PostgresRoleCredentialEnsure
+            | Action::PostgresDatabaseCreate
+            | Action::PostgresAclRestrict
+    )
+}
+
+pub(in crate::families::database) fn recovery(
+    spec: &engine::StepDefinition,
+) -> Option<engine::StepDefinition> {
+    let name = match spec.name {
+        "create-role" => "resume-create-role",
+        "set-credential" => "resume-set-credential",
+        "create-database" => "resume-create-database",
+        "revoke-database-public" => "resume-revoke-database-public",
+        "revoke-schema-public" => "resume-revoke-schema-public",
+        "grant-schema-owner" => "resume-grant-schema-owner",
+        _ => return None,
+    };
+    Some(engine::StepDefinition { name, ..*spec })
+}
+
 pub(in crate::families::database) const ROLE_ABSENCE: &str = "check-role-absence";
 pub(in crate::families::database) const DATABASE_ABSENCE: &str = "check-database-absence";
 
@@ -91,7 +116,11 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
         step(
             "create-role",
             Action::PostgresRoleCreate,
-            role_input,
+            |intent, previous| {
+                let mut input = role_input(intent, previous)?;
+                add_attempt(intent, &mut input);
+                Ok(input)
+            },
             |_, previous, outcome| {
                 let mut proof = previous?.clone();
                 let output = read::output(outcome)?;
@@ -126,6 +155,7 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
             |intent, previous| {
                 let mut input = role_input(intent, previous)?;
                 input["database"] = intent["database"].clone();
+                add_attempt(intent, &mut input);
                 input["role_oid"] = previous.ok_or_else(read::intent_invalid)?["role_oid"].clone();
                 Ok(input)
             },
@@ -216,6 +246,12 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
 
 fn oid(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|oid| *oid != 0)
+}
+
+fn add_attempt(intent: &Value, input: &mut Value) {
+    if let Some(attempt) = intent.get("create_attempt") {
+        input["attempt"] = attempt.clone();
+    }
 }
 
 fn role_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value> {

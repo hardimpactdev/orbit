@@ -6,10 +6,12 @@ namespace App\Domain\Tasks;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
 use App\Models\Task;
 use App\Models\TaskCheck;
@@ -17,8 +19,19 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Projects the native check metadata onto the existing board. No execution or evidence judgment. */
-final readonly class TaskCheckProjection implements DirectOperationProjection, DirectOperationStartRefusal, DirectOperationWorkflowInput
+final readonly class TaskCheckProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationStartRefusal, DirectOperationWorkflowInput
 {
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (! $current->status->terminal() && RustReceiptPlan::owns($current)
+                && is_array(data_get($current->state, 'engine.receipt_outcome'))) {
+                $this->apply($current, app(RustTaskCheck::class)->outcome($current));
+            }
+        });
+    }
+
     public function input(Operation $operation): array
     {
         return self::inputOf($operation->input);

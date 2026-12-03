@@ -1,0 +1,50 @@
+{
+  "case_id": "migration-database-destroy-record-paired",
+  "run_id": "beb0f549-7858-49f0-b623-c9b45d64ee76",
+  "status": "succeeded",
+  "duration_ms": 2210,
+  "observations": {
+    "candidate_socket_available": false,
+    "stock_and_routed_php_patch_http": 202,
+    "patched_fields": {
+      "port": 6380,
+      "database": "1"
+    },
+    "stock_and_routed_php_delete_http": 200,
+    "matching_delete_projection": true,
+    "repeat_delete_http": 404,
+    "repeat_delete_code": "http.404",
+    "leftovers": 0,
+    "staging_removed": true
+  },
+  "jobs": [
+    {
+      "name": "exercise",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "require-record-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ]
+}

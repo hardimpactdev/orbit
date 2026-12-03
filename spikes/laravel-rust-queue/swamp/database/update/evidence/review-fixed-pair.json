@@ -1,0 +1,101 @@
+{
+  "case_id": "migration-database-connection-signed-update",
+  "run_id": "14d384bd-223b-41a2-9c98-616e626c2897",
+  "fixture": "mdbd-067cefa026b34094",
+  "status": "succeeded",
+  "duration_ms": 50322,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "observation": {
+          "index": 1,
+          "keyed_replay": true,
+          "range_refusal": "database.index_invalid",
+          "result": {
+            "backend": "active"
+          }
+        },
+        "operation_id": 641,
+        "owner": "rust",
+        "receipted_actions": [
+          "docker.container.read",
+          "valkey.config.read"
+        ]
+      },
+      "matched": true,
+      "scenario": "update",
+      "stock": {
+        "observation": {
+          "index": 1,
+          "keyed_replay": true,
+          "range_refusal": "database.index_invalid",
+          "result": {
+            "backend": "active"
+          }
+        },
+        "operation_id": 637,
+        "owner": "php"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "source_commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
+  "binaries_sha256": {
+    "worker": "688305be13c788d1f6a20f7dd85e986c0380b2b87befe60816b9b5f1e2ffbb47",
+    "executor": "2c5e2e24999d20d0bdaa6b1c885710ce17c33bb32ed0e25649c0d39a629e154b",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "php_vs_rust_parity": true
+}
