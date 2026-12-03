@@ -1,0 +1,202 @@
+{
+  "scenario_id": "empty-project-setup-reverb",
+  "php_vs_rust_parity": true,
+  "php": {
+    "scenario_id": "empty-project-setup",
+    "run_id": "9ffc112f-e420-43b0-8000-d9e0d54dfb94",
+    "php_build": "9ab211bb020142c2bf53b10d9d5bf0a93af16682",
+    "owner": "php",
+    "status": "succeeded",
+    "steps": {
+      "empty-setup": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "4a205ab8-8bb1-4918-b19b-e90b29c932eb",
+    "http_status": 202,
+    "result": {
+      "instance_id": 1,
+      "outcome": "succeeded",
+      "no_op": false
+    },
+    "accepted_to_terminal_ms": 3781,
+    "checks": {
+      "public_identity_and_status": true,
+      "public_result_matches": true,
+      "setup_state_cleared": true,
+      "checkout_unchanged": true,
+      "no_machine_steps": true,
+      "setup_steps_match": true,
+      "owner_matches": true
+    },
+    "reverb": {
+      "activity.created": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "instance:setup",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "activity.updated": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "instance:setup",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": 2,
+          "error_code": null,
+          "duration_ms": 0,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "operation.created": [
+        {
+          "id": 1,
+          "kind": "instance.run_steps",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null
+        }
+      ],
+      "operation.updated": [
+        {
+          "id": 1,
+          "kind": "instance.run_steps",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": 5,
+          "current_step": null
+        }
+      ]
+    },
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "empty-project-setup",
+    "run_id": "4fec55ac-cd0a-455b-84fc-c853e83a791c",
+    "php_build": "9ab211bb020142c2bf53b10d9d5bf0a93af16682",
+    "owner": "rust",
+    "rust_source": "9ab211bb020142c2bf53b10d9d5bf0a93af16682",
+    "rust_binary_sha256": "98e6f24531cb44e75b369cd13bc02b69b101da84db4dfb394936d006851f65d4",
+    "status": "succeeded",
+    "steps": {
+      "empty-setup": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 1,
+    "product_run_id": "847be1c4-6504-4f2b-bcb3-4f1ce14a6d2e",
+    "http_status": 202,
+    "result": {
+      "instance_id": 1,
+      "outcome": "succeeded",
+      "no_op": false
+    },
+    "accepted_to_terminal_ms": 5648,
+    "checks": {
+      "public_identity_and_status": true,
+      "public_result_matches": true,
+      "setup_state_cleared": true,
+      "checkout_unchanged": true,
+      "no_machine_steps": true,
+      "setup_steps_match": true,
+      "owner_matches": true,
+      "mcp_replays_same_operation": true,
+      "request_id_unknown": true,
+      "unknown_error": true,
+      "request_id_inactive": true,
+      "inactive_error": true,
+      "request_id_no_access": true,
+      "no_access_error": true,
+      "request_id_invalid": true,
+      "invalid_error": true,
+      "request_id_outage": true,
+      "outage_error": true,
+      "request_id_rollback": true,
+      "php_switchback_replays_same_operation": true,
+      "one_activity_per_request": true,
+      "rust_served_http_and_mcp": true,
+      "owner_bound_at_public_admission": true
+    },
+    "reverb": {
+      "activity.created": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "instance:setup",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "activity.updated": [
+        {
+          "id": "admission",
+          "request_id": "admission",
+          "command": "instance:setup",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": 2,
+          "error_code": null,
+          "duration_ms": 0,
+          "occurred_at": "timestamp"
+        }
+      ],
+      "operation.created": [
+        {
+          "id": 1,
+          "kind": "instance.run_steps",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null
+        }
+      ],
+      "operation.updated": [
+        {
+          "id": 1,
+          "kind": "instance.run_steps",
+          "target_type": "instance",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": 5,
+          "current_step": null
+        }
+      ]
+    },
+    "leftovers": 0
+  }
+}
