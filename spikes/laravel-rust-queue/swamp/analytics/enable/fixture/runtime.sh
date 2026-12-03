@@ -41,6 +41,12 @@ as_orbit openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=Analytics-p
 install -m 0644 "$ORBIT_HOME/ca/root.pem" /etc/orbit/agent/ca.pem
 install -m 0644 "$ORBIT_HOME/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
 update-ca-certificates >"$base/trust.log" 2>&1
+root_hash=$(openssl x509 -in "$ORBIT_HOME/ca/root.pem" -noout -subject_hash)
+openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt "$ORBIT_HOME/ca/root.pem" >>"$base/trust.log" 2>&1
+if ! cmp -s "$ORBIT_HOME/ca/root.pem" "/etc/ssl/certs/$root_hash.0"; then
+    printf 'analytics fixture: managed-root-hash-missing\n'
+    exit 1
+fi
 install -d -o root -g caddy -m 0750 /etc/caddy/orbit-cert-current
 install -m 0644 "$ORBIT_HOME/ca/root.pem" /etc/caddy/orbit-cert-current/root-ca.pem
 issue_fixture_leaf() {

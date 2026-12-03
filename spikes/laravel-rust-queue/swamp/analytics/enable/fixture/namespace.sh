@@ -19,6 +19,7 @@ for path in etc usr var; do
     install -d -o root -g root -m "$(stat -c %a "/$path")" "$base/overlay/$path/upper"
     mount -t overlay "analytics-$path" -o "lowerdir=/$path,upperdir=$base/overlay/$path/upper,workdir=$base/overlay/$path/work" "/$path"
 done
+mount -t tmpfs -o mode=0755 analytics-trust /etc/ssl/certs
 install -d -m 0755 /run/sshd /run/php /etc/orbit/swamp-role-worker /etc/orbit/agent /etc/orbit/executor /var/lib/orbit/executor
 install -d -m 0755 -o orbit -g orbit /run/orbit
 install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
