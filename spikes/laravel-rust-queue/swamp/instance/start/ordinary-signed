@@ -25,7 +25,10 @@ for _ in {1..100}; do test -S /run/orbit-executor.sock && break; kill -0 "$pid";
 test -S /run/orbit-executor.sock
 relay() {
     printf 'signed %s\n' "$1" >>"$root/phase"
-    ph sign "$@" | timeout 30 setpriv --reuid=61890 --regid=61890 --clear-groups "$root/agent" execute relay >"$root/$1.receipt"
+    if ! { ph sign "$@" | timeout 30 setpriv --reuid=61890 --regid=61890 --clear-groups "$root/agent" execute relay >"$root/$1.receipt"; } 2>"$root/relay.err"; then
+        grep -oEi 'permission denied|connection refused|no such file|error while loading shared libraries|GLIBC_[0-9.]+|PHP (parse|fatal) error|timed out|invalid signature|not authorized' "$root/relay.err" >>"$root/phase" || :
+        return 1
+    fi
     ph verify "$@"
 }
 if [[ $phase == discard ]]; then
