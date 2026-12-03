@@ -165,8 +165,10 @@ it('ships the standalone Rust toolchain as an installer part of the runtime fold
         ->and($rust->devOnly)->toBeTrue()
         ->and($rust->artifact->location)->toBe('https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz')
         ->and($rust->artifact->digest)->toBe('cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea')
-        ->and($rust->install)->toBe(['sh', 'rust-1.100.1-x86_64-unknown-linux-gnu/install.sh', '--prefix={part}/rust', '--disable-ldconfig',
-            '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,clippy-preview,rustfmt-preview'])
+        ->and($rust->install)->toBe(['argv' => ['sh', 'rust-1.100.1-x86_64-unknown-linux-gnu/install.sh', '--prefix={part}/rust', '--disable-ldconfig',
+            '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,clippy-preview,rustfmt-preview'],
+            // The installer's records hold the staging path, so a version built at another path would differ from this one.
+            'remove' => ['rust/lib/rustlib/install.log', 'rust/lib/rustlib/manifest-*', 'rust/lib/rustlib/uninstall.sh']])
         ->and(array_keys($rust->bin))->toBe(['cargo', 'rustc', 'rustdoc', 'rustfmt', 'cargo-fmt', 'cargo-clippy', 'clippy-driver'])
         ->and(array_values(array_unique(array_map(static fn (string $path): string => dirname($path), $rust->bin))))->toBe(['rust/bin'])
         // The plan carries the installer next to the pin; a part without one has no `install` key.
@@ -199,7 +201,7 @@ it('leaves the Rust toolchain and nextest out of the production runtime folder',
 it('changes the runtime folder version with the installer command', function (): void {
     $before = InstanceFolderPlan::for(new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances)['runtime']['version'];
     $after = InstanceFolderPlan::for(new RecipeLoader()->decode(recipeWithInstances(static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][4] = '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu';
+        $recipe['instances']['runtime']['rust']['install']['argv'][4] = '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu';
     }))->instances)['runtime']['version'];
 
     expect($after)->not->toBe($before);
@@ -209,37 +211,85 @@ it('refuses a malformed installer', function (Closure $change, string $message):
     expect(fn () => new RecipeLoader()->decode(recipeWithInstances($change)))
         ->toThrow(InvalidArgumentException::class, $message);
 })->with([
-    'an installer that is not a list' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'] = 'sh install.sh';
-    }, 'instances.runtime.rust.install: expected a list.'],
-    'an empty installer' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'] = [];
-    }, 'instances.runtime.rust.install: expected a program name first'],
+    'an installer that is not an object' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'] = ['sh', 'install.sh', '--prefix={part}'];
+    }, 'instances.runtime.rust.install: expected an object.'],
+    'an installer without its records' => [static function (array &$recipe): void {
+        unset($recipe['instances']['runtime']['rust']['install']['remove']);
+    }, 'instances.runtime.rust.install: expected exactly fields argv, remove'],
+    'an argument vector that is not a list' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'] = 'sh install.sh';
+    }, 'instances.runtime.rust.install.argv: expected a list.'],
+    'an empty vector' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'] = [];
+    }, 'instances.runtime.rust.install.argv: expected a program name first'],
     'a program that is a path' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][0] = '/bin/sh';
-    }, 'instances.runtime.rust.install: expected a program name first'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][0] = '/bin/sh';
+    }, 'instances.runtime.rust.install.argv: expected a program name first'],
     'no folder to fill' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix=rust';
-    }, 'instances.runtime.rust.install: expected {part}, the folder that the installer fills.'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][2] = '--prefix=rust';
+    }, 'instances.runtime.rust.install.argv: expected {part}, the folder that the installer fills.'],
     'another placeholder' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix={part}/{home}';
-    }, 'is not a plain argument; the only placeholder is {part}'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][2] = '--prefix={part}/{home}';
+    }, 'is not a flag, a word or a path below the scratch folder or {part}'],
     'an argument out of the part' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix={part}/../escape';
-    }, 'is not a plain argument'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][2] = '--prefix={part}/../escape';
+    }, 'is not a flag, a word or a path below'],
+    'an option value that climbs out of the scratch folder' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][3] = '--libdir=../../lib';
+    }, 'is not a flag, a word or a path below'],
     'an argument at the root' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][1] = '/etc/install.sh';
-    }, 'is not a plain argument'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][1] = '/etc/install.sh';
+    }, 'is not a flag, a word or a path below'],
+    'an option that writes outside, beside a valid prefix' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = '--bindir=/usr/local/bin';
+    }, '[--bindir=/usr/local/bin] is not a flag, a word or a path below'],
+    'an option value at the root, whatever its name' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = '--destdir=/';
+    }, '[--destdir=/] is not a flag, a word or a path below'],
+    'a path in a list value at the root' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][4] = '--components=rustc,/etc';
+    }, 'is not a flag, a word or a path below'],
+    'a path attached to a short option' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = '-C/etc';
+    }, '[-C/etc] is not a flag, a word or a path below'],
+    'a placeholder inside a word' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = '--x=a{part}';
+    }, '[--x=a{part}] is not a flag, a word or a path below'],
+    'a home folder' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = '--prefix=~/rust';
+    }, 'is not a flag, a word or a path below'],
     'an argument with a space' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['rust']['install'][3] = '--disable ldconfig';
-    }, 'is not a plain argument'],
+        $recipe['instances']['runtime']['rust']['install']['argv'][3] = '--disable ldconfig';
+    }, 'is not a flag, a word or a path below'],
+    'a record outside the part' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['remove'][0] = '../install.log';
+    }, 'is not a path inside the part that holds a name'],
+    'a record at the root' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['remove'][0] = '/rust/lib/rustlib/install.log';
+    }, 'is not a path inside the part that holds a name'],
+    'a record that matches every file' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['remove'][0] = 'rust/*';
+    }, 'is not a path inside the part that holds a name'],
+    'a glob outside the last segment' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install']['remove'][0] = 'rust/*/install.log';
+    }, 'is not a path inside the part that holds a name'],
     'an installer for a single file' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['laravel-lsp']['install'] = ['sh', 'install.sh', '--prefix={part}'];
+        $recipe['instances']['runtime']['laravel-lsp']['install'] = ['argv' => ['sh', 'install.sh', '--prefix={part}'], 'remove' => []];
     }, 'instances.runtime.laravel-lsp.install: expected a tarball or ZIP part.'],
     'an installer on a tool part' => [static function (array &$recipe): void {
-        $recipe['instances']['runtime']['node']['install'] = ['sh', 'install.sh', '--prefix={part}'];
+        $recipe['instances']['runtime']['node']['install'] = ['argv' => ['sh', 'install.sh', '--prefix={part}'], 'remove' => []];
     }, 'instances.runtime.node: expected exactly fields tool, bin'],
 ]);
+
+it('accepts the shapes that the Rust installer needs', function (string $argument): void {
+    $loaded = new RecipeLoader()->decode(recipeWithInstances(static function (array &$recipe) use ($argument): void {
+        $recipe['instances']['runtime']['rust']['install']['argv'][] = $argument;
+    }));
+
+    expect($loaded->instances->runtime['rust']->install['argv'])->toContain($argument);
+})->with(['a flag' => '--disable-verify', 'a path below the part' => '--bindir={part}/rust/bin', 'a relative value' => '--libdir=lib',
+    'a list' => '--without=docs,rust-docs', 'a bare word' => 'nightly']);
 
 it('reads a part without `bin` as files that give the folder no program', function (): void {
     $bridge = new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances->runtime['php-data-bridge'];

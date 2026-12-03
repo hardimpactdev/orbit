@@ -21,7 +21,8 @@ final readonly class FolderPin
      *                                      with an `install` command, wherever that command puts it.
      * @param  array{path: string, library: string}|null  $trustModule  The module's path inside the unpacked package, and the
      *                                                                  container's package that the module needs at exactly this part's version.
-     * @param  list<string>|null  $install  The installer's argument vector, run in the unpacked artifact. `{part}` names the part's folder.
+     * @param  array{argv: list<string>, remove: list<string>}|null  $install  The installer's argument vector, run in the unpacked artifact, where `{part}`
+     *                                                                         names the part's folder, and the records of the installer to delete afterwards.
      */
     public function __construct(
         public string $version,

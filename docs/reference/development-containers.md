@@ -88,9 +88,15 @@ CI pins the same compiler and the same nextest. `tools/check_rust_pins.py`, in t
 
 #### Parts that ship an installer
 
-A part with an `install` command (`FolderPin::$install`) pins an archive whose programs only its own installer places, as the Rust release's `install.sh` does. Its value is an argument vector: a program name from the host's `PATH` first, then arguments. `{part}` is the only placeholder, and the vector must use it. The recipe loader refuses a vector without `{part}`, with a space, quote or `..`, with another placeholder, with an argument that starts at `/`, or for a part that is not a tarball or ZIP.
+A part with an `install` object (`FolderPin::$install`) pins an archive whose programs only its own installer places, as the Rust release's `install.sh` does. `argv` is an argument vector: a program name from the host's `PATH` first, then arguments. `remove` lists the installer's own records to delete afterwards.
 
-The host unpacks the archive into a scratch folder under the staging version (`.<version>.stage/.install/<part>`) and runs the vector there, with `{part}` the part's own folder in the staging version. The scratch folder goes before the version is made whole, so the components that the installer left out, 1.9 GiB for the Rust release, never reach the shared volume. A part's `bin` paths are relative to the part's folder, so Rust's `rust/bin/cargo` is what `--prefix={part}/rust` wrote. A failing installer fails the run with the staging version unfinished, and `current` stays where it was. The command is part of the folder version's digest.
+Only the scratch folder the installer runs in and the part's folder are for it to write. `{part}`, the part's folder, is the one absolute location an argument may name, and the vector must use it. Every other path in an argument, the value of a `--name=` option included, is relative to the scratch folder. The recipe loader refuses a space, a quote, `..`, an absolute path (`--bindir=/usr/local/bin`), a path attached to a short option (`-C/etc`), another placeholder, or a part that is not a tarball or ZIP.
+
+The loader cannot confine the installer script itself: that is code from the archive, which the pinned SHA-256 vouches for, and it runs with an environment of its own (`env -i`, a minimal `PATH`, `HOME` in the scratch folder).
+
+The host unpacks the archive into a scratch folder under the staging version (`.<version>.stage/.install/<part>`) and runs the vector there. The scratch folder goes before the version is made whole, so what the installer left out, 1.9 GiB for the Rust release, never reaches the shared volume. A part's `bin` paths are relative to the part's folder, so Rust's `rust/bin/cargo` is what `--prefix={part}/rust` wrote. A failing installer fails the run with the staging version unfinished, and `current` stays where it was. The vector and `remove` are part of the folder version's digest.
+
+An installer records where it installed, and the staging path is different in every version. Rust's `install.log` and `manifest-*` files would make each version of the same pin differ byte for byte, and the comparison of the version in use with the new one would restart the Orbit Processes of every running container. So the host deletes each `remove` path (a `*` only in the last segment) and fails when one matches nothing. It then fails the build if any file of the part still holds the staging path. Two builds of one pin therefore give identical trees.
 
 #### A default that already runs
 

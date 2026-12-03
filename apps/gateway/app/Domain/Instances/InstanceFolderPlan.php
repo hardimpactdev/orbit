@@ -91,7 +91,7 @@ final readonly class InstanceFolderPlan
     /**
      * @param  array<string, FolderPin>  $pins
      * @return list<array{name: string, version: string, url: string, archive: string, sha256?: string, sha512?: string, bin: array<string, string>,
-     *     trust_module?: array{source: string, path: string, library: string}, install?: list<string>}>
+     *     trust_module?: array{source: string, path: string, library: string}, install?: array{argv: list<string>, remove: list<string>}}>
      */
     private static function parts(array $pins): array
     {
