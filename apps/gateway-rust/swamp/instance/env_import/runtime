@@ -215,8 +215,7 @@ services)
         if [[ $case_name == env_import || $case_name == run_steps ]]; then
             (
                 while :; do
-                    SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" \
-                        "$base/rust-gateway" serve >>"$base/instance.log" 2>&1 &
+                    env -u SPIKE_INSTANCE_SOCKET SPIKE_TRACE_FAMILY_INGRESS=1                         ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET"                         "$base/rust-gateway" serve >>"$base/instance.log" 2>&1 &
                     listener=$!
                     printf '%s\n' "$listener" >"$base/instance.pid"
                     wait "$listener" || :
