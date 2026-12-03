@@ -484,6 +484,46 @@ describe('proof:run admission', function (): void {
             ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
     })->with(['head' => false, 'range with --base' => true]);
 
+    it('refuses an explicit mapping that disagrees with its cases file when the changed file list is incomplete', function (bool $range): void {
+        $source = proofSource();
+        $source->complete = false;
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$code], false)];
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('refuses two explicit names that resolve to one cases file when the file declares only one', function (bool $range): void {
+        $source = proofSource();
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $actions = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $commands = new ProofChangedFile('apps/cli/app/Commands/Gateway/ReleaseDeployCommand.php', 'modified');
+        $source->files = [$actions, $commands];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\napps/cli/**  gateway:release:deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$actions, $commands], true)];
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
         config(['proof.execution' => false]);
         $source = proofSource();

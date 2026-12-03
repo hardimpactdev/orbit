@@ -448,7 +448,7 @@ final readonly class ProofRunIntent
                     $file = $case['file'];
                     $wanted[$file] = isset($wanted[$file]) ? self::unionCase($wanted[$file], $case) : $case;
                     if (in_array($file, $selection->mapped, true)) {
-                        $mapped[$file] = $case['command'];
+                        $mapped[$file][$case['command']] = true;
                     }
                 }
             }
@@ -461,8 +461,13 @@ final readonly class ProofRunIntent
                     continue;
                 }
                 $spec = $this->plan->definition($commit, $file);
-                // A command the selection list names stays, so the batch plan refuses a cases file that declares another one.
-                $case['command'] = $mapped[$file] ?? ProofSelection::declaredCommand($spec);
+                // Every command the selection list names must be the one the file declares; entries collapse by file only after this check.
+                $case['command'] = ProofSelection::declaredCommand($spec);
+                foreach (array_keys($mapped[$file] ?? []) as $named) {
+                    if ($named !== $case['command']) {
+                        throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$named.' has no valid cases.', 409);
+                    }
+                }
                 $ids = array_keys(ProofBatchPlan::population($spec));
                 if (isset($case['only'])) {
                     foreach (array_diff($case['only'], $ids) as $gone) {

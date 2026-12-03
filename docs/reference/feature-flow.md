@@ -74,7 +74,7 @@ Matching rules:
 - Last matching line wins; documentation globs (`**/*.md`, `**/*.mdx`, `**/*.mmd`) stay at the bottom.
 - Unmapped paths fail with `proof.path_unmapped`; malformed lines fail with `proof.selection_invalid`.
 - Renames and deletes match both old and new paths; editing `selection.txt` alone selects nothing.
-- An incomplete GitHub file list, a missing selection list, or `--all` selects every case. Each cases file supplies its command name in `command`.
+- An incomplete GitHub file list, a missing selection list, or `--all` selects every case. Each cases file supplies its command name in `command`. A command that the selection list names for a changed path must match that command, also then; otherwise the proof fails with `proof.selection_invalid`. Two names that resolve to one cases file must both match it.
 
 ### Case-level narrowing
 

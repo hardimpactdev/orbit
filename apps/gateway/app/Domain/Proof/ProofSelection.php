@@ -73,22 +73,23 @@ final readonly class ProofSelection
             }
         }
 
+        // Every explicit mapping keeps its name, also when every cases file is selected, so the batch plan refuses a file that declares another one.
         $cases = [];
-        $discovered = $casesFiles;
-        if ($everything === null) {
-            ksort($commands);
-            foreach ($commands as $command => $path) {
-                $file = self::fileOf($command);
-                if (in_array($file, $casesFiles, true)) {
-                    $cases[] = ['command' => $command, 'file' => $file];
-                } else {
-                    $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
-                }
+        ksort($commands);
+        foreach ($commands as $command => $path) {
+            $file = self::fileOf($command);
+            if (in_array($file, $casesFiles, true)) {
+                $cases[] = ['command' => $command, 'file' => $file];
+            } elseif ($everything === null) {
+                $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
             }
-            $discovered = in_array(self::BatchesFile, $paths, true) ? array_diff($casesFiles, array_column($cases, 'file')) : [];
         }
+        $discovered = $everything !== null || in_array(self::BatchesFile, $paths, true) ? array_diff($casesFiles, array_column($cases, 'file')) : [];
         foreach ($discovered as $file) {
             $cases[] = ['file' => $file];
+        }
+        if ($everything !== null) {
+            usort($cases, static fn (array $a, array $b): int => $a['file'] <=> $b['file']);
         }
         $selected = [];
         foreach ($cases as $case) {
