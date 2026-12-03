@@ -205,6 +205,10 @@ async fn record(
         "launch_cancellation".into(),
         json!({"node_id": caller.id, "request_id": request_id, "requested_at": at}),
     );
+    // PHP encodes an empty stage map as [] after removing the replaced child's stage.
+    if state["launch_stages"].as_array().is_some_and(Vec::is_empty) {
+        state["launch_stages"] = json!({});
+    }
     for (name, fact) in phase.1["data"]["stages"].as_object().into_iter().flatten() {
         if !matches!(fact["status"].as_str(), Some("pending" | "running")) {
             state["launch_stages"][name] = fact.clone();
@@ -403,11 +407,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cancellation_stops_only_its_unstarted_dedicated_wake() -> laravel::Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
+    fn application(file: &tempfile::NamedTempFile) -> laravel::Application {
         let url = format!("sqlite://{}", file.path().display());
-        let application = laravel::Application::configure()
+        laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .with_config(move |config, _| {
                 config.database.add_connection(
@@ -415,13 +417,79 @@ mod tests {
                     laravel::config::database::ConnectionConfig::new(url),
                 );
             })
-            .create();
-        application.scope(async || {
+            .create()
+    }
+
+    const OPERATIONS: &str = "create table operations (id integer primary key, kind text, target_type text, target_id integer,
+        node_id integer, status text, attempts integer, cancel_requested_at text, state text, input text,
+        executor_accepted_us integer, executor_result text, finished_at text, error_code text, current_step text,
+        failed_step text, lock_key text, sequence integer, updated_at text, started_at text, created_at text,
+        result text, triggered_by text)";
+
+    #[tokio::test]
+    async fn cancellation_accepts_empty_php_stages_after_replacement() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
             let db = gateway_db()?;
-            db.query("create table operations (id integer primary key, kind text, target_type text, target_id integer,
-                node_id integer, status text, attempts integer, cancel_requested_at text, state text, input text,
-                executor_accepted_us integer, executor_result text, finished_at text, error_code text, current_step text,
-                failed_step text, lock_key text, sequence integer, updated_at text)").statement().await?;
+            for sql in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "insert into nodes values (2,'device','10.44.0.2','active')",
+                "create table node_roles (node_id integer, role text, status text)",
+                "insert into node_roles values (2,'gateway','active')",
+                "create table conn_profile_bindings (node_id integer, conn_profile_id integer)",
+                "insert into conn_profile_bindings values (2,6)",
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "insert into settings values ('gateway',0,'extension.conn.enabled','1',0)",
+                OPERATIONS,
+            ] {
+                db.query(sql).statement().await?;
+            }
+            for (launch, child, kind, key) in [
+                (1, 3, "instance.create", "create_operation_id"),
+                (2, 4, "instance.wake", "wake_operation_id"),
+            ] {
+                // PHP removes the workspace stage when it admits the replacement child.
+                let state = json!({"launch_stages": [], "launch_instance_id": 9,
+                    "launch_children": {key: {"id": child, "owned": true}}, "launch_retry_requests": []});
+                db.query("insert into operations (id,kind,target_type,target_id,node_id,status,attempts,sequence,input,state)
+                    values (?, 'conn.launch','conn_profile',6,2,'waiting',1,5,'{}',?)")
+                    .bind(launch).bind(state.to_string()).statement().await?;
+                db.query("insert into operations (id,kind,target_type,target_id,node_id,status,attempts,sequence,input,state)
+                    values (?,?,'instance',9,2,'queued',0,1,'{}',?)")
+                    .bind(child).bind(kind).bind(json!({"conn_launch_owner": launch, "wake_executor": true}).to_string())
+                    .statement().await?;
+
+                let cancel_request = || cancel(ConnectInfo("10.44.0.2:0".parse().unwrap()),
+                    Path(launch.to_string()), HeaderMap::new(), Bytes::new());
+                for _ in 0..2 {
+                    let response = cancel_request().await;
+                    assert_eq!(response.status(), StatusCode::ACCEPTED);
+                    let body = laravel::axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                    let reply: Value = serde_json::from_slice(&body)?;
+                    assert_eq!(reply["data"]["phase"], "cancelling");
+                    assert_eq!(reply["data"]["stages"]["cleanup"]["status"], "running");
+                }
+                let (state, sequence): (String, i64) = db.query("select state, sequence from operations where id = ?")
+                    .bind(launch).select_one_as().await?.unwrap();
+                let state: Value = serde_json::from_str(&state)?;
+                assert_eq!(state["launch_stages"]["cleanup"]["status"], "running");
+                assert_eq!(state["launch_children"][key]["id"], child);
+                assert!(state.get("launch_retry_requests").is_none());
+                assert_eq!(sequence, 6);
+                let child_status: String = db.query("select status from operations where id = ?")
+                    .bind(child).scalar().await?.unwrap();
+                assert_eq!(child_status, if kind == "instance.wake" { "cancelled" } else { "queued" });
+            }
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_only_its_unstarted_dedicated_wake() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
+            let db = gateway_db()?;
+            db.query(OPERATIONS).statement().await?;
             db.query(r#"insert into operations (id,kind,target_type,target_id,node_id,status,attempts,state,input,lock_key,sequence)
                 values (4,'instance.wake','instance',9,2,'queued',0,'{"wake_executor":true,"conn_launch_owner":11,"wake_shared":true}',
                     '{"signed_power":true}', 'instance:9',1)"#).statement().await?;

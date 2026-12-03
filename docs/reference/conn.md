@@ -239,6 +239,8 @@ Durable launches (`POST /api/v1/conn/launches`, `GET /api/v1/conn/launches`, `GE
 
 Launches pin child Operation versions at admission, never lock the parent synchronously from inside a child's terminal transaction, and recover missed settlements inside `ReconcileSwampOperations`. Conflicting scope edits return `409 conn.launch_scope_changed`; retrying or cancelling after handoff commits returns `409 conn.launch_handoff_committed`.
 
+Before handoff, you can still cancel while a replacement create or wake is queued. The launch enters cleanup and a repeated cancel returns its current state.
+
 ## Push notifications
 
 iOS push notifications for Conn threads that need attention sit behind `orbit.conn.push` (`ORBIT_CONN_PUSH`, off by default). While the switch is off, every push route returns `conn.push_disabled` (404) and `SendConnPushJob` sends nothing.
