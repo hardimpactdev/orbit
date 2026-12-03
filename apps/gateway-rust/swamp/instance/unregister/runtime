@@ -195,7 +195,8 @@ guest_orbit sh -ec '
     cd "$1"
     printf "tracked\n" > dirty.txt
     git add dirty.txt
-    git -c user.email=fixture@example.test -c user.name=Fixture commit -qm fixture
+    GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z \
+        git -c user.email=fixture@example.test -c user.name=Fixture commit -qm fixture
     printf "dirty\n" >> dirty.txt
     printf "APP_NAME=fixture\n" > .env
     chmod "$2" .env
