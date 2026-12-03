@@ -1,4 +1,6 @@
 //! Shared Route publication checks for Gateway admissions.
+pub mod caddy;
+pub mod certificates;
 pub mod topology;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
@@ -341,18 +343,21 @@ pub async fn capture_publication(
     node: &CaddyNode<'_>,
     sites: &[CaddySite<'_>],
 ) -> laravel::Result<PublicationCapture> {
+    ensure_available(tx, node_id).await?;
+    let caddy = render_caddy(node, sites)?;
+    let root = certificates::PublicRoot::load(&gateway_home()?).await?;
+    Ok(PublicationCapture {
+        caddy,
+        root_certificate: root.pem,
+        root_sha256: root.sha256,
+    })
+}
+
+async fn ensure_available(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<()> {
     if held(tx, node_id).await? {
         return Err(laravel::abort_with(409, "route.publication_held"));
     }
-    let caddy = render_caddy(node, sites)?;
-    let root = gateway_home()?.join("ca/root.pem");
-    let root_certificate = read_root_certificate(&root).await?;
-    let root_sha256 = hex::encode(Sha256::digest(root_certificate.as_bytes()));
-    Ok(PublicationCapture {
-        caddy,
-        root_certificate,
-        root_sha256,
-    })
+    Ok(())
 }
 
 fn gateway_home() -> laravel::Result<PathBuf> {
