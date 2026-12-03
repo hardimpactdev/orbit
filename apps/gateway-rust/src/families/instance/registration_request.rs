@@ -185,7 +185,7 @@ fn normalize_domain(domain: &str) -> String {
         .to_lowercase()
 }
 
-fn valid_root(root: &str, project_type: &str) -> bool {
+pub(super) fn valid_root(root: &str, project_type: &str) -> bool {
     if root == "." {
         return matches!(project_type, "laravel-package" | "node-package");
     }

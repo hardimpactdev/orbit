@@ -10,6 +10,7 @@ mod public;
 mod registration_checkout;
 mod registration_handoff;
 mod registration_process;
+mod registration_public;
 mod registration_request;
 mod registration_response;
 pub(crate) mod registration_route;

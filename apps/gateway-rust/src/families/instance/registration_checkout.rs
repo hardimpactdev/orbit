@@ -293,7 +293,7 @@ fn conflict(code: &'static str, message: &str) -> Answer {
     error(StatusCode::CONFLICT, code, message, json!({}))
 }
 
-fn storage_path(path: &str) -> bool {
+pub(super) fn storage_path(path: &str) -> bool {
     !path.bytes().any(|byte| byte.is_ascii_control())
         && path.strip_prefix('/').is_some_and(|segments| {
             segments
