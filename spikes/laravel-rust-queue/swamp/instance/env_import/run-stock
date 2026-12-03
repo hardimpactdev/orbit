@@ -132,6 +132,7 @@ if [[ $case_name == php_index ]]; then
     "$here/../php_index/transport" prepare "$fixture" "$base" "$revision"
     if [[ $owner == rust ]]; then
         "$here/../php_index/transport" stage-executor "$fixture" "$base" "${MIG_EXECUTOR_BINARY:?}"
+        sha256sum "$MIG_EXECUTOR_BINARY" | cut -d ' ' -f1 | orbit tee "$base/executor-sha256" >/dev/null
     fi
 fi
 status=0
