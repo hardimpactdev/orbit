@@ -8,10 +8,14 @@ use super::{
 };
 use crate::route_engine::invalid;
 
+pub(super) const ELIGIBLE_INSTANCE: &str = "(i.status in ('active','source_resolved') or (i.clone_candidate_id is not null and i.clone_completed_at is null)
+               or (i.status='reserved' and exists (select 1 from instance_runtimes runtime
+                    where runtime.instance_id=i.id and runtime.clone_source_instance_id is not null)))";
+
 #[derive(laravel::db::FromRow)]
 struct CheckoutTarget {
     instance_id: i64,
-    status: String,
+    eligible: i64,
 }
 
 /// Qualify every stored Route before a whole-Node publication. A Node with a Route
@@ -75,14 +79,19 @@ pub(super) async fn websocket(
 }
 
 async fn standalone_site(tx: &mut AnyTransaction<'_>, route: i64) -> laravel::Result<RouteSite> {
-    let targets = tx.query(
-            "select t.instance_id,i.status from route_targets t join instances i on i.id=t.instance_id
+    let sql = format!(
+            "select t.instance_id,case when {ELIGIBLE_INSTANCE} then 1 else 0 end as eligible from route_targets t join instances i on i.id=t.instance_id
              where t.route_id=? order by t.position,t.id",
-        ).bind(route).select_as::<CheckoutTarget>().await?;
+        );
+    let targets = tx
+        .query(&sql)
+        .bind(route)
+        .select_as::<CheckoutTarget>()
+        .await?;
     let [target] = targets.as_slice() else {
         return Err(invalid("caddy.route_catalog_unavailable"));
     };
-    if !matches!(target.status.as_str(), "active" | "source_resolved") {
+    if target.eligible == 0 {
         return Err(invalid("caddy.route_catalog_unavailable"));
     }
     checkout::placed(

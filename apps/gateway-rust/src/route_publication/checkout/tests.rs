@@ -134,7 +134,7 @@ async fn whole_node_keeps_checkout_and_container_sites() -> laravel::Result<()> 
         for sql in [
             "insert into routes values (7,2,'clone.test','app','private',null,null,'active',1,null,null,null,null,null)",
             "insert into route_targets values (7,5,0,2)",
-            "insert into instances values (5,2,1,'/srv/old',null,'8.5',0,5174,'active',null,null,null)",
+            "insert into instances values (5,2,1,'/srv/old',null,'8.5',0,5174,'reserved',null,null,null)",
             "insert into instance_runtimes values (5,4,'10.253.1.5',3801)",
             r#"insert into processes values (1,'instance',5,'active','{"preset":"vp-dev"}')"#,
         ] {
