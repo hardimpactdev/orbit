@@ -32,7 +32,11 @@ jobs:
             set -euo pipefail
             name="$FIXTURE-$BACKEND"
             export FX_FIREWALL_PARITY_BACKEND="$BACKEND"
-            test "$(timeout 115 bash "$BUNDLE/fixture/fx" up "$name")" = "ready $name"
+            if [[ $(timeout 115 bash "$BUNDLE/fixture/fx" up "$name") != "ready $name" ]]; then
+              diagnostic="$FX_ROOT/$name/readiness-failure"
+              if [[ -r $diagnostic ]]; then cat "$diagnostic" >&2; fi
+              exit 1
+            fi
             fx() { bash "$BUNDLE/fixture/fx" "$1" "$name" "${@:2}"; }
             test "$(fx in -- readlink /proc/self/ns/net)" != "$(readlink /proc/self/ns/net)"
             test "$(fx target -- readlink /proc/self/ns/net)" != "$(fx in -- readlink /proc/self/ns/net)"
