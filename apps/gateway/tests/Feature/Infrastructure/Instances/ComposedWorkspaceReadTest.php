@@ -811,6 +811,7 @@ it('keeps main\'s result above 5,000 exclusions the copy holds, dropping those a
     $reached = collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
         ->filter(fn (array $query): bool => isset($query['reached']));
     expect($main['state'])->toBe('dirty')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
+    expect(file_get_contents($this->folder.'/argv.log'))->toContain('"rev-list", "--ignore-missing", "--not", "--remotes", "--stdin"');
 });
 
 it('reads not_a_repository above 5,000 held exclusions none of which another reaches, the named difference from main', function (): void {

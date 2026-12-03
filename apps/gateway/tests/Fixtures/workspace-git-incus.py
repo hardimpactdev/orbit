@@ -30,14 +30,18 @@ prefix = ["exec", "--project", args[2], "--mode=non-interactive", args[4], "--",
 assert args[:len(prefix)] == prefix and args[7].isdecimal(), args
 fixed = {"for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/stash", "log", "-g", "-z", "--format=%H %gd: %gs",
          "status", "--porcelain=v1", "--untracked-files=all", "--no-renames",
-         "symbolic-ref", "-q", "--short", "HEAD", "rev-list", "--ignore-missing", "--no-walk", "--not", "--remotes", "rev-parse", "--is-inside-work-tree"}
+         "symbolic-ref", "-q", "--short", "HEAD", "rev-list", "--ignore-missing", "--no-walk", "--not", "--remotes", "--stdin", "rev-parse", "--is-inside-work-tree"}
 for argument in args[len(prefix):]:
     if argument not in fixed and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", argument):
         sys.exit(99)
 container = containers[args[4]]
 time.sleep(container.get("sleep", 0))
 command = ["git", "-c", "core.hooksPath=/dev/null", "--no-optional-locks", "-C", container["repo"], *args[len(prefix):]]
+revision_input = sys.stdin.buffer.read() if "--stdin" in command else b""
+if revision_input and any(not re.fullmatch(rb"\^?(?:[a-f0-9]{40}|[a-f0-9]{64})", line)
+                          for line in revision_input.splitlines()):
+    sys.exit(99)
 result = subprocess.run(command, env={"PATH": "/usr/bin:/bin", "HOME": str(fixture), "GIT_CONFIG_NOSYSTEM": "1"},
-                        stdin=subprocess.DEVNULL, capture_output=True, check=False)
+                        input=revision_input, capture_output=True, check=False)
 sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
