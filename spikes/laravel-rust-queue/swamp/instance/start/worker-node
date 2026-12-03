@@ -33,7 +33,7 @@ NFT
         while read -r library source; do
             [[ $library =~ ^[A-Za-z0-9._+-]+$ && $source == /* ]]
             if ! inc exec "$guest" -- test -r "$source"; then
-                inc file push --uid 0 --gid 0 --mode 0644 "$source" "$guest/usr/local/lib/$library"
+                inc file push --uid 0 --gid 0 --mode 0644 "$(readlink -f -- "$source")" "$guest/usr/local/lib/$library"
             fi
         done < <(ldd /usr/sbin/nft | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}')
         inc file push --uid 0 --gid 0 --mode 0755 /usr/sbin/nft "$guest/usr/sbin/nft"
