@@ -2199,6 +2199,8 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
 
+A stop uses at most 30 seconds for graceful shutdown and reserves part of the order budget for a forced stop and final state read. If graceful shutdown fails, the executor reads the instance again and forces it off only if it is still running and non-ephemeral.
+
 ##### The socket inside a root
 
 `incus.instance.ensure` and `incus.instance.read` also take `socket_root` (feature `incus.socket_root`): an absolute Node folder, such as another Incus's instance root, under which `socket` is resolved. The Gateway sends the paths of Incus's own layout, `/var/lib/incus/containers/<project>_<name>/rootfs` and `/var/lib/incus/unix.socket`. The Rust code holds no root path; its only fixed path is Incus's own default socket, `/var/lib/incus/unix.socket`, which an order without `socket` takes, inside the root when it names one.

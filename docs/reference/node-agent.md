@@ -100,6 +100,8 @@ A Docker-enabled executor that supports guarded removal lists `docker.container.
 
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
+The Instance executor bounds graceful container shutdown and forces a still-running guest off if the grace period expires. Its checkout action waits for guest exec before running Git. [Executor action contracts](/reference/executor#the-incus-family)
+
 Host checkout cleanup uses `git.worktree.others_page` to observe ignored paths and directory boundaries. Each `git.cleanup_entry` order changes one untracked entry under the worktree lock.
 
 The action report also lists guarded file reads, downloads, WireGuard observations, and guest unit controls. [Executor action contracts](/reference/executor#primitives)

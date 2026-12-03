@@ -834,11 +834,11 @@
 - name: Stop the container
   tags: [stop]
   when: phase == 'stop' and container_read.rc == 0 and (container_read.stdout | from_json).status == 'Running'
-  block:
+  block: &bounded_container_stop
     - name: Give the container 30 seconds to stop
       ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '32'] + incus_project + ['stop', '--timeout', '30', container.name] }}" }
       changed_when: true
-  rescue:
+  rescue: &force_container_stop
     - name: Read the container after graceful shutdown failed
       ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '5', 'incus', 'query', '--', '/1.0/instances/' ~ container.name ~ '?project=' ~ container.project] }}" }
       register: stop_readback
@@ -1909,8 +1909,8 @@
       changed_when: false
     - name: Stop the container
       when: (restore_read.stdout | from_json).status == 'Running'
-      ansible.builtin.command: { argv: "{{ incus_project + ['stop', '--timeout', '30', container.name] }}" }
-      changed_when: true
+      block: *bounded_container_stop
+      rescue: *force_container_stop
     - name: Restore the container to the newest seed
       ansible.builtin.command: { argv: "{{ incus_project + ['snapshot', 'restore', container.name, restore_seed] }}" }
       changed_when: true
