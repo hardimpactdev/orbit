@@ -147,6 +147,13 @@ for owner in "${legs[@]}"; do
     guest=("${target[@]}" incus exec "instance-$instance" --project orbit-instances -- runuser -u agent --)
     head=$("${guest[@]}" git -C /srv/workspace rev-parse HEAD)
     tree=$("${guest[@]}" git -C /srv/workspace rev-parse 'HEAD^{tree}')
+    incus_guest=("${target[@]}" incus exec "instance-$instance" --project orbit-instances --)
+    "${incus_guest[@]}" install -d /opt/orbit-agent/current/agent/bin /opt/orbit-runtime/current/bin
+    tar -C /opt/orbit-agent/current/agent -cf - conn-server |
+        "${incus_guest[@]}" tar -xf - -C /opt/orbit-agent/current/agent
+    "${incus_guest[@]}" ln -s ../conn-server/conn-server-0.7.0-linux-x64/conn-server /opt/orbit-agent/current/agent/bin/conn-server
+    "${incus_guest[@]}" sh -ec 'cat >"$1"; chmod 755 "$1"' _ /opt/orbit-agent/current/agent/bin/codex <"$(readlink -f "$(command -v codex)")"
+    "${incus_guest[@]}" sh -ec 'cat >"$1"; chmod 755 "$1"' _ /opt/orbit-runtime/current/bin/node <"$(readlink -f "$(command -v node)")"
     thread=$(cat /proc/sys/kernel/random/uuid)
     "${target[@]}" incus exec "instance-$instance" --project orbit-instances -- install -d -o agent -g agent /home/agent/turn-fixture
     for fixture_file in provider.py guest; do

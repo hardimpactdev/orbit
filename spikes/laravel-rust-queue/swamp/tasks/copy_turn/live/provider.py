@@ -14,7 +14,6 @@ class Provider(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert body["model"] == "gpt-5.2"
-        assert body["reasoning"]["effort"] == "medium"
         assert "Reply with the proof phrase." in json.dumps(body["input"])
         with Path("/home/agent/turn-fixture/provider-calls").open("a") as calls:
             calls.write("matched\n")

@@ -19,6 +19,13 @@ use Illuminate\Contracts\Console\Kernel;
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
+set_exception_handler(static function (Throwable $failure): never {
+    fwrite(STDERR, get_class($failure).' at line '.$failure->getLine()."\n");
+    if ($failure instanceof PDOException && preg_match('/(?:NOT NULL|UNIQUE) constraint failed: [a-z_.]+/', $failure->errorInfo[2] ?? '', $matches)) {
+        fwrite(STDERR, $matches[0]."\n");
+    }
+    exit(1);
+});
 [$script, $action, $base] = $argv;
 
 if ($action === 'reconcile') {
@@ -82,7 +89,7 @@ $copy = new Instance([
 $copy->id = $fixture['instance'];
 Instance::withoutEvents(fn () => $copy->save());
 $copy->runtime()->create([
-    'node_id' => 210, 'container_server' => 'conn', 'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$copy->id,
+    'node_id' => 210, 'container_server' => 'conn', 't3_port' => 3901, 'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$copy->id,
     'bridge_address' => '10.253.1.10', 'runtime_version' => 'proof', 'agent_version' => 'proof', 'power_state' => 'running',
 ]);
 $group->taskable()->associate($copy);

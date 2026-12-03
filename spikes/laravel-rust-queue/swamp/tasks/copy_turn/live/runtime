@@ -19,7 +19,7 @@ cleanup() {
         printf 'turn leg failed: %s\n' "$owner" >&2
         for log in "$base"/*.log; do
             printf '%s\n' "${log##*/}" >&2
-            grep -oE 'AssertionError.{0,100}|RuntimeException|TypeError|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|systemd\.[a-z_.]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
+            grep -oE 'AssertionError.{0,100}|[A-Za-z]+Exception at line [0-9]+|(NOT NULL|UNIQUE) constraint failed: [a-z_.]+|RuntimeException|TypeError|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|systemd\.[a-z_.]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
         done
         if [[ -f "$base/swamp-worker.log" ]]; then
             grep -oE '[a-zA-Z0-9_./ -]{0,80}: (No such file or directory|Permission denied)|fatal: [[:alpha:] .-]{1,70}' "$base/swamp-worker.log" | sort -u >&2 || true
