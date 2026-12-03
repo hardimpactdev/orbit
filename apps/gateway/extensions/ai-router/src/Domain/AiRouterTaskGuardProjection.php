@@ -36,7 +36,8 @@ final readonly class AiRouterTaskGuardProjection implements DirectOperationProje
             $engine = ValidatedData::object($current->state['engine'] ?? []);
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $status = $outcome['status'] ?? null;
-            if ($current->kind !== RustAiRouterTaskGuardAdmission::Kind || $current->lock_key === null
+            if (! in_array($current->kind, [RustAiRouterTaskGuardAdmission::Kind, AiRouterModelForwarder::Kind], true)
+                || $current->lock_key === null
                 || data_get($engine, 'receipt_plan.fence') !== $current->lock_key
                 || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {

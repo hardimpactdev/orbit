@@ -197,9 +197,14 @@ it('installs the same task guard service as the stock apply phase', function ():
     expect(file_get_contents(base_path('extensions/ai-router/resources/task-guard.service')))->toBe($stock);
 });
 
-it('projects the Rust guard receipt through the stock result and releases its fence', function (): void {
+it('projects AI Router receipts through the stock result and releases their fence', function (?string $forwarderOrigin): void {
     guardRouter();
     $operation = app(AdmitAiRouterTaskGuardAction::class)->execute(triggeredBy: 'test');
+    if ($forwarderOrigin !== null) {
+        $input = $operation->input;
+        $input['intent']['forwarder']['origin'] = $forwarderOrigin;
+        $operation->forceFill(['kind' => 'ai_router.model_forwarder', 'input' => $input]);
+    }
     $now = now()->getTimestampMs();
     $operation->forceFill(['state' => [
         'swamp_run_id' => 'engine-'.$operation->id,
@@ -215,6 +220,9 @@ it('projects the Rust guard receipt through the stock result and releases its fe
     app(AiRouterTaskGuardProjection::class)->applyReceipt($operation);
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
-        ->and($operation->result)->toBe(['origin' => 'http://10.44.0.3:8318'])
+        ->and($operation->result)->toBe(['origin' => $forwarderOrigin ?? 'http://10.44.0.3:8318'])
         ->and($operation->lock_key)->toBeNull();
-});
+})->with([
+    'task guard' => [null],
+    'model forwarder' => ['http://10.44.0.4:8319'],
+]);

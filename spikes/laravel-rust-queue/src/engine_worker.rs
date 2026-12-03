@@ -72,6 +72,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "analytics.update.r1",
         "analytics.enable.r1",
         "ai_router.task_guard.r1",
+        "ai_router.model_forwarder.r1",
         crate::families::instance_fleet::complete::PLAN,
         crate::families::instance_fleet::peer_dns::PLAN,
         crate::families::node_tool::worker_known_hosts::PLAN,
