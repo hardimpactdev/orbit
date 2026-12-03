@@ -109,6 +109,54 @@ def capture(path):
     return orbit, finals, progress
 
 
+
+def project_capture(path):
+    requests, operations = {}, {}
+    for line in (path / "projects").read_text().splitlines():
+        action, attempt, request, identifier = line.split()
+        requests[request] = (action, attempt)
+        operations[int(identifier)] = action
+    publishers = Counter()
+    for line in (path.parents[2] / "publishers").read_text().splitlines():
+        _, runtime, notice = line.split(" ", 2)
+        publishers[runtime, *json.loads(notice)] += 1
+    frames = []
+    for frame in lines(path / "frames.jsonl"):
+        event = frame["event"]
+        payload = json.loads(frame["data"])
+        identifier = payload["id"]
+        data = payload["data"]
+        if event == "operation.created" and identifier in operations:
+            action, attempt = operations[identifier], "no"
+            data["id"] = payload["id"] = action
+        elif event.startswith("activity.") and data["request_id"] in requests:
+            action, attempt = requests[data["request_id"]]
+            data["request_id"] = f"{action}-{attempt}"
+            data["id"] = payload["id"] = f"activity-{action}-{attempt}"
+            data["occurred_at"] = "timestamp"
+            if data["duration_ms"] is not None:
+                assert type(data["duration_ms"]) is int
+                data["duration_ms"] = 0
+        else:
+            continue
+        assert frame["channel"] == "private-orbit", frame
+        publisher = frame["channel"].removeprefix("private-"), event, identifier, data.get("sequence")
+        assert publishers[path.name, *publisher] == 1, (path, publisher)
+        other = "php" if path.name == "rust" else "rust"
+        assert not publishers[other, *publisher], (path, "two publishers", publisher)
+        payload["at"] = "timestamp"
+        frames.append((action, attempt, event, payload))
+
+    for action in ("inspect", "routine"):
+        for attempt in ("no", "yes"):
+            names = [event for name, replay, event, _ in frames if (name, replay) == (action, attempt)]
+            expected = ["activity.created", "activity.updated"]
+            if attempt == "no":
+                expected.insert(1, "operation.created")
+            assert names == expected, (path, action, attempt, names)
+    return frames
+
+
 def transitions(updates):
     return [transition for transition, _ in groupby(
         (row["data"]["status"], row["data"]["current_step"]) for row in updates
@@ -136,4 +184,9 @@ for stock, routed in samples:
         assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
         for row in actual:
             assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
+for path in sorted((base / "project").glob("[0-9]*")):
+    php_project = project_capture(path / "php")
+    rust_project = project_capture(path / "rust")
+    assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
+print("project-admission-broadcast-parity=matched")
 print("broadcast-parity=matched replay=matched unauthorized=denied")

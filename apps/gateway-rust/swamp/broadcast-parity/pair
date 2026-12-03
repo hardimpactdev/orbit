@@ -56,6 +56,54 @@ fwrite(STDERR, "Node 3 did not report ufw.ensure_rule.\n");
 exit(1);
 PHP
 
+project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+App\Domain\Nodes\SwampNode::id();
+$project = App\Models\Project::query()->create([
+    'name' => 'Broadcast parity', 'slug' => 'broadcast-parity',
+    'repository_url' => 'https://github.com/example/orbit-broadcast-parity',
+    'default_branch' => 'main', 'task_check' => 'check', 'root' => '.', 'maintenance' => true,
+]);
+echo $project->id;
+PHP
+)
+test "$project" -gt 0
+
+cleanup_project() {
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" ORBIT_PROOF_PROJECT="$project" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$id = (int) getenv('ORBIT_PROOF_PROJECT');
+Illuminate\Support\Facades\DB::transaction(static function () use ($id): void {
+    App\Models\Operation::query()->where('target_type', 'project')->where('target_id', $id)->delete();
+    App\Models\Project::query()->whereKey($id)->delete();
+});
+PHP
+}
+
+capture_project() {
+    local action request key operation replay id
+    for action in inspect routine; do
+        key=$(cat /proc/sys/kernel/random/uuid)
+        operation=
+        for replay in no yes; do
+            request=$(cat /proc/sys/kernel/random/uuid)
+            expect_status 202 "/api/v1/projects/$project/maintenance/$action" \
+                -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+                -H "X-Orbit-Request-Id: $request" --data '{}'
+            id=$(field data id)
+            if [[ $replay == no ]]; then operation=$id; fi
+            test "$operation" = "$id"
+            printf '%s %s %s %s\n' "$action" "$replay" "$request" "$id" >>"$capture/projects"
+        done
+    done
+}
+
 systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
 horizon_paused=1
 
@@ -66,7 +114,7 @@ capture_leg() {
     rollback=
     install -d -o orbit -g orbit -m 0700 "$capture"
     if [[ $leg == rust ]]; then
-        cache_config firewall
+        cache_config firewall,project
     else
         cache_config ''
     fi
@@ -154,6 +202,31 @@ for replicate in 1 2 3; do
     mkdir "$proof/$replicate"
     capture_leg "$replicate" php
     capture_leg "$replicate" rust
+done
+
+
+capture_project_leg() {
+    local replicate=$1 leg=$2
+    local capture="$proof/project/$replicate/$leg"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    if [[ $leg == rust ]]; then cache_config project; else cache_config ''; fi
+    systemctl restart "$web"
+    wait_web
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    wait_file "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    capture_project
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+for replicate in 1 2 3; do
+    capture_project_leg "$replicate" php
+    capture_project_leg "$replicate" rust
 done
 
 journalctl --sync

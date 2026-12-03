@@ -33,6 +33,7 @@ chown orbit:orbit "$proof"
 chmod 0700 "$proof"
 
 cleanup() {
+    if declare -F cleanup_project >/dev/null; then cleanup_project; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
     if [[ ${reverb_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-websocket.service || true; fi

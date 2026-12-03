@@ -214,6 +214,22 @@ it('returns a socket outage without writing Activity for a route that opted out'
         ->and(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
 });
 
+it('forwards Project maintenance operations and keeps Project reads on PHP', function (): void {
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    foreach (['inspect', 'routine'] as $action) {
+        $path = '/api/v1/projects/901/maintenance/'.$action;
+        $this->postJson($path, [], ['Idempotency-Key' => 'project-retry'])
+            ->assertAccepted()->assertJsonPath('data.id', 77);
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), $path)
+            && $request->hasHeader('Idempotency-Key', 'project-retry')
+            && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
+    }
+    $this->getJson('/api/v1/projects/901')->assertNotFound();
+    Http::assertSentCount(2);
+});
+
 it('passes form bytes and query independently', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));

@@ -61,6 +61,9 @@ final readonly class RouteRustFamily
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
+
+            'project:maintenance:inspect' => ['project', 'project.detect'],
+            'project:maintenance:routine' => ['project', 'project.routine'],
         ],
     ];
 
