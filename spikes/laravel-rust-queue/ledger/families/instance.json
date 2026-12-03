@@ -679,7 +679,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "a8a167138fa19ef653dcd958b06f4db7a95cfe84",
+        "commit": "489d42955ac6334e853c6f6b1d10896a90281a95",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/rollback.rs"
@@ -703,9 +703,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/rollback/evidence/retained-pair.json",
           "notes": "Both PHP and Rust legs exercised the ordinary public Rollback API on independently sealed AppProd releases with real Caddy and FrankenPHP. The Rust leg records durable mutation and signed read milestones separately.",
           "php_vs_rust_parity": true,
-          "run_id": "ff549e27-e5e0-403b-aad3-fcb6fabd1c2d",
+          "run_id": "c80f1954-74be-409b-af7a-0c0adba18430",
           "verdict": "passed",
-          "verified_at": "2026-12-03T02:13:30Z",
+          "verified_at": "2026-12-03T02:19:13Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/rollback/proof.yaml"
         }
       ]
