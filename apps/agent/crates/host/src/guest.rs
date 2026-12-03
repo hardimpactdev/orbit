@@ -260,6 +260,18 @@ impl Guest {
         self.uts.as_fd()
     }
 
+    /// The init's network namespace, opened from its pinned process directory.
+    pub(crate) fn network(&self) -> Result<OwnedFd, String> {
+        let namespace = rustix::fs::openat(&self.process, "ns/net", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|error| error.to_string())?;
+        let guest = rustix::fs::fstat(&namespace).map_err(|error| error.to_string())?;
+        let node = rustix::fs::stat("/proc/self/ns/net").map_err(|error| error.to_string())?;
+        if (guest.st_dev, guest.st_ino) == (node.st_dev, node.st_ino) {
+            return Err("the network namespace is the executor's own".to_owned());
+        }
+        Ok(namespace)
+    }
+
     /// The init PID, its kernel start time and its UTS namespace during this host boot.
     pub(crate) fn identity(&self) -> Result<(u32, u64, u64), String> {
         let stat = bounded_read(&self.process, "stat", 4096)?;

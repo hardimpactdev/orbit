@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Actions;
 
+use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
@@ -23,6 +24,7 @@ use Orbit\Extensions\Conn\Data\ConnLaunchRequestData;
 use Orbit\Extensions\Conn\Data\ConnLaunchSnapshot;
 use Orbit\Extensions\Conn\Domain\ConnInstanceNames;
 use Orbit\Extensions\Conn\Domain\ConnLaunchAccess;
+use Orbit\Extensions\Conn\Domain\ConnLaunchRustSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchState;
 use Orbit\Extensions\Conn\Domain\ConnThreadProjects;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
@@ -40,6 +42,7 @@ final readonly class AdmitConnLaunchAction
         private OperationStore $store,
         private Encrypter $encrypter,
         private ConnLaunchSnapshot $snapshot,
+        private ConnLaunchRustSettlement $rustSettlement,
     ) {}
 
     /** @return array<string, mixed> */
@@ -81,6 +84,8 @@ final readonly class AdmitConnLaunchAction
                 $project = Project::query()->findOrFail($input->projectId);
                 $instance = $this->target($caller, $project, $input);
                 $new = $input->targetKind === 'new';
+                $rustSocket = ! $new && $instance->runtime?->container_server === ContainerServer::Conn
+                    ? $this->rustSettlement->socketFor($instance->node_id, $input) : null;
 
                 $operation = $this->store->create($kind, ConnLaunchAccess::Target, $profileId,
                     $instance->node_id, [
@@ -93,7 +98,8 @@ final readonly class AdmitConnLaunchAction
                         ...($new ? ['default_instance_id' => $instance->id, 'target_name' => $input->name] : ['instance_id' => $instance->id]),
                     ], 'node:'.$caller->id, $requestId);
                 ConnLaunchIntent::query()->create(['operation_id' => $operation->id, 'request' => $input->privateRequest()]);
-                $this->store->change($operation, ['state' => ['launch_phase' => 'preparing']]);
+                $this->store->change($operation, ['state' => ['launch_phase' => 'preparing',
+                    ...($rustSocket === null ? [] : ['launch_settlement_socket' => $rustSocket])]]);
                 ReconcileSwampOperations::dispatch()->afterCommit();
 
                 return $operation;

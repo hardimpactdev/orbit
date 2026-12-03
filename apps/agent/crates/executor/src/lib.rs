@@ -87,7 +87,10 @@ impl Run for Families {
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
+            Action::ConnGuestProjectInspect => host(order, orbit_executor_host::guest_project_inspect, json),
             Action::ConnGuestSessionIssue => host(order, orbit_executor_host::guest_session_issue, json),
+            Action::ConnGuestThreadRead => conn_message(order, orbit_executor_host::guest_thread_read),
+            Action::ConnGuestThreadSend => conn_message(order, orbit_executor_host::guest_thread_send),
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
@@ -613,6 +616,31 @@ fn host<T>(
         },
         answer,
     )
+}
+
+/// A Conn thread order's private envelope stays scoped to its exact signed identity.
+fn conn_message(
+    order: &VerifiedOrder,
+    primitive: fn(&orbit_executor_host::NodeSystem, &VerifiedOrder, &str) -> Result<serde_json::Value, orbit_executor_host::Failure>,
+) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let key = conn_recipient_path();
+    primitive(&system, order, key.to_str().expect("fixed key path is UTF-8")).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+            Outcome::failed(failure.code)
+        },
+        json,
+    )
+}
+
+fn conn_recipient_path() -> std::path::PathBuf {
+    std::path::Path::new(KEYS_PATH).with_file_name("conn.key")
+}
+
+fn conn_recipient_fingerprint() -> Option<String> {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::guest_thread_recipient(&system, conn_recipient_path().to_str()?)
 }
 
 /// Database credentials are opened only with the executor's local encryption identity.

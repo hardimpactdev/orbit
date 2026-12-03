@@ -3,9 +3,7 @@
   "family": "executor",
   "operations": {
     "executor.power_proof": {
-      "blockers": [
-        "Shark instance 4271 and its nested Gateway expose no /dev/kvm, and the nested Incus inventory has no VMs. The required disposable swap-backed sleep pair with T3 and Vite could not be provisioned. See swamp/executor/power_proof/evidence/shark-preflight.json."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
         "approved_by": "delegated-parent",
@@ -13,7 +11,7 @@
         "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-power-proof-review.md",
         "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/executor-power-proof.mmd",
         "revision": "R2",
-        "scope_notes": "One managed sleep on an owned swap-backed clone. Retain stock Reverb delivery, result listener, waiter and fixture-owned cleanup. Wake, discard and product power stay outside this seam.",
+        "scope_notes": "One managed sleep on an owned swap-backed clone. Retain stock Reverb delivery, result listener, waiter and fixture-owned cleanup. Wake, discard and product power stay outside this seam. Nick accepted the passing executor-gateway-transition-* component Swamp proofs because Shark lacks KVM and a qualifying swap-backed sleep fixture. Live paired PHP/Rust coverage remains unverified.",
         "status": "approved"
       },
       "family": "executor",
@@ -29,7 +27,7 @@
         "uses_orbit_nats": false
       },
       "kind": "executor.power_proof",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "executor-power-proof-stock-php",
@@ -44,7 +42,7 @@
         {
           "case_id": "executor-gateway-transition-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component.json",
-          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "f8a3a06c-e21b-4ee7-860d-8b1a4085bbf0",
           "verdict": "passed",
@@ -54,7 +52,7 @@
         {
           "case_id": "executor-gateway-transition-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/component-e456184dbb.json",
-          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite.",
+          "notes": "Exact Gateway terminal transitions with simulated receipts in isolated SQLite. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
           "verdict": "passed",
@@ -64,7 +62,7 @@
         {
           "case_id": "executor-gateway-transition-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-4.json",
-          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent.",
+          "notes": "Five PHP and Rust SQLite settlements matched through the managed PHP entry point with synthetic waiter results. No executor order was sent. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "aafa01bf-dbf3-4704-9462-626794e5fe04",
           "verdict": "passed",
@@ -74,7 +72,7 @@
         {
           "case_id": "executor-gateway-transition-wave-6b",
           "evidence_path": "spikes/laravel-rust-queue/swamp/executor/gateway-parity/evidence/wave-6b.json",
-          "notes": "Five matching Gateway SQLite transitions with simulated waiter results.",
+          "notes": "Five matching Gateway SQLite transitions with simulated waiter results. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "bc491f7f-749d-49c0-bc48-08a5ba48703c",
           "verdict": "passed",
@@ -185,5 +183,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:11:51Z"
+  "updated_at": "2026-12-02T23:19:13.095Z"
 }

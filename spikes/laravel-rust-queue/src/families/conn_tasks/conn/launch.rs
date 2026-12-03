@@ -13,11 +13,6 @@ struct Attempt {
     parent: i64,
     child: i64,
     run: String,
-    environment: String,
-    incarnation: String,
-    project: String,
-    thread: String,
-    message: String,
 }
 
 #[derive(Deserialize)]
@@ -39,16 +34,8 @@ impl Attempt {
         self.parent > 0
             && self.child > 0
             && self.parent != self.child
-            && [
-                &self.run,
-                &self.environment,
-                &self.incarnation,
-                &self.project,
-                &self.thread,
-                &self.message,
-            ]
-            .into_iter()
-            .all(|value| !value.is_empty() && value.len() <= 1024)
+            && !self.run.is_empty()
+            && self.run.len() <= 128
     }
 
     fn settle(
@@ -112,11 +99,6 @@ mod tests {
             parent: 10,
             child: 11,
             run: "run".into(),
-            environment: "env".into(),
-            incarnation: "witness.1".into(),
-            project: "project".into(),
-            thread: "thread".into(),
-            message: "message".into(),
         };
         let observed = |attempt| {
             Some(Acceptance {
@@ -136,7 +118,7 @@ mod tests {
         assert_eq!(
             expected.settle(
                 observed(Attempt {
-                    incarnation: "witness.2".into(),
+                    run: "other-run".into(),
                     ..expected.clone()
                 }),
                 true,

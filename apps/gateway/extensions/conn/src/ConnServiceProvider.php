@@ -85,6 +85,7 @@ final class ConnServiceProvider extends ExtensionServiceProvider
 
     public function register(): void
     {
+        $this->mergeConfigFrom(__DIR__.'/../config/launch.php', 'conn_launch');
         $this->contribute(DirectOperationContribution::class, ConnDirectOperations::class);
         $this->contribute(OperationSecretSource::class, ConnLaunchDispatchSource::class);
         $this->contribute(OperationRecordCoordinator::class, ConnLaunchSettlement::class);
