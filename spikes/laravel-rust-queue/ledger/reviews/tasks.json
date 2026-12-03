@@ -1,12 +1,10 @@
 {
   "schema_version": 1,
   "family": "tasks",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-03T02:51:58Z",
-  "commit": "3dde52445f20a1118ee73359e65766698e89214c",
-  "blocking_findings": [
-    "Routed publish repeatedly refuses drafts when the checked copy adds docs waiver lines. Stock publishes the waiver-adjusted body."
-  ],
-  "notes": "Re-review confirmed the prior fixes. Publish must preserve stock behavior for a checked waiver-adjusted body."
+  "reviewed_at": "2026-12-03T03:04:32Z",
+  "commit": "fa5bdc371d03242e21a0095d5b760a94320ea553",
+  "blocking_findings": [],
+  "notes": "Re-review approved the durable publish waiver handoff. Paired proof matched one push and waiver edit, keyed replay, grant retirement, and zero leftovers."
 }
