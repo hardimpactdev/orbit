@@ -47,6 +47,7 @@ pub(crate) struct Input {
     pub(crate) wake: bool,
     pub(crate) serving_nodes: Vec<i64>,
     pub(crate) ingress: Option<i64>,
+    pub(crate) readonly_vpn: Option<VpnCapture>,
     pub(crate) before: Snapshot,
     pub(crate) after: Snapshot,
     pub(crate) previous_leaf: Option<RouteLeaf>,
@@ -62,9 +63,18 @@ pub(crate) struct Snapshot {
     /// Versions are in the renderer's order, with the whole pool file for each.
     pub(crate) pools: Vec<(String, String)>,
     pub(crate) dns: Option<Raw>,
+    #[serde(default)]
+    pub(crate) certificate_scopes: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
+pub(crate) struct VpnCapture {
+    pub(crate) ssh: Ssh,
+    pub(crate) before: Snapshot,
+    pub(crate) after: Snapshot,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Caddy {
     pub(crate) content: String,
     pub(crate) version: String,
@@ -162,29 +172,62 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         php_snapshot(&sparse_pools[0], user)?,
         php_snapshot(&sparse_pools[1], user)?,
     ];
-    let (caddy_indexes, caddy_artifacts) = intern(sparse_caddy);
-    let (pool_indexes, pool_artifacts) = intern(pool_artifacts);
+    let mut caddy_artifacts = Vec::new();
+    let mut pool_artifacts_out = Vec::new();
+    let mut dns_artifacts = Vec::new();
+    let vpn = input.readonly_vpn.as_ref();
+    let mut vpn_publication = None;
+    if let Some(vpn) = vpn.filter(|vpn| vpn.ssh.target.node_id < node) {
+        vpn_publication = Some(capture_vpn(
+            vpn,
+            node,
+            input.ssh.control_node_id,
+            &mut caddy_artifacts,
+            &mut pool_artifacts_out,
+            &mut dns_artifacts,
+        )?);
+    }
+    let caddy_indexes = sparse_caddy.map(|artifact| intern(&mut caddy_artifacts, artifact));
+    let pool_indexes = pool_artifacts.map(|artifact| intern(&mut pool_artifacts_out, artifact));
     let [before, after] = [0, 1].map(|index| ArtifactIndexes {
         caddy: caddy_indexes[index],
         php: pool_indexes[index],
         dns: None,
     });
-    let connection = object! {
-        "nodeHost": input.ssh.target.host, "nodeUser": user,
-        "nodePort": input.ssh.target.port, "nodeIdentityFile": input.ssh.identity_file, "become": true
-    };
-    let publication = |direction: &str| -> laravel::Result<Raw> {
-        Ok(object! {
-            "index": 0, "node_id": node, "user": user, "serves_routes": true,
-            "control_node_id": input.ssh.control_node_id, "host_keys": input.ssh.target.host_keys,
-            "connection": connection, "prepared": after, "withdrawn": after, "after": after,
-            "before": before, "direction": direction
-        })
+    if let Some(vpn) = vpn.filter(|vpn| vpn.ssh.target.node_id >= node) {
+        vpn_publication = Some(capture_vpn(
+            vpn,
+            node,
+            input.ssh.control_node_id,
+            &mut caddy_artifacts,
+            &mut pool_artifacts_out,
+            &mut dns_artifacts,
+        )?);
+    }
+    let connection = connection(&input.ssh)?;
+    let mut publication_nodes = vec![node];
+    if let Some(vpn) = vpn {
+        publication_nodes.push(vpn.ssh.target.node_id);
+        publication_nodes.sort_unstable();
+    }
+    let publications = |direction: &str| -> laravel::Result<Vec<Raw>> {
+        publication_nodes
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                if *id == node {
+                    publication(index, &input.ssh, true, &before, &after, direction)
+                } else {
+                    let (vpn, state) = vpn.zip(vpn_publication.as_ref()).ok_or_else(unavailable)?;
+                    publication(index, &vpn.ssh, false, state, state, direction)
+                }
+            })
+            .collect()
     };
     let scope = object! { "node_id": node, "scope": leaf.placement.scope };
     let summary = |has_leaf: bool| -> laravel::Result<Raw> {
         Ok(object! {
-            "route_id": input.route, "domain": input.domain, "node_ids": [node],
+            "route_id": input.route, "domain": input.domain, "node_ids": publication_nodes,
             "certificate_scopes": has_leaf.then_some(&scope).into_iter().collect::<Vec<_>>()
         })
     };
@@ -202,17 +245,17 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     };
     let forward = object! {
         "routes": [summary(true)?], "certificates": [&leaf_data], "url_writes": EMPTY,
-        "publications": [publication("forward")?], "prepare_certificates": EMPTY,
+        "publications": publications("forward")?, "prepare_certificates": EMPTY,
         "cleanup": EMPTY, "retire_lan": EMPTY, "lan": EMPTY, "retire_ingress": EMPTY, "ingress": EMPTY
     };
     let restore = object! {
         "routes": [summary(prior_data.is_some())?], "certificates": prior_data.iter().collect::<Vec<_>>(),
-        "url_writes": EMPTY, "publications": [publication("restore")?],
+        "url_writes": EMPTY, "publications": publications("restore")?,
         "cleanup": prior_data.is_none().then_some(&cleanup).into_iter().collect::<Vec<_>>(),
         "retire_lan": EMPTY, "lan": EMPTY, "retire_ingress": EMPTY, "ingress": EMPTY
     };
     let artifacts = object! {
-        "caddy": caddy_artifacts, "php": pool_artifacts, "dns": EMPTY
+        "caddy": caddy_artifacts, "php": pool_artifacts_out, "dns": dns_artifacts
     };
     let mutations = object! { "schema_version": 2, "artifacts": artifacts, "forward": forward, "restore": restore };
 
@@ -247,16 +290,37 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         "certificates": [&leaf_data], "lan": EMPTY, "publications": [prepare_publication],
         "probes": EMPTY, "renders": prepare_render, "upstream_firewalls": EMPTY
     };
-    let scopes: Vec<_> = input
-        .previous_leaf
-        .iter()
-        .map(|prior| &prior.placement.scope)
-        .collect();
+    let mut scopes = input.before.certificate_scopes.clone();
+    if let Some(prior) = &input.previous_leaf
+        && !scopes.contains(&prior.placement.scope)
+    {
+        scopes.push(prior.placement.scope.clone());
+        scopes.sort();
+    }
     let rendered = object! {
         "caddy": input.after.caddy.content, "php": php_snapshot(&input.after.pools, user)?,
         "dns": None::<()>, "prepared": input.after.caddy.content, "scopes": scopes
     };
-    let renders = ordered([(key.as_str(), rendered)])?;
+    let mut render_rows = vec![(node, rendered)];
+    if let Some(vpn) = vpn {
+        let dns: serde_json::Value =
+            serde_json::from_str(vpn.after.dns.as_ref().ok_or_else(unavailable)?.get())?;
+        let captured = object! {
+            "caddy": vpn.after.caddy.content, "php": php_snapshot(&vpn.after.pools, &vpn.ssh.target.user)?,
+            "dns": dns, "prepared": vpn.after.caddy.content, "scopes": vpn.before.certificate_scopes
+        };
+        render_rows.push((vpn.ssh.target.node_id, captured));
+    }
+    render_rows.sort_by_key(|(id, _)| *id);
+    let render_rows: Vec<_> = render_rows
+        .into_iter()
+        .map(|(id, raw)| (id.to_string(), raw))
+        .collect();
+    let renders = ordered(
+        render_rows
+            .iter()
+            .map(|(id, raw)| (id.as_str(), raw.clone())),
+    )?;
     let lifecycle = object! {
         "route_id": input.route, "result_route_id": input.route, "effectful": true,
         "workloads": [workload], "awake": awake, "offline": false, "removal": false,
@@ -315,9 +379,13 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         "trust": [node], "root_certificate": input.root_certificate, "site_nodes": [node],
         "nodes": nodes, "probe_ssh": probe_ssh
     };
-    let participant_node_ids = BTreeSet::from([node, input.ssh.control_node_id])
-        .into_iter()
-        .collect();
+    let participant_node_ids = BTreeSet::from_iter(
+        publication_nodes
+            .into_iter()
+            .chain([input.ssh.control_node_id]),
+    )
+    .into_iter()
+    .collect();
     Ok(Payload {
         mode: "converge",
         route_lifecycle: lifecycle,
@@ -335,13 +403,87 @@ struct ArtifactIndexes {
     dns: Option<usize>,
 }
 
-fn intern(pair: [Raw; 2]) -> ([usize; 2], Vec<Raw>) {
-    let [first, second] = pair;
-    if first.get() == second.get() {
-        ([0, 0], vec![first])
-    } else {
-        ([0, 1], vec![first, second])
+fn connection(ssh: &Ssh) -> laravel::Result<Raw> {
+    Ok(object! {
+        "nodeHost": ssh.target.host, "nodeUser": ssh.target.user,
+        "nodePort": ssh.target.port, "nodeIdentityFile": ssh.identity_file, "become": true
+    })
+}
+
+fn publication(
+    index: usize,
+    ssh: &Ssh,
+    serves: bool,
+    before: &ArtifactIndexes,
+    after: &ArtifactIndexes,
+    direction: &str,
+) -> laravel::Result<Raw> {
+    Ok(object! {
+        "index": index, "node_id": ssh.target.node_id, "user": ssh.target.user, "serves_routes": serves,
+        "control_node_id": ssh.control_node_id, "host_keys": ssh.target.host_keys,
+        "connection": connection(ssh)?, "prepared": after, "withdrawn": after, "after": after,
+        "before": before, "direction": direction
+    })
+}
+
+fn intern(artifacts: &mut Vec<Raw>, artifact: Raw) -> usize {
+    if let Some(index) = artifacts
+        .iter()
+        .position(|existing| existing.get() == artifact.get())
+    {
+        return index;
     }
+    artifacts.push(artifact);
+    artifacts.len() - 1
+}
+
+fn capture_vpn(
+    vpn: &VpnCapture,
+    workload: i64,
+    control: i64,
+    caddy: &mut Vec<Raw>,
+    php: &mut Vec<Raw>,
+    dns: &mut Vec<Raw>,
+) -> laravel::Result<ArtifactIndexes> {
+    let node = vpn.ssh.target.node_id;
+    let before = &vpn.before;
+    let after = &vpn.after;
+    let old_dns = before.dns.as_ref().map(|value| value.get());
+    let new_dns = after.dns.as_ref().map(|value| value.get());
+    if node < 1
+        || node == workload
+        || vpn.ssh.control_node_id != control
+        || vpn.ssh.target.host_keys.is_empty()
+        || before.caddy != after.caddy
+        || before.pools != after.pools
+        || before.certificate_scopes != after.certificate_scopes
+        || old_dns.is_none()
+        || old_dns != new_dns
+    {
+        return Err(unavailable());
+    }
+    #[derive(Deserialize)]
+    struct Dns {
+        node_id: i64,
+        retired: serde_json::Value,
+    }
+    let captured: Dns = serde_json::from_str(old_dns.ok_or_else(unavailable)?)?;
+    if captured.node_id != node {
+        return Err(unavailable());
+    }
+    // A read-only VPN Node carries the stock no-change artifact and never
+    // enters the list of DNS writes in route_create.
+    let catalog = "{}\n";
+    let artifact = object! {
+        "node_id": node, "records": "# Managed by Orbit.\n\n", "catalog": catalog,
+        "digest": hex::encode(Sha256::digest(catalog.as_bytes())), "retired": captured.retired
+    };
+    let [sparse, _] = compact_caddy(&before.caddy, &after.caddy)?;
+    Ok(ArtifactIndexes {
+        caddy: intern(caddy, sparse),
+        php: intern(php, php_snapshot(&[], &vpn.ssh.target.user)?),
+        dns: Some(intern(dns, artifact)),
+    })
 }
 
 /// Preserve renderer order and group multiple blocks belonging to one site.
@@ -628,17 +770,14 @@ mod tests {
     }
 
     const STATIC: &str = include_str!("../tests/fixtures/native-route-static.json");
+    const VPN: &str = include_str!("../tests/fixtures/native-route-vpn.json");
     const LARAVEL: &str = include_str!("../tests/fixtures/native-route-laravel.json");
 
     #[test]
     fn private_checkout_plans_match_php_byte_for_byte() {
-        for fixture in [STATIC, LARAVEL] {
+        for fixture in [STATIC, LARAVEL, VPN] {
             let case: Case = serde_json::from_str(fixture).unwrap();
             let actual = crate::php_json::encode_ordered(&build(&case.input).unwrap()).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&actual).unwrap(),
-                serde_json::from_str::<Value>(case.expected.get()).unwrap()
-            );
             let expected = case.expected.get();
             let first_difference = actual
                 .bytes()
@@ -671,6 +810,23 @@ mod tests {
         assert_eq!(after["content"], format!("# Caddy\n\n{new}"));
         assert_eq!(before["had_served_groups"], true);
         assert_eq!(before["unserved"], true);
+    }
+
+    #[test]
+    fn refuses_a_changed_vpn_snapshot() {
+        let mut input = serde_json::from_str::<Case>(VPN).unwrap().input;
+        let vpn = input.readonly_vpn.as_mut().unwrap();
+        let mut dns = serde_json::from_str::<Value>(vpn.after.dns.as_ref().unwrap().get()).unwrap();
+        dns["records"] =
+            serde_json::json!("# Managed by Orbit.\nhost-record=new.dev.test,10.44.0.9\n");
+        vpn.after.dns = Some(to_raw_value(&dns).unwrap());
+        assert!(
+            build(&input)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("operation.kind_unavailable")
+        );
     }
 
     #[test]
