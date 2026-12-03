@@ -23,6 +23,27 @@
     },
     "rust_leg_reached": false
   },
+  "reproduction": {
+    "run_id": "6370bb5a-8b9f-405e-b8e7-ed244cf9f79d",
+    "verified_at": "2026-12-03T00:15:38Z",
+    "enable_native_run_id": "81baa423-59a8-422e-a357-cff3e54c24fe",
+    "enable_terminal_ms": 94625,
+    "enable_host": {
+      "grafana_login": true,
+      "prometheus_ready": true,
+      "exporters_ready": true,
+      "https_verified": true,
+      "owned_containers": 2,
+      "owned_volumes": 2
+    },
+    "before_disable": {
+      "authenticated_tls_upgrade": true,
+      "disable_workflow_visible_to_run_principal": true,
+      "worker_registered": true
+    },
+    "disable_start_failure_classification": "generic_php_exception",
+    "leftover_fixtures": 0
+  },
   "cleanup": {
     "product_fixtures_left": 0,
     "outer_fixtures_left": 0,

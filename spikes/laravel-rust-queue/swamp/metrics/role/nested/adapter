@@ -31,7 +31,7 @@ checkpoint = base / "enable.observed.json"
 if checkpoint.is_file() and checkpoint.stat().st_size:
     diagnostics["enable_checkpoint"] = json.loads(checkpoint.read_text())
 app_logs = base / "source/apps/gateway/storage/logs"
-for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
+for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log"), *(base / "orbit").glob("metrics-stock-start.log")]):
     try:
         log = path.read_text(errors="replace")
     except PermissionError:
@@ -39,6 +39,7 @@ for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
     safe = re.findall(
         r"metrics (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
         r"metrics receipt: [a-z0-9._-]{1,100} [a-z0-9._-]{1,64} [a-z0-9._-]{1,128}|metrics receipt count: [0-9]+|"
+        r"metrics stock start throwable [A-Za-z0-9_\\]+ [A-Za-z0-9_]+\.php:[0-9]+|"
         r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
         r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
         r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"

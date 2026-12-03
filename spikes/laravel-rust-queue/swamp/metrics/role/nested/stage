@@ -10,6 +10,7 @@ worker=${4:?built Rust worker}
 assets=${5:?offline Docker, NATS and registry assets}
 mode=${6:-paired}
 [[ $mode == paired || $mode == stock || $mode == rust ]]
+if [[ ${METRICS_DEBUG_STOCK_DISABLE:-0} == 1 ]]; then [[ $mode == stock ]]; fi
 for path in / /srv/inner-pool; do
     [[ $(df --output=pcent "$path" | tail -1 | tr -dc 0-9) -lt 75 ]]
 done
@@ -60,6 +61,25 @@ remote tar -xzf - -C "$base/bundle" <"$assets/docker-29.1.3.tgz"
 git -C "$root" archive "$stock" swamp/workflows swamp/extensions swamp/config | remote tar -xf - -C "$base/bundle"
 if [[ $mode != rust ]]; then
     git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock-php"
+fi
+if [[ ${METRICS_DEBUG_STOCK_DISABLE:-0} == 1 ]]; then
+    remote python3 - "$base/stock-php/apps/gateway/app/Infrastructure/Swamp/StartSwampRun.php" <<'PYTHON'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+needle = "        } catch (Throwable $exception) {\n            // A run-time execution copy"
+diagnostic = r"""        } catch (Throwable $exception) {
+            if ($operation->kind === 'metrics.disable') {
+                @file_put_contents(getenv('ORBIT_HOME').'/metrics-stock-start.log', sprintf(
+                    "metrics stock start throwable %s %s:%d\n", $exception::class,
+                    basename($exception->getFile()), $exception->getLine()), FILE_APPEND);
+            }
+            // A run-time execution copy"""
+assert source.count(needle) == 1
+path.write_text(source.replace(needle, diagnostic))
+PYTHON
 fi
 
 mkdir "$grants/packages"
