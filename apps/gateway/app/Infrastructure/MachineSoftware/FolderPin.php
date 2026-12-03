@@ -11,13 +11,17 @@ namespace App\Infrastructure\MachineSoftware;
  * folder pins a CLI that only agent Nodes install, through its Tool (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#r4-cli-installs):
  * the container agent folder leaves it out. A `devOnly` part serves
  * development containers only: the production runtime folder of an app-prod Node leaves it out, with its programs.
+ * A part with an `install` command ships an installer, not its programs: the host unpacks the archive into a scratch folder, runs the
+ * command there, and keeps only what the command wrote into the part's folder (docs/reference/development-containers.md#parts-that-ship-an-installer).
  */
 final readonly class FolderPin
 {
     /**
-     * @param  array<string, string>  $bin  Program name => path inside the unpacked artifact.
+     * @param  array<string, string>  $bin  Program name => path inside the part's folder: inside the unpacked artifact, or, for a part
+     *                                      with an `install` command, wherever that command puts it.
      * @param  array{path: string, library: string}|null  $trustModule  The module's path inside the unpacked package, and the
      *                                                                  container's package that the module needs at exactly this part's version.
+     * @param  list<string>|null  $install  The installer's argument vector, run in the unpacked artifact. `{part}` names the part's folder.
      */
     public function __construct(
         public string $version,
@@ -26,5 +30,6 @@ final readonly class FolderPin
         public ?array $trustModule = null,
         public bool $devOnly = false,
         public bool $nodeOnly = false,
+        public ?array $install = null,
     ) {}
 }

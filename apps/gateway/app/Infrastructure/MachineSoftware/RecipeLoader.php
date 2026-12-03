@@ -400,7 +400,7 @@ final readonly class RecipeLoader
                 }
                 $this->object($part, $field, [...($programless ? ['version', 'artifacts'] : ['version', 'artifacts', 'bin']),
                     ...(property_exists($part, 'trust_module') ? ['trust_module'] : []), ...(property_exists($part, 'dev_only') ? ['dev_only'] : []),
-                    ...(property_exists($part, 'node_only') ? ['node_only'] : []),
+                    ...(property_exists($part, 'node_only') ? ['node_only'] : []), ...(property_exists($part, 'install') ? ['install'] : []),
                 ]);
                 // A CLI that only agent Nodes install, through its Tool: the container agent folder leaves it out.
                 $this->require(! property_exists($part, 'node_only') || ($part->node_only === true && $folder === 'agent'), "{$field}.node_only: expected true in the agent folder, or no field.");
@@ -412,7 +412,8 @@ final readonly class RecipeLoader
                 $this->require(array_keys(get_object_vars($artifacts)) === $architectures, "{$field}.artifacts: expected exactly one amd64 pin.");
                 $artifact = $this->artifact($artifacts->{$architectures[0]}, "{$field}.artifacts.{$architectures[0]}", $name, 'artifact', $version);
                 $trustModule = property_exists($part, 'trust_module') ? $this->trustModule($part->trust_module, $folder, $artifact, $field) : null;
-                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'));
+                $install = property_exists($part, 'install') ? $this->install($part->install, $artifact, $field) : null;
+                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'), $install);
             }
             $this->require($parts !== [], "instances.{$folder}: expected at least one part.");
             // Chromium in every container loads the runtime folder's one trust module (docs/reference/development-containers.md#trust).
@@ -447,6 +448,31 @@ final readonly class RecipeLoader
         $this->require(preg_match('/^[a-z0-9][a-z0-9.+-]+$/D', $library) === 1, "{$field}.trust_module.library: expected a Debian package name.");
 
         return ['path' => $path, 'library' => $library];
+    }
+
+    /**
+     * The installer of a part that ships one, such as a Rust release's `install.sh` (docs/reference/development-containers.md#parts-that-ship-an-installer):
+     * an argument vector that the host runs in the unpacked tarball or ZIP, with a program from its own PATH, such as `sh`, first.
+     * `{part}` is the only placeholder; it names the part's folder, and the vector must use it, because only what the installer writes
+     * there stays in the runtime folder. An argument holds no space, quote or `..`, and none starts at `/`.
+     *
+     * @return list<string>
+     */
+    private function install(mixed $value, ArtifactPin $artifact, string $field): array
+    {
+        $argv = $this->strings($value, "{$field}.install");
+        $this->require($argv !== [] && preg_match('/^[a-z][a-z0-9-]*$/D', $argv[0]) === 1, "{$field}.install: expected a program name first, such as sh.");
+        $this->require(preg_match('/\.(?:tar\.gz|tgz|tar\.xz|zip)$/', (string) parse_url($artifact->location, PHP_URL_PATH)) === 1, "{$field}.install: expected a tarball or ZIP part.");
+        $placeholder = false;
+        foreach ($argv as $argument) {
+            $bare = str_replace('{part}', '', $argument);
+            $this->require(preg_match('~^[A-Za-z0-9._,=:+/{}-]+$~D', $argument) === 1 && ! str_contains($bare, '{') && ! str_contains($bare, '}')
+                && ! str_starts_with($argument, '/') && ! in_array('..', explode('/', $argument), true), "{$field}.install: [{$argument}] is not a plain argument; the only placeholder is {part}.");
+            $placeholder = $placeholder || $bare !== $argument;
+        }
+        $this->require($placeholder, "{$field}.install: expected {part}, the folder that the installer fills.");
+
+        return $argv;
     }
 
     /** @param array<string, ToolPin> $tools */

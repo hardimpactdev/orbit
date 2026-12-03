@@ -25,6 +25,12 @@
     - name: Create the staging folders
       ansible.builtin.file: { path: "{{ folder_parts }}/{{ item }}", state: directory, owner: root, group: root, mode: "0755" }
       loop: "{{ ['bin'] + folder.parts | map(attribute='name') | list }}"
+    # A part with an `install` command unpacks into a scratch folder, not into its part folder: the command fills the part folder
+    # and the scratch goes before the version is made whole, so an installer's unused components never reach the shared volume.
+    - name: Create the scratch folders of the parts that ship an installer
+      ansible.builtin.file: { path: "{{ folder_stage }}/.install/{{ item.name }}", state: directory, owner: root, group: root, mode: "0755" }
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
     - name: Fetch the pinned artifacts
       orbit_artifact:
         urls: ["{{ item.url }}"]
@@ -43,10 +49,20 @@
               else ['install', '-m', '0755', cached, target ~ '/' ~ (item.url | urlsplit('path') | basename)]) }}
       vars:
         cached: "/var/cache/orbit/instance-folders/{{ item.sha256 | default(item.sha512) }}"
-        target: "{{ folder_parts }}/{{ item.name }}"
+        target: "{{ folder_stage ~ '/.install/' ~ item.name if item.install is defined else folder_parts ~ '/' ~ item.name }}"
       loop: "{{ folder.parts }}"
       loop_control: { label: "{{ item.name }}" }
       changed_when: true
+    # The installer runs in its unpacked archive, with `{part}` as the part's folder (RecipeLoader::install).
+    - name: Run the installers of the parts that ship one
+      ansible.builtin.command:
+        argv: "{{ item.install | map('replace', '{part}', folder_parts ~ '/' ~ item.name) | list }}"
+        chdir: "{{ folder_stage }}/.install/{{ item.name }}"
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      changed_when: true
+    - name: Remove the unpacked installers
+      ansible.builtin.file: { path: "{{ folder_stage }}/.install", state: absent }
     # A Debian package part gives no program: its libraries go into `lib`, which each container's `ld.so` reads through
     # `/etc/ld.so.conf.d/zz-orbit-browser.conf`, and its fonts into `fonts`, which `/etc/fonts/fonts.conf` names. The trust module's
     # package gives only its module, at its own path outside `lib` (docs/reference/development-containers.md#trust).
