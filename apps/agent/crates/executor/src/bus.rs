@@ -752,6 +752,7 @@ mod tests {
         ]),
         ("host", &[
             "account.ensure_assigned",
+            "account.ensure_guest_member",
             "account.read_group",
             "posix.acl.tree",
             "posix.acl.tree_options",
@@ -874,6 +875,7 @@ mod tests {
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
             "incus.instance.read_ipv4",
+            "incus.instance.read_last_used_at",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
         ]),

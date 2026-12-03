@@ -215,6 +215,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
         (9, "incus.instance.read", &["incus.instance.read_devices", "incus.instance.read_ipv4"]),
+        (9, "incus.instance.read", &["incus.instance.read_last_used_at"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
         // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.

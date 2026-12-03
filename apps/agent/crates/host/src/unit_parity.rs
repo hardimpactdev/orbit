@@ -31,6 +31,8 @@ struct ReadInput {
     budget_ms: u64,
     #[serde(default)]
     processes: bool,
+    #[serde(default)]
+    template: bool,
 }
 
 /// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
@@ -218,7 +220,8 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         Some(_) => return Err(invalid("effective: true")),
     };
     let input: ReadInput = parse(&input)?;
-    if !crate::unit_once::plain(&input.unit)
+    if !(crate::unit_once::plain(&input.unit)
+        || input.template && crate::unit_once::concrete_service(&input.unit))
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
         return Err(invalid("unit"));
@@ -307,8 +310,8 @@ fn parse_active_services<'a>(stdout: &'a [u8], prefix: &str) -> Option<Vec<&'a s
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut columns = line.split_ascii_whitespace();
         let name = columns.next()?;
-        if units.len() == 64 || !name.starts_with(prefix) || !name.ends_with(".service")
-            || !crate::unit_once::plain(name)
+        if units.len() == 64 || !name.starts_with(prefix)
+            || !crate::unit_once::concrete_service(name)
             || columns.next()? != "loaded" || columns.next()? != "active" || columns.next().is_none() {
             return None;
         }

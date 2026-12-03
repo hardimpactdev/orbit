@@ -158,7 +158,7 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         &[("base", "2026-11-28T10:00:00Z", json!({})), ("after", "2026-11-28T11:00:00Z", json!({}))],
     );
     let read = instance_read(&fake.order()).expect("a read");
-    let InstanceRead::Present { status, config, snapshots, expanded, devices: None, ipv4_addresses: None } = read else { panic!("present: {read:?}") };
+    let InstanceRead::Present { status, config, snapshots, expanded, devices: None, ipv4_addresses: None, last_used_at: None } = read else { panic!("present: {read:?}") };
     assert_eq!(expanded, None, "no expanded fields without the option");
     assert_eq!(status, "Stopped");
     assert_eq!(config.get("volatile.uuid").map(String::as_str), Some("0b8f"));

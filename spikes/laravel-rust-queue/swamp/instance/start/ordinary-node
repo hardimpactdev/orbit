@@ -67,7 +67,7 @@ UNIT
         getent passwd www-data >/dev/null
         if getent passwd orbit >/dev/null; then exit 1; fi
         id -u agent >/dev/null 2>&1 || useradd -u 2750 -M agent
-        usermod -a -G www-data agent
+        if id -nG agent | tr " " "\n" | grep -Fxq www-data; then gpasswd -d agent www-data >/dev/null; fi
         mkdir -p /etc/orbit/php/conf.d
         printf "memory_limit = 128M\n" >/etc/orbit/php/conf.d/99-orbit-runtime.ini
         printf "\n# start-proof unmanaged line\n" >>/etc/hosts
@@ -94,9 +94,10 @@ observe() {
     guest grep -Fxq 'zend.exception_ignore_args = 1' /etc/orbit/php/conf.d/99-orbit-runtime.ini
     guest grep -Eq '^192\.0\.2\.41[[:blank:]]+start-private\.orbit$' /etc/hosts
     guest grep -Fxq '# start-proof unmanaged line' /etc/hosts
+    guest id -nG agent | tr ' ' '\n' | grep -Fxq www-data
     [[ $(guest cat /var/lib/orbit-proof-php-restarts | wc -l) == 2 ]]
     test ! -e "$asleep"
-    printf 'booted drop-in active-idle enabled-only php-config restarted private-name marker-removed\n'
+    printf 'booted drop-in active-idle enabled-only app-group php-config restarted private-name marker-removed\n'
 }
 clear() {
     for mode in stock signed; do

@@ -364,6 +364,8 @@ actions! {
     MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Compare one guest inet chain's base policy and first rule. Its target is the Node.
+    NftChainRead = "nft.chain.read", Host, Node, read_only;
     /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
     NftCounterRead = "nft.counter.read", Host, Node, read_only;
     /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.

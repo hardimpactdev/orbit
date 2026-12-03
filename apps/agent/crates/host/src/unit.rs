@@ -122,7 +122,9 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     if at.is_some() && !input.strict && input.try_restart != Some(true) {
         return Err(invalid("at takes strict"));
     }
-    if !UNIT.is_match(&input.unit) || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
+    let named = UNIT.is_match(&input.unit)
+        || input.try_restart == Some(true) && crate::unit_once::concrete_service(&input.unit);
+    if !named || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("unit"));
     }
     if input.from_invocation.is_some() != (input.try_restart == Some(true)) {

@@ -163,6 +163,40 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     if running["status"] != "Running" {
         return Ok(Next::Fail(START_FAILED));
     }
+    if let Some(step) = poll(
+        steps,
+        "app-guard",
+        11,
+        1000,
+        "nft.chain.read",
+        || {
+            json!({
+                "at": at, "table": "orbit_agent_guard", "chain": "output",
+                "base": "type filter hook output priority 0; policy accept;",
+                "first_rule": rust["app_guard"],
+            })
+        },
+        |guard| guard["matched"] == true,
+        NETWORK_UNSAFE,
+    )? {
+        return Ok(step);
+    }
+    if !done(steps, "app-group-member") {
+        return Ok(mutation(
+            "app-group-member",
+            "account.ensure",
+            json!({"at": at, "state": "member", "user": "agent", "uid": 2750, "group": "www-data", "gid": 33}),
+            None,
+        ));
+    }
+    if !done(steps, "workspace-group-member") {
+        return Ok(mutation(
+            "workspace-group-member",
+            "account.ensure",
+            json!({"at": at, "state": "member", "user": "www-data", "uid": 33, "group": "work", "gid": 2760}),
+            None,
+        ));
+    }
     let Some(club) = output(steps, "club-key")? else {
         let input = rust
             .get("club")
@@ -184,12 +218,7 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     if let Some(step) = boot_units(container, &at, steps)? {
         return Ok(step);
     }
-    if ["manager-proxy", "login-proxy"]
-        .iter()
-        .any(|name| done(steps, name))
-        && let Some(unit) = container["clone"]["t3"]["unit"].as_str()
-        && let Some(step) = try_restart(&at, steps, "restart-proxy-t3", &json!(unit))?
-    {
+    if let Some(step) = proxy_restart(container, rust, &at, steps)? {
         return Ok(step);
     }
     if !done(steps, "remove-asleep-marker") {
@@ -317,10 +346,7 @@ fn postboot_files(
 }
 
 fn restart_after_php(at: &Value, steps: &[StepRow]) -> laravel::Result<Option<Next>> {
-    if !["php-runtime", "php-cli"]
-        .iter()
-        .any(|name| done(steps, name))
-    {
+    if !changed(steps, &["php-runtime", "php-cli"])? {
         return Ok(None);
     }
     let Some(listing) = output(steps, "php-active-services")? else {
@@ -343,6 +369,57 @@ fn restart_after_php(at: &Value, steps: &[StepRow]) -> laravel::Result<Option<Ne
     Ok(None)
 }
 
+fn changed(steps: &[StepRow], names: &[&str]) -> laravel::Result<bool> {
+    for name in names {
+        if done(steps, name)
+            && output(steps, name)?
+                .and_then(|value| value.as_u64())
+                .ok_or_else(invalid)?
+                > 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn proxy_restart(
+    container: &Value,
+    rust: &Value,
+    at: &Value,
+    steps: &[StepRow],
+) -> laravel::Result<Option<Next>> {
+    if !changed(
+        steps,
+        &[
+            "manager-proxy",
+            "login-proxy",
+            "manager-no-proxy-upper",
+            "manager-no-proxy-lower",
+        ],
+    )? {
+        return Ok(None);
+    }
+    let Some(boot) = output(steps, "proxy-boot-time")? else {
+        return Ok(Some(read(
+            "proxy-boot-time",
+            "incus.instance.read",
+            json!({
+                "project": field(container, "project")?, "name": field(container, "name")?,
+                "timeout_seconds": 5, "last_used_at": true,
+            }),
+        )));
+    };
+    let started = field(&boot, "last_used_at")?;
+    let utc = started.ends_with('Z') || started.ends_with("+00:00");
+    let seconds = started.get(..19).filter(|_| utc).ok_or_else(invalid)?;
+    if boot["status"] != "Running" || seconds < field(rust, "bridge_admitted_at")? {
+        return Ok(None);
+    }
+    let unit = field(&container["clone"]["t3"], "unit")?;
+    try_restart(at, steps, "restart-proxy-t3", &json!(unit))
+}
+
 fn try_restart(
     at: &Value,
     steps: &[StepRow],
@@ -350,11 +427,12 @@ fn try_restart(
     unit: &Value,
 ) -> laravel::Result<Option<Next>> {
     let checkpoint = format!("read-{name}");
+    let template = unit.as_str().is_some_and(|name| name.contains('@'));
     let Some(seen) = output(steps, &checkpoint)? else {
         return Ok(Some(read(
             &checkpoint,
             "systemd.unit.read",
-            json!({"at": at, "unit": unit, "budget_ms": 5000}),
+            json!({"at": at, "unit": unit, "budget_ms": 5000, "template": template}),
         )));
     };
     if seen["active_state"] != "active" || done(steps, name) {
@@ -1179,7 +1257,12 @@ mod tests {
         let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
         assert!(restart_after_php(&at, &[]).unwrap().is_none());
 
-        let mut steps = vec![receipt("php-runtime", "file.ensure", Value::Null)];
+        assert!(
+            restart_after_php(&at, &[receipt("php-runtime", "file.ensure", json!(0))])
+                .unwrap()
+                .is_none()
+        );
+        let mut steps = vec![receipt("php-runtime", "file.ensure", json!(1))];
         let Some(Next::Step { spec, .. }) = restart_after_php(&at, &steps).unwrap() else {
             panic!("expected active service enumeration");
         };
@@ -1216,6 +1299,75 @@ mod tests {
         assert_eq!(spec["input"]["try_restart"], true);
         steps.push(receipt(&name, "systemd.unit.ensure", Value::Null));
         assert!(restart_after_php(&at, &steps).unwrap().is_none());
+    }
+
+    #[test]
+    fn proxy_restart_checks_manager_changes_and_the_stock_start_time_gate() {
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
+        let container = json!({"project": "instances", "name": "instance-42", "clone": {"t3": {"unit": "t3.service"}}});
+        let intent = json!({"bridge_admitted_at": "2026-12-03T02:00:00"});
+        let mut steps = vec![receipt(
+            "manager-no-proxy-upper",
+            "systemd.manager.ensure",
+            json!(0),
+        )];
+        assert!(
+            proxy_restart(&container, &intent, &at, &steps)
+                .unwrap()
+                .is_none()
+        );
+        steps.push(receipt(
+            "manager-no-proxy-lower",
+            "systemd.manager.ensure",
+            json!(1),
+        ));
+        let Some(Next::Step { name, spec }) =
+            proxy_restart(&container, &intent, &at, &steps).unwrap()
+        else {
+            panic!("expected the last start time to be read");
+        };
+        assert_eq!(spec["input"]["last_used_at"], true);
+        steps.push(receipt(
+            &name,
+            "incus.instance.read",
+            json!({
+                "status": "Running", "last_used_at": "2026-12-03T01:59:59.999Z",
+            }),
+        ));
+        assert!(
+            proxy_restart(&container, &intent, &at, &steps)
+                .unwrap()
+                .is_none()
+        );
+        steps.last_mut().unwrap().output = Some(
+            json!({
+                "status": "Running", "last_used_at": "2026-12-03T02:00:00.001Z",
+            })
+            .to_string(),
+        );
+        let Some(Next::Step { name, spec }) =
+            proxy_restart(&container, &intent, &at, &steps).unwrap()
+        else {
+            panic!("expected T3 ownership read after admitted boot");
+        };
+        assert_eq!(name, "read-restart-proxy-t3");
+        assert_eq!(spec["input"]["unit"], "t3.service");
+    }
+
+    #[test]
+    fn doctor_nodes_require_every_agent_and_one_operator_with_key() {
+        let rows = |nodes: Value| json!({"body": json!({"data": nodes}).to_string()});
+        let agent = json!({"name": "gateway", "agent": {"state": "online"}});
+        let operator = json!({"name": "operator", "wireguard_public_key": "fixture-public-key"});
+        assert!(online(&rows(json!([agent, operator])), &["gateway"]));
+        assert!(!online(
+            &rows(json!([agent, operator])),
+            &["gateway", "app-dev"]
+        ));
+        assert!(!online(
+            &rows(json!([agent, operator, operator])),
+            &["gateway"]
+        ));
     }
 
     #[test]

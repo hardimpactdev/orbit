@@ -26,6 +26,9 @@ struct Input {
     /// Also answer the expanded configuration and every expanded device.
     #[serde(default)]
     devices: bool,
+    /// Also include the last recorded start time.
+    #[serde(default)]
+    last_used_at: bool,
     /// Also read global IPv4 addresses of the named guest interface from current Incus state.
     #[serde(default, deserialize_with = "given")]
     ipv4_interface: Option<String>,
@@ -52,6 +55,9 @@ pub enum InstanceRead {
         config: BTreeMap<String, String>,
         /// Its snapshots in the order Incus lists them.
         snapshots: Vec<Snapshot>,
+        /// With `last_used_at`: the recorded start time in Incus's RFC 3339 format.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_used_at: Option<String>,
         /// With `ipv4_interface`: the currently observed global addresses on that interface.
         #[serde(skip_serializing_if = "Option::is_none")]
         ipv4_addresses: Option<Vec<std::net::Ipv4Addr>>,
@@ -223,7 +229,13 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         };
         snapshots.push(Snapshot { name, created_at });
     }
-    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, ipv4_addresses, expanded, devices })
+    let last_used_at = if input.last_used_at {
+        Some(metadata["last_used_at"].as_str().filter(|value| value.len() <= 40)
+            .ok_or_else(|| malformed(&url, "no last_used_at"))?.to_owned())
+    } else {
+        None
+    };
+    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, last_used_at, ipv4_addresses, expanded, devices })
 }
 
 fn global_ipv4(value: &Value, interface: &str) -> Option<Vec<std::net::Ipv4Addr>> {

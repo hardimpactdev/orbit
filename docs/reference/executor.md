@@ -204,6 +204,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `nft.chain.read` | Compare the base policy and first rule of one inet chain in a guest | Built; [its contract](#one-nftables-table) | The nested app-account guard |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
@@ -511,6 +512,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
+| `nft.chain.read` | Guest `at`, inet `table`, `chain`, and the expected numeric `base` and `first_rule` lines | Reports `{"matched":true}` only when both lines match in order. Other rule text stays on the Node. |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -1658,6 +1660,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
+| `account.ensure_guest_member` | `account.ensure` | `state: member` with `at` adds one existing local guest user to one existing group. The order pins the uid and gid. The executor checks both local records against NSS, preserves other memberships, and reads back the addition. |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
@@ -2326,6 +2329,8 @@ Without `unshift`, every request, body and answer is byte-identical to an execut
 #### incus.instance.read
 
 With `ipv4_interface`, the executor also reads the instance's current state and returns `ipv4_addresses` for the one named interface. The list includes only global IPv4 addresses. Each reported address must parse as IPv4. This option requires `incus.instance.read_ipv4`.
+
+With `last_used_at: true`, the instance read includes Incus's recorded start time. This option requires `incus.instance.read_last_used_at`.
 
 `incus.instance.read` takes the same `project`, `name`, `socket` and `timeout_seconds` checks as `incus.instance.ensure`; an unknown field fails `incus.input_invalid` before any request. It never writes. It reads in three steps, none of them recursive:
 
