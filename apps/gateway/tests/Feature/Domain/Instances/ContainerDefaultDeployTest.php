@@ -348,21 +348,22 @@ it('records a container deployment with the Operation\'s start, end and duration
         ['interrupted', 'not_run', 'not_run', 'not_run']],
 ]);
 
-it('records a running container but no seed when a deployment fails after the container started', function (): void {
+it('records a running container but no seed when a deployment fails after the container started', function (string $code): void {
     $instance = deployDefault(container: true);
     $operation = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
         'status' => OperationStatus::Running, 'input' => ['deployment' => app(InstanceDeploymentIntent::class)->snapshot($instance)], 'state' => ['swamp_run_id' => 'run-1']]);
 
     app(InstanceDeployProjection::class)->apply($operation, ['status' => 'failed', 'run_id' => 'run-1', 'started_at' => now()->toIso8601String(),
-        'finished_at' => now()->toIso8601String(), 'result' => ['steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => '{"error_code":"deployment.checkout_dirty"}']],
+        'finished_at' => now()->toIso8601String(), 'result' => ['steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => json_encode(['error_code' => $code], JSON_THROW_ON_ERROR)]],
             'summary' => ['failed_steps' => ['Check out in the container']]]]);
 
     $runtime = InstanceRuntime::query()->where('instance_id', $instance->id)->firstOrFail();
     expect($runtime->power_state)->toBe(InstanceRuntimePowerState::Running)
         ->and($runtime->seed_commit)->toBeNull()
         ->and($runtime->seed_taken_at)->toBeNull()
-        ->and($operation->refresh()->error_code)->toBe('deployment.checkout_dirty');
-});
+        ->and($operation->refresh()->error_code)->toBe($code)
+        ->and($operation->status)->toBe(OperationStatus::Failed);
+})->with(['deployment.checkout_dirty', 'instance.container_checkout_not_ready']);
 
 it('fails a deployment whose seed hold stayed busy with instance.seed_hold_timeout, after the start and the probe', function (): void {
     $instance = deployDefault(container: true);
