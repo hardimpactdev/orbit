@@ -10,6 +10,7 @@ use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Executor\ExecutorReply;
 use App\Infrastructure\Executor\ExecutorResults;
@@ -269,7 +270,8 @@ final readonly class ExecutorWake
         return DB::transaction(function () use ($operation, $expire): bool {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             // A receipt that the journal read found after the Operation ended under its fence completes here too, exactly as on time.
-            if (! self::owns($operation) || ! ($operation->status === OperationStatus::Running || self::endedUnknown($operation)) || isset($operation->state[self::Recovery])) {
+            if (! self::owns($operation) || ! ($operation->status === OperationStatus::Running || self::endedUnknown($operation))
+                || isset($operation->state[self::Recovery]) || isset($operation->state['container_schedule_rearm'])) {
                 return $operation->status === OperationStatus::Succeeded;
             }
             $line = $operation->executor_result;
@@ -299,11 +301,15 @@ final readonly class ExecutorWake
                 }
             }
             $state = $operation->state ?? [];
+            $result = $success ? $power->signedResult($operation, $line ?? []) : ['executor' => $line,
+                ...($incompleteFreeze ? ['sleep' => 'incomplete', 'power_state' => InstanceRuntimePowerState::Stopped->value] : [])];
+            if ($success && ! $sleep && app(ContainerSchedulePower::class)->continueBoot($operation, $result)) {
+                return false;
+            }
             $this->operations->change($operation, ['status' => $success ? OperationStatus::Succeeded : OperationStatus::Failed,
                 'finished_at' => now(), 'lock_key' => null, 'error_code' => $success ? null : $code,
                 'state' => [...$state, ...($success && ! $sleep ? [self::FollowUpState => 'pending'] : [])],
-                'result' => $success ? $power->signedResult($operation, $line ?? []) : ['executor' => $line,
-                    ...($incompleteFreeze ? ['sleep' => 'incomplete', 'power_state' => InstanceRuntimePowerState::Stopped->value] : [])]]);
+                'result' => $result]);
             if ($success || $incompleteFreeze) {
                 InstanceRuntime::query()->where('instance_id', $operation->target_id)->update([
                     'power_state' => $sleep ? InstanceRuntimePowerState::Stopped : InstanceRuntimePowerState::Running,

@@ -36,12 +36,13 @@ jobs:
     steps:
       - name: Check the release target
         labels: {role: swamp}
+        writes: true
         task:
           type: behavior
           behaviorType: '@swamp/ssh'
           behaviorName: '${{ "gateway-swamp-check-target-" + string(inputs.node_id) }}'
           methodName: exec
-          globalArgs:
+          globalArgs: &gateway
             name: '${{ "gateway-swamp-check-ssh-" + string(inputs.node_id) }}'
             transport:
               kind: ssh
@@ -61,12 +62,13 @@ jobs:
               - '150'
               - /bin/sh
               - -c
-              - 'if test "$4" = true; then exec /usr/local/libexec/orbit-gateway-release-phase reconcile-verify "$2" "$3"; fi; if test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/operation; then exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3"; fi'
+              - 'if test "$4" = true || test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/operation; then exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3" "$5" "$4"; fi'
               - sh
-              - check-load
+              - begin-load
               - '${{ inputs.intent.sha }}'
               - '${{ string(inputs.operation_id) }}'
               - '${{ string(has(inputs.intent.serving) && inputs.intent.serving) }}'
+              - '${{ run.id }}'
       # Forward only unless the release is forced, as a rollback is: the same rule as the release build, checked here too because a
       # release resumed at Load or a direct start does not pass the build again.
       - name: checkout
@@ -220,3 +222,33 @@ jobs:
               test "$disk" = "$live"
               jq -cn --arg sha "$RELEASE_SHA" --arg previous "$PREVIOUS_SHA" --argjson workflows "$(printf '%s' "$live" | jq length)" \
                 '{sha: $sha, previous: $previous, workflows: $workflows}'
+      - name: Release the publication lease
+        labels: {role: swamp}
+        writes: true
+        dependsOn:
+          - {step: Check the release target, condition: {type: always}}
+          - {step: checkout, condition: {type: always}}
+          - {step: grants, condition: {type: always}}
+          - {step: load, condition: {type: always}}
+        task:
+          type: behavior
+          behaviorType: '@swamp/ssh'
+          behaviorName: '${{ "gateway-swamp-end-target-" + string(inputs.node_id) }}'
+          methodName: exec
+          globalArgs: *gateway
+          inputs:
+            hosts: name:target
+            sudo: true
+            timeoutSec: 165
+            argv:
+              - /usr/bin/timeout
+              - '150'
+              - /bin/sh
+              - -c
+              - 'if test "$4" = true || test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/publication; then exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3" "$5" "$4"; fi'
+              - sh
+              - end-load
+              - '${{ inputs.intent.sha }}'
+              - '${{ string(inputs.operation_id) }}'
+              - '${{ string(has(inputs.intent.serving) && inputs.intent.serving) }}'
+              - '${{ run.id }}'

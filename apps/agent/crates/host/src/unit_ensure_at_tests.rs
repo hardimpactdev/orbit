@@ -22,6 +22,7 @@ struct Guest {
     reload_fails: bool,
     /// Whether `daemon-reload` leaves systemd still asking for one.
     reload_sticks: bool,
+    environment: RefCell<String>,
     calls: RefCell<Vec<(Duration, Vec<String>)>>,
 }
 
@@ -36,6 +37,7 @@ impl Guest {
             need_reload: RefCell::new(need_reload),
             reload_fails: false,
             reload_sticks: false,
+            environment: RefCell::default(),
             calls: RefCell::default(),
         }
     }
@@ -74,18 +76,26 @@ impl System for Guest {
         self.calls.borrow_mut().push((limit, argv.to_vec()));
         let done = |stdout: String| Ok(Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() });
         let error = |message: &str| Ok(Exit { code: Some(1), stdout: Vec::new(), stderr: message.as_bytes().to_vec() });
-        if argv == strings(&["/usr/bin/incus", "query", QUERY]) {
+        if argv == strings(&["/usr/bin/incus", "query", QUERY]) || argv == strings(&["/usr/bin/incus", "query", &format!("local:{QUERY}")]) {
             return match self.status {
                 Some(status) => done(json!({"status": status}).to_string()),
                 None => error("Error: Instance not found"),
             };
         }
         let prefix = exec_prefix(&crate::at::seconds(limit));
-        let Some(inner) = argv.strip_prefix(prefix.as_slice()) else {
+        let mut local = prefix.clone();
+        local[5] = "local:copy-1".to_owned();
+        let Some(inner) = argv.strip_prefix(prefix.as_slice()).or_else(|| argv.strip_prefix(local.as_slice())) else {
             return error("not inside the instance");
         };
         let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
         match inner.as_slice() {
+            ["/usr/bin/systemctl", "show-environment"] => done(self.environment.borrow().clone()),
+            ["/usr/bin/systemctl", "set-environment", "--", assignment] => {
+                *self.environment.borrow_mut() = format!("{assignment}\n");
+                done(String::new())
+            }
+
             ["/usr/bin/systemctl", "daemon-reload"] if self.reload_fails => error("Failed to reload daemon"),
             ["/usr/bin/systemctl", "daemon-reload"] => {
                 if !self.reload_sticks {
@@ -126,6 +136,28 @@ impl System for Guest {
     fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
         Err("no blobs".to_owned())
     }
+}
+
+#[test]
+fn forced_manager_reload_addresses_only_the_running_local_guest() {
+    let order = json!({
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+        "reloaded": true,
+        "budget_ms": 5000,
+        "force": true,
+    });
+    let guest = Guest::new("active", "enabled", "no");
+    assert_eq!(crate::manager_ensure(&guest, &order), Ok(1));
+    let mut reload = exec_prefix("5.000");
+    reload[5] = "local:copy-1".to_owned();
+    reload.extend(strings(&["/usr/bin/systemctl", "daemon-reload"]));
+    let query = strings(&["/usr/bin/incus", "query", &format!("local:{QUERY}")]);
+    assert_eq!(guest.argvs(), vec![query.clone(), reload]);
+
+    let mut stopped = Guest::new("inactive", "enabled", "no");
+    stopped.status = Some("Stopped");
+    assert_eq!(crate::manager_ensure(&stopped, &order).unwrap_err().code, "manager.ensure_failed");
+    assert_eq!(stopped.argvs(), vec![query]);
 }
 
 fn at() -> Value {
@@ -267,4 +299,45 @@ fn try_restart_in_the_guest_replaces_only_the_pinned_active_run() {
         "unit.apply_failed"
     );
     assert_eq!(stopped.argvs(), [strings(&["/usr/bin/incus", "query", QUERY])]);
+}
+
+#[test]
+fn guest_unit_activity_omits_boot_changes_for_a_static_unit() {
+    let guest = Guest::new("active", "static", "yes");
+    let mut input = order(&json!({"state": "stopped"}));
+    input.as_object_mut().unwrap().remove("enabled");
+    assert_eq!(unit_ensure(&guest, &input).unwrap(), 1);
+    input["state"] = json!("running");
+    assert_eq!(unit_ensure(&guest, &input).unwrap(), 1);
+    assert_eq!(*guest.file.borrow(), "static");
+    assert!(guest.argvs().contains(&inside(&["stop", "--", "web.service"])));
+    assert!(guest.argvs().contains(&inside(&["start", "--", "web.service"])));
+    assert!(!guest.argvs().iter().flatten().any(|arg| matches!(arg.as_str(), "enable" | "disable" | "daemon-reload")));
+
+    input["enabled"] = Value::Null;
+    assert_eq!(unit_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+    input.as_object_mut().unwrap().remove("enabled");
+    input.as_object_mut().unwrap().remove("at");
+    assert_eq!(unit_ensure(&guest, &input).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
+fn manager_environment_converges_one_variable_in_the_named_guest() {
+    let guest = Guest::new("active", "enabled", "no");
+    let input = json!({
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+        "budget_ms": 5000,
+        "environment": {"name": "NO_PROXY", "value": "127.0.0.1,10.45.0.0/24"}
+    });
+    let args = |tail: &[&str]| {
+        let mut argv = exec_prefix("5.000");
+        argv[5] = "local:copy-1".to_owned();
+        argv.extend(strings(tail));
+        argv
+    };
+    let show = args(&["/usr/bin/systemctl", "show-environment"]);
+    let set = args(&["/usr/bin/systemctl", "set-environment", "--", "NO_PROXY=127.0.0.1,10.45.0.0/24"]);
+    assert_eq!(crate::manager_ensure(&guest, &input), Ok(1));
+    assert_eq!(crate::manager_ensure(&guest, &input), Ok(0));
+    assert_eq!(guest.argvs(), [show.clone(), set, show.clone(), show]);
 }

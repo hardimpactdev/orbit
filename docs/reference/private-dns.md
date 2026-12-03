@@ -85,7 +85,7 @@ New Routes cannot take reserved platform names (`route.domain_reserved`), and Cl
 
 ## Repair one peer
 
-Peer DNS reconciliation, network converge, Node removal, and Gateway-initiated repair share a fence on each peer they update. A writer that encounters this fence returns `vpn.peer_dns_busy`. A removal also holds the peers whose split DNS policy it updates. The fence remains in place until the Operation settles, including after a timeout while the run may still be active. A same-key retry returns the original Operation.
+Peer DNS reconciliation, network converge, Node removal, and Gateway-initiated repair share a fence on each peer they update. A writer that encounters this fence returns `vpn.peer_dns_busy`. A removal also holds the peers whose split DNS policy it updates. The fence remains in place until the Operation settles, including after a timeout while the run may still be active. A same-key retry returns the original Operation. The Gateway holds a per-peer process lock during qualification and synchronous repair. It keeps SQLite available for other writes during the remote call.
 
 `wireguard.repair-peer-dns` updates a managed peer's resolver settings under `/run/lock/orbit-wireguard-peer.lock` without touching WireGuard keys, roles, or the running tunnel, recording a `dns-repair-v2` snapshot in `/etc/wireguard/.orbit.peer-transaction` (mode `0600`, 2 MiB limit) for rollback on failure. Failure codes map `wireguard.*` to `vpn.*`: `vpn.peer_dns_busy`, `vpn.peer_dns_unreadable`, `vpn.peer_recovery_pending`, `vpn.peer_dns_state_unsupported`, `vpn.peer_dns_candidate_invalid`, `vpn.peer_dns_apply_failed`, `vpn.peer_dns_recovery_failed`, `vpn.peer_dns_uplink_missing`, `vpn.peer_dns_repair_failed`, and `vpn.configuration_invalid`.
 

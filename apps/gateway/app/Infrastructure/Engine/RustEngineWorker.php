@@ -8,13 +8,24 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Fleet\RustFleetReboot;
+use App\Domain\GatewayReleases\RustRetainedRelease;
+use App\Domain\Instances\Deployment\RustHostDeploy;
+use App\Domain\Instances\Deployment\RustRetainedRollback;
+use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
+use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
+use App\Domain\Instances\Power\InstanceStart;
+use App\Domain\Instances\Power\RustInstanceStart;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Tasks\TaskRustForge;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\DB;
@@ -68,6 +79,36 @@ final readonly class RustEngineWorker
             && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
     }
 
+    /** @param array<string,mixed> $intent
+     * @return list<array{name:string,node:int,target:string,action:string,after:list<string>,features:list<string>,budget_ms:int,resend_ms:int,success:string}>|null
+     */
+    public function roleRelocationManifest(array $intent, string $address): ?array
+    {
+        try {
+            $reply = $this->client(config()->string('orbit.rust_engine_socket'))->timeout(3)
+                ->post('http://127.0.0.1/engine/role-relocate/manifest', ['intent' => $intent, 'address' => $address]);
+        } catch (ConnectionException) {
+            return null;
+        }
+        $steps = $reply->json('steps');
+
+        if (! $reply->ok() || $reply->json('plan') !== RustNodeRoleRelocateAdmission::Plan || ! is_array($steps) || ! array_is_list($steps)) {
+            return null;
+        }
+
+        return array_map(static function (mixed $step): array {
+            $row = ValidatedData::object($step);
+
+            return [
+                'name' => ValidatedData::string($row['name']), 'node' => ValidatedData::integer($row['node']),
+                'target' => ValidatedData::string($row['target']), 'action' => ValidatedData::string($row['action']),
+                'after' => ValidatedData::stringList($row['after']), 'features' => ValidatedData::stringList($row['features']),
+                'budget_ms' => ValidatedData::integer($row['budget_ms']), 'resend_ms' => ValidatedData::integer($row['resend_ms']),
+                'success' => ValidatedData::string($row['success']),
+            ];
+        }, $steps);
+    }
+
     /** @param array<string, mixed> $payload */
     public function deliverIfOwned(int $operationId, string $endpoint, array $payload, ?string $kind = null): bool
     {
@@ -84,10 +125,42 @@ final readonly class RustEngineWorker
             return true;
         }
 
+        $retainedRelease = RustRetainedRelease::owns($operation) ? app(RustRetainedRelease::class) : null;
+        if ($retainedRelease !== null) {
+            if ($operation->status->terminal() || isset($operation->state['engine']['finished_ms'])) {
+                $retainedRelease->settle($operationId);
+
+                return true;
+            }
+            if ($endpoint === 'event') {
+                $retainedRelease->acquire($operation);
+            }
+        }
+
         // Ownership was fixed at admission. Route rollback or an absent worker must leave this delivery on JetStream.
         $socket = config()->string('orbit.rust_engine_socket');
         if ($socket === '') {
             throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'event' && $operation->kind === RustInstanceEnvironmentSync::Kind
+            && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
+            return true;
+        }
+        if ($endpoint === 'event' && $operation->kind === ContainerConnectionEnvironment::Kind
+            && ! app(ContainerConnectionEnvironment::class)->publish($operation)) {
+            return true;
+        }
+        $hostDeploy = $operation->kind === 'instance.deploy' && RustReceiptPlan::owns($operation);
+        if ($endpoint === 'event' && $hostDeploy) {
+            app(RustHostDeploy::class)->prepare($operation);
+            app(RustHostDeploy::class)->pump($operationId);
+        }
+        if ($endpoint === 'event' && $operation->kind === 'instance.rollback' && RustReceiptPlan::owns($operation)) {
+            app(RustRetainedRollback::class)->prepare($operation);
+        }
+        if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)
+            && ! app(RustInstanceStart::class)->prepare($operation)) {
+            return true;
         }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
@@ -98,17 +171,23 @@ final readonly class RustEngineWorker
                 app(RustReceiptSettlement::class)->observeJournal($operation);
             }
         }
-        try {
-            $reply = $this->client($socket)->timeout(RustNodeSshPlan::owns($operation) ? 105 : 10)
-                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
-        } catch (ConnectionException) {
-            throw new RuntimeException('engine.rust_worker_unavailable');
+        if ($endpoint === 'event') {
+            app(TaskRustForge::class)->prepare($operation);
         }
-        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
-            throw new MalformedMessage('engine.receipt_invalid');
+        $this->deliver($socket, $endpoint, $payload, $this->deliveryTimeout($operation));
+        if ($hostDeploy && ($endpoint !== 'event' || $operation->current_step !== 'project-script')) {
+            app(RustHostDeploy::class)->pump($operationId);
         }
-        if ($reply->status() !== 204) {
-            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        if (RustInstanceDestroy::owns($operation)) {
+            while (app(RustInstanceDestroy::class)->resolveWithdrawal($operationId)) {
+                $this->deliver($socket, 'event', ['subject' => 'orbit.engine.start', 'operation' => $operationId]);
+            }
+        }
+
+        if ($retainedRelease !== null) {
+            $retainedRelease->settle($operationId);
+
+            return true;
         }
 
         if (RustReceiptPlan::nativeMember($operation)) {
@@ -128,6 +207,33 @@ final readonly class RustEngineWorker
         }
 
         return true;
+    }
+
+    private function deliveryTimeout(Operation $operation): int
+    {
+        return match (true) {
+            RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
+            RustNodeSshPlan::owns($operation) => 105,
+            $operation->kind === RustNodeRoleRelocateAdmission::Kind => 55,
+            default => 10,
+        };
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function deliver(string $socket, string $endpoint, array $payload, int $timeout = 10): void
+    {
+        try {
+            $reply = $this->client($socket)->timeout($timeout)
+                ->post('http://127.0.0.1/engine/'.$endpoint, $payload);
+        } catch (ConnectionException) {
+            throw new RuntimeException('engine.rust_worker_unavailable');
+        }
+        if ($endpoint === 'receipt' && $reply->status() === 422 && $reply->json('error.code') === 'engine.receipt_invalid') {
+            throw new MalformedMessage('engine.receipt_invalid');
+        }
+        if ($reply->status() !== 204) {
+            throw new RuntimeException('engine.rust_delivery_unconfirmed');
+        }
     }
 
     private function observeHostJournal(Operation $operation, string $socket): void

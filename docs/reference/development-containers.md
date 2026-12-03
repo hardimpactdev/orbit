@@ -123,6 +123,8 @@ A legacy host checkout, such as a default that `instance:migrate` has not moved 
 
 A deployment is not the way to add the index to a default that already runs. Its `checkout` phase removes every untracked file that Git does not ignore from the default's tree (`instance_default_clean.py`), also at the same commit. `instance.php_index` instead runs only the container's `php_index` and `seed` phases in one play (`PhpSymbolIndexRefresh`, workflow `operation-instance-php-index`). It runs no fetch, checkout, clean, reset or deploy step, so the working tree, its untracked files included, stays as it is. The seed it may retake holds the clones' [agent folder](#agent-instructions), so admission reads the Project's agent instructions before its transaction, which cannot read document bodies.
 
+An eligible Rust-owned refresh checks the retained seed files before admission. The worker records fingerprint progress and uses signed guest orders for a build and retake. See [the Rust development worker](/reference/gateway-engine#rust-development-worker).
+
 The intent carries the seed that the Gateway records for clones, `seed_commit`. The `php_index` phase first requires that the container's HEAD is that commit. A default whose HEAD moved past it, as after a deployment that failed after its checkout, is refused with `instance.php_index_seed_moved` before any build or snapshot. Its seed phase would otherwise take `seed-<HEAD>` and delete the seed that clones copy. The next passed deployment moves the HEAD and the seed together.
 
 A commit can also land in the running default during the build. So the seed phase checks again, right before it creates or deletes any snapshot, that the commit it names the seed after is `seed_commit`. Otherwise it fails with `instance.php_index_seed_moved` and changes no snapshot.
@@ -190,6 +192,8 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 ## Network, egress, and services
 
 ### Network
+
+The Instance image masks `systemd-networkd-wait-online.service`. Provisioning installs the same mask before starting a stopped guest from a cached image or seed. Services ordered after `network-online.target` can start without waiting for networkd's interface and DNS checks.
 
 Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
 
@@ -467,6 +471,8 @@ Each clone attached to a Valkey Database server receives its own scoped ACL user
 
 `instance.complete` finishes database fills and Route publication (if deferred), then transitions the clone from `source_resolved` to `active`.
 
+For eligible receipt-bound handovers, Create keeps the Instance hold while the Gateway observes the checkout and store. The handover transaction rechecks the captured runtime and Process definition before binding Complete. See [the Rust development worker](/reference/gateway-engine#rust-development-worker).
+
 ### A clone starts its fleet
 
 Nested-fleet clones start their inner fleet and operator tunnel at boot in parallel with `instance.complete` via the lockless [`instance.fleet`](/reference/gateway-engine#instancefleet) Operation, recording `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance. Destroying or sleeping the clone cancels an open `instance.fleet` wait.
@@ -487,6 +493,8 @@ Destroying an active default container Instance requires the Project ID to be li
 
 `instance:migrate` moves an existing host-checkout development Instance into a container while preserving branches, stashes, staging, untracked files, and verified file hashes.
 
+The Rust migration's checkout phases bind the local image fingerprint and source checkout inode before writing. A private archive on the Node supplies the guest's checkout. The executor verifies its digest and installed tree and returns the guest checkout's device and inode. [Archive primitives](/reference/executor#an-archive)
+
 #### Migration symlinks
 
 Migration validates all symlinks before downtime using the same resolver as the final copied tree, refusing unsafe external links.
@@ -504,6 +512,10 @@ Task copies start from the clean default seed commit with no leftover untracked 
 Each task copy receives `ORBIT_COPY_KEY` and `ORBIT_COPY_API` so it can call the three exact [Orbit copy routes](/reference/ai-router#orbit-routes-for-task-copies) on the model forwarder (`/orbit/v1/copy/{whoami,pull-request,handoff}`).
 
 ## Sleep and wake
+
+Container Schedule mutations require a running guest and return `schedule.target_inactive` for a stopped or sleeping Instance. Sleep refuses while a Schedule operation is applying unit changes or submitting a manual trigger. Work already started by a Schedule does not hold that admission fence. The service uses the workspace account and environment. Managed sleep stops its timer before freezing the guest. Managed wake re-arms enabled recurring timers after thaw, so elapsed calendar slots stay skipped. [Container timers](/reference/schedules#container-timers)
+
+Container checkout waits for the guest to accept a command before it touches the workspace. A guest that stays unavailable fails with `instance.container_checkout_not_ready`. Checkout attempts to remove the staged bundle only after the guest accepts commands, and gives that cleanup 10 seconds before terminating it.
 
 Idle development containers sleep by freezing and reclaiming memory to swap (via either the [Rust executor](/reference/executor#rust-sleep-and-discard) when signed power is enabled or the [Python power helper](/reference/prepared-restore)).
 
@@ -543,6 +555,8 @@ The nested Gateway's Swamp Club key is delivered during the `start` phase of `St
 
 Starting a stopped nested-fleet clone (`instance.start`) boots the outer container, verifies fleet rules, and brings up all three inner Nodes and the operator tunnel.
 
+The boot installs the recorded server drop-in before the container starts. Orbit waits for FrankenPHP and the boot-enabled Processes to be active with no systemd job pending before it removes the asleep marker.
+
 ### Reset
 
 Proof batches reset a nested-fleet copy back to its clean `base` snapshot via `proof-fleet-restore`.
@@ -560,6 +574,8 @@ If an ended deploy still holds the Instance lock because its executor result is 
 Refresh compares `orbit:node-converge-digest --base` digests and skips converging inner Nodes whose base inputs did not change.
 
 ### The seed on each CI Node
+
+The opt-in Rust seed copy checks the destination's WireGuard listener and pins its TLS certificate before copying. It sends the inner volume and stopped holder as separate orders, then checks the two snapshots and the remapped devices before recording the new seed. [Receipt-bound Instance plans](/reference/gateway-engine#receipt-bound-instance-plans-in-the-development-spike)
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
 

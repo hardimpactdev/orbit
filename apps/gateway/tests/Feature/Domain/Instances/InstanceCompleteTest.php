@@ -18,7 +18,9 @@ use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\PreparedCompleteServices;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceCompleteServices;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationRunBudgets;
@@ -29,6 +31,8 @@ use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -111,6 +115,240 @@ function runningCompletion(Instance $instance): Operation
 
     return $operation->refresh();
 }
+
+it('projects the signed services outcome through Complete and refuses expired qualification reads', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = runningCompletion($instance);
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['state' => [
+        ...$operation->state,
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $at, 'finished_ms' => $at + 1,
+            'receipt_plan' => ['kind' => 'instance.complete'],
+            'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => 'write-unit']],
+    ]])->save();
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('instance.create_workspace_failed')
+        ->and($operation->result['failed_step'])->toBe('workspace')
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved)
+        ->and(app(RustReceiptPlan::class)->read($instance->node_id, ['must-not-send' => ['file.stat', []]], hrtime(true) / 1e9 - 1))->toBeNull();
+});
+
+it('projects only the captured member diagnostic from the signed Complete outcome', function (bool $matching): void {
+    [$instance] = clonePendingCompletion();
+    ProcessDefinition::query()->create(['project_id' => $instance->project_id, 'name' => 'worker', 'environments' => ['development'],
+        'spec' => ['runtime' => 'systemd', 'command' => ['/bin/false']]]);
+    $operation = runningCompletion($instance);
+    $member = $operation->input['direct_provisioning']['container']['processes'][0];
+    $failure = ['process_id' => $member['id'] + (int) ! $matching, 'unit' => $member['name'],
+        'ActiveState' => 'failed', 'SubState' => 'failed', 'Result' => 'exit-code', 'ExecMainStatus' => 42, 'NRestarts' => 0];
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['state' => [
+        ...$operation->state,
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $at, 'finished_ms' => $at + 1,
+            'receipt_plan' => ['kind' => 'instance.complete'],
+            'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => 'check-unit', 'process_failure' => $failure]],
+    ]])->save();
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($operation->refresh()->error_code)->toBe($matching ? 'instance.container_process_inactive' : 'instance.complete_check_failed')
+        ->and($operation->result['process_failure'] ?? null)->toBe($matching ? $failure : null)
+        ->and(data_get($operation->result, 'recovery.retry.requires'))->toBe($matching ? 'project_process_definition' : null)
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved);
+})->with([true, false]);
+
+it('plans guarded workspace changes for shared paths and a nested Laravel runtime', function (): void {
+    $paths = [
+        '/workspace' => ['directory', 33, '0755', 2, ['artisan', 'script', 'bootstrap', 'symlink', 'hard']],
+        '/workspace/artisan' => ['file', 2750, '0664', 1, []],
+        '/workspace/script' => ['file', 33, '4755', 1, []],
+        '/workspace/bootstrap' => ['directory', 2750, '0770', 2, ['cache']],
+        '/workspace/bootstrap/cache' => ['directory', 2750, '0770', 2, []],
+        '/workspace/symlink' => ['symlink', 33, '0777', 1, []],
+        '/workspace/hard' => ['file', 33, '0644', 2, []],
+    ];
+    $inode = array_flip(array_keys($paths));
+    $read = static function (array $requests) use ($paths, $inode): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $path = $input['path'];
+            [$kind, $uid, $mode, $links, $names] = $paths[$path];
+            $answers[$key] = $action === 'file.read'
+                ? ['type' => $kind, 'listing' => ['truncated' => false, 'names' => $names]]
+                : ['status' => 'revision', 'kind' => $kind, 'metadata' => ['mode' => $mode, 'uid' => $uid, 'links' => $links,
+                    'revision' => ['device' => 1, 'inode' => $inode[$path], 'ctime_unix_seconds' => 1, 'ctime_nanoseconds' => 2]]];
+        }
+
+        return $answers;
+    };
+    $workspace = new ReflectionMethod(RustInstanceCompleteServices::class, 'workspace');
+    $plan = $workspace->invoke(app(RustInstanceCompleteServices::class), $read, [], '/workspace');
+    $changes = collect($plan)->pluck('input')->keyBy('path');
+
+    expect($changes->all())->toHaveCount(5)
+        ->and($changes['/workspace'])->toMatchArray(['uid' => 2750, 'mode' => '0775'])
+        ->and($changes['/workspace/script'])->toMatchArray(['uid' => 2750, 'mode' => '0775'])
+        ->and($changes['/workspace/bootstrap/cache'])->toMatchArray(['uid' => 33, 'mode' => '0770'])
+        ->and($changes['/workspace/symlink'])->not->toHaveKey('mode')
+        ->and($changes['/workspace/hard'])->not->toHaveKey('uid')
+        ->and($changes['/workspace/hard']['mode'])->toBe('0664')
+        ->and($changes['/workspace/hard']['from_revision']['inode'])->toBe($inode['/workspace/hard']);
+});
+
+it('keeps the original Create caller when its handover targets a different Node', function (): void {
+    $create = new Operation;
+    $create->forceFill(['node_id' => 2, 'triggered_by' => 'node:1']);
+    $binding = new ReflectionMethod(RustInstanceCompleteServices::class, 'admittedCaller');
+
+    expect($binding->invoke(null, $create, 'node:1'))->toBeTrue()
+        ->and($binding->invoke(null, $create, 'node:2'))->toBeFalse()
+        ->and($binding->invoke(null, $create, null))->toBeFalse()
+        ->and($binding->invoke(null, $create, 'node:01'))->toBeFalse();
+});
+
+it('keeps the Process workspace environment directive without admitting private Process files', function (): void {
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'supportedProcess');
+    $check = fn (array $process): bool => $scope->invoke(app(RustInstanceCompleteServices::class), $process);
+    $process = ['id' => 1, 'name' => 'orbit-process-1-sleep.service', 'desired' => 'running', 'environment' => null,
+        'content' => "EnvironmentFile=-/srv/workspace/.env\nExecStart=\"/usr/bin/sleep\" \"infinity\"\n"];
+
+    expect($check($process))->toBeTrue()
+        ->and($check([...$process, 'environment' => '/etc/orbit/processes/1/private.env']))->toBeFalse()
+        ->and($check([...$process, 'content' => $process['content']."EnvironmentFile=/another.env\n"]))->toBeFalse()
+        ->and($check([...$process, 'content' => str_replace('workspace/.env', 'workspace/.other', $process['content'])]))->toBeFalse();
+});
+
+it('qualifies the prepared store through both confined runtime recipe aliases', function (): void {
+    $directory = static fn (array $names): array => ['type' => 'directory', 'listing' => ['names' => $names, 'truncated' => false]];
+    $link = static fn (string $target): array => ['type' => 'symlink', 'listing' => ['target' => $target]];
+    $read = static function (array $requests) use ($directory, $link): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $answers[$key] = match ($input['path']) {
+                '/opt/orbit-runtime/release/vite-plus-home' => $link('/opt/orbit-runtime/vite-plus/recipe'),
+                '/opt/orbit-runtime/vite-plus/recipe/js_runtime/node' => $directory(['24.22.1']),
+                '/opt/orbit-runtime/vite-plus/recipe/js_runtime/node/24.22.1/bin/node' => ['kind' => 'file'],
+                '/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1' => $directory(['bin']),
+                default => throw new RuntimeException('Unexpected qualification read.'),
+            };
+        }
+
+        return $answers;
+    };
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'preparedStore');
+    $services = app(RustInstanceCompleteServices::class);
+    $prepared = ['store' => $directory(['node']), 'node' => $directory(['24.22.1']), 'runtime' => $link('release')];
+
+    expect($scope->invoke($services, $read, [], $prepared))->toBeTrue()
+        ->and($scope->invoke($services, $read, [], [...$prepared, 'store' => $link('/not-private')]))->toBeFalse()
+        ->and($scope->invoke($services, $read, [], [...$prepared, 'runtime' => $link('/unrelated')]))->toBeFalse();
+});
+
+it('stages an inherited store with an exact exchange guard and cleanup after staging', function (): void {
+    $store = '/var/lib/orbit/vite-plus-home/js_runtime';
+    $revision = ['device' => 1, 'inode' => 2, 'ctime_unix_seconds' => 3, 'ctime_nanoseconds' => 4];
+    $directory = static fn (array $names = []): array => ['type' => 'directory', 'listing' => ['names' => $names, 'truncated' => false]];
+    $read = static function (array $requests) use ($directory, $store, $revision): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $answers[$key] = match ($input['path']) {
+                $store.'.complete-12' => ['state' => 'absent'],
+                dirname($store) => ['kind' => 'directory', 'metadata' => ['uid' => 2750, 'gid' => 33, 'mode' => '2770']],
+                $store => ['kind' => 'symlink', 'metadata' => ['revision' => $revision]],
+                '/opt/orbit-runtime/current/vite-plus-home' => $directory(),
+                '/opt/orbit-runtime/current/vite-plus-home/js_runtime/node' => $directory(['24.22.1']),
+                '/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1/bin/node' => ['kind' => 'file'],
+                default => throw new RuntimeException('Unexpected fixture read.'),
+            };
+        }
+
+        return $answers;
+    };
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'storeChanges');
+    $graph = $scope->invoke(app(RustInstanceCompleteServices::class), $read, [],
+        ['store' => ['type' => 'symlink'], 'runtime' => $directory()], 12);
+
+    expect(array_keys($graph))->toBe(['store-stage', 'store-node', 'store-copy-24-22-1', 'store-stage-revision', 'store-publish', 'store-retire-stage'])
+        ->and($graph['store-publish']['from_step'])->toBe('store-stage-revision')
+        ->and($graph['store-publish']['input']['publication']['replacing'])->toBe($revision)
+        ->and($graph['store-publish']['input']['publication']['gid'])->toBe(33)
+        ->and($graph['store-publish']['input']['publication']['staged'])->toBe($store.'.complete-12')
+        ->and($graph['store-retire-stage']['cleanup_after'])->toBe('store-stage');
+});
+
+it('binds a direct Node consumer to the Vite version read and refuses unknown pin sources', function (): void {
+    $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'nodeDemand');
+    $unit = "WorkingDirectory=/srv/workspace\nExecStart=\"/opt/orbit-runtime/current/bin/node\" \"x.js\"\n";
+    $absent = ['state' => 'absent'];
+    $facts = ['node-pin' => ['type' => 'file'], 'nvm-pin' => $absent, 'manifest' => $absent, 'environment' => ['found' => false]];
+    $services = app(RustInstanceCompleteServices::class);
+    $graph = $method->invoke($services, fn () => $facts, [], '/srv/workspace', $unit);
+
+    expect($graph['node-select']['expect'])->toBe(['source' => '.node-version'])
+        ->and($graph['node-select']['capture'])->toBe('node_version')
+        ->and($graph['node-install']['from_step'])->toBe('node-select')
+        ->and($graph['node-install']['receipt_expect'])->toBe(['integer_changes' => true])
+        ->and($method->invoke($services, fn () => [...$facts, 'node-pin' => $absent], [], '/srv/workspace', $unit))->toBeNull()
+        ->and($method->invoke($services, fn () => [...$facts, 'manifest' => ['type' => 'file']], [], '/srv/workspace', $unit))->toBeNull()
+        ->and($method->invoke($services, fn () => [...$facts, 'environment' => ['found' => true]], [], '/srv/workspace', $unit))->toBeNull();
+});
+
+it('revalidates the pre-observed Complete against the live handover binding', function (): void {
+    $node = containerDefaultNode();
+    $project = containerDefaultProject();
+    $instance = Instance::query()->create(['name' => 'feature', 'project_id' => $project->id, 'node_id' => $node->id,
+        'checkout_path' => '/srv/workspace', 'status' => InstanceState::SourceResolved]);
+    $runtime = (new InstanceRuntime)->forceFill(['id' => 3, 'instance_id' => $instance->id, 'node_id' => $node->id,
+        'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$instance->id, 'power_state' => InstanceRuntimePowerState::Running]);
+    $create = (new Operation)->forceFill(['id' => 4, 'node_id' => $node->id, 'target_id' => $instance->id,
+        'triggered_by' => 'node:1', 'status' => OperationStatus::Succeeded, 'state' => ['swamp_run_id' => 'engine-4']]);
+    $provisioning = ['instance_id' => $instance->id, 'container' => ['processes' => []]];
+    $input = ['direct_provisioning' => $provisioning];
+    $services = app(RustInstanceCompleteServices::class);
+    $observation = new PreparedCompleteServices(4, 3, $node->id, $instance->id, 'node:1', hrtime(true) / 1e9 + 5, $provisioning, []);
+    $expired = new PreparedCompleteServices(4, 3, $node->id, $instance->id, 'node:1', hrtime(true) / 1e9 - 1, $provisioning, []);
+
+    expect($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $observation))->toBeTrue()
+        ->and($services->stillAdmitted($instance, $runtime, $create, $input, 'node:2', $observation))->toBeFalse()
+        ->and($services->stillAdmitted($instance, $runtime, $create, ['direct_provisioning' => []], 'node:1', $observation))->toBeFalse()
+        ->and($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $expired))->toBeFalse();
+    $runtime->id = 5;
+    expect($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $observation))->toBeFalse();
+});
+
+it('renders ordered guest service inputs with the required manager and unit fields', function (): void {
+    $at = ['instance' => ['project' => 'orbit-instances', 'name' => 'instance-12']];
+    $git = ['at' => [...$at, 'user' => 'agent'], 'key' => 'user.name'];
+    $unit = 'orbit-process-1-sleep.service';
+    $digest = str_repeat('a', 64);
+    $revision = ['device' => 1, 'inode' => 2, 'ctime_unix_seconds' => 1, 'ctime_nanoseconds' => 0];
+    $workspace = ['workspace-0' => ['action' => 'file.ensure', 'input' => [
+        'at' => $at, 'state' => 'metadata', 'path' => '/srv/workspace', 'from_revision' => $revision, 'mode' => '0775',
+    ]]];
+    $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'steps');
+    $graph = $method->invoke(app(RustInstanceCompleteServices::class), $at, $git, $unit, 1, 'unit bytes', 'helper bytes', $digest, $workspace);
+
+    expect(array_keys($graph))->toBe(['node-helper', 'workspace-0', 'write-unit', 'reload-manager', 'start-unit', 'check-mark', 'check-git', 'check-unit'])
+        ->and($graph['node-helper']['input']['owner'])->toBe(['uid' => 0, 'gid' => 0, 'mode' => '0755'])
+        ->and($graph['workspace-0'])->toBe($workspace['workspace-0'])
+        ->and($graph['write-unit']['input'])->toMatchArray(['state' => 'file', 'path' => '/etc/systemd/system/'.$unit,
+            'content' => ['blob' => ['content' => 'unit bytes']], 'owner' => ['uid' => 0, 'gid' => 0, 'mode' => '0644']])
+        ->and($graph['reload-manager'])->toBe(['action' => 'systemd.manager.ensure',
+            'input' => ['at' => $at, 'reloaded' => true, 'force' => true, 'budget_ms' => 2000]])
+        ->and($graph['start-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'strict' => true, 'enabled' => true, 'state' => 'running'])
+        ->and($graph['check-mark']['expect'])->toBe(['sha256' => $digest])
+        ->and($graph['check-git']['input'])->toBe($git)
+        ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'diagnostics' => true])
+        ->and($graph['check-unit']['expect'])->toBe(['active_state' => 'active'])
+        ->and($graph['check-unit']['process_id'])->toBe(1);
+});
 
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation

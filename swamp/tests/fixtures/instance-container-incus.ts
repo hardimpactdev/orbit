@@ -273,6 +273,7 @@ if (family === "list") {
     save();
     Deno.exit(0);
   }
+  if (family === "stop" && state.graceful_stop_fails && !args.includes("--force")) fail("Failed shutting down instance");
   if (family === "stop" && state.stop_fails) fail("Failed shutting down instance");
   // A stop that fails with the given stderr, such as a long one with many lines.
   if (family === "stop" && typeof state.stop_stderr === "string") {
@@ -336,6 +337,21 @@ if (family === "list") {
       Deno.removeSync(`${folder}/snapshots/${name}/${snapshot}`, { recursive: true });
     } catch { /* a snapshot that a test listed without content */ }
   }
+} else if (family === "file" && args[1] === "create" && args[2] === "--type=symlink") {
+  const [, , , force, target, link] = args;
+  const slash = target.indexOf("/");
+  const name = target.slice(0, slash);
+  if (!state.containers[name]) fail("Instance not found");
+  const path = rootfs(name) + target.slice(slash);
+  Deno.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+  if (force === "--force") {
+    try {
+      Deno.removeSync(path);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  Deno.symlinkSync(link, path);
 } else if (family === "file" && args[1] === "delete") {
   for (const target of args.slice(2).filter((arg) => !arg.startsWith("-"))) {
     const name = target.slice(0, target.indexOf("/"));
@@ -386,6 +402,15 @@ if (family === "list") {
   if (command[0] === "runuser") command = command.slice(command.indexOf("--") + 1);
   const commandTimeout = command[0] === "timeout" ? Number(command[1]) : null;
   if (command[0] === "timeout") command = command.slice(2);
+  if (state.checkout_probe_failures > 0) {
+    if (command[0] === "/usr/bin/true") {
+      state.checkout_probe_failures--;
+    } else {
+      state.unready_guest_execs = (state.unready_guest_execs ?? 0) + 1;
+    }
+    save();
+    fail("Instance is not running");
+  }
   // Who runs each call in the workspace, and what (ADR 0268: `agent` owns it).
   if (cwd === "/srv/workspace") {
     state.workspace_calls ??= [];

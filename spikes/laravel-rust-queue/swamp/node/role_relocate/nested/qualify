@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Check the host primitives in the nested Incus Gateway with disposable state.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+lock=/srv/workspace/.git/wave12-nested-gateway.lock
+(
+    flock -w 60 9
+    disk_usage() {
+        df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%$/, "", $5); print $5; if ($5 >= 75) bad=1} END {exit (NR != 3 || bad)}'
+    }
+    disk_usage
+    sudo -n incus exec nested-gateway -- unshare --net --mount --pid --fork --mount-proc --kill-child bash -c '
+        set -euo pipefail
+        mount --make-rprivate /
+        mount -t tmpfs -o mode=1777 tmpfs /tmp
+        cat >/tmp/network.sh
+        bash /tmp/network.sh /tmp
+        cp -a /etc/ufw /tmp/
+        mount --bind /tmp/ufw /etc/ufw
+        for node in 2 3; do
+            read -r pid <"/tmp/node-$node.pid"
+            unshare --mount bash -ec '"'"'
+                cp -a /tmp/ufw "/tmp/ufw-$1"
+                mount --bind "/tmp/ufw-$1" /etc/ufw
+                nsenter -t "$2" -n ufw --force enable >/dev/null
+                nsenter -t "$2" -n ufw allow in on orbit to "10.77.0.$1" comment orbit:wireguard-members >/dev/null
+                nsenter -t "$2" -n ufw status numbered | grep -q "10.77.0.$1 on orbit.*orbit:wireguard-members"
+            '"'"' _ "$node" "$pid"
+        done
+        printf "4 isolated addresses and 2 live UFW rule sets verified\n"
+    ' <"$here/network.sh"
+    disk_usage
+) 9>"$lock"

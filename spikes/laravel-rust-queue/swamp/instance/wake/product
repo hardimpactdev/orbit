@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Real Swamp server and role worker for the stopped-Wake case.
+set -euo pipefail
+umask 077
+base=$1
+phase=$2
+export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+export SWAMP_API_KEY_FILE="$base/swamp-cli-key"
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+cd "$base/stock/swamp"
+if [[ $phase == history ]]; then
+    [[ $3 =~ ^[a-f0-9-]{36}$ ]]
+    exec "$base/swamp" workflow history get "$3" --json
+fi
+principal="user:${base##*/}"
+if [[ $phase == provision ]]; then
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
+    /usr/local/bin/swamp vault create local_encryption orbit-control-inputs --json >/dev/null
+    /usr/local/bin/swamp access token mint gateway --principal "$principal" --duration 20m --json >/dev/null
+    /usr/local/bin/swamp access token reveal gateway --yes --json |
+        python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/api-token"
+    /usr/local/bin/swamp worker token create "${base##*/}" --duration 20m --json |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/worker-token"
+    exit
+fi
+[[ $phase == serve ]]
+printf "%s\n" "Product phase serve"
+"$base/swamp" serve --host 127.0.0.3 --port 443 --auth-mode token --admins "$principal" \
+    --cert-file "$base/product.pem" --key-file "$base/product.key" --no-schedule --enable-internal-api \
+    --trusted-hosts swamp.orbit >"$base/product-server.log" 2>&1 &
+server=$!
+for _ in {1..100}; do
+    kill -0 "$server"
+    if curl --noproxy '*' -fsS --cacert "$base/product-ca.pem" https://swamp.orbit/ready >/dev/null 2>&1; then break; fi
+    sleep .25
+done
+curl --noproxy '*' -fsS --cacert "$base/product-ca.pem" https://swamp.orbit/ready >/dev/null
+printf "%s\n" "Product phase worker"
+"$base/swamp" worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/product-ca.pem" \
+    --token-file "$base/worker-token" --server-token-file "$base/api-token" --cache-dir "$base/worker-cache" >"$base/product-worker.log" 2>&1 &
+worker=$!
+for _ in {1..100}; do
+    kill -0 "$worker"
+    if grep -q Enrolled "$base/product-worker.log"; then break; fi
+    sleep .25
+done
+grep -q Enrolled "$base/product-worker.log"
+touch "$base/product-ready"
+wait -n "$server" "$worker"
+exit 1

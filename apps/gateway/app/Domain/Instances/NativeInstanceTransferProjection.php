@@ -4,40 +4,72 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
-use App\Domain\Instances\Environment\InstanceEnvironmentContext;
-use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
-use App\Domain\Instances\Environment\InstanceEnvironmentStore;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\Transfer\InstanceTransferStatus;
 use App\Domain\Instances\Transfer\InstanceTransferStep;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationPublicView;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessInstallationBatch;
 use App\Domain\Routes\NativeRouteTransferPlan;
 use App\Domain\Schedules\NativeSchedules;
-use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Models\Instance;
 use App\Models\InstanceTransfer;
-use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Schedule;
 use App\Support\ValidatedData;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Stores the physical placement the native run reached, read from its Route children, including later retirement failures. */
-final readonly class NativeInstanceTransferProjection implements DirectOperationProjection, DirectOperationPublicView, DirectOperationWorkflowInput, NativeOperationProjection
+final readonly class NativeInstanceTransferProjection implements DirectOperationProjection, DirectOperationPublicView, DirectOperationReceiptProjection, DirectOperationWorkflowInput, NativeOperationProjection
 {
     public function __construct(private DirectOperation $direct, private NativeRouteTransferPlan $routes) {}
 
     public function native(Operation $operation): bool
     {
         return true;
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+        $status = ValidatedData::string($outcome['status'] ?? null);
+        $started = $engine['started_ms'] ?? null;
+        $finished = $engine['finished_ms'] ?? null;
+        if ($operation->kind !== 'instance.transfer'
+            || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+            || ! is_int($started) || ! is_int($finished) || $finished < $started) {
+            throw new RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->get()->keyBy('name');
+        $cutover = $steps->get(RustInstanceTransferPublication::Cutover)?->status === 'done';
+        $published = $steps->filter(static fn (OperationEngineStep $row): bool => str_starts_with($row->name, 'publish-caddy-')
+            && $row->status === 'done');
+        $restored = ! $cutover && $published->isNotEmpty()
+            && $published->every(static fn (OperationEngineStep $row): bool => $steps->get(
+                'restore-caddy-'.substr($row->name, strlen('publish-caddy-'))
+            )?->status === 'done');
+
+        $this->apply($operation, [
+            ...(new EngineRun($operation->id, [], $started, $finished))->times(),
+            'status' => $status,
+            'error_code' => match (true) {
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $status === 'failed' => 'instance.transfer_failed',
+                default => null,
+            },
+            'result' => ['forward' => ['ready' => $cutover], 'restore' => ['ready' => $restored]],
+        ]);
     }
 
     public function assertPublicParticipant(Operation $operation, int $callerNodeId): void
@@ -81,13 +113,7 @@ final readonly class NativeInstanceTransferProjection implements DirectOperation
         $destination = ValidatedData::object($plan['destination']);
         // The Gateway renders the destination .env from stored configuration for Node 15's placement; it travels only
         // through the vault, never in the archive.
-        $environment = app(InstanceEnvironmentRenderer::class)->render(new InstanceEnvironmentContext(
-            instanceId: $instance->id, projectId: $instance->project_id, nodeId: ValidatedData::integer($plan['destination_node_id']), environment: 'development',
-            path: ValidatedData::string($destination['application']), executionUser: ValidatedData::string($destination['user']),
-            laravel: $instance->source_is_laravel === true, routeId: null,
-            routeDomain: ValidatedData::nullableString($operation->input['destination_domain'] ?? null),
-            nodeStatus: LifecycleStatus::Active->value, node: Node::query()->findOrFail(ValidatedData::integer($plan['destination_node_id'])),
-        ), app(InstanceEnvironmentStore::class)->values($instance));
+        $environment = app(NativeInstanceTransferIntent::class)->renderDestinationEnvironment($operation, $instance);
         $setup = array_map(static fn (array $step): array => [...$step, 'directory' => ValidatedData::string($destination['destination']),
             'instance_id' => $instance->id, 'instance_name' => ValidatedData::string($operation->input['destination_name'])],
             app(NativeInstanceTransferIntent::class)->setupSteps($instance, InstanceLifecycleInput::members(['members' => $plan['setup'] ?? []])));

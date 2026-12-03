@@ -35,7 +35,7 @@ final readonly class RustInstanceSettlement
 
             return;
         }
-        if (! in_array($kind, ['instance.complete', 'instance.unregister', 'instance.register'], true)) {
+        if (! in_array($kind, ['instance.complete', 'instance.unregister', 'instance.register', PhpSymbolIndexRefresh::Kind], true)) {
             return;
         }
         DB::transaction(static function () use ($id, $kind): void {
@@ -64,6 +64,11 @@ final readonly class RustInstanceSettlement
                 || $result['ready'] !== ($status === 'succeeded'))) {
                 throw new RuntimeException('engine.instance_outcome_invalid');
             }
+            if ($kind === PhpSymbolIndexRefresh::Kind && (! RustPhpIndex::owns($operation)
+                || $operation->lock_key !== OperationStore::lockKey('instance', $operation->target_id)
+                || ($status === 'succeeded' && ($result['commit'] ?? null) !== ($operation->input['seed_commit'] ?? null)))) {
+                throw new RuntimeException('engine.instance_outcome_invalid');
+            }
             if ($kind === 'instance.complete' && $operation->cancel_requested_at !== null) {
                 $status = OperationStatus::Cancelled->value;
                 $outcome['error_code'] = 'operation.cancelled';
@@ -77,6 +82,11 @@ final readonly class RustInstanceSettlement
                 'result' => $result];
             if ($kind === 'instance.complete') {
                 app(InstanceCompleteProjection::class)->apply($operation, $data);
+            } elseif ($kind === PhpSymbolIndexRefresh::Kind) {
+                if ($status === 'failed' && is_string($result['failed_phase'] ?? null)) {
+                    $data['failure'] = ['failed_step' => $result['failed_phase'], 'stderr_recorded' => false];
+                }
+                app(PhpSymbolIndexRefresh::class)->apply($operation, $data);
             } elseif ($kind === 'instance.register') {
                 app(InstanceRegisterResult::class)->apply($operation, $data);
             } else {

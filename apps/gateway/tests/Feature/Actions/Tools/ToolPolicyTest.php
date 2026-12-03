@@ -1153,6 +1153,11 @@ it('never lets an older convergence read late decide a repository that a newer a
     $older = policyLapsed($kind === 'tool.converge' ? app(StartToolConvergeAction::class)->execute($node, 'test') : policyNodeConverge($node));
     $definition = policySignedRepository();
     unset($definition['name']);
+    if ($kind === 'node.converge') {
+        expect(fn () => app(AddAptRepositoryAction::class)->execute($node->id, 'proof', $definition, 'request-add'))
+            ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('operation.target_busy'));
+        app(ExpireOperationAction::class)->settle($older, 'run-'.$older->id, 'cancelled');
+    }
     $add = app(AddAptRepositoryAction::class)->execute($node->id, 'proof', $definition, 'request-add');
     $add->update(['state' => ['swamp_run_id' => 'add-run']]);
     $outcome = static fn (bool $ready): array => [['name' => 'proof', 'status' => $ready ? 'ready' : 'failed', 'error_code' => $ready ? null : 'tool.repository_key_mismatch']];

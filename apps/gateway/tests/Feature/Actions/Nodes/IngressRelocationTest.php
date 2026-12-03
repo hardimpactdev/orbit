@@ -420,37 +420,40 @@ it('refuses an Ingress move from a public Route workload while the Router is ano
         ->and($assignment->refresh()->node_id)->toBe($source->id);
 });
 
-it('holds every Node of the Cluster against Route writes for the whole move and frees them at its end', function (): void {
+it('holds Cluster members and private DNS publishers against Route writes for the whole move and frees them at its end', function (): void {
     Http::preventStrayRequests();
     fakeIngressRelocationDispatch();
-    ['source' => $source, 'target' => $target] = ingressRelocationFleet();
+    ['source' => $source, 'target' => $target, 'vpn' => $vpn] = ingressRelocationFleet();
     ingressRelocationGateway();
 
     $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
 
     expect(DB::table('route_publication_holds')->where('operation_id', $operation->id)->orderBy('node_id')->pluck('node_id')->all())
-        ->toBe([$source->id, $target->id]);
+        ->toBe([$vpn->id, $source->id, $target->id]);
 
     settleIngressRelocation($operation, ['Apply the Ingress role' => 'failed', 'Publish the role DNS-0' => 'skipped'], 'Apply the Ingress role');
 
     expect(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
 });
 
-it('refuses an Ingress move while a Route write holds a Node of the Cluster, before it records anything', function (): void {
+it('refuses an Ingress move while a Route write holds a publication Node, before it records anything', function (string $publisher): void {
     Http::preventStrayRequests();
     fakeIngressRelocationDispatch();
-    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment, 'vpn' => $vpn] = ingressRelocationFleet();
     ingressRelocationGateway();
-    $write = Operation::query()->create(['kind' => 'route.update', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $source->id,
+    $held = $publisher === 'cluster' ? $source : $vpn;
+    $write = Operation::query()->create(['kind' => 'route.update', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $held->id,
         'input' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
-    DB::table('route_publication_holds')->insert(['node_id' => $source->id, 'operation_id' => $write->id, 'created_at' => now(), 'lease_until' => null]);
+    DB::table('route_publication_holds')->insert(['node_id' => $held->id, 'operation_id' => $write->id, 'created_at' => now(), 'lease_until' => null]);
+
+    $this->mock(LeafCertificateSigner::class)->shouldNotReceive('rootCertificate');
 
     expect(fn () => app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true))
         ->toThrow(fn (ResourceOperationException $e) => expect($e->errorCode)->toBe('route.publication_held'));
 
     expect(Operation::query()->where('kind', 'node.role_relocate')->count())->toBe(0)
         ->and($assignment->refresh()->node_id)->toBe($source->id);
-});
+})->with(['cluster', 'private DNS']);
 
 it('refuses an Ingress move that would reach a public Process on another listener than the recorded one', function (): void {
     Http::preventStrayRequests();
@@ -495,3 +498,70 @@ it('gives the Ingress back to the source when a first move is cancelled before i
     expect($retry->refresh()->status->value)->toBe('cancelled')
         ->and($assignment->refresh()->node_id)->toBe($target->id);
 });
+
+it('projects a settled multi-Node Rust relocation with the stock result and releases every publication hold', function (): void {
+    Http::preventStrayRequests();
+    fakeIngressRelocationDispatch();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ingressRelocationGateway();
+    $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
+    $holdCount = DB::table('route_publication_holds')->where('operation_id', $operation->id)->count();
+    expect($holdCount)->toBeGreaterThan(1);
+
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['status' => 'running', 'lock_key' => 'node_role_relocate:'.$assignment->id,
+        'state' => ['swamp_run_id' => 'engine-'.$operation->id, 'engine' => [
+            'owner' => 'rust', 'started_ms' => $at - 32000, 'finished_ms' => $at,
+            'receipt_plan' => ['kind' => 'node.role_relocate', 'revision' => 'node.role_relocate.r1'],
+            'receipt_outcome' => ['status' => 'succeeded', 'published' => true, 'dns_started' => true, 'failed_step' => null],
+        ]],
+    ])->save();
+
+    app(NodeRoleRelocateProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->result)->toMatchArray([
+        'node_id' => $target->id, 'source_node_id' => $source->id, 'role' => 'ingress', 'relocated' => true,
+    ])->and($operation->lock_key)->toBeNull()
+        ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Active)
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
+});
+
+it('settles a stopped Rust relocation on the serving Node', function (array $outcome, bool $sourceKept, ?string $flag, ?string $code): void {
+    Http::preventStrayRequests();
+    fakeIngressRelocationDispatch();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ingressRelocationGateway();
+    $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
+    $holdCount = DB::table('route_publication_holds')->where('operation_id', $operation->id)->count();
+    expect($holdCount)->toBeGreaterThan(1);
+
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['status' => 'running', 'lock_key' => 'node_role_relocate:'.$assignment->id,
+        'state' => ['swamp_run_id' => 'engine-'.$operation->id, 'engine' => [
+            'owner' => 'rust', 'started_ms' => $at - 32000, 'finished_ms' => $at,
+            'receipt_plan' => ['kind' => 'node.role_relocate', 'revision' => 'node.role_relocate.r1'],
+            'receipt_outcome' => $outcome,
+        ]],
+    ])->save();
+
+    app(NodeRoleRelocateProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status->value)->toBe($outcome['status'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($assignment->refresh()->node_id)->toBe($sourceKept ? $source->id : $target->id)
+        ->and($assignment->status)->toBe(LifecycleStatus::Active)
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
+    if ($flag !== null) {
+        expect($operation->result[$flag])->toBeTrue();
+    }
+    if ($code !== null) {
+        expect($operation->result['error_code'])->toBe($code);
+    }
+})->with([
+    'backend failure' => [['status' => 'failed', 'published' => false, 'dns_started' => false, 'failed_step' => 'target-backend-1'], true, 'source_kept', 'operation.native_failed'],
+    'Caddy preparation failure' => [['status' => 'failed', 'published' => true, 'dns_started' => false, 'failed_step' => 'prepare-caddy-write'], true, 'source_kept', 'operation.native_failed'],
+    'source cleanup failure' => [['status' => 'failed', 'published' => true, 'dns_started' => true, 'failed_step' => 'source-firewall'], false, 'source_cleanup_failed', 'operation.native_failed'],
+    'expiry during preparation' => [['status' => 'failed', 'published' => true, 'dns_started' => false, 'failed_step' => 'prepare-caddy-write', 'timed_out' => true], true, 'source_kept', 'operation.timed_out'],
+    'cancel before writes' => [['status' => 'cancelled', 'published' => false, 'dns_started' => false, 'failed_step' => null], true, null, null],
+    'cancel after target write before DNS' => [['status' => 'cancelled', 'published' => true, 'dns_started' => false, 'failed_step' => null], true, 'source_kept', null],
+]);

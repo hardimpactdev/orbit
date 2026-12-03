@@ -184,6 +184,20 @@ it('refuses a sleep that the Instance does not allow, before any run', function 
     ['task', 'instance.lifecycle_busy'], ['instance.deploy', 'operation.target_busy'], ['instance.wake', 'operation.target_busy'],
 ]);
 
+it('refuses to freeze during Schedule trigger submission and permits sleep after it settles', function (): void {
+    $clone = sleepingClone();
+    $trigger = Operation::query()->create([
+        'kind' => 'schedule.run', 'target_type' => 'instance_schedules', 'target_id' => $clone->id, 'node_id' => $clone->node_id,
+        'status' => 'running', 'input' => ['container_schedule' => true],
+    ]);
+
+    expect(fn () => app(InstanceSleep::class)->start($clone, null, null))->toThrow(
+        fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('instance.lifecycle_busy'));
+
+    $trigger->update(['status' => 'succeeded', 'finished_at' => now()]);
+    expect(app(InstanceSleep::class)->start($clone, null, null)->kind)->toBe(InstanceSleep::Kind);
+});
+
 /** The power helper's plan of the sleep (docs/reference/prepared-restore.md#results): its typed fields join the existing keys. */
 it('keeps every existing sleep key and adds the typed prepared restore of the helper, dropping what the contract does not name', function (): void {
     $clone = sleepingClone();

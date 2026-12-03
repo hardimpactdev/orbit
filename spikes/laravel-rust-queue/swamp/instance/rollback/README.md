@@ -1,11 +1,7 @@
-# Stock PHP rollback · retained-app-prod
+# Retained AppProd Rollback
 
-Retained A and live B on one AppProd Node with a single Route and worker. Set the request’s `release` to retained A’s full commit.
+Run the same retained-release Rollback through the public Gateway API with PHP and Rust ownership. Each leg starts with two sealed guests on a disposable AppProd target. Release B serves through real Caddy and owns a running Process. Release A has a reserved address and is stopped. Both releases use a real pinned PHP and FrankenPHP runtime.
 
-Issue `POST /api/v1/instances/{id}/rollback` once with a fixture idempotency key and poll the admitted Operation through `GET /api/v1/operations/{id}`. Use the stock PHP Gateway built at `f9f06d2cb1`.
+Run `./run-pair` on Shark. Set `MIG_ROLLBACK_AGENT` to the rebuilt agent, `MIG_ROLLBACK_WORKER` to the rebuilt Rust Gateway worker, and `MIG_ROLLBACK_NATS` to the verified NATS server. The launcher holds the shared fleet proof lock during preparation, execution and cleanup. The PHP and Rust legs use the same Gateway revision and deterministic Git commits.
 
-`proof.yaml` is a scaffold. It requires a fixture driver staged at `/home/orbit/instance-phase1/driver` on nested-gateway. Its three arguments are the operation, unique fixture ID and workflow step. Implement the driver against the disposable private namespaces, database and Nodes before registering the workflow. Each step emits exactly the fixed verdict specified in its assertion after checking the actual state. The request step must capture admission and public terminal projection. The observation step must read the Node effects independently. Keep credentials and control output private. The cleanup step must be idempotent and verify absence even after partial setup.
-
-Use a unique `ifp-rollback-<12 hex>` per invocation. Run inside the approved nested fleet under the outer `/run/lock/mig-instance-fleet-proof.lock` for the whole run and cleanup. Verify disk below 80% on the outer container and participating nested hosts before setup. If Swamp itself is interrupted, invoke the cleanup step under the same lock before releasing it. Use a disposable database and private directories per run. Retain only sanitized assertion evidence, run/job IDs, elapsed durations and cleanup results. Set `CARGO_TARGET_DIR=/home/agent/cargo-target` for any build.
-
-Status on the mission pin is planned.
+The proof checks deployment history, the public result and the released Instance hold. On the Node it independently checks the live selector, exact inventory, previous and current boot ownership, running retained worker, confirmed retirement, selected upstream and real HTTPS content. The Rust leg also requires the signed observation and durable order milestones. Cleanup removes both guest releases, the dedicated Caddy site and trust material, and the isolated Gateway state.

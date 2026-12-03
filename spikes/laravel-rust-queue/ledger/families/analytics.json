@@ -39,30 +39,29 @@
       ]
     },
     "analytics.enable": {
-      "blockers": [
-        "PHP admission takes the shared Route publication hold and receipt projection verifies it remains owned. Rust admission and the publication graph are still required.",
-        "The shared Rust Route dispatcher and terminal handoff need additive Analytics enable hooks before the graph can reuse the existing signing, Caddy publication and private TLS readback steps.",
-        "Qualify authenticated Plausible access and run the paired proof against the ordinary Gateway routes."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
         "blob_sha": "5471dcae4a3957231de3e8182de5a9288c1ee9da",
         "brief_path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable-review.md",
         "path": "spikes/laravel-rust-queue/analytics-metrics/analytics-enable.mmd",
-        "scope_notes": "Existing matching Plausible site, default private tracking host, one stable Router, no Ingress, goals, prior tracking placements or DNS delta. The prerequisites are required before Rust admission.",
+        "scope_notes": "Existing matching Plausible site, default tracking host derived from a private Route on a non-reserved domain, one stable Router, no Ingress, goals, prior tracking placements or DNS delta. The ordinary Gateway rejects tracking hosts under the reserved .orbit suffix.",
         "status": "approved"
       },
       "family": "analytics",
       "implementation": {
+        "commit": "dabde6b15c1d9133566ebbac7e2399c04224d997",
         "missing_primitives": [],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/analytics_enable.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "analytics.enable",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "analytics-enable-paired-preflight",
@@ -73,14 +72,51 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:26.568Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/proof.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/paired-stock-ssh-readiness.json",
+          "notes": "Real Plausible and Gateway data seeded. Private stock SSH closed before admission, the Rust leg did not start, and teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "f68306ef-03f9-4c3f-b712-f875be944c3d",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T22:44:38Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/paired-gateway-readiness.json",
+          "notes": "Real Plausible and Gateway data seeded. Stock private SSH and Swamp worked after the PAM fix, then the Gateway readiness check timed out. The Rust leg did not start, and teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "949ec5dd-8e14-4ede-85b0-1db5f1c5d709",
+          "verdict": "failed",
+          "verified_at": "2026-12-02T23:01:53Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/stock-gateway.json",
+          "notes": "Stock PHP passed private TLS tracking, Stats access, original Route stability, replay and fence release. Rust reached ordinary admission and failed in publication. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "200592d5-20ff-4608-93d1-5a02efe6b52c",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T00:09:51Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateways accepted and settled the same private tracking publication. Matching result and TLS tracking script, private dashboard, provider Stats, unchanged original Route, keyed replay, released fences, and redacted public output all passed. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "97514a4f-d6bf-4366-b485-85f09af47bad",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:35:13Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
         }
       ]
     },
     "analytics.update": {
-      "blockers": [
-        "Advertise analytics.update.r1 on the private Rust worker socket. The scoped admission, Process fence and receipt projection are implemented and covered by tests.",
-        "Run the paired already-applied container proof on the disposable nested Gateway and Node."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -92,16 +128,17 @@
       },
       "family": "analytics",
       "implementation": {
+        "commit": "3d60388725",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/mod.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "analytics.update",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "analytics-update-paired-preflight",
@@ -112,11 +149,21 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:35.842Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/update/proof.yaml"
+        },
+        {
+          "case_id": "analytics-update-already-applied",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/update/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateways projected v3.2.1 while preserving container identity and start time. Health, replay, and cleanup passed.",
+          "php_vs_rust_parity": true,
+          "run_id": "2c28681d-1fcf-46c1-b3c6-aa70980239b1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:39:43.428Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/update/fixture/paired.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:50:39Z"
+  "updated_at": "2026-12-03T01:35:13Z"
 }

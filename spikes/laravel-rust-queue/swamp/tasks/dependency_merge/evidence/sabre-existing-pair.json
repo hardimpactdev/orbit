@@ -1,0 +1,93 @@
+{
+  "stock": {
+    "operations": {
+      "dependency_merge": {
+        "merged": true,
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "already_merged": true,
+    "independent_forge": {
+      "dependency_merge": {
+        "number": 42,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base": "main",
+        "base_tip": "cccccccccccccccccccccccccccccccccccccccc",
+        "draft": false,
+        "merged": true,
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "reviewers": []
+      }
+    },
+    "calls": {
+      "dependency_merge": {
+        "id": 2,
+        "native_run": "44813220-559f-41ea-bee3-e7f103ac025a",
+        "policy_run": "44813220-559f-41ea-bee3-e7f103ac025a",
+        "elapsed_ms": 10725,
+        "polls": 20
+      }
+    },
+    "run_id": "3e5e30a3-88bd-45f1-bb7b-5c7129962661",
+    "completed_at": "2026-12-02T22:59:51.169Z",
+    "job": "pull-request",
+    "assert_step": "forge-and-operation-results",
+    "forge_calls": {
+      "independent_read": 2,
+      "policy_read_grant": 1,
+      "grant_scope_read": 2,
+      "squash_write_grant": 1,
+      "policy_pr_read": 1,
+      "policy_read_revoke": 1,
+      "squash_write_revoke": 1
+    },
+    "read_retired_before_write_grant": false
+  },
+  "rust": {
+    "operations": {
+      "dependency_merge": {
+        "merged": true,
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "already_merged": true,
+    "independent_forge": {
+      "dependency_merge": {
+        "number": 42,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base": "main",
+        "base_tip": "cccccccccccccccccccccccccccccccccccccccc",
+        "draft": false,
+        "merged": true,
+        "merge_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "reviewers": []
+      }
+    },
+    "calls": {
+      "dependency_merge": {
+        "id": 2,
+        "native_run": "engine-2",
+        "policy_run": "0d58f32f-7560-44ad-ad3c-bde25acea2b1",
+        "elapsed_ms": 10558,
+        "polls": 19
+      }
+    },
+    "run_id": "cad897ab-2b9f-45d1-a106-3db63adb18b0",
+    "completed_at": "2026-12-02T23:00:10.297Z",
+    "job": "pull-request",
+    "assert_step": "forge-and-operation-results",
+    "forge_calls": {
+      "independent_read": 2,
+      "policy_read_grant": 1,
+      "grant_scope_read": 1,
+      "policy_pr_read": 1,
+      "policy_read_revoke": 1
+    },
+    "read_retired_before_write_grant": false
+  },
+  "php_vs_rust_parity": true,
+  "source_tree": "20859e5be3a37248629dff01c9dd4feaca7e54d6",
+  "staging_bundle_removed": true
+}

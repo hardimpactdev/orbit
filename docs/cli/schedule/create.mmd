@@ -13,6 +13,8 @@ sequenceDiagram
   participant GW as Gateway<br/>Laravel API
   participant SW as Swamp<br/>serve on Node 209
   participant N as Target Node<br/>reached over ssh
+  %% lane EX icon=server pill=executes tone=amber
+  participant EX as Executor<br/>Node agent
   CLI->>GW: schedule:create report<br/>--instance=42 --calendar=@daily
   %%> Command:
   %%> - `orbit schedule:create report --instance=42 --calendar='0 3 * * *' --command='php artisan report:send'`
@@ -31,6 +33,11 @@ sequenceDiagram
   %%> - `--idempotency-key` and `--json` change no step
   %%> Who can call it:
   %%> - the `orbit` CLI and the MCP tool send the same request
+  alt running development container
+    GW->>EX: Install timer and service
+    EX-->>GW: Confirm timer state
+    GW-->>CLI: Operation result
+  else host or retained release Schedule
   Note over GW: Validate, record Schedule<br/>Schedule 7f3c… · Instance 42
   %%> Requirements:
   %%> - your Node has an access grant to Node 12, which runs Instance 42
@@ -159,4 +166,5 @@ sequenceDiagram
       %%> - when it ends, the task gets the nested result, such as `schedule.target_unavailable` or `schedule.run_failed`
       %%> - `last_run_at` and `last_run_status` of Schedule 7f3c… are set when it ends
     end
+  end
   end

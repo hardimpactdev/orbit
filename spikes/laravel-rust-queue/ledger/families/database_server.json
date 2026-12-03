@@ -78,6 +78,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:08:15Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-server-close-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/close/evidence/review-fixed-pair.json",
+          "notes": "Paired public proof at source commit db6351075d8287ab15d1b29fcb8474ff96c5dbcb with matching results and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "4959af8c-9d0c-44a5-865e-9d7919c89b36",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:52:44Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/close/signed.yaml"
         }
       ]
     },
@@ -157,6 +167,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T20:49:21Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/signed.yaml"
+        },
+        {
+          "case_id": "migration-database-server-create-signed",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/create/evidence/review-fixed-pair.json",
+          "notes": "Paired public proof at source commit db6351075d8287ab15d1b29fcb8474ff96c5dbcb with matching results and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "0c44c73b-74bf-4e38-832a-f1d86836ee5a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:56:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/create/signed.yaml"
         }
       ]
     },
@@ -235,6 +255,16 @@
           "run_id": "a392729b-d49e-43bd-af5e-512956fd3606",
           "verdict": "passed",
           "verified_at": "2026-12-02T16:04:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
+        },
+        {
+          "case_id": "migration-database-server-destroy-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/evidence/review-fixed-pair.json",
+          "notes": "Paired public proof at source commit db6351075d8287ab15d1b29fcb8474ff96c5dbcb with matching results and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "ae6ec9fa-2a12-4d8d-98b5-a1b4d43f6248",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:53:28Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/database_server/destroy/paired.yaml"
         }
       ]

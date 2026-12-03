@@ -6,17 +6,21 @@ namespace App\Domain\Instances\Environment;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketAppEnvProjection;
+use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\DatabaseConnectionTarget;
@@ -25,13 +29,14 @@ use App\Models\Operation;
 use App\Models\WebSocketAppTarget;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /**
  * `env:sync` on a container Instance. Orbit never renders an existing container's `.env` again, so this writes only the keys of the
  * Instance's attached connections, and the keys env:update stored since the last sync, into the file in place, adds the network paths to their servers, and restarts what runs.
  * The values travel only as one vault copy; the Operation input and result hold key names.
  */
-final readonly class ContainerConnectionEnvironment implements DirectOperationProjection
+final readonly class ContainerConnectionEnvironment implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Kind = 'instance.connection_environment';
 
@@ -66,7 +71,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                 }
             }
 
-            return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id, [
+            $input = [
                 'container' => ['instance_id' => $instance->id, 'project' => $container['project'], 'name' => $container['name'],
                     'acl' => $container['acl'], 'network' => $container['network'], 'bridge_cidr' => $container['bridge_cidr'],
                     'bridge_admitted_at' => $container['bridge_admitted_at'], 'environment_file' => $container['environment_file'],
@@ -76,7 +81,99 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                     'proxy_environment' => $container['proxy_environment'] ?? null,
                     // What runs in the Instance: its own web unit and its running Process units. try-restart skips a stopped unit.
                     'refresh' => ['php' => $container['php'], 'application' => InstanceContainer::application($instance), 'units' => $running]],
-            ], $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id));
+            ];
+            $receiptPlan = app(RustReceiptPlan::class);
+            $rust = $instance->placementEnvironment() === 'development'
+                && $input['connection_environment']['proxy_environment'] === null
+                && $receiptPlan->available(self::Kind, $instance->node_id,
+                    ['account.read', 'incus.acl.read', 'incus.acl.ensure', 'incus.bridge_endpoint.ensure', 'ufw.rule.list', 'ufw.ensure_rule', 'file.line.ensure',
+                        'dotenv.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'laravel.config.clear'],
+                    ['incus.acl.ensure_etag', 'ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced', 'file.line.ensure_at',
+                        'dotenv.ensure_guest_report', 'systemd.unit.read_effective', 'systemd.unit.ensure_try_restart_at']);
+            if ($rust && $keys !== []) {
+                $at = ['instance' => ['name' => $container['name'], 'project' => $container['project']]];
+                $accounts = $receiptPlan->read($instance->node_id, [
+                    'app' => ['account.read', ['at' => $at, 'user' => 'www-data']],
+                    'old' => ['account.read', ['at' => $at, 'user' => 'orbit']],
+                ]);
+                $rust = ($accounts['app']['state'] ?? null) === 'present' && ($accounts['app']['uid'] ?? null) === 33
+                    && ($accounts['old']['state'] ?? null) === 'absent';
+            }
+            $operation = app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
+                $input, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id), start: ! $rust);
+            if ($rust) {
+                $receiptPlan->bind($operation, [], dynamic: true);
+            }
+
+            return $operation;
+        });
+    }
+
+    /** Publish the admitted key values before the Rust worker can claim the start. Only their digest reaches the order. */
+    public function publish(Operation $operation): bool
+    {
+        return DB::transaction(function () use ($operation): bool {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            $input = $current->input;
+            $intent = ValidatedData::object($input['connection_environment'] ?? []);
+            if ($current->kind !== self::Kind || $current->status !== OperationStatus::Queued || $current->cancel_requested_at !== null
+                || ! RustReceiptPlan::owns($current) || ($intent['keys'] ?? []) === [] || isset($intent['lines_sha256'])) {
+                return true;
+            }
+            $lines = $this->lines(Instance::query()->findOrFail($current->target_id));
+            if (array_keys($lines) !== $intent['keys']) {
+                $at = now()->getTimestampMs();
+                $this->apply($current, [
+                    ...(new EngineRun($current->id, [], $at, $at))->times(),
+                    'status' => 'failed', 'error_code' => 'env.connection_changed', 'result' => [],
+                ]);
+
+                return false;
+            }
+            $content = json_encode(['lines' => $lines], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $reference = app(EngineBus::class)->putContent(ValidatedData::integer($current->node_id), $content);
+            $intent['lines_sha256'] = $reference['sha256'];
+            $input['connection_environment'] = $intent;
+            $current->forceFill(['input' => $input])->saveOrFail();
+
+            return true;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.connection_environment_outcome_invalid');
+            }
+            $code = null;
+            $result = [];
+            if ($status === 'succeeded') {
+                $result = ValidatedData::object($engine['receipt_result'] ?? []);
+                if (! is_array($result['environment'] ?? null) || ! is_array($result['network'] ?? null) || ! is_array($result['restarted'] ?? null)) {
+                    throw new RuntimeException('engine.connection_environment_outcome_invalid');
+                }
+            } elseif ($status === 'failed') {
+                $code = match (true) {
+                    ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                    ($outcome['failed_step'] ?? null) === 'edit-environment' => 'env.configuration_invalid',
+                    default => ValidatedData::nullableString($outcome['error_code'] ?? null) ?? 'operation.native_failed',
+                };
+            }
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status, 'error_code' => $code, 'result' => $result,
+            ]);
         });
     }
 

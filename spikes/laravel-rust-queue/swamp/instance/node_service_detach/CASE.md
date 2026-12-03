@@ -1,12 +1,7 @@
 # detach-one-local-proxy-preserves-sibling
 
-Phase 1 scaffold for `instance.node_service_detach`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+Run `./run-pair` on the migration Instance with `MIG_DETACH_WORKER`, `MIG_DETACH_AGENT`, and `MIG_DETACH_NATS` pointing to the rebuilt Rust Gateway worker, rebuilt orbit-agent and verified NATS server. The launcher holds the shared fleet lock from staging through teardown. Each leg runs the same persistent Swamp workflow with a fresh guest, distinct fixture credentials and disposable Gateway database. The PHP leg uses its released direct workflow and the Rust leg advertises its capabilities on the fixture machine bus.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+The fixture proves both proxy services forward separate markers before submitting the public DELETE. The assertion requires HTTP 202, the terminal result, removal of the selected record, both unit files, enablement link, assigned listener and owned ACL rule. The retained service keeps its invocation, forwards the same marker and retains its ACL entry. An unrelated ACL rule stays in place. The pair compares the complete result after checking each leg’s fixture-specific Instance ID.
 
-- **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
-- **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. DELETE one local attachment through ordinary PHP API. Verify attachment, owned ACL rule, files and listener are gone. Verify the retained listener serves its own distinct marker without a probe-induced start.
-- **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
-
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+The cleanup job checks guest, workload, firewall and ACL removal. The launcher repeats teardown after stopping the disposable worker and verifies the fixture directories, temporary SSH authorization, and staging processes are gone. Evidence saves the public result, operation and run IDs, completion times, receipt count and cleanup result.

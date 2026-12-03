@@ -1,0 +1,157 @@
+{
+  "scenario": "ai_router.model_forwarder.first_install_and_guard_off_withdrawal",
+  "workflow": "ai-router-model-forwarder-gateway-paired",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/fixture/paired.yaml",
+  "workflow_sha256": "923a7179aff9602a7d2919e2f444f78058be3f7d8ed0a796cfd61bd0c189a869",
+  "fixture_commit": "a68347f1fd9f593c7c007ba4beddb1389703ed1d",
+  "job": "compare",
+  "step": "observe-lifecycle",
+  "run_id": "bb6e1865-6514-487f-8a55-5fb93ff8f9fb",
+  "status": "succeeded",
+  "observed_at": "2026-12-03T05:02:59.020Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "a68347f1fd9f593c7c007ba4beddb1389703ed1d",
+  "agent_commit": "a68347f1fd9f593c7c007ba4beddb1389703ed1d",
+  "agent_sha256": "f29851987e3f79d27b672ae23d9b22394d4cdaafe15468e29757210958058541",
+  "worker_commit": "aa12f960308e898d863ef58fbc7285c7a61b5f20",
+  "rust_binary_sha256": "e7607e8a975f43c42e0a7a7a26fc531544a33e135ca44139d9aac468360090ae",
+  "worker_provenance_note": "The staged worker was built with the production Rust source of aa12f96030. Only assertions in its test module changed between the build and the commit.",
+  "expected": {
+    "apply_and_guard_off_withdrawal": "succeeded",
+    "origin": "http://10.77.0.1:8319",
+    "no_key_relay_status": 401,
+    "forward_drop_output_reset_input_reset": true,
+    "guard_stays_off": true,
+    "probe_and_outer_fixture_leftovers": 0
+  },
+  "observed": [
+    {
+      "owner": "stock-php",
+      "status": "succeeded",
+      "result": {
+        "origin": "http://10.77.0.1:8319"
+      },
+      "run_id": "fe3abe17-e7d9-4912-ad9a-30587d42c88f",
+      "lock_released": true,
+      "redacted": true,
+      "engine_steps": 0,
+      "terminal_ms": 45357,
+      "relayed_status": 401,
+      "forward_drop": true,
+      "output_reset": true,
+      "input_reset": true,
+      "ssh_alive": true,
+      "no_key_files": true,
+      "boot_order_verified": true,
+      "probe_leftovers": 0,
+      "outside_timeout": true,
+      "guard_removal": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "0398337a-22ac-4c69-a9f6-f6384172c79d",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 0,
+        "terminal_ms": 9939,
+        "ssh_outside": true,
+        "outside_closed": true,
+        "guard_absent": true,
+        "trust_preserved": true
+      },
+      "guard_off": {
+        "guard_closed_before_withdrawal": true,
+        "forwarder_still_installed": true
+      },
+      "withdrawal": {
+        "owner": "stock-php",
+        "status": "succeeded",
+        "result": {
+          "origin": "http://10.77.0.1:8319"
+        },
+        "run_id": "b6d32948-d684-4aa0-a50c-32220bb96458",
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 0,
+        "terminal_ms": 16256,
+        "guard_closed_after_withdrawal": true,
+        "ssh_alive": true,
+        "units_removed": true,
+        "files_removed": true,
+        "table_removed": true,
+        "firewall_removed": true,
+        "account_removed": true,
+        "listener_removed": true,
+        "probe_leftovers": 0,
+        "guard_still_absent": true
+      }
+    },
+    {
+      "owner": "rust",
+      "status": "succeeded",
+      "result": {
+        "origin": "http://10.77.0.1:8319"
+      },
+      "run_id": "engine-2",
+      "lock_released": true,
+      "redacted": true,
+      "engine_steps": 47,
+      "terminal_ms": 10151,
+      "relayed_status": 401,
+      "forward_drop": true,
+      "output_reset": true,
+      "input_reset": true,
+      "ssh_alive": true,
+      "no_key_files": true,
+      "boot_order_verified": true,
+      "probe_leftovers": 0,
+      "outside_timeout": true,
+      "guard_removal": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "05073eec-364f-471a-914f-4f3377cde94b",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 0,
+        "terminal_ms": 12077,
+        "ssh_outside": true,
+        "outside_closed": true,
+        "guard_absent": true,
+        "trust_preserved": true
+      },
+      "guard_off": {
+        "guard_closed_before_withdrawal": true,
+        "forwarder_still_installed": true
+      },
+      "withdrawal": {
+        "owner": "rust",
+        "status": "succeeded",
+        "result": {
+          "origin": "http://10.77.0.1:8319"
+        },
+        "run_id": "engine-4",
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 24,
+        "terminal_ms": 3717,
+        "guard_closed_after_withdrawal": true,
+        "ssh_alive": true,
+        "units_removed": true,
+        "files_removed": true,
+        "table_removed": true,
+        "firewall_removed": true,
+        "account_removed": true,
+        "listener_removed": true,
+        "probe_leftovers": 0,
+        "guard_still_absent": true
+      }
+    }
+  ],
+  "php_vs_rust_parity": true,
+  "fixtures_remaining": 0
+}

@@ -6,22 +6,35 @@ namespace App\Domain\Instances;
 
 use App\Actions\Instances\AttachInstanceNodeServiceTargetAction;
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WireGuard\Ipv4Subnet;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceNodeServiceTarget;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Admission and projection only; the shared Ansible phase owns every machine change. */
-final readonly class NodeServiceTargetOperation implements DirectOperationProjection
+final readonly class NodeServiceTargetOperation implements DirectOperationProjection, DirectOperationReceiptProjection
 {
+    public const string Kind = 'instance.node_service_detach';
+
+    public const array RustActions = ['file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure',
+        'systemd.manager.ensure', 'tcp.listen.read', 'incus.acl.read', 'incus.acl.ensure'];
+
+    public const array RustFeatures = ['file.read_at', 'file.read_content', 'file.read_guest_prefix', 'file.ensure.guest_path_guard',
+        'file.ensure.path_guard', 'systemd.unit.read_effective', 'systemd.unit.ensure_at', 'systemd.unit.ensure_try_restart_at',
+        'systemd.unit.ensure_preserve_enabled', 'systemd.manager.ensure_force_at', 'tcp.listen.read_at', 'incus.acl.ensure_etag'];
+
     public function start(Instance $instance, InstanceNodeServiceTarget $target, ?string $caller = null, ?string $requestId = null): Operation
     {
         $runtime = $instance->runtime()->firstOrFail();
@@ -75,9 +88,17 @@ final readonly class NodeServiceTargetOperation implements DirectOperationProjec
             ] : [])];
         $attachment = AttachInstanceNodeServiceTargetAction::data($target, true)->toArray();
 
-        return app(StartOperationAction::class)->execute('instance.node_service_detach',
+        $receipts = app(RustReceiptPlan::class);
+        $rust = ! $remote && count($endpoints) <= 16 && array_all($endpoints, static fn (array $endpoint): bool => $endpoint['docker'])
+            && $receipts->available(self::Kind, $instance->node_id, self::RustActions, self::RustFeatures);
+        $operation = app(StartOperationAction::class)->execute(self::Kind,
             'instance', $instance->id, $instance->node_id, ['container' => $container, 'attachment' => $attachment],
-            $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id));
+            $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id), start: ! $rust);
+        if ($rust) {
+            $receipts->bind($operation, [], dynamic: true);
+        }
+
+        return $operation;
     }
 
     public function input(Operation $operation): array
@@ -102,6 +123,44 @@ final readonly class NodeServiceTargetOperation implements DirectOperationProjec
             }
 
             return $operation;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.node_service_outcome_invalid');
+            }
+            $result = [];
+            $code = null;
+            if ($status === 'succeeded') {
+                $result = ValidatedData::object($engine['receipt_result'] ?? []);
+                $services = ValidatedData::object($result['node_services'] ?? []);
+                if (! in_array($services['status'] ?? null, ['applied', 'unchanged'], true) || ! is_array($services['ports'] ?? null)) {
+                    throw new RuntimeException('engine.node_service_outcome_invalid');
+                }
+            } elseif ($status === 'failed') {
+                $code = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out'
+                    : ValidatedData::nullableString($outcome['error_code'] ?? null) ?? 'instance.node_service_apply_failed';
+                $result = ['error_code' => $code];
+            }
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status,
+                'error_code' => $code,
+                'result' => $result,
+            ]);
         });
     }
 }

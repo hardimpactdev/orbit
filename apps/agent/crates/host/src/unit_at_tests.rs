@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{strings, unit_read, unit_restart, unit_signal, Attempt, Exit, Failure, System};
+use crate::{manager_ensure, strings, unit_read, unit_restart, unit_signal, Attempt, Exit, Failure, System};
 
 const UNIT: &str = "tunnel.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const QUERY: &str = "/1.0/instances/copy-1/state?project=copies";
+const LOCAL_QUERY: &str = "local:/1.0/instances/copy-1/state?project=copies";
 const RESTART_SHOW: &[&str] = &[
     "show",
     "--property=LoadState,ActiveState,InvocationID,ActiveEnterTimestampMonotonic,MainPID",
@@ -24,6 +25,10 @@ const READ_SHOW: &[&str] = &[
     "--property=SubState",
     "--property=UnitFileState",
     "--property=NextElapseUSecRealtime",
+];
+const RUNTIME_SHOW: &[&str] = &[
+    "show",
+    "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,ControlGroup,Job",
 ];
 const ID: &[&str] = &["show", "--property=InvocationID", "--value"];
 
@@ -104,7 +109,9 @@ impl Guest {
             stdout: Vec::new(),
             stderr: message.as_bytes().to_vec(),
         };
-        if argv == strings(&["/usr/bin/incus", "query", QUERY]) {
+        if argv == strings(&["/usr/bin/incus", "query", QUERY])
+            || argv == strings(&["/usr/bin/incus", "query", LOCAL_QUERY])
+        {
             if let Some(body) = *self.body.borrow() {
                 return done(body.to_owned());
             }
@@ -113,7 +120,7 @@ impl Guest {
                 None => error(1, "Error: Failed to fetch instance \"copy-1\" in project \"copies\": Instance not found"),
             };
         }
-        let prefix = strings(&[
+        let mut prefix = strings(&[
             "/usr/bin/incus",
             "--project",
             "copies",
@@ -125,6 +132,9 @@ impl Guest {
             "-i",
             "/usr/bin/timeout",
         ]);
+        if argv.get(5).is_some_and(|target| target == "local:copy-1") {
+            prefix[5] = "local:copy-1".into();
+        }
         let inner = if argv.starts_with(&prefix) {
             if argv.get(prefix.len()) != Some(&crate::at::seconds(limit)) {
                 return error(2, "the bound inside is not the call's limit");
@@ -136,6 +146,9 @@ impl Guest {
         } else {
             argv
         };
+        if inner == strings(&[SYSTEMCTL, "daemon-reload"]) {
+            return done(String::new());
+        }
         if inner.first().map(String::as_str) != Some(SYSTEMCTL)
             || inner.get(inner.len().saturating_sub(2)..) != Some(&strings(&["--", UNIT])[..])
         {
@@ -147,12 +160,19 @@ impl Guest {
             .collect();
         let invocation = format!("{:032x}", *self.invocation.borrow());
         match verbs.as_slice() {
+            ["show", "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts"] => done(
+                "ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=42\nNRestarts=3\n".to_owned()
+            ),
             shown if shown == RESTART_SHOW => done(format!(
                 "LoadState=loaded\nActiveState={}\nInvocationID={invocation}\nActiveEnterTimestampMonotonic={}\nMainPID=42\n",
                 self.active.borrow(),
                 self.entered.borrow()
             )),
             shown if shown == READ_SHOW => done(format!("LoadState=loaded\nActiveState={}\nSubState=running\nUnitFileState=enabled\nNextElapseUSecRealtime=\n", self.active.borrow())),
+            shown if shown == RUNTIME_SHOW => done(format!(
+                "LoadState=loaded\nActiveState={}\nSubState=running\nUnitFileState=enabled\nMainPID=42\nControlPID=0\nControlGroup=/system.slice/{UNIT}\nJob=87\n",
+                self.active.borrow(),
+            )),
             shown if shown == ID => done(format!("{invocation}\n")),
             ["reset-failed"] if self.reset_fails => error(1, "Failed to reset failed state"),
             ["reset-failed"] => {
@@ -169,6 +189,53 @@ impl Guest {
             _ => error(2, "an unexpected verb"),
         }
     }
+}
+
+#[test]
+fn forced_manager_reload_targets_only_the_running_guest() {
+    let system = Guest::new();
+    let input = json!({"reloaded": true, "force": true, "budget_ms": 5000,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}}});
+    assert_eq!(manager_ensure(&system, &input), Ok(1));
+    assert_eq!(
+        system.argvs(),
+        [
+            strings(&["/usr/bin/incus", "query", LOCAL_QUERY]),
+            strings(&["/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "local:copy-1",
+                "--", "/usr/bin/env", "-i", "/usr/bin/timeout", &crate::at::seconds(Duration::from_secs(5)),
+                SYSTEMCTL, "daemon-reload"]),
+        ]
+    );
+}
+
+#[test]
+fn manager_refuses_a_stopped_guest_or_an_implicit_guest_reload() {
+    let system = Guest::new();
+    *system.status.borrow_mut() = Some("Stopped");
+    let mut input = json!({"reloaded": true, "force": true, "budget_ms": 5000,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}}});
+    assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "manager.ensure_failed");
+    assert_eq!(system.argvs(), [strings(&["/usr/bin/incus", "query", LOCAL_QUERY])]);
+    system.calls.borrow_mut().clear();
+    input.as_object_mut().unwrap().remove("force");
+    assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "host.input_invalid");
+    assert!(system.argvs().is_empty());
+}
+
+#[test]
+fn unit_diagnostics_reads_the_five_properties_only_in_the_guest() {
+    let system = Guest::new();
+    let mut input = json!({"unit": UNIT, "budget_ms": 5000, "diagnostics": true,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}}});
+    let answer: Value = serde_json::from_str(&unit_read(&system, &input).unwrap()).unwrap();
+    assert_eq!(answer, json!({"active_state":"failed","sub_state":"failed","result":"exit-code",
+        "exec_main_status":42,"n_restarts":3}));
+    assert_eq!(system.argvs().len(), 2);
+    assert!(system.argvs()[1].starts_with(&strings(&["/usr/bin/incus", "--project", "copies", "exec"])));
+    system.calls.borrow_mut().clear();
+    input.as_object_mut().unwrap().remove("at");
+    assert_eq!(unit_read(&system, &input).unwrap_err().code, "host.input_invalid");
+    assert!(system.argvs().is_empty());
 }
 
 impl System for Guest {
@@ -793,4 +860,18 @@ fn signal_orders_outside_the_shape_are_refused_before_any_call() {
         assert_eq!(signal(&guest, &input), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn guest_runtime_read_observes_activity_and_pending_job_in_one_bounded_call() {
+    let guest = Guest::new();
+    let input = json!({"unit": UNIT, "budget_ms": 5000, "runtime": true, "at": at()});
+    let observed: Value = serde_json::from_str(&unit_read(&guest, &input).unwrap()).unwrap();
+    assert_eq!(observed["active_state"], "active");
+    assert_eq!(observed["job"], "87");
+    assert_eq!(*guest.calls.borrow(), [(Duration::from_secs(5), inside("5.000", RUNTIME_SHOW))]);
+
+    *guest.status.borrow_mut() = Some("Stopped");
+    assert_eq!(unit_read(&guest, &input).unwrap_err().code, "unit.read_failed");
+    assert_eq!(guest.calls.borrow().len(), 2);
 }

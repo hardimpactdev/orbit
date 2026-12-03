@@ -7,7 +7,7 @@ inputs:
   properties:
     fixture: {type: string, pattern: '^role-[a-z0-9]{8}$'}
     adapter: {type: string, pattern: '^/[^\s]+$'}
-    mode: {type: string, enum: [paired, stock], default: paired}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
   required: [fixture, adapter]
   additionalProperties: false
 jobs:
@@ -30,8 +30,11 @@ jobs:
           umask 077
           observations=$(mktemp -d)
           trap 'rm -rf -- "$observations"' EXIT
-          owners=stock-php
-          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          case "$MODE" in
+            stock) owners=stock-php ;;
+            rust) owners=rust ;;
+            paired) owners="stock-php rust" ;;
+          esac
           for owner in $owners; do
             test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
             timeout 580 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
@@ -70,12 +73,14 @@ jobs:
               assert leg["disable"]["host"] == {
                   "owned_containers": 0, "owned_volumes": 2, "retained_sentinels": 2,
                   "protected_credential_retained": True, "configuration_absent": True,
-                  "metrics_certificate_absent": True, "site_withdrawn": True, "unrelated_retained": True,
+                  "metrics_certificate_absent": True, "site_withdrawn": True, "metrics_tls_withdrawn": True,
+                  "caddy_restored": True, "gateway_still_served": True, "unrelated_retained": True,
                   "firewall_cleared": True, "exporter_removed": True, "exporter_directories_retained": True,
               }
               comparable.append([(leg[kind]["result"], leg[kind]["host"]) for kind in ("enable", "disable")])
           assert all(result == comparable[0] for result in comparable)
-          print("verified " + ("paired" if len(owners) == 2 else "stock") + " Metrics lifecycle")
+          mode = "paired" if len(owners) == 2 else {"stock-php": "stock", "rust": "rust"}[owners[0]]
+          print("verified " + mode + " Metrics lifecycle")
           PYTHON
   - name: verify-comparison
     dependsOn: [{step: observe-lifecycle, condition: {type: succeeded}}]

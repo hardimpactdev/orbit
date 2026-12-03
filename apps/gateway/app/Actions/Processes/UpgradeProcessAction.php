@@ -13,7 +13,9 @@ use App\Domain\Processes\ProcessAdmissionLock;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessRuntimeManager;
+use App\Domain\Processes\RustProcessUpgrade;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -60,7 +62,7 @@ final readonly class UpgradeProcessAction
         return $this->locked($process, function () use ($process, $artifact, $command, $folder, $release, $caller, $requestId): Operation {
             // The GitHub read ran outside the lock: the input is built from the Process and artifact as they are now, and only
             // when the command, folder and artifact the release was resolved for still hold.
-            $current = Process::query()->with('artifact')->findOrFail($process->id);
+            $current = Process::query()->with('artifact')->lockForUpdate()->findOrFail($process->id);
             if ($current->desired_state !== DesiredProcessState::Running) {
                 throw new ResourceOperationException('process.not_running', "Process [{$current->name}] is not running. Start it before you upgrade it.", 409);
             }
@@ -77,8 +79,17 @@ final readonly class UpgradeProcessAction
                 'previous_version' => $currentArtifact->previous_version];
 
             // The Process keeps its lifecycle state: a failure before `Switch current` leaves it as it was.
-            return $this->operations->execute(self::Kind, 'process', $current->id, ValidatedData::integer($input['node_id']), $input, 'operator', $requestId,
-                lockKey: 'process:'.$current->id);
+            $candidate = app(RustProcessUpgrade::class)->select($current, $input);
+            if ($candidate !== null) {
+                $input = [...$input, 'rust_before' => $candidate['before'], 'rust_prune' => $candidate['prune']];
+            }
+            $operation = $this->operations->execute(self::Kind, 'process', $current->id, ValidatedData::integer($input['node_id']), $input, 'operator', $requestId,
+                lockKey: 'process:'.$current->id, start: $candidate === null);
+            if ($candidate !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $candidate['steps']);
+            }
+
+            return $operation;
         });
     }
 
@@ -92,14 +103,22 @@ final readonly class UpgradeProcessAction
 
     private function unchanged(Process $process, ProcessArtifact $artifact, string $folder, ?Node $caller, ?string $requestId): Operation
     {
-        $input = [...$this->placement($process, $caller), 'folder' => $folder, 'binary' => $artifact->binary, 'version' => $artifact->version];
         $version = ValidatedData::string($artifact->version);
 
-        return $this->locked($process, function () use ($process, $input, $version, $requestId): Operation {
-            $this->assertIdle($process);
+        return $this->locked($process, function () use ($process, $artifact, $folder, $caller, $version, $requestId): Operation {
+            $current = Process::query()->with('artifact')->lockForUpdate()->findOrFail($process->id);
+            if ($current->desired_state !== DesiredProcessState::Running) {
+                throw new ResourceOperationException('process.not_running', "Process [{$current->name}] is not running. Start it before you upgrade it.", 409);
+            }
+            if (! ($current->artifact instanceof ProcessArtifact) || ! self::sameArtifact($current->artifact, $artifact)
+                || ProcessArtifactFolder::fromProcess($current, $artifact->binary) !== $folder) {
+                throw new ResourceOperationException('operation.target_busy', "Process [{$current->name}] or its release artifact changed while the upgrade was admitted. Try again.", 409);
+            }
+            $input = [...$this->placement($current, $caller), 'folder' => $folder, 'binary' => $artifact->binary, 'version' => $version];
+            $this->assertIdle($current);
 
-            return $this->operations->record(self::Kind, 'process', $process->id, ValidatedData::integer($input['node_id']), $input,
-                ['before' => $version, 'after' => $version, 'outcome' => 'unchanged', 'pruned' => []], 'operator', $requestId, lockKey: 'process:'.$process->id);
+            return $this->operations->record(self::Kind, 'process', $current->id, ValidatedData::integer($input['node_id']), $input,
+                ['before' => $version, 'after' => $version, 'outcome' => 'unchanged', 'pruned' => []], 'operator', $requestId, lockKey: 'process:'.$current->id);
         });
     }
 

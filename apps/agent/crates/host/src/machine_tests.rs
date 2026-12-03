@@ -132,6 +132,7 @@ fn boot_read_returns_the_kernel_boot_id() {
         }
     );
     assert_eq!(fs::read(&path).expect("unchanged"), before);
+    assert_eq!(boot_read(&host, &json!(null)).expect("omitted input"), BootId { boot_id: BOOT.to_owned() });
     assert!(host.reboots.borrow().is_empty(), "a read runs no command");
     assert!(host.syncs.borrow().is_empty(), "a read syncs nothing");
     assert_eq!(

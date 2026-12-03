@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run the signed executor in one disposable Transfer Node.
+set -euo pipefail
+umask 077
+fixture=${1:?}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+case $(hostname -s) in
+    "$fixture-source") node=2 ;;
+    "$fixture-destination") node=3 ;;
+    *) exit 2 ;;
+esac
+base="/var/tmp/mig-transfer-$fixture"
+[[ -x $base/orbit-agent && -f $base/gateway.pub ]]
+install -d -m 0700 /etc/orbit/executor /var/lib/orbit/executor
+install -m 0600 "$base/gateway.pub" /etc/orbit/executor/gateway.pub
+printf 'host\nroute\ngit\n' >/etc/orbit/executor/enabled
+printf '%s\n' "$node" >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+printf '{"url":"nats://10.237.27.2:14227"}\n' >/etc/orbit/executor/nats.json
+umask 022
+exec "$base/orbit-agent" execute serve

@@ -7,6 +7,7 @@ namespace App\Domain\Operations;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskRustPublish;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Container\Attributes\Tag;
@@ -316,6 +317,11 @@ final readonly class DirectOperation
         }
 
         return $version === null ? ($this->definitions[$kind] ?? null) : ($this->versions[$kind][$version] ?? null);
+    }
+
+    public function startKey(Operation $operation): string
+    {
+        return TaskRustPublish::stockStartKey($operation) ?? 'operation:'.$operation->id;
     }
 
     /**

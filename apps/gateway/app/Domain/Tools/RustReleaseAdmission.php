@@ -72,9 +72,12 @@ final readonly class RustReleaseAdmission
                 'expect' => ['state' => 'present', 'type' => 'symlink', 'listing' => ['state' => 'target', 'target' => $target]]],
             'retire-archive' => ['action' => 'file.delete_if_digest', 'input' => ['path' => $stage, 'sha256' => $digest],
                 'cleanup_after' => 'stage-archive'],
+            'check-link-before-retirement' => ['action' => 'file.read', 'input' => $linkRead,
+                'expect' => ['state' => 'absent'], 'optional' => true,
+                'cleanup_after' => 'unpack', 'cleanup_only' => true],
             'retire-unpublished-tree' => ['action' => 'file.ensure', 'input' => [
                 'path' => $folder, 'state' => 'absent', 'recursive' => true,
-            ], 'cleanup_after' => 'unpack', 'only_before' => 'publish-link'],
+            ], 'cleanup_after' => 'check-link-before-retirement', 'cleanup_only' => true],
         ]);
     }
 }

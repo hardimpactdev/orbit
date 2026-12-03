@@ -1,5 +1,5 @@
 {
-  "base_commit": "89ae3aace343a8767a26ee77763e2093ad5a361d",
+  "base_commit": "d324b7798e3382231dc131ffb0898f5a8f995d5b",
   "case_id": "private-development-destroy",
   "cleanup": {
     "php": {
@@ -13,9 +13,9 @@
       "scope_active": false
     }
   },
-  "completed_at": "2026-12-02T14:55:57.154Z",
-  "duration_ms": 31768,
-  "executor_sha256": "574b85e45459c33ac1a580f70f8d6a8c7a9608ebe2c05a43169aafa29026824c",
+  "completed_at": "2026-12-03T02:18:26.813Z",
+  "duration_ms": 21548,
+  "executor_sha256": "d27c15dcf00a6c7bfb41b24b78ce8eab4067d94bb42b304611d5ad474f60a539",
   "expected_php": {
     "admission": [
       202,
@@ -103,6 +103,16 @@
       ]
     }
   ],
+  "keyed_replay": {
+    "running": {
+      "http": 202,
+      "same_operation": true
+    },
+    "succeeded": {
+      "http": 202,
+      "same_operation": true
+    }
+  },
   "observed_rust": {
     "admission": [
       202,
@@ -134,9 +144,9 @@
   },
   "operation": "route.destroy",
   "php_vs_rust_parity": true,
-  "run_id": "511e86f6-d3d6-4cf3-8ef1-ae1a193dd1bd",
-  "rust_binary_sha256": "aa3b2a0ca2318b5bcdc08b4f4afe4d152b64f54c2db8844680d132c87abed3c0",
+  "run_id": "3bd8b4ad-96b9-4a0b-9184-f790f8944dd1",
+  "rust_binary_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
   "verdict": "passed",
   "workflow_path": "spikes/laravel-rust-queue/swamp/route/destroy/proof.yaml",
-  "workflow_sha256": "8c4ca8ef83bd5ac4fb697bb388d1bf4ae2e5afeb21b3bf1386cafcbc2da1d852"
+  "workflow_sha256": "3a580de5afc84024ad9aaa387bbc5f3924d3f128de1a4ed05148cd735c8780e5"
 }

@@ -1,0 +1,121 @@
+{
+  "case_id": "vault-teardown-paired",
+  "run_id": "be8ea7b6-3010-49bc-a2fd-e9606ded9f2d",
+  "completed_at": "2026-12-03T02:34:39.852Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "8978636c765e4e978e27e5445407273aa25b8450",
+  "candidate_worker_commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
+  "candidate_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "jobs": [
+    {
+      "status": "succeeded",
+      "name": "paired",
+      "steps": [
+        {
+          "status": "succeeded",
+          "name": "compare-gateways",
+          "duration": 6929
+        },
+        {
+          "status": "succeeded",
+          "name": "parity",
+          "duration": 10
+        }
+      ],
+      "duration": 6955
+    },
+    {
+      "status": "succeeded",
+      "name": "cleanup",
+      "steps": [
+        {
+          "status": "succeeded",
+          "name": "remove-legs",
+          "duration": 159
+        },
+        {
+          "status": "succeeded",
+          "name": "no-leg-state",
+          "duration": 8
+        }
+      ],
+      "duration": 180
+    }
+  ],
+  "observed": {
+    "php": {
+      "admission": 202,
+      "replay": 202,
+      "replayed_same_operation": true,
+      "conflict": 409,
+      "conflict_code": "operation.idempotency_conflict",
+      "read": 200,
+      "status": "succeeded",
+      "result": {
+        "outcome": "succeeded",
+        "data": {
+          "backend": "absent"
+        }
+      },
+      "version": 1,
+      "operations": 1,
+      "vault_items": 0,
+      "vault_settings": 0,
+      "native_run_absent": true,
+      "pending_notices": 0,
+      "notices": [
+        [
+          "orbit",
+          "queued"
+        ],
+        [
+          "operation.1",
+          "succeeded"
+        ],
+        [
+          "orbit",
+          "succeeded"
+        ]
+      ]
+    },
+    "rust": {
+      "admission": 202,
+      "replay": 202,
+      "replayed_same_operation": true,
+      "conflict": 409,
+      "conflict_code": "operation.idempotency_conflict",
+      "read": 200,
+      "status": "succeeded",
+      "result": {
+        "outcome": "succeeded",
+        "data": {
+          "backend": "absent"
+        }
+      },
+      "version": 1,
+      "operations": 1,
+      "vault_items": 0,
+      "vault_settings": 0,
+      "native_run_absent": true,
+      "pending_notices": 0,
+      "notices": [
+        [
+          "orbit",
+          "queued"
+        ],
+        [
+          "operation.1",
+          "succeeded"
+        ],
+        [
+          "orbit",
+          "succeeded"
+        ]
+      ]
+    }
+  },
+  "leftovers": 0,
+  "outer_fixture_removed": true,
+  "php_vs_rust_parity": true,
+  "verdict": "passed"
+}

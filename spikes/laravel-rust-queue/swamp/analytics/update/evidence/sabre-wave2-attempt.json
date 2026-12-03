@@ -1,0 +1,20 @@
+{
+  "case_id": "analytics-update-already-applied",
+  "run_id": "43cc1b2e-e577-4e85-97b5-b3fd10593720",
+  "workflow": "analytics-update-paired",
+  "mode": "paired",
+  "stock_gateway": "7d4e4a6d0a",
+  "candidate_gateway": "3d60388725",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "observed": {
+    "native_workflow_validated": true,
+    "stock_postgres_and_clickhouse_started": true,
+    "ordinary_operation_parity_assertion": "skipped"
+  },
+  "cleanup": {
+    "remove-fixtures": "succeeded",
+    "zero-leftovers": "succeeded",
+    "outer_fixture_present": false
+  }
+}

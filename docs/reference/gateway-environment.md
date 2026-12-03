@@ -18,6 +18,8 @@ The Gateway is a Laravel application that reads its settings from a `.env` file.
 
 ## Rust development sockets
 
+For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the comma-separated IDs of qualified Nodes whose executors run independently of the observer service. Include `fleet.rollout` in `ORBIT_RUST_RECEIPT_PLANS` and configure `ORBIT_RUST_ENGINE_SOCKET`.
+
 `ORBIT_RUST_FIREWALL_SOCKET` and `ORBIT_RUST_ACTIVITY_SOCKET` select private listeners for those public API families. `ORBIT_RUST_ENGINE_SOCKET` identifies the worker for persisted Rust-owned Operations. Set `ORBIT_RUST_NODE_ROLES_SOCKET` to select the private listener that records changes to the agent role after PHP authorizes and validates the request. These settings default to empty. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 ### Task cancel writer
@@ -28,13 +30,21 @@ Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the pri
 
 Set `ORBIT_RUST_CONN_OPERATIONS_SOCKET` on both the PHP Gateway and the candidate `serve` process to select Rust for pairing creation, held-session creation, pairing revocation, and Gateway session cleanup. The process opens the existing Gateway SQLite store and serves those provider transitions on the private socket. PHP admits the caller and projects the result. Keep the listener available until its admitted work has settled.
 
+Include `tasks.check` in `ORBIT_RUST_RECEIPT_PLANS` to qualify the signed clean-baseline check. The worker and selected Node must advertise the plan and its guest service and Git snapshot features. [Baseline check](/reference/tasks#baseline-check)
+
+Include `tasks.publish` in `ORBIT_RUST_RECEIPT_PLANS` to qualify stable-base publication to a matching draft. Install the `operation-task-publish-read` workflow in the serving Swamp repository. Set `ORBIT_RUST_TASK_PUBLISH_RECIPIENTS` to a JSON object mapping Node IDs to base64 X25519 public keys. Each selected executor needs the corresponding raw private key at `/etc/orbit/executor/database.key` with mode 0600. [Task publication receipt plan](/reference/gateway-engine#task-publication-receipt-plan)
+
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
 Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.
 
+Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and its local writer to enable [record-only Router removal](/reference/gateway-engine#record-only-router-removal). The setting defaults to empty.
+
 For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `ORBIT_NODE_AGENT_REKEY_RECIPIENTS` to a JSON object mapping Node IDs to base64 X25519 public keys. Set `ORBIT_NODE_CONVERGE_BUNDLE` to the absolute path of the deployed Swamp bundle. The Gateway runs the stock materializer with cached Deno dependencies. Include `node.agent_rekey` or `node.converge` in `ORBIT_RUST_RECEIPT_PLANS` to select its plan.
 
 ### Project worker
+
+Set `ORBIT_RUST_DATABASE_CREATE_SOCKET` to the private database listener and `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. Both settings default to empty. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
 
 Set `ORBIT_RUST_DATABASE_IMPORT_SOCKET` to select the guarded PostgreSQL import listener behind the PHP API. The setting is independent of `ORBIT_RUST_DATABASE_SOCKET` and defaults to empty. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
 
@@ -44,13 +54,27 @@ Set `ORBIT_RUST_DATABASE_USER_CREATE_SOCKET` to select the private listener for 
 
 Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Add `process.start`, `process.stop`, `process.restart` or `schedule.enable` to `ORBIT_ENGINE_KINDS` for the controls you want to enable. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
-Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGINE_SOCKET` and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs without a findings index, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store. Clear the Project setting to restore PHP admission for new work. Keep the engine listener and subscriber available until outstanding Rust-owned work settles.
+Set `ORBIT_RUST_ENGINE_SOCKET` to the private worker listener and add `schedule.run` to both `ORBIT_ENGINE_KINDS` and `ORBIT_RUST_RECEIPT_PLANS` to select the receipt-bound worker for eligible host runs. Set `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The Node must advertise the matching recipient and profile catalogue digests. The recipient map defaults to an empty object. Keep the worker and engine subscriber available until outstanding work settles after removing the opt-in. [Host Schedule run](/reference/schedules#receipt-bound-host-runs)
+
+To publish eligible Node-owned cron Schedules through the Rust owner, add `schedule.create` to `ORBIT_RUST_RECEIPT_PLANS` and enable `ORBIT_RUST_SCHEDULE_DUE=1` on the Rust worker. Set `ORBIT_SCHEDULE_MATERIAL_KEY_FILE` on the PHP Gateway to an absolute path holding one base64-encoded random 32-byte key. The file must have mode `0600` and belong to the Gateway account.
+
+Set `ORBIT_SCHEDULE_DUE_CONCURRENCY` to the number of automatic runs the Gateway may have active at once. The limit defaults to one. Keep the scope's receipt worker, cron lease and Gateway subscriber running until the existing native definitions are removed or transferred. Preserve the material key with the database because it wraps the private keys for those definitions. [Rust-owned cron Schedules](/reference/schedules#rust-owned-cron-schedules)
+
+Add `tasks.pr_ready` or `tasks.pr_merge` to `ORBIT_ENGINE_KINDS` with `ORBIT_RUST_ENGINE_SOCKET` to select the corresponding Task pull request worker. Ready also requires the repository in `ORBIT_RUST_TASKS_PR_READY_REPOSITORIES`, a comma-separated list of repositories with a policy that serializes changes to automatic drafts. An empty list leaves ready admission with PHP. [Task pull request plans](/reference/gateway-engine#task-pull-request-plans)
+
+Add `tasks.dependency_merge` to `ORBIT_ENGINE_KINDS` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to the dependency merge worker. Install the read-only `operation-dependency-merge-read` workflow with ID `4822e726-4db4-4247-a400-97d45ab3f3cc` in the serving Swamp repository. PHP checks the deployed workflow and worker plan before choosing this path. [Task pull request plans](/reference/gateway-engine#task-pull-request-plans)
+
+Set `ORBIT_RUST_PROJECT_SOCKET` to the private listener used by `ORBIT_RUST_ENGINE_SOCKET` and include the desired Project kinds in `ORBIT_ENGINE_KINDS`. PHP admits requests and keeps the existing provider workflows. The worker settles eligible unchanged-source Detect runs, Observe runs with qualified findings evidence, Project PR merges with a verified receipt, and manual keyed Routine runs with a fulfilled weekly slot. A selected admission returns `project.gateway_unavailable` if the listener cannot confirm the plan and the same SQLite store.
+
+Add `tasks.maintenance_finish` with `project.observe` to enable atomic settlement for eligible maintenance groups. Clear the Project setting to restore PHP admission for new work. Keep the engine listener and subscriber available until outstanding Rust-owned work settles.
 
 ### Node worker first-pin fixture
 
 Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_PIN_NODE` and `ORBIT_RUST_WORKER_KNOWN_HOSTS_CALLER_NODE` to the target and caller Node IDs in the disposable first-pin fixture. Set `ORBIT_RUST_WORKER_KNOWN_HOSTS_SCOPE_FILE` to the absolute path of the fixture's qualification file. The PHP Gateway account must own the file and set its mode to `0600`. The selected request requires a qualified active worker, its matching signer and the private `ORBIT_RUST_ENGINE_SOCKET` on the same Gateway SQLite store. A failed qualification rolls back the pin with `node.worker_known_hosts_unqualified`. Keep the subscriber, worker and exclusive file access available until the admitted publication settles.
 
 Set `ORBIT_RUST_NODE_SSH_CONTROL_NODE` on PHP and the Rust engine worker to the Node ID of the Swamp role identity holder. Run the worker on that holder with access to `/etc/orbit/swamp-role-worker/ssh-identity` and the same Gateway SQLite store and application key. This qualifies services inventory on Node 17. To qualify SSH access convergence, also set `ORBIT_RUST_NODE_SSH_ACCESS_NODE` on PHP to the pinned Linux Node with the `orbit` account, its standard home directory, and the authorized-key executor action. Both settings default to empty. Keep the identity holder and worker available until admitted work settles.
+
+Set `ORBIT_RUST_NODE_ADD_NAME` on PHP to select one Node name for queued, roleless macOS enrollment with the same identity holder. [Read-only macOS enrollment candidate](/reference/gateway-engine#read-only-macos-enrollment-candidate)
 
 
 ### Vault, Analytics, and Metrics

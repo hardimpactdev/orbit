@@ -179,17 +179,8 @@ pub(crate) async fn bind(
     operation: i64,
     steps: &[Step],
 ) -> laravel::Result<()> {
-    validate(steps)?;
+    bind_steps(tx, operation, steps).await?;
     let timestamp = laravel::time::Timestamp::now();
-    let at = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
-    for step in steps {
-        tx.query("insert into operation_engine_steps (operation_id, name, node_id, action, target, after, status, sends,
-                 budget_ms, resend_ms, on_failure, optional, created_at, updated_at)
-                 values (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 0, 0, ?, ?)")
-            .bind(operation).bind(&step.name).bind(step.node_id).bind(&step.action).bind(&step.target)
-            .bind(json!(step.after).to_string()).bind(step.budget_ms).bind(step.resend_ms)
-            .bind(&at).bind(&at).statement().await?;
-    }
     let state: Option<String> = tx
         .query("select state from operations where id = ?")
         .bind(operation)
@@ -208,6 +199,25 @@ pub(crate) async fn bind(
         .bind(operation)
         .statement()
         .await?;
+    Ok(())
+}
+
+pub(crate) async fn bind_steps(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    operation: i64,
+    steps: &[Step],
+) -> laravel::Result<()> {
+    validate(steps)?;
+    let timestamp = laravel::time::Timestamp::now();
+    let at = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
+    for step in steps {
+        tx.query("insert into operation_engine_steps (operation_id, name, node_id, action, target, after, status, sends,
+                 budget_ms, resend_ms, on_failure, optional, created_at, updated_at)
+                 values (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 0, 0, ?, ?)")
+            .bind(operation).bind(&step.name).bind(step.node_id).bind(&step.action).bind(&step.target)
+            .bind(json!(step.after).to_string()).bind(step.budget_ms).bind(step.resend_ms)
+            .bind(&at).bind(&at).statement().await?;
+    }
     Ok(())
 }
 

@@ -4,6 +4,13 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 spike=$(cd -- "$here/../../.." && pwd)
 cd "$spike/../.."
+proof=${PROCESS_PAIRED_PROOF:-lifecycle}
+case "$proof" in
+    lifecycle | upgrade) ;;
+    *) exit 2 ;;
+esac
+proof_dir="$here/../$proof"
+workflow="process-$proof-paired"
 stock=$(git rev-parse "${1:?PHP revision}^{commit}")
 candidate=$(git rev-parse "${2:?Rust revision}^{commit}")
 worker=${3:?Rust worker binary}
@@ -44,9 +51,23 @@ for owner in php rust; do
         ln -s /home/orbit/orbit/packages/php-sdk/vendor "$1/releases/$2/packages/php-sdk/vendor"
     ' _ "$base" "$owner"
 done
-git archive "$stock" swamp/workflows swamp/extensions/behaviors/operations/process-commands     swamp/extensions/behaviors/operations/processes-schedules | remote tar -xf - --strip-components=1 -C "$base/stock"
-tar -C "$spike/swamp" -cf - fixture worker-routing/manager process-restart/{prepare.py,delivery.php}     | remote tar -xf - -C "$base"
-tar -C "$here" -cf - proof.yaml run-pair control observe.py | remote tar -xf - -C "$base"
+if [[ $proof == upgrade ]]; then
+    git archive "$stock" swamp/workflows/workflow-operation-process-upgrade.yaml swamp/extensions swamp/ansible swamp/manifest.yaml |
+        remote tar -xf - --strip-components=1 -C "$base/stock"
+    tar -C "$proof_dir" -cf - origin.py prepare-target sleeper.c | remote tar -xf - -C "$base"
+    for version in 1.0 1.1 1.2; do
+        cc -static -O2 -Wall -Wextra -Werror -DVERSION=\""$version"\" "$proof_dir/sleeper.c" -o "$bundle/sleeper-$version"
+    done
+else
+    git archive "$stock" swamp/workflows swamp/extensions/behaviors/operations/process-commands \
+        swamp/extensions/behaviors/operations/processes-schedules |
+        remote tar -xf - --strip-components=1 -C "$base/stock"
+fi
+tar -C "$spike/swamp" -cf - fixture worker-routing/manager process-restart/{prepare.py,delivery.php} |
+    remote tar -xf - -C "$base"
+tar -C "$here" -cf - run-pair control | remote tar -xf - -C "$base"
+tar -C "$proof_dir" -cf - proof.yaml observe.py | remote tar -xf - -C "$base"
+printf '%s\n' "$proof" | remote sh -c 'cat >"$1/scenario"' _ "$base"
 remote mv "$base/worker-routing/manager" "$base/"
 remote mv "$base/process-restart/delivery.php" "$base/"
 remote python3 - "$base/delivery.php" <<'PYTHON'
@@ -78,13 +99,13 @@ remote bash -ec '
     mkdir "$SWAMP_CONFIG_DIR"
     printf "initialize outer Swamp proof\n" >&2
     swamp repo init outer --tool none --no-vault --no-telemetry >runner-init.log 2>&1
-    cp proof.yaml outer/workflows/workflow-process-lifecycle-paired.yaml
+    cp proof.yaml "outer/workflows/workflow-$2.yaml"
     cd outer
     printf "validate outer Swamp proof\n" >&2
-    swamp workflow validate process-lifecycle-paired --json >../validation.json 2>../validation.log
+    swamp workflow validate "$2" --json >../validation.json 2>../validation.log
     printf "run outer Swamp proof\n" >&2
-    swamp workflow run process-lifecycle-paired --input "fixture=${1##*/}" --json >../pair.json 2>../pair.log
-' _ "$base" || status=$?
+    swamp workflow run "$2" --input "fixture=${1##*/}" --json >../pair.json 2>../pair.log
+' _ "$base" "$workflow" || status=$?
 remote python3 - "$base" <<'PYTHON'
 import json
 from pathlib import Path

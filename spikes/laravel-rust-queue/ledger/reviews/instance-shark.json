@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "family": "instance-shark",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T07:20:08Z",
+  "commit": "9d5b3adca47a90f3ea4958026bb14f55a2308f51",
+  "blocking_findings": [],
+  "notes": [
+    "Read-only Opus review confirmed the paired stopped-guest Wake recovery through genuine product Swamp, including same-row lock and receipt preservation, a single executed journal outcome, trusted HTTPS, the post-commit callback and zero leftovers.",
+    "The reviewed revision has 11 proven Slice 1 operations and Fleet hardware-blocked. Nick\u2019s later Fleet acceptance at 8240ac51da is outside this verdict.",
+    "Non-blocking notes concern directly checking the signed recovery state, the ledger updated_at timestamp, and the fixture volume-pool check."
+  ]
+}

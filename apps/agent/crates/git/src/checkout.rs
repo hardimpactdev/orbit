@@ -30,6 +30,9 @@ struct CheckoutInput {
     /// A branch the work tree may be on instead: it takes the new name when the new branch does not exist yet.
     #[serde(default)]
     rename_from: Option<String>,
+    /// Rename only when the checkout is on the expected branch and commit.
+    #[serde(default, deserialize_with = "crate::given")]
+    guarded_rename: Option<crate::ref_move::GuardedRename>,
     /// The commit the branch and every tracked file must hold; it discards local changes, so it needs `destructive`.
     #[serde(default)]
     reset: Option<String>,
@@ -42,6 +45,16 @@ struct CheckoutInput {
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
+    #[serde(default)]
+    lock_worktree: bool,
+    /// The branch and clean checkout revision observed before the locked checkout.
+    #[serde(default, deserialize_with = "crate::given")]
+    from_checkout: Option<CheckoutRevision>,
+    /// The non-root account Git runs as on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
     /// With `start`: the branch is made at `start` even when it exists (`switch --force-create`), carrying local changes or
     /// refused by Git, never discarding them (feature `git.checkout.recreate`).
     #[serde(default)]
@@ -62,6 +75,13 @@ struct CheckoutInput {
     /// The repository that owns the linked work tree `remove` drops.
     #[serde(default, deserialize_with = "crate::given")]
     repository: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutRevision {
+    branch: String,
+    head: String,
 }
 
 /// Whether this order drops the linked work tree. The order still sends `remove` as a boolean.
@@ -134,6 +154,19 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
         .transpose()
 }
 
+/// Hold the existing work tree directory's inode under the same advisory lock as other checkout writers.
+pub(crate) fn checkout_lock(tree: &Path) -> Result<std::os::fd::OwnedFd, Failure> {
+    use std::os::fd::AsRawFd;
+    let file = crate::open_directory(tree)?;
+    // SAFETY: the live file descriptor names the work tree directory for the lifetime of the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        let code = if error.kind() == std::io::ErrorKind::WouldBlock { "git.checkout_busy" } else { CODE };
+        return Err(Failure::new(code, error.to_string()));
+    }
+    Ok(file)
+}
+
 /// What a checkout answers: the branch, its commit and the changes made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckedOut {
@@ -163,6 +196,36 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
+    if let Some(intent) = &input.guarded_rename {
+        return rename_guarded(system, &input, &tree, intent);
+    }
+    let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?;
+    if let Some(revision) = &input.from_checkout {
+        branch(&revision.branch)?;
+        commit(&revision.head)?;
+        if !input.lock_worktree || !input.recreate || input.clean || input.destructive || input.reset.is_some()
+            || input.detach.is_some() || input.add.is_some() || input.remove == Removal::Drop
+            || input.start.as_deref().is_none_or(|start| commit(start).is_err())
+        {
+            return Err(invalid("from_checkout needs a locked recreation at a full commit"));
+        }
+    }
+    if input.lock_worktree
+        && (input.account.is_none() || input.at.is_some() || input.add.is_some() || input.remove == Removal::Drop)
+    {
+        return Err(invalid("worktree lock requires an existing host checkout account"));
+    }
+    let _hold = input.lock_worktree.then(|| checkout_lock(&tree)).transpose()?;
+    let user;
+    let system = if let Some(host_user) = &input.user {
+        if input.add.is_some() || input.remove == Removal::Drop {
+            return Err(invalid("user goes only with checkout of an existing work tree"));
+        }
+        user = host_user.apply(system, input.at.as_ref())?;
+        &user
+    } else {
+        system
+    };
     if let Some(done) = special(system, &input, &tree)? {
         return Ok(done);
     }
@@ -213,6 +276,10 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     nested_repositories(system, &tree)?;
     // `recreate` reads its destination and its start before anything changes.
     let recreated = recreate_plan(system, &tree, &input, wanted, start, reset)?;
+    if let Some(revision) = &input.from_checkout {
+        let plan = recreated.as_ref().ok_or_else(|| invalid("from_checkout needs recreate"))?;
+        check_checkout_revision(system, &tree, revision, wanted, plan)?;
+    }
     if reset.is_some() || input.clean {
         guard_index(system, &tree)?;
     }
@@ -225,6 +292,51 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
     after_switch(system, &tree, wanted, reset, &input, changes)
+}
+
+fn rename_guarded(
+    system: &NodeSystem,
+    input: &CheckoutInput,
+    tree: &Path,
+    intent: &crate::ref_move::GuardedRename,
+) -> Result<CheckedOut, Failure> {
+    if input.at.is_none()
+        || input.start.is_some()
+        || input.rename_from.is_some()
+        || input.reset.is_some()
+        || input.clean
+        || input.destructive
+        || input.recreate
+        || input.excludes_file.is_some()
+        || input.detach.is_some()
+        || input.add.is_some()
+        || input.remove != Removal::Keep
+        || input.repository.is_some()
+    {
+        return Err(invalid("guarded rename is a guest branch order of its own"));
+    }
+    let destination = branch(input.branch.as_deref().ok_or_else(|| invalid("branch is required"))?)?;
+    let system = system.targeted(input.at.as_ref(), Some(10_000))?;
+    require_repository(&system, CODE, tree, crate::Kind::WorkTree)?;
+    crate::ref_move::invoke(&system, tree, destination, intent)
+}
+
+fn check_checkout_revision(
+    system: &NodeSystem, tree: &Path, revision: &CheckoutRevision, wanted: &str, plan: &Recreate,
+) -> Result<(), Failure> {
+    let branch = head_branch(system, CODE, tree)?;
+    let head = system.text(CODE, tree, &["rev-parse", "--verify", "HEAD"])?;
+    let matches_previous = branch.as_deref() == Some(revision.branch.as_str()) && head.trim_end() == revision.head;
+    let matches_desired = branch.as_deref() == Some(wanted) && head.trim_end() == plan.commit;
+    if !(matches_previous || matches_desired) {
+        return Err(Failure::new("git.checkout_changed", "the work tree revision changed after inspection"));
+    }
+    let changes = system.git(LOCAL_SECONDS, tree, &["diff", "--quiet", "HEAD", "--"])?;
+    match changes.code {
+        Some(0) => Ok(()),
+        Some(1) => Err(Failure::new("git.checkout_changed", "the work tree has tracked changes")),
+        _ => Err(Failure::new(CODE, "the work tree changes could not be verified")),
+    }
 }
 
 /// Resets and cleans after the switch, then reads the branch back.

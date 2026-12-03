@@ -124,7 +124,7 @@ final readonly class StartSwampRun
                 $payload = [
                     'workflowIdOrName' => app(DirectOperation::class)->workflowFor($operation),
                     'inputs' => app(DirectOperation::class)->workflowInputs($operation),
-                    'runtimeTags' => ['orbit_start_key' => 'operation:'.$operation->id],
+                    'runtimeTags' => ['orbit_start_key' => app(DirectOperation::class)->startKey($operation)],
                 ];
                 $phases['inputs_ms'] = $this->milliseconds($started);
 
@@ -186,6 +186,29 @@ final readonly class StartSwampRun
         $phases = [];
 
         return $this->request($this->endpoint(), ['workflowIdOrName' => $workflow, 'inputs' => $inputs], $submitted, $phases)['run_id'];
+    }
+
+    /**
+     * Submit a claimed engine step. A failure before Swamp can have accepted it returns null.
+     *
+     * @param  array<string,mixed>  $inputs
+     */
+    public function submitClaimedStep(string $workflow, array $inputs, string $key): ?string
+    {
+        $submitted = false;
+        $phases = [];
+        try {
+            return $this->request($this->endpoint(), [
+                'workflowIdOrName' => $workflow, 'inputs' => $inputs,
+                'runtimeTags' => ['orbit_start_key' => $key],
+            ], $submitted, $phases)['run_id'];
+        } catch (ResourceOperationException $exception) {
+            if ($submitted) {
+                throw $exception;
+            }
+
+            return null;
+        }
     }
 
     /** The lifecycle transition also prevents a second caller from submitting this intent. */

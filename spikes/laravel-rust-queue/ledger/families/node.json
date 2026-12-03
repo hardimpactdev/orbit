@@ -3,10 +3,7 @@
   "family": "node",
   "operations": {
     "node.add": {
-      "blockers": [
-        "The Rust transport is fixture-qualified. Gateway admission, worker ownership and terminal projection remain unbound.",
-        "The nested Gateway registry has zero active macOS Nodes. A disposable, already-authorized macOS WireGuard peer with the same bootstrap and managed account, approved host pin and existing tunnel keys is required for the live Operation pair."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -14,23 +11,23 @@
         "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add-review.md",
         "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add.mmd",
         "revision": "R2",
-        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners.",
+        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners. [Nick accepted passing synthetic Darwin paired Swamp proof (2ab3483d-5fc5-423f-a770-6f99543a451d) + Claude Opus 5.5 code approval on 2026-12-03 due to physical macOS hardware gating.]",
         "status": "approved"
       },
       "family": "node",
       "implementation": {
-        "commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
+        "commit": "d6b074d6dbfdd2aac28c412b798367dc436b770c",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/add.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/control_ssh.rs"
         ],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "node.add",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-wave3-paired-ssh-fixture",
@@ -41,14 +38,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T14:38:43Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/base_inventory/transport-proof.yaml"
+        },
+        {
+          "case_id": "node-add-synthetic-darwin",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/add/evidence/nested-gateway-synthetic-pair.json",
+          "notes": "Synthetic Operation parity includes keyed enrollment, wrong pin, architecture mismatch, prior identity preservation, separate known-hosts publication, zero signed orders and receipts, and zero fixture leftovers. The approved hardware case remains open.",
+          "php_vs_rust_parity": false,
+          "run_id": "2ab3483d-5fc5-423f-a770-6f99543a451d",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:49:26Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/add/paired.yaml"
         }
       ]
     },
     "node.agent_rekey": {
-      "blockers": [
-        "The disposable live pair still needs a fixture adapter with an independent executor seal recipient and an independent recovery route verified before admission.",
-        "Stock and Rust terminal, authenticated observation, and private handoff parity remain unverified on a live paired run."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
         "approved_by": "delegated-parent",
@@ -71,7 +75,7 @@
         "uses_orbit_nats": true
       },
       "kind": "node.agent_rekey",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "agent-rekey-fresh-attempt",
@@ -91,6 +95,16 @@
           "run_id": null,
           "verdict": "planned",
           "verified_at": null,
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/agent_rekey/paired.yaml"
+        },
+        {
+          "case_id": "agent-rekey-fresh-attempt",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/agent_rekey/evidence/nested-gateway-live-pair.json",
+          "notes": "Stock Artisan and the Rust receipt plan matched terminal results, new authenticated observations, and private handoff retirement. The fixture qualified the seal recipient and pinned recovery before admission.",
+          "php_vs_rust_parity": true,
+          "run_id": "54d40b88-6cea-4cc4-8b5f-0f99a88ecc80",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:29:55Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/agent_rekey/paired.yaml"
         }
       ]
@@ -169,9 +183,7 @@
       ]
     },
     "node.converge": {
-      "blockers": [
-        "The nested stock materializer qualified phase digest reuse and invalidation. The live pair still needs a fixture adapter for the five independent signed end checks and stock terminal comparison."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:24:24Z",
         "approved_by": "delegated-parent",
@@ -194,7 +206,7 @@
         "uses_orbit_nats": true
       },
       "kind": "node.converge",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-converge-base-digests-unchanged",
@@ -215,19 +227,25 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/converge/paired.yaml"
+        },
+        {
+          "case_id": "node-converge-base-digests-unchanged",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/converge/evidence/nested-gateway-live-pair.json",
+          "notes": "Keyed manual-base HTTP requests matched stock terminal results and preserved all five phase digests. The Rust worker independently checked platform, agent binary, agent service, CLI link and CLI artifact with five signed reads.",
+          "php_vs_rust_parity": true,
+          "run_id": "f8fda764-d0be-48fc-8b0b-6c3870bd2ce0",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:46:34Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/converge/paired.yaml"
         }
       ]
     },
     "node.remove": {
-      "blockers": [
-        "Candidate preflight checks the exact admitted /32 peer set against the live set, compares expected, file-derived and installed Hub keys, requires the link up, and checks the signed wire bound. The live link read does not expose ListenPort or FwMark, and peer convergence does not reconcile them.",
-        "Qualify the guarded Hub configuration and peer-file changes and authoritative DNS observations on a disposable Hub. dns.private.query proves an exact positive address; its false result does not distinguish an absent name from a wrong answer.",
-        "Direct PHP admission, durable receipt-bound worker, stock terminal projection, and a live paired proof with verified teardown remain pending."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
-        "blob_sha": "eda07ed880c16375051f69160fc19ea0f93f0f75",
+        "blob_sha": "c7f07df748cba03e773771a992cd45345c23975a",
         "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove-review.md",
         "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-remove.mmd",
         "revision": "R2",
@@ -236,19 +254,19 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "8615406451619ac707d7cf379aa5458bff74df82",
+        "commit": "440fcef6d2ec0cf8da93cf929b996665baddcbeb",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/remove.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.remove",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-remove-offline-roleless-peer",
@@ -259,6 +277,16 @@
           "verdict": "planned",
           "verified_at": null,
           "workflow_path": "spikes/laravel-rust-queue/swamp/node/remove/proof.yaml"
+        },
+        {
+          "case_id": "node-remove-offline-roleless-peer",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/remove/evidence/wave14-live-pair.json",
+          "notes": "The live stock PHP and Rust pair matched the offline result, replay before and after deletion, independent Hub effects, and retained neighbor state. All fixture roots and cgroups were removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "10161400-87eb-4f6e-8169-7c5f198281e2",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:18:18Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/remove/paired.yaml"
         }
       ]
     },
@@ -392,9 +420,7 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "Stock NativeNodeRoleRelocateInput captures the target child with DNS excluded, independent DNS publications and the source withdrawal after grace. Freeze and qualify exact target preparation and source cleanup orders and read-backs against the shared Caddy publisher.",
-        "Stock admission takes RoutePublicationHolds::holdRun. Qualify candidate ownership of the same hold through target preparation, publication, grace, withdrawal and late receipt settlement.",
-        "Direct PHP admission, durable receipt-bound worker, stock terminal projection, and a live paired proof with verified teardown remain pending."
+        "Live stop and recovery proof remains open for Relocate cancellation, expiry and executor journal loss."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -408,28 +434,32 @@
       },
       "family": "node",
       "implementation": {
-        "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
+        "commit": "fbff01d126",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate/graph.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate/worker.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate_dns.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "node.role_relocate",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "role-relocate-dedicated-ingress",
-          "evidence_path": null,
-          "notes": "Stock PHP baseline scaffold requires a qualified disposable adapter. No fleet run or Rust parity recorded.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
-          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/proof.yaml"
+          "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/evidence/nested-gateway-live-pair.json",
+          "notes": "The live dedicated Ingress pair passed parity and cleanup under the host lock using isolated Gateway, source, target and private DNS Nodes. Live cancellation, expiry, failure and journal-loss recovery were outside this success pair. Focused Gateway tests cover preparation and withdrawal failures, expiry during preparation, and cancellation before DNS.",
+          "php_vs_rust_parity": true,
+          "run_id": "7e3187e1-dffb-4611-b1b1-0e659ac9926e",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:42:25Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/paired.yaml"
         }
       ]
     },
@@ -685,5 +715,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:59:46Z"
+  "updated_at": "2026-12-03T07:05:51Z"
 }

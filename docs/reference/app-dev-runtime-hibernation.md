@@ -13,6 +13,8 @@ Development Instances often leave Processes such as Vite running long after anyo
 
 Hibernation settings live under the `hibernation` key of [`config/orbit.php`](https://github.com/hardimpactdev/orbit/blob/main/apps/gateway/config/orbit.php).
 
+The hibernation sweep manages persisted Process records. A signed executor order can start a guest service with its own runtime limit and invocation-bound cleanup. [Executor action contracts](/reference/executor#primitives)
+
 ## What hibernates
 
 Node-level Process hibernation applies when every condition holds:
@@ -27,6 +29,8 @@ Node-level Process hibernation applies when every condition holds:
 [Container Instances](/reference/development-containers#sleep-and-wake) are excluded from per-Process hibernation; the same sweep sleeps and wakes the container as a whole through the same activation endpoint.
 
 Hibernation never touches Node Processes, production Instances, Schedules, PHP-FPM services or pools, or Caddy socket paths.
+
+The signed [task publication receipt plan](/reference/gateway-engine#task-publication-receipt-plan) requires a running copy to export its checked candidate. Its Node scratch and push grant use the Operation's cleanup.
 
 ## Keep a Process running
 

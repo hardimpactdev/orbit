@@ -401,7 +401,10 @@ Deno.test({
             // and when the image named the trust module in agent's NSS store (the library check, the store's folders and its file: three calls more);
             // and when the normal image's sudo audit required agent's grant (ADR 0268, amendment: the same 60 calls, one audit text changed);
             // and when the app account became the stock `www-data` (ADR 0268, second amendment: the same 60 calls, the setup script and the audit changed).
-            assertEquals([f.calls().length, digest], [60, "84c5b813652ca37f6337f63a18289a93d8f789ce02a3d13a1b1ae54e08a1842f"]);
+            assertEquals([f.calls().length, digest], [61, "3dc671cdc7dca23d2c53f55b6ad345698220c76a3eb8777466b6950b4c8ea484"]);
+            const mask = f.calls().findIndex((call) => call.slice(-3).join(" ") === "systemctl mask systemd-networkd-wait-online.service");
+            const publish = f.calls().findIndex((call) => call.includes("publish") && call.includes("orbit-instance-build"));
+            assert(mask >= 0 && publish > mask);
             assert(f.calls().some((call) => call.includes("exec") && call.at(-1) === "update-ca-certificates"));
             assert(f.calls().some((call) => call.includes("exec") && call.slice(-3).join(" ") === "rm -f /etc/ld.so.cache"));
             assert(f.calls().some((call) => call[0] === "query" && call.at(-1) === "/1.0/instances?all-projects=true&recursion=1"));
@@ -583,6 +586,16 @@ Deno.test({
             f.cleanup();
         }
     },
+});
+
+Deno.test("cached Instance images get the network wait mask before the container starts", () => {
+    type Task = { name?: string; tags?: string[]; "ansible.builtin.command"?: { argv: string } };
+    const tasks = parse(Deno.readTextFileSync(new URL("../ansible/tasks/instance-container-phase.yml", import.meta.url))) as Task[];
+    const boot = tasks.findIndex((task) => task.name === "Start the container");
+    assert(boot > 0);
+    const mask = tasks[boot - 1];
+    assertEquals(mask.tags, ["container", "clone", "start"]);
+    assert(mask["ansible.builtin.command"]?.argv.includes("/etc/systemd/system/systemd-networkd-wait-online.service', '/dev/null'"));
 });
 
 // The shipped audit texts of both images, run by a real shell against stand-ins for the image's commands and its sudoers.d.

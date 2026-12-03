@@ -65,10 +65,19 @@ struct Guard {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entries {
+    #[serde(default)]
+    allow_stopped: bool,
     limit: u32,
     /// The last directory name already returned. Absent on the first read.
     #[serde(default)]
     after: Option<String>,
+}
+
+/// A bounded glob for immediate children of a running guest directory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestEntries {
+    pattern: String,
 }
 
 /// What `entries` adds. A symlink's `target` is the stored text. A directory's `names` are its own names, at most `limit`,
@@ -109,6 +118,38 @@ pub struct Content {
 pub enum Read {
     /// Nothing is at the path.
     Absent,
+    /// With `resolve: true`, the absolute canonical path of an existing host entry.
+    #[serde(rename = "present")]
+    Resolved {
+        /// Absolute path with each symlink component resolved.
+        resolved_path: String,
+    },
+    /// One verified guest text file was inspected without exposing its contents.
+    LinePrefix {
+        /// A line starts with the requested prefix.
+        found: bool,
+    },
+    /// One guest entry checked for a supplied byte prefix, with no file content in the answer.
+    #[serde(rename = "present")]
+    Prefix {
+        /// Filesystem entry type.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// Digest of a regular file.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        /// Digest of the stored target of a symlink.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link_sha256: Option<String>,
+        /// Numeric owner in the guest.
+        uid: u32,
+        /// Numeric group in the guest.
+        gid: u32,
+        /// Octal permission bits.
+        mode: String,
+        /// Whether a regular file starts with the requested bytes.
+        prefix_matches: bool,
+    },
     /// Something is at the path.
     Present {
         /// `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`.
@@ -142,6 +183,21 @@ pub enum Read {
     Filesystem {
         /// The file system's type.
         filesystem: String,
+    },
+    /// The direct entries of a verified guest directory or the text of one final symlink.
+    #[serde(rename = "present")]
+    ListedInside {
+        /// The guest entry type.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// Only direct names or a stored symlink target.
+        listing: Listing,
+    },
+    /// Immediate matching names under a running guest directory.
+    #[serde(rename = "present")]
+    GuestEntries {
+        /// Matched names, sorted and never truncated.
+        names: Vec<String>,
     },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
@@ -184,6 +240,59 @@ pub enum Read {
 /// A guarded read that finds an unsuitable or changing file fails with `file.read_guard_unmet`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
+    if let Some(resolve) = input.get("resolve") {
+        if resolve != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
+            return Err(invalid("resolve: true needs a Node path alone"));
+        }
+        let path = input.get("path").and_then(serde_json::Value::as_str)
+            .filter(|path| crate::bounded(path)).ok_or_else(|| invalid("path"))?;
+        let fail = || Failure::new("file.read_failed", format!("{path}: canonical path is unavailable"));
+        let root = system.root().canonicalize().map_err(|_| fail())?;
+        let resolved = system.path(path).canonicalize().map_err(|_| fail())?;
+        let relative = resolved.strip_prefix(root).map_err(|_| fail())?;
+        let resolved_path = format!("/{}", relative.to_str().ok_or_else(fail)?);
+        if resolved_path != "/" && !crate::bounded(&resolved_path) {
+            return Err(fail());
+        }
+        return Ok(Read::Resolved { resolved_path });
+    }
+    if input.get("line_prefix").is_some() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Prefix {
+            path: String,
+            line_prefix: String,
+        }
+        let Prefix { path, line_prefix } = parse(&input)?;
+        let at = at.as_ref().ok_or_else(|| invalid("line_prefix: a local guest"))?;
+        if !crate::bounded(&path) || line_prefix.is_empty() || line_prefix.len() > 128
+            || line_prefix.chars().any(char::is_control)
+        {
+            return Err(invalid("line_prefix: a bounded path and prefix"));
+        }
+        return guest_line_prefix(system, at, &path, &line_prefix);
+    }
+    if let Some(prefix) = input.get("prefix") {
+        let at = at.as_ref().filter(|_| input.as_object().is_some_and(|fields| fields.len() == 2));
+        let path = input["path"].as_str().filter(|path| crate::bounded(path));
+        let prefix = prefix.as_str().filter(|prefix| !prefix.is_empty() && prefix.len() <= 256);
+        let (Some(at), Some(path), Some(prefix)) = (at, path, prefix) else {
+            return Err(invalid("prefix requires a guest file path and 1 to 256 bytes"));
+        };
+        return guest_prefix(system, at, path, prefix.as_bytes());
+    }
+    if let Some(entries) = input.get("guest_entries") {
+        let path = input.get("path").and_then(serde_json::Value::as_str);
+        let at = at.as_ref().filter(|_| input.as_object().is_some_and(|fields| fields.len() == 2));
+        let (Some(at), Some(path)) = (at, path.filter(|path| crate::bounded(path))) else {
+            return Err(invalid("guest_entries requires a guest directory path alone"));
+        };
+        if !entries.is_object() {
+            return Err(invalid("guest_entries is an object"));
+        }
+        let entries: GuestEntries = parse(entries)?;
+        return read_guest_entries(system, at, path, &entries.pattern);
+    }
     if let Some(revision) = input.get("link_revision") {
         let path = input.get("path").and_then(serde_json::Value::as_str);
         if revision != &true || at.is_some() || input.as_object().is_none_or(|fields| fields.len() != 2) {
@@ -240,7 +349,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     }
     let entries = match entries {
         None => None,
-        Some(_) if at.is_some() || range.is_some() || seal_to.is_some() => return Err(invalid("entries: alone, on the Node")),
+        Some(_) if range.is_some() || seal_to.is_some() => return Err(invalid("entries: without content or seal_to")),
         Some(value @ serde_json::Value::Object(_)) => {
             if value.get("after").is_some_and(serde_json::Value::is_null) {
                 return Err(invalid("entries after: one directory name"));
@@ -269,7 +378,8 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
             (None, None) => read_node(system, &input.path, range.as_ref(), None, false),
-            (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
+            (Some(at), Some(entries)) if entries.allow_stopped => read_in_listed(system, &at, &input.path, &entries),
+            (Some(at), Some(entries)) => read_guest_listed(system, &at, &input.path, &entries),
         };
     };
     // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
@@ -279,6 +389,67 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         None => read_node(system, &input.path, range.as_ref(), guard.as_ref(), false).map_err(sealed_failure("the Node read"))?,
     };
     seal(read, &key).map_err(sealed_failure("the seal"))
+}
+
+fn guest_line_prefix(system: &impl System, at: &At, path: &str, prefix: &str) -> Result<Read, Failure> {
+    let failed = || Failure::new("file.read_failed", "cannot inspect a line prefix in the named guest file");
+    let (parent, leaf) = crate::guest::split(path).ok_or_else(failed)?;
+    let query = |argv: &[String]| At::query_local(system, std::time::Duration::from_secs(5), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let read = match guest.folder(parent).map_err(|_| failed())? {
+        Some(folder) => crate::guest::read_plain(&folder, leaf, 64 * 1024).map_err(|_| failed())?,
+        None => crate::guest::Found::Absent,
+    };
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    match read {
+        crate::guest::Found::Absent => Ok(Read::Absent),
+        crate::guest::Found::Other(_) => Err(failed()),
+        crate::guest::Found::Plain(file) => {
+            let text = std::str::from_utf8(&file.bytes).map_err(|_| failed())?;
+            let found = text.split(['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}'])
+                .any(|line| line.starts_with(prefix));
+            Ok(Read::LinePrefix { found })
+        }
+    }
+}
+
+fn guest_prefix(system: &impl System, at: &At, path: &str, prefix: &[u8]) -> Result<Read, Failure> {
+    use rustix::fs::{fstat, readlinkat, FileType};
+    use std::time::Duration;
+
+    let failed = || Failure::new("file.read_failed", "cannot inspect the named guest path");
+    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let Some(entry) = guest.entry_across_mounts(path).map_err(|_| failed())? else {
+        at.still_with(&guest, query).map_err(|_| failed())?;
+        return Ok(Read::Absent);
+    };
+    let info = fstat(&entry).map_err(|_| failed())?;
+    let kind = FileType::from_raw_mode(info.st_mode);
+    let link_sha256 = if kind == FileType::Symlink {
+        let target = readlinkat(&entry, "", Vec::new()).map_err(|_| failed())?;
+        Some(crate::sha256(target.as_bytes()))
+    } else {
+        None
+    };
+    let (sha256, prefix_matches) = if kind == FileType::RegularFile {
+        let file = stdfs::File::options().read(true).custom_flags(NONBLOCK | NOATIME)
+            .open(format!("/proc/self/fd/{}", entry.as_raw_fd())).map_err(|_| failed())?;
+        let mut bytes = Vec::new();
+        file.take(STAGED).read_to_end(&mut bytes).map_err(|_| failed())?;
+        if bytes.len() as u64 >= STAGED {
+            return Err(failed());
+        }
+        (Some(crate::sha256(&bytes)), bytes.starts_with(prefix))
+    } else {
+        (None, false)
+    };
+    let (uid, gid) = guest.guest_ids(info.st_uid, info.st_gid).map_err(|_| failed())?;
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    Ok(Read::Prefix {
+        kind: crate::guest::kind_name(kind), sha256, link_sha256, uid, gid,
+        mode: format!("{:04o}", info.st_mode & 0o7777), prefix_matches,
+    })
 }
 
 /// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no
@@ -394,6 +565,34 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
 
 /// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
 /// other type answers the listing absent. The open does not follow a final link, and a name is never joined onto the path.
+fn read_guest_entries(system: &impl System, at: &At, path: &str, pattern: &str) -> Result<Read, Failure> {
+    const LIMIT_SECONDS: u32 = 10;
+    const MAX_BYTES: usize = 32 * 1024;
+    if !one_name(pattern) || pattern.contains(['\n', '\r']) {
+        return Err(invalid("guest_entries pattern: one name glob"));
+    }
+    let limit = std::time::Duration::from_secs(u64::from(LIMIT_SECONDS));
+    let argv = crate::strings(&[
+        "/usr/bin/find", path, "-mindepth", "1", "-maxdepth", "1", "-name", pattern, "-printf", "%f\\0",
+    ]);
+    let answer = system.exec_bounded(LIMIT_SECONDS, &at.exec_local(limit, &argv), MAX_BYTES)
+        .map_err(|detail| Failure::new("file.read_failed", detail))?;
+    if answer.code != Some(0) {
+        return Err(Failure::new("file.read_failed", "guest directory enumeration failed"));
+    }
+    let names = String::from_utf8(answer.stdout)
+        .map_err(|_| Failure::new("file.read_failed", "guest directory has a non-UTF-8 name"))?;
+    if !names.is_empty() && !names.ends_with('\0') {
+        return Err(Failure::new("file.read_failed", "guest directory enumeration is incomplete"));
+    }
+    let mut names: Vec<_> = names.split_terminator('\0').map(str::to_owned).collect();
+    if names.iter().any(|name| !one_name(name)) {
+        return Err(Failure::new("file.read_failed", "invalid guest directory entry"));
+    }
+    names.sort_unstable();
+    Ok(Read::GuestEntries { names })
+}
+
 fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
@@ -408,51 +607,14 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
         if entries.after.is_some() {
             return Err(invalid("entries after: a directory"));
         }
-        // The empty path reads this descriptor, so a name replaced underneath cannot supply a different target.
-        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
-        let listing = match target.to_str() {
-            Ok(text) if text.len() <= TARGET_BOUND => Listing::Target { target: text.to_owned() },
-            Ok(_) => Listing::Truncated,
-            Err(_) => return Err(failed(std::io::Error::other("a target that is not UTF-8"))),
-        };
-        ("symlink", listing)
+        ("symlink", link_listing(&held, failed)?)
     } else if kind.is_dir() {
         let dir = stdfs::File::options().read(true).custom_flags(NOFOLLOW | DIRECTORY | NOATIME).open(&path).map_err(failed)?;
         let again = dir.metadata().map_err(failed)?;
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
-        let mut names = Vec::new();
-        let mut scanned_out = false;
-        let errno = |error| failed(std::io::Error::from(error));
-        for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
-            let name = entry.map_err(errno)?.file_name().to_owned();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            let Ok(text) = name.to_str() else {
-                return Err(failed(std::io::Error::other("a name that is not UTF-8")));
-            };
-            if text.contains('/') || text.contains('\0') || text == "." || text == ".." {
-                return Err(failed(std::io::Error::other("a name that leaves the directory")));
-            }
-            if names.len() == SCAN {
-                scanned_out = true;
-                break;
-            }
-            names.push(text.to_owned());
-        }
-        names.sort();
-        let after = entries.after.as_deref();
-        let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
-        let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
-        let mut chosen = Vec::new();
-        while chosen.len() < limit {
-            let Some(name) = rest.next() else { break };
-            chosen.push(name);
-        }
-        let mut truncated = rest.peek().is_some() || scanned_out;
-        let present = |names: Vec<String>, truncated: bool| Read::Present {
+        return directory_listing(&dir, entries, failed, |listing| Read::Present {
             kind: "directory",
             sha256: None,
             link_sha256: None,
@@ -461,15 +623,8 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
             mode: format!("{:04o}", meta.mode() & 0o7777),
             content: None,
             size: None,
-            listing: Some(Listing::Names { names, truncated }),
-        };
-        while !listing_fits(&present(chosen.clone(), truncated)) {
-            if chosen.pop().is_none() {
-                return Err(failed(std::io::Error::other("the listing does not fit one reply")));
-            }
-            truncated = true;
-        }
-        return Ok(present(chosen, truncated));
+            listing: Some(listing),
+        });
     } else if kind.is_file() {
         if entries.after.is_some() {
             return Err(invalid("entries after: a directory"));
@@ -481,6 +636,97 @@ fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<R
     Ok(Read::Present { kind, sha256: None, link_sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
 }
 
+/// The opened directory bounds both the scan and the reply, regardless of where it is mounted.
+fn directory_listing(
+    dir: impl std::os::fd::AsFd,
+    entries: &Entries,
+    failed: impl Fn(std::io::Error) -> Failure,
+    present: impl Fn(Listing) -> Read,
+) -> Result<Read, Failure> {
+    let mut names = Vec::new();
+    let mut scanned_out = false;
+    let errno = |error| failed(std::io::Error::from(error));
+    for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
+        let name = entry.map_err(errno)?.file_name().to_owned();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let Ok(text) = name.to_str() else {
+            return Err(failed(std::io::Error::other("a name that is not UTF-8")));
+        };
+        if text.contains('/') || text.contains('\0') || text == "." || text == ".." {
+            return Err(failed(std::io::Error::other("a name that leaves the directory")));
+        }
+        if names.len() == SCAN {
+            scanned_out = true;
+            break;
+        }
+        names.push(text.to_owned());
+    }
+    names.sort();
+    let after = entries.after.as_deref();
+    let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
+    let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
+    let mut chosen = Vec::new();
+    while chosen.len() < limit {
+        let Some(name) = rest.next() else { break };
+        chosen.push(name);
+    }
+    let mut truncated = rest.peek().is_some() || scanned_out;
+    loop {
+        let reply = present(Listing::Names { names: chosen.clone(), truncated });
+        if listing_fits(&reply) {
+            return Ok(reply);
+        }
+        if chosen.pop().is_none() {
+            return Err(failed(std::io::Error::other("the listing does not fit one reply")));
+        }
+        truncated = true;
+    }
+}
+
+fn read_guest_listed(system: &impl System, at: &At, path: &str, entries: &Entries) -> Result<Read, Failure> {
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    let failed = |error| Failure::new("file.read_failed", format!("{path}: {error}"));
+    let query = |argv: &[String]| At::query_local(system, std::time::Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(failed)?;
+    let held = guest.entry_across_mounts(path).map_err(failed)?;
+    let reply = if let Some(held) = held {
+        let io_failed = |error: std::io::Error| failed(error.to_string());
+        let meta = rustix::fs::fstat(&held).map_err(|error| io_failed(error.into()))?;
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if kind == FileType::Directory {
+            let dir = rustix::fs::openat(&held, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOATIME | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|error| io_failed(error.into()))?;
+            directory_listing(&dir, entries, io_failed, |listing| Read::ListedInside { kind: "directory", listing })?
+        } else {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            match kind {
+                FileType::Symlink => Read::ListedInside { kind: "symlink", listing: link_listing(&held, io_failed)? },
+                FileType::RegularFile => Read::ListedInside { kind: "file", listing: Listing::Absent },
+                _ => return Err(failed("entries of an unsupported file type".to_owned())),
+            }
+        }
+    } else {
+        Read::Absent
+    };
+    at.still_with(&guest, query).map_err(failed)?;
+    Ok(reply)
+}
+
+fn link_listing(held: impl std::os::fd::AsFd, failed: impl Fn(std::io::Error) -> Failure) -> Result<Listing, Failure> {
+    // The empty path reads this descriptor, so a replaced name cannot supply a different target.
+    let target = rustix::fs::readlinkat(held, "", Vec::new()).map_err(|error| failed(error.into()))?;
+    match target.to_str() {
+        Ok(text) if text.len() <= TARGET_BOUND => Ok(Listing::Target { target: text.to_owned() }),
+        Ok(_) => Ok(Listing::Truncated),
+        Err(_) => Err(failed(std::io::Error::other("a target that is not UTF-8"))),
+    }
+}
+
 /// One directory name: no slash, no NUL, and neither `.` nor `..`.
 fn one_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 255 && !name.contains(['/', '\0']) && name != "." && name != ".."
@@ -489,6 +735,50 @@ fn one_name(name: &str) -> bool {
 /// The answer's JSON string, escapes included, fits the relay's output bound.
 fn listing_fits(read: &Read) -> bool {
     orbit_executor_core::relay::output_fits(&serde_json::json!(read).to_string())
+}
+
+fn read_in_listed(system: &impl System, at: &At, path: &str, entries: &Entries) -> Result<Read, Failure> {
+    let failed = |detail: String| Failure::new("file.read_failed", format!("{path}: {detail}"));
+    match at.kind_within(system, path, Some(STAGED)).map_err(failed)? {
+        None => Ok(Read::Absent),
+        Some(Kind::Link) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            let Some(target) = at.link(system, path).map_err(failed)? else {
+                return Ok(Read::Absent);
+            };
+            let listing = if target.len() > TARGET_BOUND { Listing::Truncated } else { Listing::Target { target } };
+            Ok(Read::ListedInside { kind: "symlink", listing })
+        }
+        Some(Kind::File) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            Ok(Read::ListedInside { kind: "file", listing: Listing::Absent })
+        }
+        Some(Kind::Folder) => {
+            let mut names = at.names(system, path).map_err(failed)?;
+            if names.iter().any(|name| !one_name(name)) {
+                return Err(failed("invalid name in the directory listing".into()));
+            }
+            names.sort_unstable();
+            names.retain(|name| entries.after.as_ref().is_none_or(|after| name > after));
+            let limit = entries.limit as usize;
+            let mut truncated = names.len() > limit;
+            names.truncate(limit);
+            loop {
+                let read = Read::ListedInside { kind: "directory", listing: Listing::Names { names: names.clone(), truncated } };
+                if listing_fits(&read) {
+                    return Ok(read);
+                }
+                if names.pop().is_none() {
+                    return Err(failed("the directory listing does not fit the reply".into()));
+                }
+                truncated = true;
+            }
+        }
+    }
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or

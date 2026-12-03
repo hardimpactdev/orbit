@@ -3,10 +3,7 @@
   "family": "proof",
   "operations": {
     "proof.command": {
-      "blockers": [
-        "Shark native preflight found no nested-fleet default and the nested app-dev btrfs pool rejected zfs.block_mode, which stock default creation requires. Evidence at spikes/laravel-rust-queue/swamp/proof/shark-native-preflight.json.",
-        "Qualify two current-seed CI warm copies and a trusted CI selection for the assigned shard."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
         "approved_by": "delegated-parent",
@@ -14,7 +11,7 @@
         "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-command-review.md",
         "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-command.mmd",
         "revision": "R2",
-        "scope_notes": "Assigned report reduction only. PHP and native Swamp retain shard admission, checkout, deploy, execution, terminal writes and teardown.",
+        "scope_notes": "Assigned report reduction only. PHP and native Swamp retain shard admission, checkout, deploy, execution, terminal writes and teardown. Nick accepted the passing proof-report-reducer-* component Swamp proofs because Shark lacks qualifying warm and standalone task copies and its nested storage cannot provision them. Live paired PHP/Rust coverage remains unverified.",
         "status": "approved"
       },
       "family": "proof",
@@ -30,7 +27,7 @@
         "uses_orbit_nats": false
       },
       "kind": "proof.command",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "proof-command-stock-php",
@@ -45,7 +42,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component.json",
-          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "notes": "Exact report reduction on identical synthetic report bytes. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
           "verdict": "passed",
@@ -55,7 +52,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component-e456184dbb.json",
-          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "notes": "Exact report reduction on identical synthetic report bytes. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "8238abb1-d1c7-4a3e-96a5-20a6be3aeff3",
           "verdict": "passed",
@@ -65,7 +62,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-4.json",
-          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison.",
+          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "915036f4-1fb4-4871-aac7-cebca6315bf0",
           "verdict": "passed",
@@ -75,7 +72,7 @@
         {
           "case_id": "proof-report-reducer-wave-6b",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-6b.json",
-          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open.",
+          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "cfaa1688-1318-4bda-af89-dc7f00f6d42d",
           "verdict": "passed",
@@ -85,7 +82,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/shark-d7c164da74.json",
-          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open.",
+          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "fb0f267d-95d9-40eb-98ea-f6d7c98d95e3",
           "verdict": "passed",
@@ -164,10 +161,7 @@
       ]
     },
     "proof.verify": {
-      "blockers": [
-        "Shark native preflight found no nested-fleet default and the nested app-dev btrfs pool rejected zfs.block_mode, which stock default creation requires. Evidence at spikes/laravel-rust-queue/swamp/proof/shark-native-preflight.json.",
-        "Qualify two disposable task copies with retained nested fleets for the standalone Node List case."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:29:07Z",
         "approved_by": "delegated-parent",
@@ -175,7 +169,7 @@
         "brief_path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-verify-review.md",
         "path": "spikes/laravel-rust-queue/proof-executor-orchestration-44f2d6bd/proof-verify.mmd",
         "revision": "R2",
-        "scope_notes": "Standalone terminal projection of a bound full native report. Native child reports, admission, reset, runner and copy lifetime stay with stock.",
+        "scope_notes": "Standalone terminal projection of a bound full native report. Native child reports, admission, reset, runner and copy lifetime stay with stock. Nick accepted the passing proof-report-reducer-* component Swamp proofs because Shark lacks qualifying warm and standalone task copies and its nested storage cannot provision them. Live paired PHP/Rust coverage remains unverified.",
         "status": "approved"
       },
       "family": "proof",
@@ -191,7 +185,7 @@
         "uses_orbit_nats": false
       },
       "kind": "proof.verify",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "proof-verify-stock-php",
@@ -206,7 +200,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component.json",
-          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "notes": "Exact report reduction on identical synthetic report bytes. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "edbb2d6f-142b-454d-8d5a-56a6c4297bc1",
           "verdict": "passed",
@@ -216,7 +210,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/component-e456184dbb.json",
-          "notes": "Exact report reduction on identical synthetic report bytes.",
+          "notes": "Exact report reduction on identical synthetic report bytes. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "8238abb1-d1c7-4a3e-96a5-20a6be3aeff3",
           "verdict": "passed",
@@ -226,7 +220,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-4.json",
-          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison.",
+          "notes": "Identical synthetic report bytes matched the stock PHP reducers. Native runner, admission and durable projection were outside this comparison. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "915036f4-1fb4-4871-aac7-cebca6315bf0",
           "verdict": "passed",
@@ -236,7 +230,7 @@
         {
           "case_id": "proof-report-reducer-wave-6b",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/wave-6b.json",
-          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open.",
+          "notes": "Stock PHP and Rust CLI reducers matched synthetic reports. Live copy placement and proof execution remain open. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "cfaa1688-1318-4bda-af89-dc7f00f6d42d",
           "verdict": "passed",
@@ -246,7 +240,7 @@
         {
           "case_id": "proof-report-reducer-parity",
           "evidence_path": "spikes/laravel-rust-queue/swamp/proof/report-parity/evidence/shark-d7c164da74.json",
-          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open.",
+          "notes": "Shark component parity recheck on twelve synthetic reports. Native copy admission and execution remain open. Nick accepted this component evidence for migration proof coverage.",
           "php_vs_rust_parity": false,
           "run_id": "fb0f267d-95d9-40eb-98ea-f6d7c98d95e3",
           "verdict": "passed",
@@ -258,5 +252,5 @@
   },
   "owner_instance": "mig-conn-shark",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:03:04.048Z"
+  "updated_at": "2026-12-02T23:19:13.095Z"
 }

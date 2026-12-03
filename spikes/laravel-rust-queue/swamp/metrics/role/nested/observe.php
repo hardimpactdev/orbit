@@ -7,6 +7,8 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Infrastructure\AgentView\StreamWebSocketClient;
+use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -17,6 +19,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\Client\Response;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -41,6 +44,41 @@ function gateway(string $path, string $method = 'GET', array $input = [], ?strin
     }
 
     return $request->send($method, 'https://gateway.orbit/api/v1/'.$path);
+}
+
+function stockSwampStatus(string $base): array
+{
+    $connected = false;
+    $client = StreamWebSocketClient::forSwamp();
+    try {
+        $client->connect(new WebSocketEndpoint(config('swamp.address'), 443, 'swamp.orbit', '/',
+            config('swamp.ca_path'), config('swamp.run_token')), 5);
+        $connected = true;
+    } catch (Throwable) {
+        // Keep the terminal proof independent of the supplemental observation.
+    } finally {
+        $client->close();
+    }
+
+    $command = ['/usr/bin/setpriv', '--reuid=orbit', '--regid=orbit', '--init-groups', '--',
+        '/usr/bin/env', 'HOME=/home/orbit', 'USER=orbit', 'LOGNAME=orbit', 'swamp'];
+    $diagnostics = ['authenticated_tls_upgrade' => $connected];
+    foreach ([
+        'disable_workflow_visible_to_run_principal' => ['workflow', 'search', 'operation-metrics-disable', 'user-run', 'operation-metrics-disable'],
+        'worker_registered' => ['worker', 'list', 'serve-driver', 'swamp'],
+    ] as $check => $args) {
+        $expected = array_pop($args);
+        $principal = array_pop($args);
+        try {
+            $result = Process::timeout(8)->run([...$command, ...$args, '--server', 'ws://127.0.0.1:9418',
+                '--token-file', "$base/$principal.token", '--json']);
+            $diagnostics[$check] = $result->successful() && str_contains($result->output(), $expected);
+        } catch (ProcessTimedOutException) {
+            $diagnostics[$check] = false;
+        }
+    }
+
+    return $diagnostics;
 }
 
 function follow(string $kind, int $node, string $owner, object $app): array
@@ -71,6 +109,26 @@ function follow(string $kind, int $node, string $owner, object $app): array
     $terminal = gateway('operations/'.$id);
     if ($operation->status->value === 'failed' && preg_match('/\A[a-z][a-z0-9._-]{0,80}\z/', $operation->error_code ?? '')) {
         fwrite(STDERR, 'metrics fixture: '.$operation->error_code.PHP_EOL);
+        $startFailure = match ($operation->result['error']['message'] ?? null) {
+            'The native workflow start could not connect.' => 'swamp-start-connect',
+            'The native workflow start is not configured.' => 'swamp-start-config',
+            'The native workflow start is unavailable.' => 'swamp-start-exception',
+            default => null,
+        };
+        if ($startFailure !== null) {
+            fwrite(STDERR, 'metrics fixture: '.$startFailure.PHP_EOL);
+        }
+        if ($owner === 'rust') {
+            $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->get(['name', 'action', 'status', 'error_code']);
+            fwrite(STDERR, 'metrics receipt count: '.$steps->count().PHP_EOL);
+            foreach ($steps as $step) {
+                if ($step->status === 'failed' && preg_match('/\A[a-z0-9._-]{1,100}\z/D', $step->name)
+                    && preg_match('/\A[a-z0-9._-]{1,64}\z/D', $step->action)
+                    && preg_match('/\A[a-z0-9._-]{1,128}\z/D', $step->error_code ?? '')) {
+                    fwrite(STDERR, "metrics receipt: {$step->name} {$step->action} {$step->error_code}\n");
+                }
+            }
+        }
     }
     requireObservation($terminal->status() === 200 && $terminal->json('data.status') === 'succeeded', "$kind-ordinary-terminal");
     $replay = gateway('metrics', $method, $input, $key);
@@ -90,6 +148,53 @@ function follow(string $kind, int $node, string $owner, object $app): array
         'fences_released' => $released,
         'terminal_ms' => (int) ((hrtime(true) - $start) / 1e6),
     ];
+}
+
+function verifyZfsPoolAlerts(string $base): bool
+{
+    $timer = 'orbit-zfs-pools.timer';
+    $output = '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom';
+    $script = '/etc/orbit/service-metrics/zfs-pools.sh';
+    requireObservation(Process::run(['systemctl', 'is-enabled', $timer])->successful(), 'zfs-timer-enabled');
+    requireObservation(Process::run(['systemctl', 'is-active', $timer])->successful(), 'zfs-timer-active');
+    requireObservation(Process::run(['systemctl', 'stop', $timer, 'orbit-zfs-pools.service'])->successful(), 'zfs-timer-stop-for-test');
+
+    $tool = "$base/zpool";
+    $collect = static fn (string $device) => Process::env(['PATH' => "$base:/usr/sbin:/usr/bin:/bin"])
+        ->timeout(5)->run(['/bin/sh', $script, $output, $device]);
+    try {
+        file_put_contents($output, 'stale');
+        requireObservation($collect("$base/non-zfs-device")->successful() && ! is_file($output), 'zfs-no-device');
+        foreach ([850 => 'warning', 950 => 'critical'] as $allocated => $expected) {
+            file_put_contents($tool, "#!/bin/sh\nprintf 'orbit-instances\\t1000\\t{$allocated}\\ntank\\t1000\\t300\\n'\n");
+            chmod($tool, 0700);
+            requireObservation($collect('/dev/null')->successful(), 'zfs-pool-collection');
+            $deadline = hrtime(true) + 35_000_000_000;
+            do {
+                $active = Http::withoutRedirecting()->withOptions(['proxy' => ''])->timeout(3)
+                    ->get('http://127.0.0.1:9090/api/v1/query', [
+                        'query' => 'ALERTS{alertname=~"OrbitZfsPoolFill.*",alertstate="firing"}',
+                    ])->json('data.result');
+                if (is_array($active) && count($active) === 1
+                    && data_get($active, '0.metric.pool') === 'orbit-instances'
+                    && data_get($active, '0.metric.severity') === $expected) {
+                    continue 2;
+                }
+                usleep(300_000);
+            } while (hrtime(true) < $deadline);
+            requireObservation(false, 'zfs-alert-'.$expected);
+        }
+    } finally {
+        if (is_file($tool)) {
+            unlink($tool);
+        }
+        if (is_file($output)) {
+            unlink($output);
+        }
+        Process::run(['systemctl', 'start', $timer]);
+    }
+
+    return true;
 }
 
 function ownedVolumes(string $base): array
@@ -128,6 +233,21 @@ function exporterTargets(): bool
         }
         usleep(500_000);
     } while (hrtime(true) < $deadline);
+
+    return false;
+}
+
+function caddyServesMetrics(): bool
+{
+    $adapt = Process::timeout(5)->run(['/usr/bin/caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile']);
+    requireObservation($adapt->successful(), 'caddy-adapt');
+    $document = json_decode($adapt->output(), true, flags: JSON_THROW_ON_ERROR);
+    $hostMatchers = data_get($document, 'apps.http.servers.*.routes.*.match.*.host', []);
+    foreach ($hostMatchers as $hosts) {
+        if (is_array($hosts) && in_array('metrics.orbit', $hosts, true)) {
+            return true;
+        }
+    }
 
     return false;
 }
@@ -176,6 +296,23 @@ try {
         echo str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config());
         exit;
     }
+    if ($mode === 'swamp-ready') {
+        $client = StreamWebSocketClient::forSwamp();
+        $address = config('swamp.address');
+        $ca = config('swamp.ca_path');
+        $token = config('swamp.run_token');
+        requireObservation(is_string($address) && $address !== '' && is_string($ca) && is_readable($ca)
+            && is_string($token) && $token !== '', 'swamp-connection-input');
+        try {
+            $client->connect(new WebSocketEndpoint($address, 443, 'swamp.orbit', '/', $ca, $token), 5);
+        } catch (Throwable $failure) {
+            $code = $failure->getCode();
+            requireObservation(false, 'swamp-websocket-'.(is_int($code) ? $code : 0));
+        } finally {
+            $client->close();
+        }
+        exit;
+    }
     if ($mode === 'executor-ready') {
         $bus = app(EngineBus::class);
         $bus->ensureNode(1);
@@ -194,8 +331,11 @@ try {
     $settings = app(SettingRepository::class);
     $scope = new SettingScope(SettingScopeType::Node, $node->id);
     $key = NativeMetricsCredentialManager::ActivePasswordKey;
+    $baselineCaddy = file_get_contents('/etc/caddy/Caddyfile');
+    requireObservation(is_string($baselineCaddy) && ! caddyServesMetrics(), 'caddy-baseline');
     file_put_contents('/etc/orbit/metrics-fixture-unrelated', 'unrelated sentinel');
     $enabled = follow('enable', $node->id, $owner, $app);
+    requireObservation(caddyServesMetrics(), 'caddy-metrics-site-enabled');
     $password = $settings->get($scope, $key);
     requireObservation(is_string($password) && $password !== '', 'protected-credential');
     $login = Http::withoutRedirecting()->withOptions(['proxy' => ''])->timeout(5)
@@ -222,6 +362,15 @@ try {
         'owned_volumes' => count($paths),
     ];
 
+    if (is_file(__DIR__.'/zfs-proof')) {
+        $enabled['host']['zfs_pool_alerts'] = verifyZfsPoolAlerts($base);
+    }
+
+    $enableCheckpoint = ['enable' => $enabled];
+    if ($owner === 'stock-php') {
+        $enableCheckpoint['before_disable'] = stockSwampStatus($base);
+    }
+    file_put_contents("$base/enable.observed.json", json_encode($enableCheckpoint, JSON_THROW_ON_ERROR));
     $disabled = follow('disable', $node->id, $owner, $app);
     $paths = ownedVolumes($base);
     $retained = count(array_filter($paths, static fn (string $path): bool => is_file("$path/metrics-fixture-sentinel")
@@ -233,6 +382,11 @@ try {
         }
     }
     $caddy = file_get_contents('/etc/caddy/Caddyfile');
+    $tls = Process::timeout(7)->run(['/usr/bin/curl', '--noproxy', '*', '--silent', '--output', '/dev/null',
+        '--connect-timeout', '3', '--max-time', '5', '--cacert', "$base/orbit/ca/root.pem",
+        '--resolve', "metrics.orbit:443:$address", 'https://metrics.orbit/']);
+    $gatewayStillServed = Http::withoutRedirecting()->withOptions(['proxy' => '', 'verify' => "$base/orbit/ca/root.pem"])
+        ->timeout(5)->get('https://gateway.orbit/up');
     $rules = Process::timeout(5)->run(['/usr/sbin/ufw', 'status']);
     $exporter = Process::timeout(5)->run(['/usr/bin/dpkg-query', '-W', '-f', '${db:Status-Abbrev}', 'prometheus-node-exporter']);
     $disabled['host'] = [
@@ -242,7 +396,10 @@ try {
         'protected_credential_retained' => $settings->get($scope, $key) === $password,
         'configuration_absent' => ! file_exists('/etc/orbit/metrics'),
         'metrics_certificate_absent' => ! file_exists('/etc/caddy/orbit-metrics-cert-current'),
-        'site_withdrawn' => is_string($caddy) && ! str_contains($caddy, 'metrics.orbit'),
+        'site_withdrawn' => ! caddyServesMetrics(),
+        'metrics_tls_withdrawn' => in_array($tls->exitCode(), [35, 60], true),
+        'caddy_restored' => $caddy === $baselineCaddy,
+        'gateway_still_served' => $gatewayStillServed->status() === 200,
         'unrelated_retained' => file_get_contents('/etc/orbit/metrics-fixture-unrelated') === 'unrelated sentinel',
         'firewall_cleared' => $rules->successful() && ! preg_match('/\b(?:3000|9100|9102|9103|9114)\/tcp\b/', $rules->output()),
         'exporter_removed' => ! str_starts_with($exporter->output(), 'ii')
@@ -252,6 +409,18 @@ try {
         'exporter_directories_retained' => is_dir('/etc/systemd/system/prometheus-node-exporter.service.d')
             && is_dir('/etc/orbit/service-metrics'),
     ];
+    if (is_file(__DIR__.'/zfs-proof')) {
+        $timer = 'orbit-zfs-pools.timer';
+        $disabled['host']['zfs_collector_removed'] =
+            ! Process::run(['systemctl', 'is-enabled', $timer])->successful()
+            && ! Process::run(['systemctl', 'is-active', $timer])->successful()
+            && array_all([
+                '/etc/systemd/system/orbit-zfs-pools.timer',
+                '/etc/systemd/system/orbit-zfs-pools.service',
+                '/etc/orbit/service-metrics/zfs-pools.sh',
+                '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom',
+            ], static fn (string $path): bool => ! file_exists($path) && ! is_link($path));
+    }
     echo json_encode(['owner' => $owner, 'enable' => $enabled, 'disable' => $disabled], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (Throwable) {
     fwrite(STDERR, "metrics fixture: unexpected-failure\n");

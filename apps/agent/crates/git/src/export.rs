@@ -227,19 +227,7 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
             "the head or the start is not a commit in the repository",
         ));
     }
-    let objects = rev_list(&user, &repository, head, start)?;
-    if objects.len() > MAX_OBJECTS {
-        return Err(Failure::new(
-            UNAVAILABLE,
-            "the export is larger than the scan allows",
-        ));
-    }
-    if object_digest(&objects) != input.objects_sha256 {
-        return Err(Failure::new(
-            UNAVAILABLE,
-            "the object set does not match the order",
-        ));
-    }
+    let objects = checked_objects(&user, &repository, head, start, &input.objects_sha256)?;
     // The signed deadline covers the walk, not only the Git calls above it.
     user.mark("objects");
     user.within_budget()?;
@@ -309,7 +297,7 @@ fn bump(slot: &mut u32) -> Result<(), Failure> {
     Ok(())
 }
 
-fn digest_field(value: &str) -> Result<(), Failure> {
+pub(crate) fn digest_field(value: &str) -> Result<(), Failure> {
     if value.len() == 64
         && value
             .bytes()
@@ -344,6 +332,26 @@ fn object_digest(ids: &[String]) -> String {
         hasher.update(b"\n");
     }
     hex(&hasher.finalize())
+}
+
+pub(crate) fn checked_objects(
+    system: &NodeSystem,
+    repository: &Path,
+    head: &str,
+    start: &str,
+    digest: &str,
+) -> Result<Vec<String>, Failure> {
+    let objects = rev_list(system, repository, head, start)?;
+    if objects.len() > MAX_OBJECTS {
+        return Err(Failure::new(
+            UNAVAILABLE,
+            "the export is larger than the scan allows",
+        ));
+    }
+    if object_digest(&objects) != digest {
+        return Err(Failure::new(UNAVAILABLE, "the object set does not match the order"));
+    }
+    Ok(objects)
 }
 
 /// Source values in the order the files are named, then the order each file yields them. The first copy of a byte

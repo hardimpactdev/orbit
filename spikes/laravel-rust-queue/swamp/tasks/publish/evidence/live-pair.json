@@ -1,0 +1,128 @@
+{
+  "assert_step": "public-result-and-signed-effects",
+  "binary_sha256": {
+    "executor": "fc16d9a3d54910251dd8ff654a7b2b99a712d141b67017e3e17ded92bd39f833",
+    "gh": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "worker": "da80f1e4109ecdeaf5541723fc73241262de0ff18e03106504c85b346280237a"
+  },
+  "case_id": "tasks-publish-live",
+  "expected": {
+    "draft_reused": true,
+    "grants_retired": true,
+    "head_updated": true,
+    "result": {
+      "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+      "behind_by": 0,
+      "branch": "task-1",
+      "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+      "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+      "merged_default": null,
+      "overlapping_more": 0,
+      "overlapping_paths": [],
+      "pull_request_number": 7,
+      "pull_request_url": "https://github.com/example/proof/pull/7"
+    }
+  },
+  "job": "publish",
+  "observations": {
+    "cleanup": {
+      "leftovers": 0
+    },
+    "rust": {
+      "result": {
+        "native_assert": "Confirm the checked publication identity",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "native_jobs": {
+          "cleanup": "succeeded",
+          "publish": "succeeded"
+        },
+        "native_workflow": "operation-task-publish-read",
+        "observed": {
+          "draft_reused": true,
+          "grants_retired": true,
+          "head_updated": true,
+          "result": {
+            "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "behind_by": 0,
+            "branch": "task-1",
+            "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+            "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "merged_default": null,
+            "overlapping_more": 0,
+            "overlapping_paths": [],
+            "pull_request_number": 7,
+            "pull_request_url": "https://github.com/example/proof/pull/7"
+          }
+        },
+        "operation": 2,
+        "owner": "rust",
+        "provider_run": "ccdbef6c-cce6-4c1f-8e50-41ad97d41368",
+        "receipts": {
+          "bundle_sha256": "ff426cade9dbc0dd3e5b48989dc34f7b1a7147ada9c9633d5fd594bd0ba382e5",
+          "objects_sha256": "695ab2dc11866907b36e6cedc196cf34835e834821c31ecdb2b193620b52fb76"
+        },
+        "same_value_patch_count": 0,
+        "seconds": 60.17,
+        "signed_steps": [
+          "prepare-publication",
+          "export-candidate",
+          "stage-candidate",
+          "import-candidate",
+          "write-push-grant",
+          "push-candidate",
+          "remove-publication"
+        ]
+      },
+      "workflow_run": "0f0a7b47-5467-4fa0-a962-d5a41bf917e8"
+    },
+    "stock": {
+      "result": {
+        "native_assert": "Confirm publication",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "native_jobs": {
+          "cleanup": "succeeded",
+          "publish": "succeeded"
+        },
+        "native_workflow": "operation-task-publish",
+        "observed": {
+          "draft_reused": true,
+          "grants_retired": true,
+          "head_updated": true,
+          "result": {
+            "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "behind_by": 0,
+            "branch": "task-1",
+            "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+            "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "merged_default": null,
+            "overlapping_more": 0,
+            "overlapping_paths": [],
+            "pull_request_number": 7,
+            "pull_request_url": "https://github.com/example/proof/pull/7"
+          }
+        },
+        "operation": 2,
+        "owner": "stock",
+        "provider_run": "7b5084a9-775c-40ba-9108-a5ed4dbed5c4",
+        "receipts": {},
+        "same_value_patch_count": 1,
+        "seconds": 57.28,
+        "signed_steps": []
+      },
+      "workflow_run": "fff89f9c-20c8-4dd8-81e7-370ce51007a0"
+    }
+  },
+  "run_id": "0f0a7b47-5467-4fa0-a962-d5a41bf917e8",
+  "rust_source_commit": "3e47cbd82d491f0978a469751e14023b849cfce5",
+  "scenario": "Publish a clean checked copy to an existing matching draft with the same stable base",
+  "source_commit": "63140dbfd74d420caa079149c7f8c14ef07b84ac",
+  "status": "succeeded",
+  "verified_at": "2026-12-03T02:16:03Z"
+}

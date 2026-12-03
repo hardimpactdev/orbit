@@ -34,6 +34,7 @@ mod shift;
 mod start;
 mod stop;
 mod t3;
+mod t3_thread;
 mod work;
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,7 @@ pub use prepare::prepare;
 pub use start::start;
 pub use stop::stop;
 pub use t3::t3;
+pub use t3_thread::{read as t3_thread_read, send as t3_thread_send, stop as t3_thread_stop};
 pub use work::work_read;
 
 use std::collections::BTreeMap;

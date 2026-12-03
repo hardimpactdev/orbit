@@ -61,27 +61,34 @@ struct Assessment {
     deadline: i64,
 }
 
+#[derive(Clone, Copy)]
+enum ReadFailure {
+    Unreachable,
+    Cut,
+    Failed,
+}
+
 impl Assessment {
     async fn read<T: DeserializeOwned>(
         &self,
         label: &str,
         action: &str,
         input: Value,
-    ) -> Option<T> {
+    ) -> Result<T, ReadFailure> {
         // A cancellation can land between any two reads, while PHP retains terminal ownership.
         let active = gateway_db()
-            .ok()?
+            .map_err(|_| ReadFailure::Cut)?
             .query("select count(*) from operations where id = ? and status = 'running' and cancel_requested_at is null")
             .bind(self.operation)
             .scalar::<i64>()
             .await
-            .ok()?;
+            .map_err(|_| ReadFailure::Cut)?;
         if active != Some(1) {
-            return None;
+            return Err(ReadFailure::Cut);
         }
         let remaining = (self.deadline - now_ms()).clamp(0, 3_000);
         if remaining == 0 {
-            return None;
+            return Err(ReadFailure::Cut);
         }
         let name = format!("node-{}-{label}", self.ordinal);
         let receipt = tokio::time::timeout(
@@ -89,15 +96,18 @@ impl Assessment {
             request_read(self.operation, self.node, &name, action, input),
         )
         .await
-        .ok()?
-        .ok()??;
-        let Outcome::Output { stdout } = serde_json::from_value(receipt).ok()? else {
-            return None;
-        };
-        serde_json::from_str(&stdout).ok()
+        .map_err(|_| {
+            if now_ms() >= self.deadline {
+                ReadFailure::Cut
+            } else {
+                ReadFailure::Unreachable
+            }
+        })?
+        .map_err(|_| ReadFailure::Unreachable)?;
+        decode_read(receipt)
     }
 
-    async fn observe(&self, member: &Member) -> Option<Value> {
+    async fn observe(&self, member: &Member) -> Result<Value, ReadFailure> {
         let before: Boot = self
             .read("boot-before", "machine.boot.read", json!({}))
             .await?;
@@ -122,13 +132,13 @@ impl Assessment {
             .read("boot-after", "machine.boot.read", json!({}))
             .await?;
         if before.boot_id != after.boot_id {
-            return None;
+            return Err(ReadFailure::Cut);
         }
         let mut row = json!({"node_id": member.node_id, "name": member.name, "kernel_before": kernel.release});
         match marker {
             Marker::Absent => row["outcome"] = "not_due".into(),
             Marker::Present { mtime_unix_seconds } => {
-                let since = laravel::time::Timestamp::from_second(mtime_unix_seconds).ok()?;
+                let since = laravel::time::Timestamp::from_second(mtime_unix_seconds).map_err(|_| ReadFailure::Failed)?;
                 row["outcome"] = "deferred".into();
                 row["reason"] = "operator_hold".into();
                 row["boot_id_before"] = before.boot_id.into();
@@ -136,8 +146,16 @@ impl Assessment {
             }
         }
         // Stock records the pre-boot failed list internally without exposing it in held rows.
-        Some(json!({"row": row, "failed_units": failed.units}))
+        Ok(json!({"row": row, "failed_units": failed.units}))
     }
+}
+
+fn decode_read<T: DeserializeOwned>(receipt: Option<Value>) -> Result<T, ReadFailure> {
+    let receipt = receipt.ok_or(ReadFailure::Failed)?;
+    let Outcome::Output { stdout } = serde_json::from_value(receipt).map_err(|_| ReadFailure::Failed)? else {
+        return Err(ReadFailure::Failed);
+    };
+    serde_json::from_str(&stdout).map_err(|_| ReadFailure::Failed)
 }
 
 async fn load(
@@ -278,15 +296,15 @@ async fn advance(id: i64) -> laravel::Result<()> {
             deadline: deadline.min(stop),
         };
         let observed = match assessment.observe(member).await {
-            Some(observed) => observed,
-            None if now_ms() < deadline && stop - now_ms() >= 2_500 => assessment
+            Ok(observed) => observed,
+            Err(_) if now_ms() < deadline && stop - now_ms() >= 2_500 => assessment
                 .observe(member)
                 .await
-                .unwrap_or_else(|| failed(member)),
-            None if now_ms() >= stop && now_ms() < deadline => {
+                .unwrap_or_else(|failure| failed(member, failure)),
+            Err(_) if now_ms() >= stop && now_ms() < deadline => {
                 return Err(laravel::abort_with(503, "engine.reboot_cursor_pending"));
             }
-            None => failed(member),
+            Err(failure) => failed(member, failure),
         };
 
         let mut tx = db.begin().await?;
@@ -314,7 +332,47 @@ async fn advance(id: i64) -> laravel::Result<()> {
     }
 }
 
-fn failed(member: &Member) -> Value {
-    json!({"row": {"node_id": member.node_id, "name": member.name, "outcome": "failed",
-        "step": "drain", "error_code": "fleet.reboot_drain_failed", "failed_units": []}})
+fn failed(member: &Member, failure: ReadFailure) -> Value {
+    let mut row = json!({"node_id": member.node_id, "name": member.name, "outcome": "failed",
+        "step": "drain", "error_code": match failure {
+            ReadFailure::Unreachable => "fleet.node_unreachable",
+            ReadFailure::Cut => "fleet.reboot_cut",
+            ReadFailure::Failed => "fleet.reboot_drain_failed",
+        }});
+    if matches!(failure, ReadFailure::Unreachable) {
+        row["error_detail"] = "The Node did not return a signed assessment reply.".into();
+    }
+    if matches!(failure, ReadFailure::Failed) {
+        row["failed_units"] = json!([]);
+    }
+    json!({"row": row, "failed_units": []})
+}
+
+#[cfg(test)]
+mod assessment_tests {
+    use super::*;
+
+    #[test]
+    fn assessment_failure_distinguishes_unreachable_cut_and_failed_reads() {
+        let member = Member {
+            node_id: 7, name: "held-node".into(), defer: "operator_hold".into(),
+            group: 0, kind: "ordinary".into(), ci_project: None, gateway: None,
+        };
+        let unreachable = failed(&member, ReadFailure::Unreachable);
+        assert_eq!(unreachable["row"]["error_code"], "fleet.node_unreachable");
+        assert!(unreachable["row"]["error_detail"].is_string());
+        let cut = failed(&member, ReadFailure::Cut);
+        assert_eq!(cut["row"]["error_code"], "fleet.reboot_cut");
+        assert!(cut["row"]["error_detail"].is_null());
+        let drain_failure = failed(&member, ReadFailure::Failed);
+        assert_eq!(drain_failure["row"]["error_code"], "fleet.reboot_drain_failed");
+        assert_eq!(drain_failure["row"]["failed_units"], json!([]));
+        for receipt in [
+            None,
+            Some(json!({"status":"failed", "code":"unit.read_failed"})),
+            Some(json!({"status":"output", "stdout":"malformed"})),
+        ] {
+            assert!(matches!(decode_read::<Boot>(receipt), Err(ReadFailure::Failed)));
+        }
+    }
 }

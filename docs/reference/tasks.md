@@ -2,8 +2,8 @@
 title: "Tasks"
 description: "How the optional Gateway Tasks extension runs planned coding work in container task copies: the model, deliverables, checks, agent turns, handoffs, review, pull requests, insights, and the outer loop."
 covers:
-  - "apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}"
-  - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**}"
+  - "{spikes/laravel-rust-queue/src/families/conn_tasks/tasks*.rs,apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}}"
+  - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**,spikes/laravel-rust-queue/swamp/tasks/publish/live/observe.py}"
   - "apps/gateway/app/Http/{Requests/Tasks/**,Controllers/Api/{TasksController,TaskGroupsController,TaskPullRequestController,TaskInsightsController,TaskSwampRunsController,AgentThreadsController,TaskQuestionsController}.php}"
   - "apps/gateway/app/Console/Commands/{TaskPullRequestGateCommand,TaskPublishWhenDoneCommand,FileProblemsCommand,TaskInsightsBackfillCommand,TaskInsightsRefreshCommand}.php"
   - "apps/gateway/app/Models/{Task,TaskComment,TaskCheck,TaskQuestion,TaskReviewedCommit,AgentThread,JevDecision,ProblemFingerprint,ProblemCollectorState}.php"
@@ -14,7 +14,7 @@ covers:
 
 # Tasks
 
-Tasks is an optional Gateway extension (`orbit extension:enable tasks`) that runs planned coding work in container [task copies](#task-copy) cloned from a Project's default container Instance. Swamp executes every task Operation (provision, turns, checks, sync, publish, and cleanup), while the Gateway stores the board, validates state transitions, and enforces handoff gates.
+Tasks is an optional Gateway extension (`orbit extension:enable tasks`) that runs planned coding work in container [task copies](#task-copy) cloned from a Project's default container Instance. The Gateway stores the board, validates state transitions, and enforces handoff gates. Swamp runs the default workflows. Selected Operations can use the private Rust worker.
 
 Enable or disable the extension with `orbit extension:enable tasks` and `orbit extension:disable tasks` (requires `ai-router` to be set up first). While disabled, every task endpoint except `task:status` (`GET /api/v1/tasks/status`) returns HTTP `409 extension.disabled`. `task:status` returns `enabled`, `assistance`, `last_tick_at`, `merges`, and `releases`.
 
@@ -212,6 +212,8 @@ Both `task:update` and turn admission validate that the provider honours the res
 
 Container task copies are driven either interactively via Conn or autonomously via Swamp turns (`tasks.copy_turn`, 3,600-second turn bound, 100,000-character prompt cap).
 
+The optional Rust worker handles an idle implementer continuation at the admitted settings for an ungated group. Swamp handles turns that use handoff gates. A turn that reaches its wait bound can leave its provider run active for the next turn to settle.
+
 ### Run an external turn
 
 `POST /api/v1/tasks/{task}/turn` (`tasks.copy_turn`) runs an implementer or reviewer turn inside the task copy via T3, returning the turn receipt, thread state, workspace evidence, and token metrics.
@@ -253,6 +255,8 @@ In a development Gateway, an eligible sync can use the Rust engine worker with t
 ### Baseline check
 
 A baseline check (`phase: baseline`) verifies the clean starting commit passes the Project check before implementation begins.
+
+The development receipt plan for `tasks.check` covers a clean baseline configured as `true` or `/usr/bin/true` without setup or deliverables. The Node binds the service result to its invocation and verifies the same clean Git HEAD and tree before and after the check. [Receipt plan settings](/reference/gateway-environment#rust-development-sockets)
 
 ### Check an external group
 
@@ -411,6 +415,8 @@ Top-level tasks track `pr_url`, `pr_number`, `published_commit`, and `published_
 
 Publication targets the Project's default branch and verifies the candidate descends from the synced base.
 
+The optional [signed publication path](/reference/gateway-engine#task-publication-receipt-plan) takes a running copy with a passed check, a stable default head and an existing open draft whose title and normalized body already match. When the checked copy adds docs waiver lines, the same Operation continues through the standard publish workflow before issuing any write grant. Orbit refuses changes under `.github/workflows/` with `tasks.publish_workflow_change` and the changed paths. The push checks the admitted default head. Settlement checks the same draft and its pushed head.
+
 ### Published work of a copy
 
 `task-copy-base` reports whether the copy's commits are already included in the updated default branch.
@@ -440,6 +446,8 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 `POST /api/v1/tasks/{task}/pr-ready` (`tasks.pr_ready`), `POST /api/v1/tasks/{task}/pr-merge` (`tasks.pr_merge`), and `POST /api/v1/projects/{project}/pr-merge` (`project.pr_merge`) mark PRs ready and execute App-authenticated merges.
 
 `tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
+
+The development worker checks the admitted head before acting and records `tasks_pr.head_moved` if it changed. See [Task pull request plans](/reference/gateway-engine#task-pull-request-plans) for opt-in scope and reconciliation.
 
 ### No merge
 

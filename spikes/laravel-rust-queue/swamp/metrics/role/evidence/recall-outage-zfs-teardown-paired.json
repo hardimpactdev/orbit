@@ -1,0 +1,140 @@
+{
+  "run_id": "b7f07821-3c03-4a76-859f-a847ab3c2668",
+  "workflow": "metrics-role-zfs-paired",
+  "status": "succeeded",
+  "stock_gateway_commit": "4ee5c6df940434c67d12d00958cb53171ad53277",
+  "candidate_gateway_commit": "4ee5c6df940434c67d12d00958cb53171ad53277",
+  "executor_build_commit": "e3aaf8baa3",
+  "executor_sha256": "f4d453f144411e72c369ec2101a57faf5f52f90f0c3714e89e4eeb024a06117d",
+  "rust_binary_sha256": "e7607e8a975f43c42e0a7a7a26fc531544a33e135ca44139d9aac468360090ae",
+  "workflow_sha256": "57710ad1b29cff2099a3512aea5724c082b799cd9b491ebefb69f5338eeb4d97",
+  "php_vs_rust_parity": true,
+  "observed": [
+    {
+      "owner": "stock-php",
+      "enable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "run_id": "72525648-16b6-47cc-b506-f3424f4c27e6",
+        "host_engine_steps": 0,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 103866,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2,
+          "zfs_pool_alerts": true
+        }
+      },
+      "disable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "run_id": "e91cf1fb-dade-4a07-8843-eeed531d4ab6",
+        "host_engine_steps": 0,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 34596,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true,
+          "zfs_collector_removed": true
+        }
+      }
+    },
+    {
+      "owner": "rust",
+      "enable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "run_id": "engine-1",
+        "host_engine_steps": 64,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 30690,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2,
+          "zfs_pool_alerts": true
+        }
+      },
+      "disable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "run_id": "engine-2",
+        "host_engine_steps": 55,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 10711,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true,
+          "zfs_collector_removed": true
+        }
+      }
+    }
+  ],
+  "coverage": [
+    "Warning at 85%, critical at 95%, healthy second pool quiet, and stale samples cleared when the ZFS device is absent",
+    "Metrics disable leaves the collector timer inactive and disabled and removes the timer, service, script, and samples file; retained Docker data remains"
+  ],
+  "cleanup": {
+    "leftovers": 0,
+    "outer_and_product_fixtures_remaining": 0
+  }
+}

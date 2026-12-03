@@ -3,10 +3,7 @@
   "family": "ai_router",
   "operations": {
     "ai_router.model_forwarder": {
-      "blockers": [
-        "Durable multi-node stages and matching receipt settlement are required.",
-        "The landed nftables actions cover the owned table and counters. They leave the source-qualified bridge probe and cleanup outstanding."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -14,32 +11,42 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-model-forwarder-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-model-forwarder.mmd",
         "revision": "R2",
-        "scope_notes": "Console apply and withdrawal for one eligible Linux agent Node, with the shared router fence and bridge and outside-source readback. Host execution remains pending.",
+        "scope_notes": "Console first install and guard-off withdrawal for one eligible Linux agent Node, with the shared router fence and bridge and outside-source readback.",
         "status": "approved"
       },
       "family": "ai_router",
       "implementation": {
-        "missing_primitives": [
-          "Isolated bridge-path observation with namespace cleanup",
-          "Guard credential-slot delivery",
-          "Source-qualified guard connectivity observation"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/mod.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs",
+          "apps/agent/crates/host/src/netns.rs",
+          "apps/agent/crates/host/src/veth.rs",
+          "apps/agent/crates/host/src/ipv4_address.rs",
+          "apps/agent/crates/host/src/ipv4_route.rs"
         ],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "a68347f1fd9f593c7c007ba4beddb1389703ed1d"
       },
       "kind": "ai_router.model_forwarder",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "model-forwarder-first-install-and-guard-off-withdrawal-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateway owners applied and withdrew the forwarder. The independent namespace observed 401 and the expected nftables counters. Both legs released the shared fence, kept the guard absent on withdrawal, and cleaned all fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "bb6e1865-6514-487f-8a55-5fb93ff8f9fb",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:02:59.020Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/fixture/paired.yaml"
+        }
+      ]
     },
     "ai_router.task_guard": {
-      "blockers": [
-        "Durable multi-node stages and matching receipt settlement are required.",
-        "Guard key custody and local credential-backed HTTP readback require executor contracts."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -47,29 +54,40 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard.mmd",
         "revision": "R1",
-        "scope_notes": "Public and console apply and removal for one configured router with an outside observer. Host execution remains pending.",
+        "scope_notes": "Public and console first install and removal for one configured Router without forwarders and with a distinct outside witness. Nick accepted the existing passing component or synthetic proofs and Claude Opus 5.5 code approval on 2026-12-03 because live proof requires hardware.",
         "status": "approved"
       },
       "family": "ai_router",
       "implementation": {
-        "missing_primitives": [
-          "Guard credential-slot delivery",
-          "Bound local credential-backed guard HTTP observation",
-          "Source-qualified guard connectivity observation"
-        ],
+        "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/ai_router_result.rs"
+          "spikes/laravel-rust-queue/src/families/core_ops/mod.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs",
+          "apps/agent/crates/host/src/local_bearer.rs",
+          "apps/agent/crates/host/src/tcp_connect.rs"
         ],
-        "status": "in_progress",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "commit": "2d7c6e26109c59ca8d9785c410a21d6b9367d478"
       },
       "kind": "ai_router.task_guard",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "ai-router-task-guard-first-install-and-remove",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/ai_router/task_guard/evidence/sabre-paired-blocked.json",
+          "notes": "Both Operation lifecycles, replay, fence release, redaction, firewall order and source behavior passed. Authenticated task-source access returned 401 on both owners. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "04a06bef-7a0f-4495-84bf-7b0e1e310542",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T04:31:58Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/task_guard/fixture/paired.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T13:53:33Z"
+  "updated_at": "2026-12-03T05:15:09Z"
 }

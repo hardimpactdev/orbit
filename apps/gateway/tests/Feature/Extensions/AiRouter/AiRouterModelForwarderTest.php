@@ -213,7 +213,7 @@ it('keeps a forwarder Node in every later guard run and firewall until a run rem
         ->toContain("remote_ip 10.44.0.128/25\n");
 });
 
-it('removes the guard with its pair, refuses a forwarder until it is back, and removes one without bringing it back', function (): void {
+it('removes the guard with its pair, refuses a forwarder until it is back, and removes one without bringing it back', function (bool $optIn): void {
     forwarderRouter();
     $beast = forwarderNode('beast', '10.44.0.7');
     forwarderSucceeded(app(AdmitAiRouterModelForwarderAction::class)->execute($beast, 'orbitc0', '10.251.33.1', triggeredBy: 'test'));
@@ -230,13 +230,17 @@ it('removes the guard with its pair, refuses a forwarder until it is back, and r
         ->toThrow(ResourceOperationException::class, 'The guard is not in place');
 
     // A removal still runs, only its forwarder half: the guard stays off, and the next guard run admits no removed Node.
+    config(['orbit.rust_receipt_plans' => $optIn ? [AiRouterModelForwarder::Kind] : [],
+        'orbit.rust_engine_socket' => '']);
     $offRemoval = forwarderSucceeded(app(AdmitAiRouterModelForwarderAction::class)->execute($beast, null, null, remove: true, triggeredBy: 'test'));
     expect($offRemoval->input['intent']['state'])->toBe('absent')
         ->and($offRemoval->input['intent']['forwarder']['state'])->toBe('absent')
+        ->and($offRemoval->input)->toHaveKey('execution_secrets')
+        ->and($offRemoval->state['engine'] ?? null)->toBeNull()
         ->and(app(AiRouterTaskGuard::class)->applied(Node::query()->where('name', 'services')->firstOrFail()))->toBeFalse()
         ->and(app(AdmitAiRouterTaskGuardAction::class)->execute(triggeredBy: 'test')->input['intent']['caddyfile'])
         ->toContain("remote_ip 10.44.0.128/25\n");
-});
+})->with(['stock' => false, 'opt-in without worker support' => true]);
 
 it('refuses a forwarder on the router Node, the swamp Node, an invalid Node or bridge, and a removal with no run', function (): void {
     $services = forwarderRouter();

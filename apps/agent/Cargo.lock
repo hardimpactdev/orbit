@@ -1877,6 +1877,8 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "tempfile",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1884,14 +1886,17 @@ name = "orbit-executor-host"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "crypto_box",
  "ed25519-dalek",
  "flate2",
+ "futures-util",
  "libc",
  "orbit-executor-core",
  "orbit-executor-docker",
  "orbit-executor-incus",
  "regex",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -1900,6 +1905,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite 0.26.2",
  "zbus",
  "zeroize",
 ]
@@ -1927,6 +1933,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

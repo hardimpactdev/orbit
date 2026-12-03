@@ -2,7 +2,7 @@
 title: "Database connections"
 description: "The Gateway-owned registry of mysql, pgsql, sqlite, and redis connections, the databases that Instances own, their test databases, and how an operator attaches a connection to an Instance."
 covers:
-  - {swamp/workflows/workflow-operation-database-{read,write}.yaml,spikes/laravel-rust-queue/swamp/database/read/signed.py}
+  - {swamp/workflows/workflow-operation-database-{read,write}.yaml,spikes/laravel-rust-queue/{swamp/database/**,src/families/database/**}}
   - apps/gateway/app/Actions/DatabaseConnections/**
   - apps/gateway/app/Domain/DatabaseConnections/**
   - apps/gateway/app/Infrastructure/DatabaseConnections/**
@@ -17,6 +17,8 @@ covers:
 A Database connection is a Gateway record that describes one database: its driver, where it lives, and how to log in. The Gateway stores passwords encrypted. You can register an existing database, create one on a [Database server](/reference/database-servers), inspect it, and attach it to an Instance. The registry never starts or stops a database server. [`database`](/cli/database) lists the commands.
 
 The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports a managed PostgreSQL table list, a bounded single-row integer update and a managed Valkey index change. The Operation result records the table names, affected row count or index validation outcome.
+
+PHP keeps list, detail, schema and describe requests. It also handles queries and connection changes outside the selected Rust scope. A selected request keeps its worker after admission, including during receipt recovery.
 
 ## Drivers and fields
 

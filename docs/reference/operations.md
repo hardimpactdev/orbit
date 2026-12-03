@@ -190,16 +190,21 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 Two special rules protect data integrity:
 
+- **PHP Index before worker claim:** The Gateway can cancel an admitted Rust refresh before any orders are sent. Once claimed, the worker settles in-flight orders and resumes the admitted units before releasing the Instance hold.
 - **Database fill (`server-database-fill`):** Cancellation waits until the fill step finishes (up to its 600-second limit plus 60-second grace) before forwarding cancel so an orphaned dump cannot keep running on the database server.
 - **Started `tasks.publish` push:** Cancellation keeps the task group held until the push records success or failure.
 
 Cancelling a [Tool or first-Router Operation on Rust](/reference/gateway-engine#receipt-bound-tool-and-router-plans) stops new work. The worker reconciles outstanding mutations before it frees the locks. A release can still remove its own staging files during settlement.
+
+Cancelling signed offline Node removal stops dispatch of new steps. The worker settles any outstanding Hub mutation before releasing the peer configuration and DNS publication holds.
 
 Cancelling a signed Conn renewal after issuance waits for the guest receipt. If the Gateway can verify the unused replacement credential, it records a pending revoke and keeps the previous credential active. [Conn renewal](/reference/conn#renewal-of-an-instance-server)
 
 Cancelling a parent Operation cascades to all non-terminal children in the same transaction.
 
 ## How an operation runs
+
+Node publication leases keep conflicting Fleet and Node requests from writing to the same Node. A timed-out Operation keeps its lease while a native run or a signed write may still be active.
 
 After commit, the Gateway pushes any required execution copies to Swamp's vault and queues a start job on `operation-starts`. When the root run finishes, the event observer queues immediate projection on `operations-prompt` (retried on HTTP 429 after `Retry-After`), while the minute `ReconcileSwampOperations` job on `operations` acts as a safety net. If a run succeeds while its declared end-check step was skipped or failed, the projector fails the Operation immediately with `operation.result_unreadable`.
 
@@ -218,7 +223,7 @@ A `route.create` or `route.update` also holds every other Node of its plan, its 
 | `instance_slot` | Older removal of the same Instance slot (`id % 64`) on the Node is open |
 | `share_cap` | Eight shared writers hold one of the Nodes |
 
-Removals share Nodes with other removals and release their Route hold early right after `Withdraw the Route` via `operation:direct:route-release`. A removal whose admission rendered an engine plan (`route_engine`) holds its Nodes alone instead, because the engine writes whole files. Waiting creates, clones, restores, and `route.create` Operations re-capture their Caddyfile from the current catalog when promoted by `PromoteRouteWrites`.
+Removals share Nodes with other removals and release their Route hold early right after `Withdraw the Route` via `operation:direct:route-release`. A removal whose admission rendered an engine plan (`route_engine`) holds its Nodes alone instead, because the engine writes whole files. Waiting creates, clones, restores, and `route.create` Operations re-capture their Caddyfile from the current catalog when promoted by `PromoteRouteWrites`. A waiting receipt-bound restore binds its steps from that refreshed publication only after acquiring the Node holds.
 
 ## Errors
 
@@ -240,7 +245,7 @@ Native workflows live under `swamp/` and are registered per family in `direct-op
 
 ### Direct Swamp starts
 
-`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key` (`operation:<id>`), a 15-second connect timeout, and a 120-second confirmation budget.
+`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key`, a 15-second connect timeout, and a 120-second confirmation budget. The key is normally `operation:<id>`. A checked task publish that continues through the standard workflow for added docs waivers uses `operation:<id>:publish-waivers` for that second start. This lets recovery find it without matching the completed read run.
 
 Connection failures and serve `not_ready`/`draining` responses re-queue the start on `operation-starts` with exponential backoff (5, 10, 20, 40, then 65 seconds) for up to 420 seconds before failing with `swamp.start_unavailable`, `swamp.vault_sync_unavailable`, or `swamp.start_refused`. Other rejections before the run starts fail immediately with `swamp.start_refused`. If confirmation is lost after sending `workflow.run`, the Operation stays `running` with `swamp.start_uncertain`, and the reconciler looks up the exact run by workflow, identity, and `orbit_start_key` without ever resubmitting.
 

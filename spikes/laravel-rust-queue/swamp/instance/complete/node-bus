@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Connect the app-dev executor to the fixture's private Gateway bus."""
+
+import asyncio
+import sys
+from pathlib import Path
+
+
+async def copy(source, destination):
+    while chunk := await source.read(65536):
+        destination.write(chunk)
+        await destination.drain()
+    destination.write_eof()
+
+
+async def main():
+    mode, root, port = sys.argv[1:]
+    socket = str(Path(root) / "complete-nats.sock")
+
+    async def proxy(source, target):
+        peer = target.get_extra_info("peername")
+        connection = None
+        try:
+            if mode == "outer":
+                if peer[0] != "10.45.0.2":
+                    return
+                remote, connection = await asyncio.open_unix_connection(socket)
+            else:
+                # The stock NATS callout uses the source address as the Node identity.
+                remote, connection = await asyncio.open_connection("127.0.0.1", 4222, local_addr=("127.0.0.2", 0))
+            await asyncio.gather(copy(source, connection), copy(remote, target))
+        finally:
+            target.close()
+            if connection is not None:
+                connection.close()
+
+    if mode == "outer":
+        server = await asyncio.start_server(proxy, "10.45.0.1", int(port))
+    else:
+        server = await asyncio.start_unix_server(proxy, socket)
+    async with server:
+        await server.serve_forever()
+
+
+asyncio.run(main())

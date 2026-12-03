@@ -40,6 +40,7 @@ use App\Models\Operation;
 use App\Models\Process;
 use App\Models\Project;
 use App\Models\Route;
+use App\Models\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -368,6 +369,26 @@ describe('production container deployments', function (): void {
         $operation = $deploy->execute($instance, 'operator', null);
         expect($operation->input['commit'])->toBe($serving)
             ->and($operation->input['production_release']['expected_live'])->toBeNull();
+    });
+
+    it('discovers ad hoc container Schedule timers for release handover', function (): void {
+        $instance = appProdReleasePlacement($this->prod, 'ad-hoc-timers', str_repeat('c', 40));
+        $enabled = Schedule::query()->create([
+            'target_type' => Instance::MorphAlias, 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'name' => 'enabled', 'trigger' => 'container', 'calendar' => 'minutely', 'command' => 'true',
+            'desired_timer_state' => 'enabled', 'status' => 'active',
+        ]);
+        $disabled = Schedule::query()->create([
+            'target_type' => Instance::MorphAlias, 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'name' => 'disabled', 'trigger' => 'container', 'calendar' => 'minutely', 'command' => 'false',
+            'desired_timer_state' => 'disabled', 'status' => 'active',
+        ]);
+
+        $work = app(ProductionContainerUnits::class)->forInstance($instance);
+        expect($work['timers'])->toBe(['orbit-schedule-'.$enabled->id.'.timer'])
+            ->and(array_column($work['units'], 'desired', 'name'))
+            ->toMatchArray(['orbit-schedule-'.$enabled->id.'.timer' => 'running', 'orbit-schedule-'.$disabled->id.'.timer' => 'stopped'])
+            ->and($work['host_units'])->toContain('orbit-schedule-'.$enabled->id.'.timer', 'orbit-schedule-'.$disabled->id.'.timer');
     });
 
     it('maps exact host paths in Process argv, Process environment and the rendered environment to the container', function (): void {

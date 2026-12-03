@@ -25,13 +25,13 @@ final readonly class StartOperationAction
      * @param  bool  $start  False records the Operation queued without its run: the caller then ends it, or starts the run with
      *                       SwampDispatch::start (the wake's agent resume, InstanceWake).
      */
-    public function execute(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, array $supersedes = [], ?string $expectedWriter = null, ?string $lockKey = null, bool $start = true, ?Operation $parent = null): Operation
+    public function execute(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, array $supersedes = [], ?string $expectedWriter = null, ?string $lockKey = null, bool $start = true, ?Operation $parent = null, bool $workerPublication = false): Operation
     {
         app(DirectOperation::class)->writer($kind);
         if (($existing = $this->idempotency->replay($kind, $parent)) !== null) {
             return $existing;
         }
-        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $lockKey, $parent, bindRuntimeAtAdmission: $start);
+        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $lockKey, $parent, prepareNativeStart: ! $workerPublication, workerPublication: $workerPublication, bindRuntimeAtAdmission: $start && ! $workerPublication);
         // A Route write beside an engine-run Route update on one of its Nodes is refused, never queued behind it.
         if ($start && $operation->wasRecentlyCreated) {
             RouteWriteNodes::refuseBesideEngine($operation);

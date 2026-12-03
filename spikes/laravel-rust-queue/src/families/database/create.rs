@@ -138,7 +138,7 @@ async fn create(
         let report = tokio::time::timeout(std::time::Duration::from_secs(2), bus::node_report(target.node_id)).await
             .ok().and_then(Result::ok).and_then(|report| serde_json::from_value::<NodeCapabilities>(report).ok());
         if !reports_actions(report.as_ref(), REQUIRED) || !report.is_some_and(|report|
-            ["docker.container.read_membership", "docker.container.read_replay"].iter()
+            ["docker.container.read_membership", "docker.container.read_replay", "postgres.role.create_attempt", "postgres.database.create_attempt"].iter()
                 .all(|feature| report.features.iter().any(|entry| entry == feature)))
         {
             return Ok(executor_unavailable());
@@ -278,7 +278,7 @@ async fn reserve(
         "node_id":target.node_id,"process_id":target.process_id,"container":container,
         "connection_revision":now,"server_revision":target.server_revision,
         "process_revision":target.process_revision,"database":database,"owner":owner,
-        "user":"postgres","recipient":recipient
+        "user":"postgres","recipient":recipient,"create_attempt":uuid::Uuid::new_v4().simple().to_string()
     });
     let id = tx.query("insert into operations
         (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,

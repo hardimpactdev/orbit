@@ -11,6 +11,7 @@ use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustPhpIndex;
 use App\Domain\Nodes\NodeRoleRelocateProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
@@ -53,7 +54,7 @@ final readonly class CancelOperationAction
                     details: ['operation_id' => $operation->result['destroy_operation_id'] ?? null]);
             }
             if (in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running, OperationStatus::Waiting], true)
-                && (RustInstanceAdmission::completeUnclaimed($operation)
+                && (RustInstanceAdmission::completeUnclaimed($operation) || RustPhpIndex::unclaimed($operation)
                     || (! isset($operation->state['swamp_run_id']) && ($operation->attempts === 0
                         || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))))
                 && ! ($operation->status === OperationStatus::Running && isset($operation->state['swamp_start']))) {

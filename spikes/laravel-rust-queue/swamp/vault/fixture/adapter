@@ -32,18 +32,33 @@ db = base / "gateway.sqlite"
 if db.is_file():
     with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as connection:
         rows = connection.execute("""
-            select kind, status, error_code, attempts, failed_step, json_type(state, '$.swamp_run_id')
-            from operations where kind in ('vault.setup', 'vault.sync')
+            select id, kind, status, error_code, attempts, failed_step, json_type(state, '$.swamp_run_id')
+            from operations where kind in ('vault.setup', 'vault.sync') order by id
         """).fetchall()
         diagnostics["operations"] = [
-            {"kind": kind, "status": status, "attempts": attempts, "bound": run is not None,
+            {"id": op, "kind": kind, "status": status, "attempts": attempts, "bound": run is not None,
              "code": code if code and re.fullmatch(r"[a-z_.]{1,60}", code) else None,
              "step": step if step and re.fullmatch(r"[a-zA-Z -]{1,50}", step) else None}
-            for kind, status, code, attempts, step, run in rows
+            for op, kind, status, code, attempts, step, run in rows
         ]
         for table in ("jobs", "failed_jobs"):
             if connection.execute("select name from sqlite_master where name=?", (table,)).fetchone():
                 diagnostics[table] = connection.execute(f"select count(*) from {table}").fetchone()[0]
+cli = base / "bw-fixture-phases.log"
+if cli.exists():
+    phases = re.findall(r"^(?:--version|config|login|unlock|status|list|sync|create|edit|delete|logout)$", cli.read_text(), re.M)
+    diagnostics["last_cli_phases"] = phases[-12:]
+http = base / "vault-status.log"
+if http.exists():
+    responses = []
+    for line in http.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("phase") in ("login", "sync") and type(row.get("status")) is int:
+            responses.append({"phase": row["phase"], "status": row["status"]})
+    diagnostics["vault_http"] = responses[-40:]
 for path in sorted([*base.glob("*.log"), *base.glob("source/apps/gateway/storage/logs/*.log")]):
     try:
         log = path.read_text(errors="replace")

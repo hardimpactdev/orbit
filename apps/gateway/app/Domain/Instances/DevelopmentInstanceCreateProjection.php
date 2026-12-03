@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Actions\Instances\StartInstanceCompleteAction;
+use App\Domain\Engine\EngineRun;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -21,6 +24,7 @@ use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
@@ -32,7 +36,7 @@ use Throwable;
  * in the same transaction (docs/reference/development-containers.md#create). Its result says what became of its address
  * (`route_publication`, ClonePublication).
  */
-final readonly class DevelopmentInstanceCreateProjection implements DirectOperationProjection
+final readonly class DevelopmentInstanceCreateProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     /** A clone whose run succeeded fails its create when the Gateway cannot read its workspace baseline before the user can work. */
     public const string BaselineUnavailable = 'instance.workspace_baseline_unavailable';
@@ -42,6 +46,66 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
     public function input(Operation $operation): array
     {
         return app(NativeDevelopmentInstanceInput::class)->create($operation);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $current = $operation->refresh();
+        if ($current->status->terminal()) {
+            return;
+        }
+        $engine = ValidatedData::object($current->state['engine'] ?? null);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? null);
+        $status = ValidatedData::string($outcome['status']);
+        $data = [...(new EngineRun($current->id, [], ValidatedData::integer($engine['started_ms']),
+            ValidatedData::integer($engine['finished_ms'])))->times(), 'status' => $status];
+        $steps = OperationEngineStep::query()->where('operation_id', $current->id);
+        $power = null;
+        $token = null;
+        if ($status === 'succeeded') {
+            $result = ValidatedData::object($outcome['result']);
+            if (($result['ready'] ?? false) !== true || ($result['instance_id'] ?? null) !== $current->target_id
+                || ! is_string($result['commit'] ?? null) || preg_match('/\A[a-f0-9]{40}\z/D', $result['commit']) !== 1
+                || ! (clone $steps)->where('name', 'create-check-conn')->where('status', 'done')->exists()) {
+                throw new ResourceOperationException('operation.result_invalid', 'The create receipts are incomplete.', 422);
+            }
+            $gateway = self::openGuestSession((clone $steps)->where('name', 'create-conn-gateway-session')->where('status', 'done')->value('output'));
+            $swamp = self::openGuestSession((clone $steps)->where('name', 'create-conn-swamp-session')->where('status', 'done')->value('output'));
+            if (hash_equals($gateway['token'], $swamp['token'])) {
+                throw new ResourceOperationException('operation.result_invalid', 'The create sessions are not distinct.', 422);
+            }
+            $token = $gateway['token'];
+            $result['t3'] = [...ValidatedData::object($result['t3']), 'expires_at' => $gateway['expires_at']];
+            $data['result'] = $result;
+        } else {
+            if (($outcome['timed_out'] ?? false) === true) {
+                $data['error_code'] = 'operation.timed_out';
+            } elseif ($status === 'failed') {
+                $name = ValidatedData::string($outcome['failed_step']);
+                $failed = (clone $steps)->where('name', $name)->where('status', 'failed')->value('error_code');
+                $label = str_contains($name, 'conn') || str_contains($name, 'worktree') ? 'clone-t3' : 'clone-container';
+                $code = is_string($failed) ? $failed : 'instance.create_clone_failed';
+                $data['error_code'] = $code;
+                $data['failure'] = ['failed_step' => $label, 'stderr_recorded' => false];
+                $data['result'] = ['ready' => false, 'instance_id' => $current->target_id,
+                    'failed_step' => $label === 'clone-t3' ? 'workspace' : 'clone', 'error_code' => $code, 'route_publication' => 'deferred'];
+            }
+            if ((clone $steps)->where('name', 'create-boot')->where('status', 'done')->exists()) {
+                $power = (clone $steps)->where('name', 'create-stop-failed')->where('status', 'done')->exists()
+                    ? InstanceRuntimePowerState::Stopped : InstanceRuntimePowerState::Running;
+            }
+        }
+        $this->apply($current, $data, $token, runtimePower: $power);
+    }
+
+    /** @return array{token:string,expires_at:string} */
+    private static function openGuestSession(#[\SensitiveParameter] mixed $receipt): array
+    {
+        $row = ValidatedData::object(json_decode(ValidatedData::string($receipt), true, flags: JSON_THROW_ON_ERROR));
+        $opened = ExecutorOrderSigner::fromConfig()->open(ValidatedData::string($row['sealed']));
+        $session = ValidatedData::object(json_decode($opened, true, flags: JSON_THROW_ON_ERROR));
+
+        return ['token' => ValidatedData::string($session['token']), 'expires_at' => ValidatedData::string($session['expires_at'])];
     }
 
     /**
@@ -75,8 +139,14 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
             $handover = false;
         }
 
-        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower): Operation {
-            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover);
+        $rustFleet = $handover && ! $operation->status->terminal() && data_get($data, 'result.fleet_start') === 'background'
+            && app(RustInstanceFleet::class)->available();
+        $completeServices = $handover && $server !== null && ! $operation->status->terminal()
+            ? app(RustInstanceCompleteServices::class)->observeCreate($operation, ValidatedData::string($data['run_id']), ValidatedData::object($data['result']))
+            : null;
+
+        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower, $rustFleet, $completeServices): Operation {
+            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover, $rustFleet, $completeServices);
             // A failed create's copy power, in the transaction of its end: neither commits without the other, so a failed write
             // leaves the end to the engine's retry.
             if ($runtimePower !== null) {
@@ -93,7 +163,8 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
      * @param  array<string, mixed>  $data
      * @param  array<string, mixed>|null  $server
      */
-    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover): Operation
+    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover, bool $rustFleet,
+        ?PreparedCompleteServices $completeServices): Operation
     {
         $operation->refresh();
         $this->direct->assertRun($operation, ValidatedData::string($data['run_id']));
@@ -243,7 +314,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
             $complete = app(StartInstanceCompleteAction::class);
             try {
                 $completion = DB::transaction(fn (): Operation => app(OperationIdempotency::class)->suspended(
-                    fn (): Operation => $complete->admit($instance, $operation->triggered_by, $operation->request_id)));
+                    fn (): Operation => $complete->admit($instance, $operation->triggered_by, $operation->request_id, services: $completeServices)));
             } catch (ResourceOperationException $refusal) {
                 $completion = $complete->refused($instance, $operation, $refusal->errorCode, $refusal->getMessage());
             } catch (Throwable $error) {
@@ -255,7 +326,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
         }
         if ($handover && ! $ended && ($result['fleet_start'] ?? null) === 'background') {
             // The clone's fleet starts beside its completion: its wait holds no lock and never fails the create.
-            app(InstanceFleetOperation::class)->admit($operation);
+            app(InstanceFleetOperation::class)->admit($operation, $rustFleet);
         }
 
         return $operation;

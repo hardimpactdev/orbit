@@ -108,6 +108,10 @@ Beside the decoded result, `apply` receives the native run as `native_run`, so a
 
 Each family commits its domain changes and terminal result in its own short transaction; the shared result writer locks and rechecks the original run binding and terminal status. No history request runs under that row lock. It does not repeat host or domain checks, poll status, resume a run or invoke an effect.
 
+The development dependency merge path binds a read-only policy workflow to the admitted Operation. Its terminal selector supplies the qualified pull request and base identity after the read grant is revoked. PHP verifies the run binding before handing the Operation and its existing group lock to the Rust worker. [Dependency merge settings](/reference/gateway-environment#rust-development-sockets)
+
+For a task publish with added docs waiver lines, the read workflow first finishes its checks and cleans up. The projection retains that run ID, sets the same Operation back to queued with its hold intact, and queues the standard publish workflow. Reconciliation queues a missed start while it is still unsubmitted. The standard workflow owns the write grant and the public result.
+
 A `completed` event can carry a failed run status. Native `interrupted` remains `interrupted`; it is a terminal non-success status. Serve never continues it at boot, because every workflow sets `autoContinue: false` ([rule 6 of the Swamp shape guide](https://github.com/hardimpactdev/orbit/blob/main/swamp/docs/swamp-shape.md)). A failed or cancelled run can have no selected output because the step was skipped. A failed or interrupted run with an empty result, or a selected JSON outcome of `succeeded`, projects `{"error_code":"operation.native_failed"}`. A cleanup failure therefore fails the Operation even when the selected action succeeded. Cancellation keeps any selected evidence, or an empty result when none was recorded.
 
 A projection that implements `DirectOperationChildProjection` can also record its declared workflow when it ends inside a parent. A kind whose own projection records only its own runs declares a separate `child_projection` instead: `proof.verify` records each batch of a `proof.command` through `ProofBatchProjection`. A `proof.command` in a copy runs its alternate workflow `operation-proof-run-copy`; its batches record the same way.
@@ -281,6 +285,10 @@ The development spike's [Process lifecycle](/reference/gateway-engine#process-li
 That transaction does only cheap checks: the Route update's Caddyfile recheck is its first engine step, outside it.
 
 A retry of an engine-run Route update never starts on Swamp: `StartSwampRun` fails it with `route.update_engine_chain`.
+
+### A host Deploy script
+
+The Rust host `instance.deploy` plan uses `instance-deploy-project-script` for one configured Project step. Its private stdin comes from the existing Operation-scoped vault key. The Gateway claims the script step before submission and binds a distinct Swamp run ID. A lost confirmation can recover only the exact workflow, inputs and runtime tag. The checkout account and flock guard the script, and Rust consumes its bounded exit result before reading the final checkout.
 
 ## Node execution through official SSH
 

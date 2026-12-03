@@ -199,18 +199,8 @@ final readonly class ProductionContainerRelease
     /** @return array<string,mixed> */
     public function workflowInput(Operation $operation): array
     {
-        $release = ValidatedData::object($operation->input['production_release']);
-        $instance = Instance::query()->with(['node.roles', 'project'])->findOrFail($operation->target_id);
-        $this->owner($instance);
+        [$instance, $release, $material] = $this->admittedMaterial($operation);
         $rollback = $operation->kind === 'instance.rollback';
-        $material = $this->material($instance, $rollback);
-        if (! in_array($operation->kind, ['instance.deploy', 'instance.rollback'], true) || $operation->target_type !== 'instance'
-            || $release['retained'] !== $rollback || $release['instance_id'] !== $instance->id || $release['node_id'] !== $instance->node_id
-            || $operation->node_id !== $instance->node_id || $release['project_id'] !== $instance->project_id
-            || ($rollback && $release['sha'] !== ($instance->production_release['old'] ?? null))
-            || hash('sha256', json_encode($material, JSON_THROW_ON_ERROR)) !== $release['material_digest']) {
-            throw new ResourceOperationException('operation.execution_forbidden', 'The production release target or admitted configuration changed.', 409);
-        }
         $intent = ['target' => 'instance-'.$instance->id, 'instance_id' => $instance->id, 'sha' => $release['sha'], 'retained' => $rollback, 'build_timeout_seconds' => $release['build_timeout_seconds'], 'after_timeout_seconds' => $release['after_timeout_seconds'], 'ssh' => app(SwampSshExecutionInput::class)->forNode($instance->node)];
         $files = app(NativeInstanceEnvironmentSync::class)->admittedFiles($operation);
         $private = [...$material, 'operation_id' => $operation->id, 'node_id' => $instance->node_id,
@@ -225,6 +215,25 @@ final readonly class ProductionContainerRelease
             : app(InstanceGitHubReadTokens::class)->credentialCopy(ValidatedData::string($material['repository']), $key, $private);
 
         return ['intent' => $intent, 'execution_secrets' => ['release' => $copy]];
+    }
+
+    /** @return array{Instance, array<string,mixed>, array<string,mixed>} */
+    public function admittedMaterial(Operation $operation): array
+    {
+        $release = ValidatedData::object($operation->input['production_release']);
+        $instance = Instance::query()->with(['node.roles', 'project'])->findOrFail($operation->target_id);
+        $this->owner($instance);
+        $rollback = $operation->kind === 'instance.rollback';
+        $material = $this->material($instance, $rollback);
+        if (! in_array($operation->kind, ['instance.deploy', 'instance.rollback'], true) || $operation->target_type !== 'instance'
+            || $release['retained'] !== $rollback || $release['instance_id'] !== $instance->id || $release['node_id'] !== $instance->node_id
+            || $operation->node_id !== $instance->node_id || $release['project_id'] !== $instance->project_id
+            || ($rollback && $release['sha'] !== ($instance->production_release['old'] ?? null))
+            || hash('sha256', json_encode($material, JSON_THROW_ON_ERROR)) !== $release['material_digest']) {
+            throw new ResourceOperationException('operation.execution_forbidden', 'The production release target or admitted configuration changed.', 409);
+        }
+
+        return [$instance, $release, $material];
     }
 
     /** @param array<string,mixed> $data */

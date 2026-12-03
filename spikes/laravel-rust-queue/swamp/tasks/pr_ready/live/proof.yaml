@@ -1,0 +1,31 @@
+id: 350d5a77-e9bd-4adc-a18f-93c470700ece
+name: tasks-pr-live
+version: 1
+description: Verify ordinary task pull request readiness and guarded squash against the disposable TLS forge.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-pr-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: pull-request
+  steps:
+  - name: ordinary-api
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-pr-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 125000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: forge-and-operation-results
+    dependsOn:
+    - {step: ordinary-api, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-api"].outputs.stdout.contains("task_pr_live=passed")'
+      message: The exact head left draft without changing reviewers and was squashed once.
+      severity: high

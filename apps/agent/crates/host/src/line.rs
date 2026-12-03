@@ -102,6 +102,8 @@ struct Block {
 struct Existing {
     section: String,
     prefix: String,
+    #[serde(default)]
+    insert_if_missing: bool,
 }
 
 /// What the order names in the file, checked.
@@ -112,7 +114,7 @@ enum Target<'a> {
     /// The line whose first field is the key; `None` to remove every such line.
     Keyed(&'a str, Option<&'a str>),
     FirstKey(&'a str, &'a str),
-    Existing { section: &'a str, prefix: &'a str, line: &'a str },
+    Existing { section: &'a str, prefix: &'a str, line: &'a str, insert_if_missing: bool },
     /// The block between the markers; `None` to remove it.
     Block(&'a str, &'a str, Option<&'a [String]>),
 }
@@ -267,7 +269,7 @@ fn target(input: &Input) -> Result<Target<'_>, Failure> {
         }
         return Err(invalid("first keyed line"));
     }
-    if let Some(Existing { section, prefix }) = &input.existing {
+    if let Some(Existing { section, prefix, insert_if_missing }) = &input.existing {
         let line = input.line.as_deref().ok_or_else(|| invalid("existing section line"))?;
         if present
             && input.key.is_none()
@@ -279,7 +281,7 @@ fn target(input: &Input) -> Result<Target<'_>, Failure> {
             && marker(line)
             && line.starts_with(prefix)
         {
-            return Ok(Target::Existing { section, prefix, line });
+            return Ok(Target::Existing { section, prefix, line, insert_if_missing: *insert_if_missing });
         }
         return Err(invalid("existing section line"));
     }
@@ -403,23 +405,33 @@ fn render(current: &[u8], target: &Target<'_>, state: State) -> Result<Option<Ve
             out = rows.join("\n").into_bytes();
             out.push(b'\n');
         }
-        Target::Existing { section, prefix, line } => {
+        Target::Existing { section, prefix, line, insert_if_missing } => {
             let mut in_section = false;
-            let mut section_seen = false;
+            let mut section_index = None;
             let mut found = None;
             for (index, bytes) in lines.iter().enumerate() {
                 let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
                 let header = body.trim_ascii();
                 if let Some(header) = header.strip_prefix(b"[") {
                     in_section = header.strip_suffix(b"]") == Some(section.as_bytes());
-                    if in_section && std::mem::replace(&mut section_seen, true) {
+                    if in_section && section_index.replace(index).is_some() {
                         return Err("the section is named twice");
                     }
                 } else if in_section && body.starts_with(prefix.as_bytes()) && found.replace(index).is_some() {
                     return Err("more than one line has the prefix");
                 }
             }
-            let index = found.ok_or("the existing section line is missing")?;
+            let index = match found {
+                Some(index) => index,
+                None if insert_if_missing => {
+                    let header = section_index.ok_or("the named section is missing")?;
+                    let split = lines[..=header].iter().map(|line| line.len()).sum();
+                    let mut out = appended(&current[..split], &[line]);
+                    out.extend_from_slice(&current[split..]);
+                    return Ok(Some(out));
+                }
+                None => return Err("the existing section line is missing"),
+            };
             let ending: &[u8] = if lines[index].ends_with(b"\r\n") {
                 b"\r\n"
             } else if lines[index].ends_with(b"\n") {
@@ -487,6 +499,21 @@ fn appended(current: &[u8], added: &[&str]) -> Vec<u8> {
 #[cfg(test)]
 mod existing_tests {
     use super::*;
+
+    #[test]
+    fn guarded_section_insert_keeps_the_peer_section_and_other_hooks() {
+        let target = Target::Existing {
+            section: "Interface",
+            prefix: "PostUp = managed ",
+            line: "PostUp = managed new",
+            insert_if_missing: true,
+        };
+        let current = b"[Interface]\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        let expected = b"[Interface]\nPostUp = managed new\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        assert_eq!(render(current, &target, State::Present).unwrap().as_deref(), Some(expected.as_slice()));
+        assert_eq!(render(expected, &target, State::Present), Ok(None));
+        assert!(render(b"[Peer]\nPostUp = managed peer", &target, State::Present).is_err());
+    }
 
     #[test]
     fn guarded_existing_line_matches_only_one_hook_in_the_named_section() {

@@ -1,0 +1,31 @@
+id: 85228801-c754-4160-8dcb-791b0799ad8a
+name: tasks-check-live
+version: 1
+description: Admit and observe a baseline check through the ordinary Gateway API.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-check-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: check
+  steps:
+  - name: ordinary-check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-check-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 100000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: public-result-and-signed-effects
+    dependsOn:
+    - {step: ordinary-check, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-check"].outputs.stdout.contains("check_live=passed")'
+      message: The baseline matched the independent Git snapshot and the selected execution owner.
+      severity: high

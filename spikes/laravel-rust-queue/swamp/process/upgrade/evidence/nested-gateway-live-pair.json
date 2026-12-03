@@ -1,0 +1,230 @@
+{
+  "case_id": "nested-gateway-process-upgrade",
+  "run_id": "93101586-2cd0-4c4f-ae84-ef6f7d5f44c6",
+  "workflow": "process-upgrade-paired",
+  "comparison": {
+    "job": "paired",
+    "step": "parity",
+    "passed": true
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "step": "no-leg-state",
+    "leftovers": 0
+  },
+  "revisions": {
+    "php": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust_host_implementation": "808eb0266c74e99fc9792ff3deb09bdf94aeef52",
+    "rust_worker_implementation": "99ad9c4577"
+  },
+  "verified_at": "2026-12-02T22:31:36.930Z",
+  "cases": [
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "upgrade",
+        "result": {
+          "before": "1.0",
+          "after": "1.1",
+          "outcome": "upgraded",
+          "pruned": [
+            "0.8"
+          ]
+        },
+        "version": "1.1",
+        "sha256": "9c7e30bbba41a2cbf47f932afeddd53f9bc29f838e16613d4994b0a0376b497d",
+        "retained": "1.0",
+        "invocation_replaced": true
+      },
+      "php": {
+        "operation": 1,
+        "admission_ms": 574,
+        "terminal_ms": 35797,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "stock_run": "cccd8fd6-0680-4c76-9481-ad1583dbec88",
+          "stock_steps": [
+            "input",
+            "Read the installed release",
+            "Download the release",
+            "Unpack the release",
+            "Check the binary",
+            "Switch current",
+            "Restart the Process",
+            "Verify it runs",
+            "Keep the previous release",
+            "result",
+            "cleanup"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 1,
+        "admission_ms": 424,
+        "terminal_ms": 12117,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "engine_run": "engine-1",
+          "signed_orders": 27,
+          "receipts": 10,
+          "ordered_actions": [
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.download.ensure",
+            "archive.unpack",
+            "file.ensure",
+            "file.read",
+            "file.executable.version",
+            "directory.publish_if_absent",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read"
+          ]
+        }
+      }
+    },
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "unchanged",
+        "result": {
+          "before": "1.1",
+          "after": "1.1",
+          "outcome": "unchanged",
+          "pruned": []
+        },
+        "archive_fetches": 0,
+        "invocation_preserved": true
+      },
+      "php": {
+        "operation": 2,
+        "admission_ms": 127,
+        "terminal_ms": 77,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "local": true
+        }
+      },
+      "rust": {
+        "operation": 2,
+        "admission_ms": 91,
+        "terminal_ms": 75,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "local": true
+        }
+      }
+    },
+    {
+      "kind": "process.upgrade",
+      "observed": {
+        "case": "rollback",
+        "result": {
+          "before": "1.0",
+          "after": "1.0",
+          "outcome": "rolled_back",
+          "pruned": [],
+          "error_code": "process.upgrade_rolled_back"
+        },
+        "version": "1.0",
+        "invocation_replaced": true,
+        "artifact_version": "1.0"
+      },
+      "php": {
+        "operation": 3,
+        "admission_ms": 88,
+        "terminal_ms": 54860,
+        "poll_interval_ms": 250,
+        "owner": "php",
+        "worker": {
+          "stock_run": "9edcfa18-0739-4edd-8954-1a23cefae878",
+          "stock_steps": [
+            "input",
+            "Read the installed release",
+            "Download the release",
+            "Unpack the release",
+            "Check the binary",
+            "Switch current",
+            "Restart the Process",
+            "result",
+            "cleanup"
+          ]
+        }
+      },
+      "rust": {
+        "operation": 3,
+        "admission_ms": 159,
+        "terminal_ms": 11678,
+        "poll_interval_ms": 250,
+        "owner": "rust",
+        "worker": {
+          "engine_run": "engine-3",
+          "signed_orders": 24,
+          "receipts": 11,
+          "ordered_actions": [
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.download.ensure",
+            "archive.unpack",
+            "file.ensure",
+            "file.read",
+            "file.executable.version",
+            "directory.publish_if_absent",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.read",
+            "file.ensure",
+            "file.read",
+            "file.ensure",
+            "file.ensure",
+            "file.read",
+            "systemd.unit.restart",
+            "systemd.unit.read",
+            "systemd.unit.read"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -7,8 +7,10 @@ namespace App\Domain\Nodes;
 use App\Data\Nodes\NodeData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
@@ -16,6 +18,7 @@ use App\Domain\Settings\SettingScopeType;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketServerCredentials;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\NativeMetricsCredentialManager;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Infrastructure\Swamp\SwampCommandStep;
@@ -29,7 +32,7 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Records the native relocation result. The run owns every Node effect; this writes Gateway state only. */
-final readonly class NodeRoleRelocateProjection implements DirectOperationProjection
+final readonly class NodeRoleRelocateProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string EndCheck = 'Confirm the move';
 
@@ -93,14 +96,66 @@ final readonly class NodeRoleRelocateProjection implements DirectOperationProjec
         return ['intent' => $intent, 'execution_secrets' => $secrets];
     }
 
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? null);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $status = ValidatedData::string($outcome['status']);
+            $step = is_string($outcome['failed_step']) ? $outcome['failed_step'] : '';
+            $failedStep = match (true) {
+                str_starts_with($step, 'target-backend-') => self::IngressPreparationSteps[0],
+                str_starts_with($step, 'target-router-') => self::IngressPreparationSteps[3],
+                str_starts_with($step, 'target-public-tls-') => self::IngressPreparationSteps[4],
+                str_starts_with($step, 'prepare-caddy-') => self::IngressPreparationSteps[2],
+                str_starts_with($step, 'target-') => self::IngressPreparationSteps[1],
+                str_starts_with($step, 'dns-') => self::DnsStep,
+                str_starts_with($step, 'source-'), str_starts_with($step, 'withdraw-caddy-') => self::SourceStep,
+                default => 'operation',
+            };
+            $times = (new EngineRun($current->id, [], ValidatedData::integer($engine['started_ms']),
+                ValidatedData::integer($engine['finished_ms'])))->times();
+            if ($status === 'cancelled' && ($outcome['published'] ?? null) === false) {
+                self::cancelledBeforeRun($current);
+                app(DirectOperation::class)->project($current, [...$times, 'status' => $status], []);
+
+                return;
+            }
+            $succeeded = $status === 'succeeded';
+            $code = match (true) {
+                $succeeded => null,
+                ($outcome['timed_out'] ?? null) === true => 'operation.timed_out',
+                default => $outcome['error_code'] ?? 'operation.native_failed',
+            };
+            $steps = $succeeded ? [self::EndCheck => ['status' => 'succeeded']] : [$failedStep => ['status' => 'failed']];
+            if (($outcome['dns_started'] ?? null) === true) {
+                $steps[self::DnsStep] ??= ['status' => 'succeeded'];
+            }
+            $this->project($current, [...$times, 'status' => $status, 'error_code' => $code,
+                'result' => ['steps' => $steps, 'summary' => ['failed_steps' => $succeeded ? [] : [$failedStep]]],
+                ...($status === 'failed' ? ['failure' => ['failed_step' => $failedStep, 'stderr_recorded' => false]] : []),
+            ], $status === 'cancelled' && ($outcome['dns_started'] ?? null) === false);
+        });
+    }
+
     public function apply(Operation $operation, array $data): Operation
+    {
+        return $this->project($operation, $data, false);
+    }
+
+    /** @param array<string, mixed> $data */
+    private function project(Operation $operation, array $data, bool $cancelledBeforeDns): Operation
     {
         $status = OperationStatus::from(ValidatedData::string($data['status'] ?? ''));
         if (! $status->terminal()) {
             throw new ResourceOperationException('operation.result_invalid', 'Role relocation projects terminal native results only.', 422);
         }
 
-        return DB::transaction(function () use ($operation, $data, $status): Operation {
+        return DB::transaction(function () use ($operation, $data, $status, $cancelledBeforeDns): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $terminal = $operation->status->terminal();
             $intent = ValidatedData::object($operation->input['intent']);
@@ -123,7 +178,7 @@ final readonly class NodeRoleRelocateProjection implements DirectOperationProjec
             // A retry never restores: its earlier run may have switched private DNS to the target already.
             $retry = (ValidatedData::object($operation->input['_relocate'] ?? [])['retry'] ?? false) === true;
             $restored = ! $succeeded && $ingress && ! $retry && ! $this->dnsSwitched($raw)
-                && array_any(self::IngressPreparationSteps, static fn (string $step): bool => str_starts_with($failedStep, $step));
+                && ($cancelledBeforeDns || array_any(self::IngressPreparationSteps, static fn (string $step): bool => str_starts_with($failedStep, $step)));
             // After private DNS switched, a failed source removal leaves the target serving: it stays the active Ingress.
             $cleanupFailed = ! $succeeded && $ingress && $failedStep === self::SourceStep;
             $result = $succeeded

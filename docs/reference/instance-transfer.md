@@ -3,6 +3,8 @@ title: "Instance transfer"
 description: "Move an active host-checkout development Instance to another app-dev Node while preserving its Instance ID and Project."
 covers:
   - apps/gateway/app/Domain/Instances/NativeInstanceTransferProjection.php
+  - apps/gateway/app/Domain/Instances/NativeInstanceTransferIntent.php
+  - apps/gateway/app/Domain/Instances/RustInstanceTransfer*.php
   - apps/gateway/app/Actions/Instances/StartInstanceTransferAction.php
   - apps/cli/app/Commands/Instances/TransferInstanceCommand.php
   - apps/cli/app/Commands/Concerns/RendersCheckoutWarnings.php
@@ -22,6 +24,8 @@ The CLI calls `POST /api/v1/instances/{instance}/transfer` and follows the retur
 ## Prerequisites and refusals
 
 Both Nodes must be distinct active Linux Nodes with active `app-dev` roles in active Clusters. The destination Node must also have a stored absolute `apps.path`.
+
+The Rust migration's archive phase observes the checkout and its Git directory, then binds the source inode into the pack order. Private staging holds the archive outside the checkout. The Gateway relays its exact digest and length over pinned SSH connections on WireGuard and the destination checks the digest before unpacking. The archive excludes the admitted environment file. Destination environment bytes use the destination Node's content key.
 
 The source Instance must be active and have a recorded source profile and stored environment (run [`env:import`](/cli/env/import) first if missing). It must own one authoritative Route with no active domain change and pass the [Git worktree check](/reference/instance-removal). Unreadable unrelated checkouts emit warnings in human and JSON output.
 

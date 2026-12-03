@@ -141,9 +141,11 @@ async fn observe(
             if state != entry.group.watched_pr_state {
                 continue;
             }
-            // Maintenance groups can require a child Operation and need the parent projector.
-            if maintenance.is_some() {
-                return Err(mismatch());
+            let maintenance: Option<Value> = maintenance
+                .map(|value| serde_json::from_str(&value).map_err(|_| mismatch()))
+                .transpose()?;
+            if maintenance != entry.group.maintenance {
+                continue;
             }
             let state = serde_json::to_value(entry.state).expect("serializable pull state");
             let state = state.as_str().expect("pull state is a string");
@@ -153,6 +155,9 @@ async fn observe(
                 tx.query("update tasks set watched_pr_number = ?, watched_pr_state = ?, updated_at = ? where id = ?")
                     .bind(entry.number).bind(state).bind(now).bind(entry.group_id)
                     .statement().await?;
+            }
+            if let Some(plan) = evidence.maintenance_finishes.iter().find(|plan| plan.group_id == entry.group_id) {
+                plan.apply(tx, row.target_id, id, entry.url, state, maintenance.as_ref().ok_or_else(mismatch)?, now).await?;
             }
         }
     }

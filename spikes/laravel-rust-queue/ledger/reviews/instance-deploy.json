@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "family": "instance-deploy",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:24:05.908Z",
+  "commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
+  "blocking_findings": [],
+  "notes": "Approved for the Rust-worker NATS execution scope through the kept-fleet boundary. The reviewer found no code or worker blockers and verified that production Rust admission stays disabled, the nftables guard precedes both group mutations, the planner drives both restarts, the failed terminal operation releases its fence, and the six proven operations are preserved. The sole remaining gate is the host UID/GID map, memory and swap limits, and absent tunnel-ready kept-fleet seed.",
+  "followup_verification": {
+    "implementation_commit": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
+    "evidence_commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
+    "status": "verified_to_kept_fleet_boundary",
+    "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
+    "notes": "The disposable Gateway used internal receipt binding with real JetStream and the production Rust worker. The live proof observed 25 durable mutations, 23 successful reads, both restart changes, the expected unavailable inner socket and zero leftovers. The fixture binds its intent directly and does not exercise production admission or preparation. A subsequent evidence-only field rename preserves the observed terminal reason."
+  },
+  "slice": "instance-deploy",
+  "provider_instance_id": "claudeAgent",
+  "model": "claude-opus-5-5",
+  "reviewed_revision": "fcc587b61e",
+  "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6d8db705-477b-4b1d-9871-4d7b13ea2730:delegate-task:de1d688e-18b6-4e7e-8f8b-e20ea47ce254",
+  "review_verdict": "approved",
+  "blockers": [],
+  "conditions": [
+    {
+      "condition": "Refresh the paired Deploy proof for receipt input validation.",
+      "status": "satisfied",
+      "evidence_commit": "d18ec79ca4"
+    },
+    {
+      "condition": "Keep Start admission disabled and record that the ordinary component pair leaves the Conn-owned kept-fleet case unproven.",
+      "status": "satisfied",
+      "evidence_commit": "8293432993"
+    }
+  ],
+  "operations": {
+    "instance.deploy": {
+      "disposition": "proven",
+      "scope": "Manual fast-forward of one development host checkout and one private Project script. The review verified the per-mutation worktree flock, receipt ownership without a database hold, and operation-scoped private material."
+    },
+    "instance.rollback": {
+      "disposition": "proven",
+      "scope": "Retained release on an already converted AppProd Node. The review verified the instance fence, admitted material recheck, and recovery during cancellation."
+    },
+    "instance.start": {
+      "disposition": "blocked",
+      "scope": "Implemented and verified with real Rust-worker NATS execution through marker removal and terminal settlement at the unavailable inner fleet. Production admission stays disabled pending a tunnel-ready kept-fleet seed with 1,165,536 mapped IDs and 12 GiB memory and swap."
+    },
+    "instance.server_switch": {
+      "disposition": "proven",
+      "scope": "Running guest pair with the same build and image fingerprint, matching results and an instance lock."
+    },
+    "instance.connection_environment": {
+      "disposition": "proven",
+      "scope": "Stored key pair with endpoint ownership, content references, instance lock and zero leftovers."
+    },
+    "instance.mail_update": {
+      "disposition": "proven",
+      "scope": "Mailpit pair with matching results, instance lock and zero leftovers."
+    },
+    "instance.node_service_detach": {
+      "disposition": "proven",
+      "scope": "Local proxy pair with matching normalized results, instance lock and ACL ownership checks."
+    }
+  },
+  "advisory_findings": [
+    {
+      "operation": "instance.deploy",
+      "finding": "The private script workflow is an operator-staged prerequisite. The Rust admission capability check does not verify its presence before the checkout steps.",
+      "status": "open"
+    },
+    {
+      "operation": "instance.deploy",
+      "finding": "The planner accepts SHA-256 commit IDs before a script and projection that require 40 hexadecimal characters.",
+      "status": "open"
+    },
+    {
+      "operation": "instance.rollback",
+      "finding": "Narrow persisted receipt state before accessing nested offsets.",
+      "status": "addressed",
+      "commit": "489d42955a"
+    },
+    {
+      "operation": "shared",
+      "finding": "The review verified that later shared engine changes preserve the applicable fences and receipt behavior for the four Wave 1 proofs. Those proofs did not require a rerun.",
+      "status": "verified"
+    },
+    {
+      "operation": "instance.start",
+      "finding": "Before enabling Rust Start admission, add direct contract coverage for the stored firewall preflight and the prepared app guard and admission time fields. The live fixture intentionally binds its private intent directly.",
+      "status": "open_before_activation"
+    },
+    {
+      "operation": "instance.start",
+      "finding": "Use the Gateway-owned account IDs in the admitted intent to avoid repeating the UID and GID constants in the Rust planner.",
+      "status": "open_before_activation"
+    }
+  ],
+  "secret_handling": "The read-only review found no token, private key or plaintext secret pattern in the seven proof folders.",
+  "prior_review": {
+    "status": "approved",
+    "reviewer": "claude-opus-5-5",
+    "reviewed_at": "2026-12-03T02:18:08.566Z",
+    "commit": "40e91ae841c261e06b8506553705e827a286724e",
+    "blocking_findings": [],
+    "notes": "The original slice review approved the agreed scopes after the recorded Deploy proof refresh, with the Start kept-fleet gate accepted. This verdict covers the pinned review snapshot.",
+    "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:b64af9ae-7401-46a3-88dc-5935f0e50372:delegate-task:bfe6ac76-de8d-44e9-bfef-0ded3ef784cf",
+    "review_verdict": "approve_with_conditions",
+    "conditions": [
+      {
+        "condition": "Refresh the paired Deploy proof for receipt input validation.",
+        "status": "satisfied",
+        "evidence_commit": "d18ec79ca4"
+      },
+      {
+        "condition": "Keep Start admission disabled and record that the ordinary component pair leaves the Conn-owned kept-fleet case unproven.",
+        "status": "satisfied",
+        "evidence_commit": "8293432993"
+      }
+    ]
+  },
+  "previous_start_review": {
+    "status": "changes_requested",
+    "reviewer": "claude-opus-5-5",
+    "reviewed_at": "2026-12-03T02:50:49.512Z",
+    "commit": "ee6d24114df32e4b2f323d891f2d595199c47960",
+    "blocking_findings": [
+      "Kept-fleet proxy/T3 restart and Doctor have no paired stock-fixture run. The review snapshot also lacks a T3 restart gate test.",
+      "Changed-PHP service restart was exercised with signed fixture orders. Execution of that sequence by the Gateway Rust worker remains unproven.",
+      "Nested app-account reconciliation was missing from the reviewed snapshot.",
+      "The stock ordinary phase and signed relay case do not admit or settle a Gateway NATS Operation."
+    ],
+    "notes": "The reviewed ordinary component pair independently verified PHP settings, a pinned active-worker replacement and preservation of private names with 23 correlated receipts and zero leftovers. The verdict applies to the pinned Start follow-up and preserves the earlier approval of the six proven operations.",
+    "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:c05c696e-8d5c-42c3-8e09-2e765c405b4f:delegate-task:4d8f428d-1721-41ca-b4a5-7f4420d09294"
+  }
+}

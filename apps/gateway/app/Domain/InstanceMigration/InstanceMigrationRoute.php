@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace App\Domain\InstanceMigration;
 
 use App\Domain\Routes\NativeRouteMutationInput;
+use App\Domain\Routes\NativeRoutePublicationInput;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Route;
 use App\Models\RouteTarget;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Support\Collection;
 
@@ -37,9 +40,9 @@ final readonly class InstanceMigrationRoute
 
     /**
      * @param  array{sites: Collection<int, DevelopmentSite>, route: CapturedRoute}  $before
-     * @return array{route_mutations: array<string, mixed>, participant_node_ids: list<int>, execution_secrets: array<string, array{vault: string, key: string}>}
+     * @return array{route_mutations: array<string, mixed>, participant_node_ids: list<int>, execution_secrets: array<string, array{vault: string, key: string}>, rust_caddy?: array{before:string,after:string}}
      */
-    public function capture(Instance $instance, Route $route, InstanceRuntime $runtime, array $before): array
+    public function capture(Instance $instance, Route $route, InstanceRuntime $runtime, array $before, bool $rustCandidate = false): array
     {
         $moving = clone $instance;
         $moving->setRelation('runtime', $runtime);
@@ -54,8 +57,29 @@ final readonly class InstanceMigrationRoute
         $capture = $this->mutations->capture([$before['route']], $desired, $desired, [$before['route']], $before['sites'], $before['sites'],
             [$instance->node_id], static fn (Closure $render): array => $render());
 
-        return ['route_mutations' => $capture['route_mutations'], 'participant_node_ids' => $capture['participant_node_ids'],
+        $result = ['route_mutations' => $capture['route_mutations'], 'participant_node_ids' => $capture['participant_node_ids'],
             'execution_secrets' => $capture['execution_secrets']];
+        if ($rustCandidate) {
+            $forward = ValidatedData::object($capture['route_mutations']['forward']);
+            $participants = RouteExecutionProof::objects($forward['publications']);
+            $participant = $participants[0] ?? [];
+            $prior = ValidatedData::object($participant['before'] ?? []);
+            $next = ValidatedData::object($participant['after'] ?? []);
+            if (count($participants) === 1 && ($participant['node_id'] ?? null) === $instance->node_id
+                && ($participant['serves_routes'] ?? false) === true && $capture['execution_secrets'] === []
+                && $forward['certificates'] === [] && $forward['url_writes'] === []
+                && $forward['lan'] === [] && $forward['ingress'] === []
+                && ($prior['php'] ?? null) === ($next['php'] ?? null) && ($prior['dns'] ?? null) === ($next['dns'] ?? null)) {
+                $render = app(NativeRoutePublicationInput::class)->snapshot($instance->node, $before['sites'], true);
+                $from = data_get($render, 'caddy.content');
+                $to = data_get($capture['renders'], "{$instance->node_id}.caddy");
+                if (is_string($from) && is_string($to) && $from !== $to) {
+                    $result['rust_caddy'] = ['before' => $from, 'after' => $to];
+                }
+            }
+        }
+
+        return $result;
     }
 
     private function loaded(Route $route): Route

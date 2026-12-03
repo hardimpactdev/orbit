@@ -169,16 +169,26 @@ actions! {
     AccountRead = "account.read", Host, Node, read_only;
     /// Apply one exact Debian package change under the frontend lock. Its target is the Node.
     AptApply = "apt.apply", Host, Node, fenced, at_most_once;
-    /// Refresh one system APT source list. Its target is the Node.
+    /// Install default candidates in one APT transaction with removals forbidden.
+    AptCandidatesInstall = "apt.candidates_install", Host, Node, fenced, at_most_once;
+    /// Refresh configured APT sources or one system source list. Its target is the Node.
     AptIndexRefresh = "apt.index_refresh", Host, Node, fenced;
     /// Read the host APT version. Its target is the Node.
     AptManagerVersion = "apt.manager_version", Host, Node, read_only;
     /// Read the APT candidate and simulated transaction for one Debian package. Its target is the Node.
     AptPlan = "apt.plan", Host, Node, read_only;
+    /// Read one checkout's physical Git layout and directory identity. Its target is the Node.
+    ArchiveCheckoutRead = "archive.checkout.read", Host, Node, read_only;
+    /// Read one exact regular member of a digest-pinned gzip tar archive.
+    ArchiveMemberRead = "archive.member.read", Host, Node, read_only;
     /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
+    /// Publish a local archive into a vacant directory and answer the installed inode. Its target is the Node.
+    ArchiveUnpackNew = "archive.unpack.new", Host, Node, fenced, at_most_once;
+    /// Read one Linux bridge qualified by its local IPv4 and optional interface index.
+    BridgeLinkRead = "bridge.link.read", Host, Node, read_only;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
     /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
@@ -186,14 +196,30 @@ actions! {
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply = "config.apply", Host, Node, fenced;
+    /// Inspect one existing Conn project, recording a witness for its server state and sealing its provider catalogue.
+    ConnGuestProjectInspect = "conn.guest_project.inspect", Host, Node, fenced, at_most_once, issues_once;
     /// Issue one session in a local guest, with the credential sealed to the order's recipient. Its target is the Node.
     ConnGuestSessionIssue = "conn.guest_session.issue", Host, Node, issues_once;
+    /// Read the acceptance of an exact first-message identity in one verified guest Conn thread.
+    ConnGuestThreadRead = "conn.guest_thread.read", Host, Node, fenced, at_most_once, issues_once;
+    /// Submit one signed first message to a verified guest Conn thread.
+    ConnGuestThreadSend = "conn.guest_thread.send", Host, Node, fenced, at_most_once, issues_once;
     /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnPairingIssue = "conn.pairing.issue", Host, Node, issues_once;
     /// Make one folder a project of a Conn Server (ADR 0271 N3). Its target is the Node.
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Create a vacant private directory and return its filesystem identity. Its target is the Node.
+    DirectoryCreatePrivate = "directory.create.private", Host, Node, fenced, at_most_once;
+    /// Remove one directory after matching its filesystem identity. Its target is the Node.
+    DirectoryDiscard = "directory.discard", Host, Node, fenced;
+    /// Publish one prepared directory at a vacant name and journal its inode before the rename.
+    DirectoryPublishIfAbsent = "directory.publish_if_absent", Host, Node, fenced, once_per_order;
+    /// Read one directory's filesystem identity, or its absence. Its target is the Node.
+    DirectoryRead = "directory.read", Host, Node, read_only;
+    /// Rename one directory to an absent sibling after matching its filesystem identity. Its target is the Node.
+    DirectoryRetire = "directory.retire", Host, Node, fenced;
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;
@@ -223,6 +249,10 @@ actions! {
     DockerVolumeRead = "docker.volume.read", Docker, Node, read_only;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Merge one private render into one verified running guest dotenv file.
+    DotenvGuestMerge = "dotenv.guest.merge", Host, Node, fenced;
+    /// Inspect a named executable using fixed version and self-update help probes.
+    ExecutableInspect = "executable.inspect", Host, Node, read_only;
     /// Publish one file at a vacant name. Its target is the Node.
     FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
     /// Delete one plain file matching a digest. Its target is the Node.
@@ -231,6 +261,8 @@ actions! {
     FileDownloadEnsure = "file.download.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
+    /// Ask one checked non-root executable to confirm its version in a bounded service.
+    FileExecutableVersion = "file.executable.version", Host, Node, fenced, at_most_once;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
     /// Compare one private file to a digest and answer only a boolean.
@@ -249,9 +281,13 @@ actions! {
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
+    /// One untracked worktree entry: remove it or make its directory writable while holding the worktree lock.
+    GitCleanupEntry = "git.cleanup_entry", Git, Node, fenced;
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
+    /// Check whether one global Git identity key is configured for a guest account.
+    GitConfigRead = "git.config.read", Git, Node, read_only;
     /// Read whether one repository's outgoing objects hold a named source value or a private key (ADR 0271 N3). Read-only.
     /// Its target is the Node.
     GitExportScan = "git.export.scan", Git, Node, read_only;
@@ -262,11 +298,17 @@ actions! {
     GitHistoryRead = "git.history.read", Git, Node, read_only;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
+    /// Fast-forward one remote Git branch under an expected-head lease.
+    GitRefPush = "git.ref.push", Git, Node, fenced;
+    /// Read bounded pages of the original directory path bytes of one Git commit.
+    GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
     /// the Node.
     HostnameEnsure = "hostname.ensure", Host, Node, fenced;
+    /// Read one local HTTP status with a protected bearer credential.
+    HttpLocalBearerRead = "http.local_bearer.read", Host, Node, read_only;
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -274,16 +316,26 @@ actions! {
     /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
     /// Its target is the Node, because the ACL may not exist.
     IncusAclRead = "incus.acl.read", Incus, Node, read_only;
+    /// Converge one translated endpoint of a network ACL under its writer lock.
+    IncusBridgeEndpointEnsure = "incus.bridge_endpoint.ensure", Host, Node, fenced;
     /// Selected configuration keys of one existing Incus instance, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusConfigEnsure = "incus.config.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
+    /// Resolve one local container image alias to the full fingerprint for fresh initialization. Its target is the Node.
+    IncusImageRead = "incus.image.read", Incus, Node, read_only;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
+    /// Initialize one stopped container from a pinned local image. Its target is the Node.
+    IncusInstanceLaunch = "incus.instance.launch", Incus, Node, fenced;
+    /// Push and refresh one instance on a pinned remote Incus server. Its target is the source Node.
+    IncusInstancePush = "incus.instance.push", Incus, Node, fenced, at_most_once;
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// One Incus listener's configured address and public TLS identity. Its target is the Node.
+    IncusListenerRead = "incus.listener.read", Incus, Node, read_only;
     /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusNetworkEnsure = "incus.network.ensure", Incus, Node, fenced;
     /// Read the driver and configuration of one Incus storage pool through the Incus API (ADR 0271 N3). Read-only. Its target
@@ -297,6 +349,8 @@ actions! {
     IncusProjectEnsure = "incus.project.ensure", Incus, Node, fenced;
     /// Read one Incus project's description, configuration and users through the Incus API (ADR 0271 N3). Read-only. Its target is the Node.
     IncusProjectRead = "incus.project.read", Incus, Node, read_only;
+    /// Verify the TLS identity and client trust for one remote Incus connection. Its target is the source Node.
+    IncusRemoteRead = "incus.remote.read", Incus, Node, read_only;
     /// One snapshot of one Incus instance, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusSnapshotEnsure = "incus.snapshot.ensure", Incus, Node, fenced;
     /// Rename one Incus instance snapshot after checking its creation time; the target is the Node.
@@ -307,11 +361,15 @@ actions! {
     /// Read the type and name of each storage volume of one Incus pool in one project through the Incus API (ADR 0271 N3).
     /// Read-only. Its target is the Node.
     IncusVolumeList = "incus.volume.list", Incus, Node, read_only;
+    /// Push and refresh one custom volume on a pinned remote Incus server. Its target is the source Node.
+    IncusVolumePush = "incus.volume.push", Incus, Node, fenced, at_most_once;
     /// Read the state, description, configuration, users and snapshots of one Incus storage volume through the Incus API (ADR
     /// 0271 N3). Read-only. Its target is the Node, because the volume may not exist.
     IncusVolumeRead = "incus.volume.read", Incus, Node, read_only;
     /// One snapshot of one custom Incus storage volume, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusVolumeSnapshotEnsure = "incus.volume.snapshot.ensure", Incus, Node, fenced;
+    /// Rename one custom Incus volume snapshot after checking its creation time. Its target is the Node.
+    IncusVolumeSnapshotRename = "incus.volume.snapshot.rename", Incus, Node, fenced;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
@@ -345,8 +403,16 @@ actions! {
     /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
     /// Read-only: no journal record and no target lock. Its target is the copy.
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
+    /// Converge one IPv4 host address on an owned namespace veth.
+    Ipv4AddressEnsure = "ipv4.address.ensure", Host, Node, fenced;
+    /// Converge one IPv4 main-table route on a qualified bridge or namespace veth.
+    Ipv4RouteEnsure = "ipv4.route.ensure", Host, Node, fenced;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// One existing Laravel configuration cache inside a guest, refreshed as its application account.
+    LaravelConfigCache = "laravel.config.cache", Host, Node, fenced;
+    /// Attempt to clear one Laravel application's configuration cache under its guest account.
+    LaravelConfigClear = "laravel.config.clear", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
     MachineBootRead = "machine.boot.read", Host, Node, read_only;
     /// Read the running kernel release.
@@ -364,6 +430,10 @@ actions! {
     MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Converge one privately owned network namespace pin, with optional identity guarding.
+    NetnsEnsure = "netns.ensure", Host, Node, fenced;
+    /// Compare one guest inet chain's base policy and first rule. Its target is the Node.
+    NftChainRead = "nft.chain.read", Host, Node, read_only;
     /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
     NftCounterRead = "nft.counter.read", Host, Node, read_only;
     /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
@@ -372,6 +442,12 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// One pinned PHP interpreter's loaded extensions in a verified guest.
+    PhpExtensionsRead = "php.extensions.read", Host, Node, read_only;
+    /// Read one guest PHP CLI version under a non-root account.
+    PhpVersionRead = "php.version.read", Host, Node, read_only;
+    /// Build one Phpactor index in a verified local guest under a non-root account.
+    PhpactorIndexEnsure = "phpactor.index.ensure", Host, Node, fenced, at_most_once;
     /// Read host OS release and machine architecture.
     PlatformRead = "platform.read", Host, Node, read_only;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
@@ -384,6 +460,8 @@ actions! {
     PostgresAclRestrict = "postgres.acl.restrict", Host, Node, fenced, once_per_order;
     /// Read the fixed current-schema catalogue of one exact PostgreSQL run.
     PostgresCatalogRead = "postgres.catalog.read", Host, Node, fenced, once_per_order;
+    /// Read the OID and connection policy of admitted names on one exact PostgreSQL run.
+    PostgresDatabaseAvailabilityRead = "postgres.database.availability.read", Host, Node, fenced, once_per_order;
     /// Create a fresh database for the identified PostgreSQL owner.
     PostgresDatabaseCreate = "postgres.database.create", Host, Node, fenced, at_most_once;
     /// Drop one PostgreSQL database with a previously attested identity.
@@ -392,6 +470,8 @@ actions! {
     PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Read live identity and blockers for one PostgreSQL database and its owner.
     PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
+    /// Check database availability and clear matching database identities in one journal.
+    PostgresDatabaseJournalClear = "postgres.database.journal.clear", Host, Node, fenced, at_most_once;
     /// Read a named PostgreSQL database's OID or verify its absence.
     PostgresDatabaseRead = "postgres.database.read", Host, Node, fenced, once_per_order;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
@@ -418,6 +498,8 @@ actions! {
     PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
     /// One PostgreSQL schema and its bounded relation inventory.
     PostgresSchemaAclRead = "postgres.schema_acl.read", Host, Node, fenced, once_per_order;
+    /// One shipped executable version as an admitted guest account.
+    ProgramVersionRead = "program.version.read", Host, Node, read_only;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
@@ -448,6 +530,8 @@ actions! {
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// Read the loaded service program and one numeric address argument.
+    SystemdUnitExecStartRead = "systemd.unit.exec_start.read", Host, Node, read_only;
     /// Read the digest of one active service's MainPID executable, bound to its invocation.
     SystemdUnitExecutableRead = "systemd.unit.executable.read", Host, Node, read_only;
     /// List failed units from the local system manager within a time and size budget.
@@ -461,8 +545,18 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Interrupt the run attributed to one exact guest thread message.
+    T3RunStop = "t3.run.stop", Incus, Node, fenced, once_per_order;
+    /// Read one guest thread and the run attributed to a selected message.
+    T3ThreadRead = "t3.thread.read", Incus, Node, read_only;
+    /// Dispatch one message to an idle guest thread with matching admitted settings.
+    T3ThreadSend = "t3.thread.send", Incus, Node, fenced, once_per_order;
+    /// Observe one TCP handshake from a local source. Its target is the Node.
+    TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
+    /// Whether a local guest TCP port has queued send bytes on connected or closing sockets.
+    TcpSendQueueRead = "tcp.send_queue.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
@@ -483,6 +577,12 @@ actions! {
     ValkeyEndpointAuthenticate = "valkey.endpoint.authenticate", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
+    /// Converge one owned veth pair across a qualified bridge and pinned namespace.
+    VethPairEnsure = "veth.pair.ensure", Host, Node, fenced;
+    /// Converge one resolved Node version in a guest account's private Vite+ store.
+    ViteNodeInstall = "vite.node.install", Host, Node, fenced;
+    /// Resolve one Vite+ Node selection as a guest account in one working directory.
+    ViteNodeSelect = "vite.node.select", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Replace the managed split-DNS hook of a local peer under the peer writer lock.
@@ -632,6 +732,7 @@ mod tests {
             Action::PostgresAclRead,
             Action::PostgresAclRestrict,
             Action::PostgresCatalogRead,
+            Action::PostgresDatabaseAvailabilityRead,
             Action::PostgresDatabaseDrop,
             Action::PostgresDatabaseGuard,
             Action::PostgresDatabaseRead,
@@ -652,6 +753,9 @@ mod tests {
         }
         assert_eq!(Action::PostgresDatabaseCreate.replay(&input), Replay::AtMostOnce);
         assert!(!Action::PostgresDatabaseCreate.outside_journal(&input));
+        let clear = Action::PostgresDatabaseJournalClear;
+        assert_eq!(clear.replay(&input), Replay::AtMostOnce);
+        assert!(!clear.outside_journal(&input));
     }
 
     #[test]

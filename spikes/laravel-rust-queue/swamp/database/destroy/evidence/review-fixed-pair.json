@@ -1,0 +1,167 @@
+{
+  "case_id": "migration-managed-database-destroy-paired",
+  "run_id": "1b3c8ec1-ec61-47aa-84b8-5d00350a77c2",
+  "fixture": "mdbd-fd50587a4f62493c",
+  "status": "succeeded",
+  "duration_ms": 114104,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": [
+          4486,
+          6393
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "connection_setting_restored": true,
+          "fence_journal_cleared": true,
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          556,
+          557
+        ],
+        "partial_recovery": {}
+      },
+      "rust": {
+        "elapsed_ms": [
+          2427,
+          2361
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "connection_setting_restored": true,
+          "fence_journal_cleared": true,
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          561,
+          564
+        ],
+        "partial_recovery": {
+          "connection_remained_until_role_retry": true,
+          "operation_id": 562,
+          "partial": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.server_admin_failed"
+            },
+            "status": "failed"
+          },
+          "replacement_and_role_preserved": true,
+          "replacement_operation_id": 563,
+          "replacement_refused": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.ownership_unproven"
+            },
+            "status": "failed"
+          },
+          "role_only_actions": [
+            "docker.container.read",
+            "postgres.role.drop"
+          ]
+        }
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.database.guard",
+        "postgres.database.drop",
+        "postgres.role.drop"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "source_commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
+  "binaries_sha256": {
+    "worker": "688305be13c788d1f6a20f7dd85e986c0380b2b87befe60816b9b5f1e2ffbb47",
+    "executor": "2c5e2e24999d20d0bdaa6b1c885710ce17c33bb32ed0e25649c0d39a629e154b",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "php_vs_rust_parity": true
+}

@@ -68,13 +68,15 @@ final readonly class DropServerDatabaseAction
     {
         $ownerInstanceIds = $ownerInstanceIds === [] && $ownerInstanceId !== null ? [$ownerInstanceId] : $ownerInstanceIds;
         $groups = [];
+        $safety = app(DatabaseDestroySafety::class);
         $ids = array_map(static fn (DatabaseConnection $connection): int => $connection->id, $connections);
         foreach ($connections as $connection) {
             $server = $connection->server;
             if (! $server instanceof DatabaseServer) {
                 throw new ResourceOperationException('database.server_required', 'Only managed databases have a remote drop.', 422);
             }
-            app(DatabaseDestroySafety::class)->assertAcceptsRemoval($server);
+            $safety->assertAcceptsRemoval($server);
+            $safety->assertOwnsConnection($connection);
             if ($ownerInstanceIds !== [] && ! in_array($connection->owner_instance_id, $ownerInstanceIds, true)) {
                 throw new ResourceOperationException('database.ownership_unproven', 'The connection belongs to another Instance.', 409);
             }
@@ -85,13 +87,13 @@ final readonly class DropServerDatabaseAction
             $names = $redis || $connection->database === null ? [] : [$connection->database];
             $prefix = ! $redis ? $connection->test_database : null;
             if (! $redis) {
-                app(DatabaseDestroySafety::class)->assertNames($names, $prefix === null ? [] : [$prefix]);
+                $safety->assertNames($names, $prefix === null ? [] : [$prefix]);
             }
             // The plan comes from the records: the test database and its recorded pool go by name on both SQL servers.
             if (! $redis) {
                 $names = [...$names, ...app(PostgresTestDatabases::class)->recordedNames($connection)];
             }
-            app(DatabaseDestroySafety::class)->assertNames($names);
+            $safety->assertNames($names);
             $groups[$server->id] ??= ['server' => $server, 'connection_ids' => [], 'names' => [], 'users' => [], 'owners' => []];
             $group = &$groups[$server->id];
             $group['connection_ids'][] = $connection->id;

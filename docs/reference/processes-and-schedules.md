@@ -7,9 +7,9 @@ covers:
   - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_06_000000_create_instance_node_service_targets_table,2027_03_19_000000_create_process_artifacts}.php
   - apps/gateway/{app/Infrastructure/Processes/{RemoteProcessRuntimeManager,SystemdProcessRenderer,DockerProcessRenderer,NativeProcessAdmissionLock,NativeProcessRuntimeLease,SshProcessUserResolver,ContainerProcessInspection}.php,resources/processes/container-process-read.py}
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
-  - apps/gateway/app/Actions/Instances/InstantiateProjectRuntimeDefinitionsAction.php
-  - apps/gateway/app/Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}.php
+  - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
   - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
+  - spikes/laravel-rust-queue/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
 
 # Processes and schedules
@@ -23,6 +23,8 @@ Each Process belongs to either an Instance or a Node:
 - **Instance Process:** serves one Instance using its derived Node, systemd user, and working directory (Docker keeps `WORKDIR`). [Instance removal](/reference/instance-removal) cleans it up.
 - **Container Instance Process:** runs inside the [Instance container](/reference/development-containers#processes) as `www-data:www-data` with home `/var/www` (or `Group=<user>` and `HOME=/home/orbit` in production containers). [`process:destroy --instance`](/cli/process/destroy#a-process-in-an-instance-container) removes unowned container Processes.
 - **Node Process:** serves the Node itself as the Node's managed user or `user`. It never reads an Instance `.env` and blocks Node removal (`node.has_processes`).
+
+Instance transfer captures the Process batch for both placements. It checks the recorded source and prospective destination against the frozen batch before rendering the destination service definition. The source and destination retain the same Process IDs. [Instance transfer](/reference/instance-transfer)
 
 `process:create` and `process:list` take one owner (`--instance`, `--node`, or `--project` for a definition). Update, start, stop, restart, logs, and destroy take the Process ID.
 
@@ -131,6 +133,10 @@ A systemd Process running a downloaded GitHub release can carry a release artifa
 | `version`, `previous_version`, `sha256` | Installed version (without leading `v`), retained previous version, and installed asset SHA-256. |
 
 The Process executable must run `<folder>/current/<binary>` with releases stored under `<folder>/releases/<version>/` and no other Process on the Node sharing `<folder>`.
+
+The development receipt plan for an eligible host systemd Process checks the downloaded archive, publishes the staged release at a vacant name, and observes the restarted service twice before pruning. A verified switch back reports `process.upgrade_rolled_back` and keeps the recorded installed version. [Process upgrade receipt plan](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
+A version check on the receipt plan uses one of four fixed invocations: `--version`, `-V`, `version` or `--help`. A release configured with another argument list uses the stock upgrade path.
 
 | Request | Result |
 | --- | --- |

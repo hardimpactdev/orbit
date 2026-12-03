@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Metrics;
 
 use App\Infrastructure\Metrics\MetricsFootprint;
+use App\Infrastructure\Metrics\PrometheusConfigRenderer;
 
 /**
  * The canonical Prometheus and Grafana container specifications, their systemd units and the files that own them.
@@ -111,7 +112,8 @@ final readonly class MetricsContainerPlan
             '--label', "com.orbit.metrics.assignment={$assignment}",
             '--mount', 'type=volume,source='.$this->volume($service).',target='.($prometheus ? '/prometheus' : '/var/lib/grafana')];
         $binds = $prometheus
-            ? [self::Paths[0].':/etc/prometheus/prometheus.yml:ro']
+            ? [self::Paths[0].':/etc/prometheus/prometheus.yml:ro',
+                PrometheusConfigRenderer::HostPoolRulesPath.':'.PrometheusConfigRenderer::PoolRulesPath.':ro']
             : [self::Paths[1].':/etc/grafana/grafana.ini:ro', '/etc/orbit/metrics/grafana/provisioning:/etc/grafana/provisioning:ro',
                 '/etc/orbit/metrics/grafana/dashboards:/var/lib/grafana/dashboards:ro', self::Paths[7].':/run/orbit/grafana-admin-password:ro'];
         foreach ($binds as $bind) {
@@ -128,7 +130,7 @@ final readonly class MetricsContainerPlan
         $command = $prometheus ? ['--config.file=/etc/prometheus/prometheus.yml', '--storage.tsdb.path=/prometheus',
             '--storage.tsdb.retention.time=7d', '--web.listen-address=127.0.0.1:9090'] : [];
         $inputs = array_map(static fn (string $path): array => [$path, $configuration[$path] ?? null],
-            $prometheus ? array_slice(self::Paths, 0, 1) : array_slice(self::Paths, 1, 3));
+            $prometheus ? [self::Paths[0], PrometheusConfigRenderer::HostPoolRulesPath] : array_slice(self::Paths, 1, 3));
         // The hash names the spec on the container; it must stay stable across releases, so the input is encoded
         // exactly as the earlier Swamp-side renderer encoded it.
         $hash = hash('sha256', $this->json([$args, $image, $command, $inputs]));

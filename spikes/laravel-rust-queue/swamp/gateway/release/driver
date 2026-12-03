@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+fixture=$1 phase=$2
+[[ $fixture =~ ^mf-[a-f0-9]{24}$ ]]
+base="/home/orbit/mig-gateway-release-$fixture"
+[[ $(realpath -- "$0") == "$base/driver" ]]
+export PATH="$base/bin:$PATH"
+case "$phase" in create|before|request|terminal|observe|cleanup) ;; *) exit 2 ;; esac
+exec 3>&1
+exec >"$base/$phase.log" 2>&1
+trap 'printf "Gateway Release fixture failed at line %s\n" "$LINENO" >"$base/stage-error"' ERR
+printf 'stage=%s\n' "$phase" >"$base/stage"
+if [[ $phase == cleanup ]]; then
+    # The outer owner verifies the project and volumes are gone. It retains
+    # the proof workspace until the native cleanup assertion has finished.
+    touch "$base/cleanup-requested"
+    timeout 80 bash -c 'until [[ -e $1/hosts-removed ]]; do sleep .2; done' _ "$base"
+    if [[ -e $base/runtime-pids ]]; then
+        while read -r pid; do
+            [[ $pid =~ ^[1-9][0-9]*$ ]]
+            if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fi
+            timeout 5 bash -c 'while kill -0 "$1" 2>/dev/null; do sleep .1; done' _ "$pid"
+        done <"$base/runtime-pids"
+        rm "$base/runtime-pids" "$base/service-pids"
+    fi
+    rm -f -- "$base/gateway.sqlite"{,-wal,-shm,-journal} "$base/driver.env" "$base/id" "$base/gateway.key"
+    rm -f -- "$base/"{signing.key,swamp.key,id.pub,user-run.token,user-read.token,serve-driver.token,worker-access.token,enrollment.token}
+    rm -rf -- "$base/orbit" "$base/keys" "$base/jetstream" "$base/repo" "$base/worker-cache"
+    [[ -z $(find "$base" -maxdepth 1 -name 'gateway.sqlite*' -print -quit) ]]
+    printf 'leftovers=0\n' >&3
+    exit
+fi
+source "$base/driver.env"
+[[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
+old=$(<"$base/old")
+live=$(<"$base/live")
+owner=$(<"$base/owner")
+[[ $old =~ ^[a-f0-9]{40}$ && $live =~ ^[a-f0-9]{40}$ ]]
+cd "$base/source/apps/gateway"
+api() {
+    curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
+}
+audit() { php "$base/audit.php" "$1" "$base"; }
+observe_host() {
+    ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+        -o ConnectTimeout=3 -i "$base/id" orbit@192.0.2.1 \
+        sudo -n /usr/local/libexec/orbit-proof-observe "$old" "$live" "$1"
+    while read -r pid; do
+        kill -0 "$pid"
+        awk '{print $22}' "/proc/$pid/stat"
+    done <"$base/service-pids"
+}
+health() {
+    curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
+    curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 -fsS --max-time 5 --cacert "$base/gateway.pem" https://gateway.orbit/api/v1/gateway/status |
+        jq -e --arg live "$live" '.data.status == "ok" and .data.version == $live and .data.release_sha == $live' >/dev/null
+}
+case "$phase" in
+    create)
+        [[ -s $DB_DATABASE && $(<"$base/source/REVISION") == "$live" ]]
+        timeout 20 bash -c 'until (exec 4<>/dev/tcp/192.0.2.1/22) 2>/dev/null; do sleep .2; done'
+        ;;
+    before)
+        health
+        observe_host before >"$base/host-before"
+        [[ $(head -n1 "$base/host-before" | cut -d' ' -f1) == "$(sha256sum "$base/.orbit/gateway-containers.json" | cut -d' ' -f1)" ]]
+        audit migrations >"$base/migrations-before"
+        printf '%s\n' retained_incompatible_and_stopped live_healthy_and_no_owned_preparation >&3
+        ;;
+    request)
+        status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
+        [[ $status == 202 ]]
+        jq -er --arg old "$old" '.data | select(.trigger == "rollback" and .sha == $old and .force == true) |
+            .id | select(type == "number" and . > 0)' "$base/accepted.json" >"$base/record"
+        jq -er '.data.phases.run.operation_id | select(type == "number" and . > 0)' "$base/accepted.json" >"$base/operation"
+        printf '%s\n' http_202 release_record_links_operation >&3
+        ;;
+    terminal)
+        id=$(<"$base/operation")
+        record=$(<"$base/record")
+        deadline=$((SECONDS + 390))
+        status=
+        while ((SECONDS < deadline)); do
+            if [[ $owner == stock-php ]]; then timeout 15 php "$base/audit.php" reconcile "$base"; fi
+            api "/api/v1/operations/$id" >"$base/terminal.json"
+            status=$(jq -er .data.status "$base/terminal.json")
+            case "$status" in
+                failed) break ;;
+                queued|running|waiting) sleep 2 ;;
+                *) exit 1 ;;
+            esac
+        done
+        [[ $status == failed ]]
+        api "/api/v1/gateway/releases/$record" >"$base/record.json"
+        jq -e --argjson id "$id" --argjson record "$record" '.data |
+            .id == $id and .kind == "gateway.release" and .target_id == $record and .failed_step == "Build the release"' "$base/terminal.json" >/dev/null
+        jq -e --argjson id "$id" --arg live "$live" --arg old "$old" '.data |
+            .sha == $old and .finished and .outcome == "failed" and .phases.run.operation_id == $id and
+            .phases.prepare.outcome == "failed" and .phases.prepare.error_code == "gateway.release_recovery_incompatible" and
+            .error_code == "gateway.release_recovery_incompatible" and .phases.serving.sha == $live' "$base/record.json" >/dev/null
+        audit inspect
+        test -s "$base/audit.json"
+        printf '%s\n' failed_build_the_release phase=prepare code=gateway.release_recovery_incompatible >&3
+        ;;
+    observe)
+        health
+        # The Rust worker releases the host lease after publishing terminal state.
+        deadline=$((SECONDS + 12))
+        until observe_host after >"$base/host-after"; do
+            ((SECONDS < deadline))
+            sleep .2
+        done
+        cmp "$base/host-before" "$base/host-after"
+        audit migrations >"$base/migrations-after"
+        cmp "$base/migrations-before" "$base/migrations-after"
+        jq -e '.data | .migrations_ran == false and .snapshot == null and
+            (.phases | keys - ["prepare","run","serving"] | length == 0)' "$base/record.json" >/dev/null
+        if [[ $owner == stock-php ]]; then
+            native=$(jq -er .product_run_id "$base/audit.json")
+            swamp workflow history get "$native" --server ws://127.0.0.1:9418 \
+                --token-file "$base/serve-driver.token" --json >"$base/native-history.json"
+            jq -e --arg native "$native" '.id == $native and .status == "failed" and
+                ([.jobs[].steps[] | select(.name == "Build the release") | .status] == ["failed"]) and
+                (all(.jobs[].steps[];
+                    if .name | test("^(Install the web build|Migrate|Renew Swamp tokens|Load Swamp on Node 209|Hand over the release)$")
+                    then .status == "skipped"
+                    else .name == "Build the release" or .status != "failed" end))' "$base/native-history.json" >/dev/null
+        fi
+        printf '%s\n' prior_live_sha_and_units_unchanged retained_old_still_stopped no_preparation_or_switch \
+            no_activation_publication_migration_token_or_fleet_enqueue >&3
+        ;;
+esac

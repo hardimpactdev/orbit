@@ -79,7 +79,30 @@ struct Member {
 /// guarded file that changed or is missing, and `json.ensure_failed` for a link or other
 /// non-file at the path and any failed read, write or read-back. Every refusal comes before the first write.
 pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let (body, at) = at::take(input)?;
+    let (mut body, at) = at::take(input)?;
+    if body.get("stopped").is_some() {
+        let fields = body.as_object_mut().ok_or_else(|| invalid("stopped JSON fields"))?;
+        if fields.remove("stopped") != Some(Value::Bool(true)) {
+            return Err(invalid("stopped"));
+        }
+        let at = at.ok_or_else(|| invalid("stopped JSON requires a guest"))?;
+        if let Some(content) = fields.remove("private_keys") {
+            if fields.contains_key("keys") {
+                return Err(invalid("one source of JSON keys is allowed"));
+            }
+            let content: crate::BlobRef = parse(&content)?;
+            let bytes = zeroize::Zeroizing::new(content.private_bytes(system)?);
+            let keys: Value = serde_json::from_slice(&bytes).map_err(|_| invalid("private keys"))?;
+            fields.insert("keys".into(), keys);
+        }
+        let input: Input<at::Ids> = parse(&body)?;
+        let Some(mode) = input.owner.bits() else {
+            return Err(invalid("JSON guest owner"));
+        };
+        let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
+        let ids = Ids { uid: input.owner.uid, gid: input.owner.gid, mode };
+        return json_stopped(system, &input, ids, &pointers, &at);
+    }
     if let Some(at) = at {
         if !at::objects(input, &[&["owner"]]) {
             return Err(invalid("owner is an object"));
@@ -224,6 +247,61 @@ fn json_at(system: &impl System, input: &Input<at::Ids>, guest_ids: Ids, pointer
         _ => return Err(failed(format!("{} read-back", input.path))),
     }
     at.still(system, &guest).map_err(failed)?;
+    Ok(changes.max(1))
+}
+
+/// Updates one stopped guest's JSON file through Incus without starting the guest.
+fn json_stopped(system: &impl System, input: &Input<at::Ids>, ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
+    use crate::at::{Held, Kind};
+    if !at.valid() || !crate::bounded(&input.path) {
+        return Err(invalid("stopped JSON path"));
+    }
+    let failure = || Failure::new("json.ensure_failed", "the stopped guest JSON could not be verified");
+    let conflict = || Failure::new("owned_revision_conflict", "the observed JSON changed");
+    let stopped = || {
+        let reply = at::At::query_local(system, std::time::Duration::from_secs(10), &at.state()).map_err(|_| failure())?;
+        let state: Value = serde_json::from_str(&reply).map_err(|_| failure())?;
+        if state["status"] != "Stopped" {
+            return Err(failure());
+        }
+        Ok(())
+    };
+    stopped()?;
+    let read = || -> Result<Option<(Vec<u8>, Held)>, Failure> {
+        match at.kind_within(system, &input.path, Some(crate::read::STAGED)).map_err(|_| failure())? {
+            None => Ok(None),
+            Some(Kind::File) => at.archived(system, &input.path, Some(crate::read::STAGED), |copy| {
+                let (uid, gid, mode) = system.owner_of(copy)?;
+                let bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
+                let revision = Held { sha256: sha256(&bytes), uid, gid, mode };
+                Ok((bytes, revision))
+            }).map_err(|_| failure()),
+            _ => Err(failure()),
+        }
+    };
+    let before = read()?;
+    let text = before.as_ref().map(|(bytes, _)| bytes.as_slice());
+    let Some((wanted, changes)) = render_keys(&input.path, &input.keys, pointers, text)? else {
+        return Ok(0);
+    };
+    let wanted = zeroize::Zeroizing::new(wanted);
+    if before.as_ref().is_some_and(|(bytes, held)| *bytes == *wanted
+        && (held.uid, held.gid, held.mode) == (ids.uid, ids.gid, ids.mode))
+    {
+        return Ok(0);
+    }
+    if wanted.len() as u64 >= crate::read::STAGED || input.from_sha256.as_ref().is_some_and(|digest| {
+        before.as_ref().is_none_or(|(_, held)| held.sha256 != *digest)
+    }) || read()? != before {
+        return Err(conflict());
+    }
+    stopped()?;
+    at.push(system, &input.path, &wanted, ids.uid, ids.gid, ids.mode).map_err(|_| failure())?;
+    if !read()?.is_some_and(|(bytes, held)| bytes == *wanted
+        && (held.uid, held.gid, held.mode) == (ids.uid, ids.gid, ids.mode))
+    {
+        return Err(failure());
+    }
     Ok(changes.max(1))
 }
 

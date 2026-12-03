@@ -16,6 +16,22 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
     /** @var array<int, positive-int> */
     private array $depths = [];
 
+    /** @var resource|null */
+    private mixed $handle = null;
+
+    private bool $shared = false;
+
+    /** @return resource */
+    public function share(int $clusterId): mixed
+    {
+        if (! isset($this->depths[$clusterId]) || ! is_resource($this->handle)) {
+            throw new LogicException('No held Cluster Router lock.');
+        }
+        $this->shared = true;
+
+        return $this->handle;
+    }
+
     /** @var Closure(): float */
     private readonly Closure $clock;
 
@@ -77,6 +93,7 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
 
             $this->acquire($handle);
             $this->depths[$clusterId] = 1;
+            $this->handle = $handle;
 
             try {
                 return $operation();
@@ -84,7 +101,12 @@ final class NativeClusterRouterOperationLock implements ClusterRouterOperationLo
                 unset($this->depths[$clusterId]);
             }
         } finally {
-            flock($handle, LOCK_UN);
+            // SCM_RIGHTS shares the open file description. Only close after handoff.
+            if (! $this->shared) {
+                flock($handle, LOCK_UN);
+            }
+            $this->handle = null;
+            $this->shared = false;
             fclose($handle);
         }
     }

@@ -336,7 +336,123 @@ async fn role_cleanup_runs_after_the_database_drop_even_with_cancellation() {
             run.spec = *guard;
             assert_eq!(next(&run, run.ready_ms, false), Next::Cancel);
             run.spec = *cleanup;
-            assert_eq!(next(&run, run.ready_ms + cleanup.budget_ms, false), Next::Send);
+            assert_eq!(
+                next(&run, run.ready_ms + cleanup.budget_ms, false),
+                Next::Send
+            );
+        })
+        .await;
+}
+
+async fn admit_create() -> &'static Definition {
+    admit().await;
+    let db = gateway_db().unwrap();
+    db.query("delete from operation_engine_steps")
+        .statement()
+        .await
+        .unwrap();
+    db.query("update operations set kind='database.create',lock_key='database_server:7',state=null,input=?")
+        .bind(json!({"server_id":7,"create_attempt":"0123456789abcdef0123456789abcdef"}).to_string())
+        .statement().await.unwrap();
+    let def = &super::super::create::worker::ENGINE;
+    let mut tx = db.begin().await.unwrap();
+    record_start(&mut tx, 1, def).await.unwrap();
+    tx.commit().await.unwrap();
+    def
+}
+
+async fn ready_create(name: &str) {
+    let db = gateway_db().unwrap();
+    db.query(
+        "update operation_engine_steps set status='done',output=?,done_ms=? where id <
+              (select id from operation_engine_steps where name=?)",
+    )
+    .bind(json!({"role_oid":16400,"database_oid":16401,"cluster":{"system_id":"7","epoch":23}}).to_string())
+    .bind(bus::now_ms())
+    .bind(name)
+    .statement()
+    .await
+    .unwrap();
+    published(name).await;
+}
+
+#[tokio::test]
+async fn definitive_create_login_failure_releases_the_server_fence() {
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    setup(&fixture)
+        .scope(async || {
+            let def = admit_create().await;
+            ready_create("attest-login").await;
+            on_receipt(
+                def,
+                9,
+                json!({
+                    "status":"failed","operation":"1:attest-login","target":"9",
+                    "action":"postgres.login.read","code":"postgres.query_failed"
+                }),
+            )
+            .await
+            .unwrap();
+            let db = gateway_db().unwrap();
+            assert_eq!(
+                db.query(
+                    "select error_code from operations where status='failed' and lock_key is null"
+                )
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .as_deref(),
+                Some("database.owner_login_failed")
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn ambiguous_create_recovery_keeps_the_same_intent_and_ignores_cancellation_until_confirmed()
+{
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    setup(&fixture)
+        .scope(async || {
+            let def = admit_create().await;
+            ready_create("create-database").await;
+            let db = gateway_db().unwrap();
+            let mut tx = db.begin().await.unwrap();
+            let original = load(&mut tx, 1, def).await.unwrap().unwrap();
+            assert!(
+                begin_create_recovery(&mut tx, 1, def, &original)
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+            db.query("update operations set cancel_requested_at='requested'")
+                .statement()
+                .await
+                .unwrap();
+            let mut tx = db.begin().await.unwrap();
+            let recovery = load(&mut tx, 1, def).await.unwrap().unwrap();
+            assert_eq!(recovery.spec.name, "resume-create-database");
+            assert_eq!(recovery.intent, original.intent);
+            assert_eq!(recovery.previous, original.previous);
+            assert_eq!(recovery.op.lock_key, original.op.lock_key);
+            assert_eq!(
+                next(&recovery, recovery.ready_ms + recovery.spec.budget_ms, true),
+                Next::Send
+            );
+            assert!(
+                !begin_create_recovery(&mut tx, 1, def, &recovery)
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+            published("resume-create-database").await;
+            on_receipt(def, 9, json!({
+                "status":"output","operation":"1:resume-create-database","target":"9",
+                "action":"postgres.database.create",
+                "stdout":json!({"database_oid":16401,"role_oid":16400,"cluster":{"system_id":"7","epoch":23}}).to_string()
+            })).await.unwrap();
+            assert_eq!(db.query("select status from operations where lock_key is null")
+                .scalar::<String>().await.unwrap().as_deref(), Some("cancelled"));
         })
         .await;
 }

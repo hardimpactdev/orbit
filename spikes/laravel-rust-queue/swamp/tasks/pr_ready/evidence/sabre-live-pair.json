@@ -1,0 +1,88 @@
+{
+  "assertion": {
+    "job": "pull-request",
+    "step": "forge-and-operation-results"
+  },
+  "case_id": "tasks-pr-ready-sabre-live",
+  "fixture_cleanup": "staging_bundle_removed=yes",
+  "instance": "mig-tasks-sabre",
+  "keyed_replay": true,
+  "live_cancellation_or_lost_reply_proof": false,
+  "matched_independent_forge_read": {
+    "base": "main",
+    "base_tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "draft": false,
+    "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_sha": null,
+    "merged": false,
+    "number": 42,
+    "reviewers": [
+      {
+        "login": "fixture-reviewer"
+      }
+    ]
+  },
+  "matched_result": {
+    "draft": false,
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "pull_request_number": 42,
+    "reviewers": [
+      "fixture-reviewer"
+    ]
+  },
+  "php_vs_rust_parity": true,
+  "proof_pins": {
+    "gh_sha256": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "source": "1c0384192c53785ebc6c25d722db3009d090d6f8",
+    "worker_sha256": "24df5f11b2ac430bb7ab1236ca9713d0bdb23dd2b880ce5769fd714c18fa545b"
+  },
+  "rust": {
+    "completed_at": "2026-12-02T22:29:05.051Z",
+    "elapsed_ms": 904,
+    "forge_counts_for_both_paired_requests": {
+      "admission_pr_read": 2,
+      "approval_read": 1,
+      "checks_read": 2,
+      "grant_scope_read": 2,
+      "head_guarded_squash": 1,
+      "independent_read": 3,
+      "merge_grant": 1,
+      "merge_revoke": 1,
+      "read_grant": 5,
+      "ready_grant": 1,
+      "ready_mutation": 1,
+      "ready_revoke": 1,
+      "write_pr_read": 3
+    },
+    "id": 1,
+    "native_run": "engine-1",
+    "polls": 2,
+    "run_id": "80e95600-c299-4abb-8b6f-97eb0e3e8410"
+  },
+  "scope": "Automatic ready on a controlled draft with an unchanged admitted head and reviewers.",
+  "signed_node_steps": 0,
+  "stock": {
+    "completed_at": "2026-12-02T22:28:54.074Z",
+    "elapsed_ms": 6365,
+    "forge_counts_for_both_paired_requests": {
+      "admission_pr_read": 2,
+      "approval_read": 1,
+      "checks_read": 2,
+      "grant_scope_read": 2,
+      "head_guarded_squash": 1,
+      "independent_read": 3,
+      "merge_grant": 1,
+      "merge_revoke": 1,
+      "read_grant": 5,
+      "ready_grant": 1,
+      "ready_mutation": 1,
+      "ready_revoke": 1,
+      "write_pr_read": 2
+    },
+    "id": 1,
+    "native_run": "01a7c85c-6755-4a20-b53c-dcc05a1249e8",
+    "polls": 12,
+    "run_id": "ea523e7b-30a3-4697-bbba-45d0a45b18cc"
+  }
+}

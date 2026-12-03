@@ -8,7 +8,7 @@ covers:
   - apps/gateway/{app/Domain/Gateway/GatewayCacheStore.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/*add_release_inputs_to_nodes.php,resources/sigstore/trusted_root.json}
   - "{apps/gateway/app/Actions/Fleet/*Rollout*.php,apps/gateway/app/Actions/Fleet/AdmitFleetCliAction.php,apps/gateway/app/Actions/Fleet/ContinueReleaseFleetAction.php}"
   - apps/gateway/app/**/GatewayReleases/**
-  - apps/gateway/app/**/*GatewayRelease*.php
+  - "{apps/gateway/app/**/*GatewayRelease*.php,spikes/laravel-rust-queue/src/families/instance_fleet/reboot.rs}"
   - apps/gateway/{app/Domain/Nodes/NodeUpdat*.php,app/Data/Nodes/NodeUpdatingData.php,app/Domain/Fleet/**,app/Infrastructure/Fleet/**,app/Data/Fleet/**,config/fleet.php}
 ---
 
@@ -348,6 +348,10 @@ sudo /usr/local/libexec/orbit-gateway-rollback [<old-id>]
 
 It runs the container rollback phases directly using Incus and Caddy without touching Swamp or Gateway records. To resume an interrupted container handover or rollback, run `sudo /usr/local/libexec/orbit-gateway-rollback --recover`. Once the Gateway answers again, reconcile Swamp workflows with `orbit gateway:release:deploy <full-sha> --reconcile` (if a reconcile lease is stranded in `/var/lib/orbit/gateway-release-switch/reconcile`, clear it with `sudo /usr/local/libexec/orbit-gateway-release-phase reconcile-end <sha> <operation-id>` after confirming the run stopped).
 
+On an adopted Gateway, a Swamp load holds a host publication lease from before checkout through grant writes and reload verification. Offline recovery and retained-release checks wait while that lease exists. If cancellation strands the lease, confirm that the recorded Swamp run and its writers have stopped. Read the Operation ID, SHA, Swamp run ID and serving flag in that order from `/var/lib/orbit/gateway-release-switch/publication`. Then run `sudo /usr/local/libexec/orbit-gateway-release-phase end-load <sha> <operation-id> <run-id> <serving>`. For a serving reconciliation, clear its reconciliation lease afterward.
+
+Before installing the dispatcher and serving the updated load workflow, quiesce release admission and drain existing loads, including any load that already passed the old target check. Resume admissions after both the dispatcher and workflow are installed.
+
 On a host PHP-FPM Gateway, run:
 
 ```bash
@@ -481,6 +485,8 @@ Extensions can register release follow-up phases beside `fleet` (for example `ai
 
 ### Rollout set and order
 
+Fleet Rollout, Fleet CLI Converge, and Node Converge share a per-Node publication lease. Drain work admitted by the previous Gateway before enabling the lease on a serving Gateway.
+
 `fleet.rollout` includes every `active` managed Linux Node (with a WireGuard address and pinned SSH host key) that holds at least one active role other than `gateway` and a record-only role such as `agent` and is not the serving Gateway host. Roleless and macOS Nodes stay out and update via `orbit self-update`. The serving Gateway joins the verified release pass last for its own agent and workload roles.
 
 Nodes run one at a time in lowest-risk order (a Node with multiple roles joins its highest-risk group, ordered by Node ID inside each group):
@@ -528,7 +534,7 @@ Each Node runs three Ansible phases (`drain`, `reboot`, `check`) from the Swamp 
 
 On a container Gateway, `drain` stops the scheduler timer and a running `schedule:run` in live. The timer stays enabled, so live starts it at boot, and `check` waits for it to be active. A host Gateway drains and checks its `schedule-work` Process unit, or `orbit-gateway-schedule.service` when that Process does not exist. When the pass undoes a drain, it starts the serving container's timer again before it resumes Horizon, so a Horizon that fails to resume leaves the scheduler running.
 
-A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
+A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_cut`, `fleet.reboot_drain_failed`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
 
 Every 5 minutes, the Gateway confirms `scheduled` Swamp Node reboots via agent `metrics` uptime and raises `reboot_unconfirmed` after 30 minutes without a new boot. Doctor reports `node.reboot_due` and raises `reboot_overdue` when a Node stays reboot-due for more than 3 days (even with a reboot hold).
 

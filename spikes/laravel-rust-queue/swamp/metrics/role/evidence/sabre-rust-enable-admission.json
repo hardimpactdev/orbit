@@ -1,0 +1,34 @@
+{
+  "case_id": "metrics-role-rust-enable-admission",
+  "run_id": "ad9087a9-55a1-419f-afa1-3e8b35a52c9c",
+  "workflow": "metrics-role-paired",
+  "mode": "rust",
+  "verified_at": "2026-12-02T23:54:28Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "fixture": {
+    "private_worker_socket_ready": true,
+    "worker_metrics_enable_and_disable_plans_advertised": true,
+    "receipt_consumer_ready": true,
+    "executor_capabilities_ready": true
+  },
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "owner": "rust",
+      "prometheus_configuration_mode": "0644",
+      "container_readiness_reached": false,
+      "terminal_status": "failed",
+      "error_code": "operation.native_failed"
+    },
+    "metrics.disable": {
+      "reached": false
+    },
+    "stock_leg_selected": false
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

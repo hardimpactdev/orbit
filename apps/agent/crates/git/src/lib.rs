@@ -22,10 +22,14 @@ mod blob;
 mod bundle;
 mod checkout;
 mod config;
+mod cleanup;
+pub use cleanup::cleanup_entry;
 mod export;
 mod fetch;
 mod history;
+mod push;
 mod read;
+mod ref_move;
 mod reference;
 #[cfg(test)]
 mod tests;
@@ -43,12 +47,17 @@ use serde::Deserialize;
 pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
-pub use config::config_ensure;
+pub use config::{config_ensure, config_read, IdentityPresent};
 pub use export::{bind_export, export_scan};
-pub use fetch::fetch;
+mod tree;
+
+pub use fetch::{fetch, fetch_with_private};
 pub use history::{history_read, history_shape_refused};
+pub use push::ref_push;
 pub use read::worktree_read;
+pub use ref_move::guarded_branch_rename;
 pub use reference::ref_ensure;
+pub use tree::tree_read;
 
 const GIT: &str = "/usr/bin/git";
 const HEAD_PROGRAM: &str = "/usr/bin/head";
@@ -86,6 +95,11 @@ impl Failure {
             unresolved: false,
             detail: redact(&detail.into(), &[]),
         }
+    }
+
+    /// A temporary helper bind could not be changed under its verified guest identity.
+    pub fn from_guest_bind() -> Self {
+        Self::new("git.checkout_refused", "could not change the guarded rename helper device")
     }
 
     fn unresolved(mut self) -> Self {
@@ -127,12 +141,30 @@ pub(crate) fn invalid(detail: impl Into<String>) -> Failure {
     Failure::new("git.input_invalid", detail)
 }
 
+/// A non-root identity for a Git command on the Node.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostUser {
+    uid: u32,
+    gid: u32,
+}
+
+impl HostUser {
+    pub(crate) fn apply(&self, system: &NodeSystem, at: Option<&At>) -> Result<NodeSystem, Failure> {
+        if at.is_some() || self.uid == 0 || self.gid == 0 {
+            return Err(invalid("user names one non-root account on the Node and takes no at"));
+        }
+        Ok(system.as_user(self.uid, self.gid))
+    }
+}
+
 /// The host this family runs on: Git itself and the executor's blob cache.
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     blobs: PathBuf,
     /// The instance Git runs in, when the order names `at`.
     guest: Option<Guest>,
+    guest_bind: Option<GuestBind>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
@@ -141,7 +173,7 @@ pub struct NodeSystem {
     /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
     home: Option<String>,
     /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
-    identity: Option<(u32, u32)>,
+    pub(crate) identity: Option<(u32, u32)>,
     /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stdout_limit: Option<usize>,
     /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
@@ -169,6 +201,16 @@ pub struct NodeSystem {
 pub(crate) struct ReadRecord {
     pub(crate) relative: PathBuf,
     pub(crate) identity: Option<(u32, u32)>,
+}
+
+/// A host checkout account, pinned by its current passwd entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostAccount {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -386,6 +428,9 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
 }
 
+/// Conditionally update the temporary read-only device for a verified guest.
+pub type GuestBind = fn(&serde_json::Value, &serde_json::Value) -> Result<u32, Failure>;
+
 impl NodeSystem {
     /// A system that reads blobs from this cache folder.
     #[must_use]
@@ -393,6 +438,7 @@ impl NodeSystem {
         Self {
             blobs: blobs.into(),
             guest: None,
+            guest_bind: None,
             deadline: None,
             settings: Vec::new(),
             home: None,
@@ -410,6 +456,13 @@ impl NodeSystem {
             #[cfg(test)]
             fail_at: None,
         }
+    }
+
+    /// Permit the fixed guarded-rename helper to mount its verified executable.
+    #[must_use]
+    pub fn with_guest_bind(mut self, bind: GuestBind) -> Self {
+        self.guest_bind = Some(bind);
+        self
     }
 
     /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
@@ -633,6 +686,35 @@ impl NodeSystem {
         budget_ms: Option<u64>,
     ) -> Result<Self, Failure> {
         self.targeted_since(at, budget_ms, Instant::now())
+    }
+
+    pub(crate) fn checkout_account(
+        &self,
+        account: Option<&HostAccount>,
+        at: Option<&At>,
+    ) -> Result<Self, Failure> {
+        let Some(account) = account else { return Ok(self.clone()) };
+        let valid = !account.name.is_empty() && account.name.len() <= 32
+            && !account.name.starts_with('-')
+            && account.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if at.is_some() || !valid || [0, u32::MAX].contains(&account.uid) || [0, u32::MAX].contains(&account.gid) {
+            return Err(invalid("checkout account"));
+        }
+        path(&account.home, "checkout account home")?;
+        let argv = [TIMEOUT, "5", GETENT, "passwd", "--", account.name.as_str()]
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let held = self.capped(4096).limit_stderr(1024).exec(&argv, &[], &[])?;
+        let passwd = std::str::from_utf8(&held.stdout).ok().filter(|_| held.code == Some(0));
+        let fields = passwd.map(|line| line.trim_end_matches('\n').split(':').collect::<Vec<_>>());
+        let Some(fields) = fields.filter(|fields| fields.len() == 7) else {
+            return Err(Failure::new("git.account_changed", "the pinned host checkout account was not found"));
+        };
+        if fields[0] != account.name || fields[2].parse::<u32>().ok() != Some(account.uid)
+            || fields[3].parse::<u32>().ok() != Some(account.gid) || fields[5] != account.home
+        {
+            return Err(Failure::new("git.account_changed", "the pinned host checkout account changed"));
+        }
+        Ok(self.as_user(account.uid, account.gid))
     }
 
     /// [`Self::targeted`], with the budget counted from `since`: the moment the order's work began.
@@ -1377,11 +1459,24 @@ impl NodeSystem {
         env: &[(String, String)],
         _stdin: &[u8],
     ) -> Result<Ran, Failure> {
-        use std::os::unix::process::CommandExt as _;
         #[cfg(test)]
         if let Some(script) = &self.script {
             return script.answer(argv, env);
         }
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
+        self.exec_with_file(program, arguments, env, None)
+    }
+
+    fn exec_with_file(
+        &self,
+        program: &str,
+        arguments: &[impl AsRef<std::ffi::OsStr>],
+        env: &[(String, String)],
+        inherited: Option<&OwnedFd>,
+    ) -> Result<Ran, Failure> {
+        use std::os::unix::process::CommandExt as _;
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1391,9 +1486,6 @@ impl NodeSystem {
                 "the order's budget is spent",
             ));
         }
-        let (program, arguments) = argv
-            .split_first()
-            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
         let mut command = Command::new(program);
         if program != INCUS {
             command.env_clear();
@@ -1408,10 +1500,22 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some((uid, gid)) = self.identity {
-            // SAFETY: `pre_exec` runs `drop_to` in the child after `fork` and before `exec`. It only sets that child's ids.
+        let identity = self.identity;
+        let inherited = inherited.map(AsRawFd::as_raw_fd);
+        if inherited.is_some() || identity.is_some() {
+            // SAFETY: this changes descriptor flags and identities only in the child before exec.
             unsafe {
-                command.pre_exec(move || drop_to(uid, gid));
+                command.pre_exec(move || {
+                    if let Some(fd) = inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if let Some((uid, gid)) = identity {
+                        drop_to(uid, gid)?;
+                    }
+                    Ok(())
+                });
             }
         }
         let mut child = command.spawn().map_err(|error| {
@@ -2426,24 +2530,30 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
         // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
         // bounded branch and stash lists, and stash entries left out.
-        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
+        (6, "git.fetch", &["git.host_account"]),
+        (6, "git.checkout", &["git.checkout.lock_worktree", "git.checkout.guard_head"]),
+        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.others_page", "git.worktree.index_flags", "git.worktree.head_tree", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
         // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
         // `not_remotes`, `skip`, and `tips_refs` with blob lists.
         (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
         // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
         (8, "git.fetch", &["git.fetch.objects_only"]),
+        (8, "git.bundle.ensure", &["git.bundle.from_guest"]),
+        (8, "git.ref.push", &["git.ref.push_stable_base"]),
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),
         // `git.checkout` takes `recreate` and `excludes_file` on a clean; `git.worktree.read` takes `excludes_file`.
         (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clean_excludes"]),
-        (8, "git.worktree.read", &["git.worktree.excludes_file"]),
+        (8, "git.worktree.read", &["git.worktree.excludes_file", "git.worktree.source_identity", "git.worktree.host_user"]),
         // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
         (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        (8, "git.checkout", &["git.checkout.guarded_rename"]),
         // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
-        (8, "git.fetch", &["git.fetch.init"]),
+        (8, "git.fetch", &["git.fetch.init", "git.fetch.host_user", "git.fetch.private_credential", "git.fetch.tracking_heads"]),
+        (8, "git.checkout", &["git.checkout.host_user"]),
         // `git.config.ensure` takes `scope: file` and removes one key's values from that file.
-        (8, "git.config.ensure", &["git.config.file"]),
+        (8, "git.config.ensure", &["git.config.file", "git.config.file_origin"]),
         // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
         // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
         (8, "git.worktree.read", &["git.at_overridden_keys"]),

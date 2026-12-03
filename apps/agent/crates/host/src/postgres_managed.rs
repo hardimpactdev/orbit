@@ -421,6 +421,14 @@ pub(crate) fn within<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, Failure> {
+    within_or(deadline, work, query_failed)
+}
+
+pub(crate) fn within_or<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, Failure>>,
+    timed_out: impl FnOnce() -> Failure,
+) -> Result<T, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -428,7 +436,7 @@ pub(crate) fn within<T>(
     runtime.block_on(async {
         tokio::time::timeout_at(deadline.into(), work)
             .await
-            .map_err(|_| query_failed())?
+            .map_err(|_| timed_out())?
     })
 }
 

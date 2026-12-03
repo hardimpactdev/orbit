@@ -215,15 +215,15 @@ async fn admit(
         keyed = Some((key, fingerprint));
     }
 
-    let mut intent = match validate(&connection) {
-        Ok(input) => input,
-        Err(answer) => return Ok(answer),
-    };
     let Some(node) = connection
         .node_id
         .filter(|_| connection.driver == candidate.driver)
     else {
         return Ok(outside_scope());
+    };
+    let mut intent = match validate(&connection) {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
     };
     let (Some(server), Some(process), Some(name), Some(database), Some(ciphertext)) = (
         connection.server_id,

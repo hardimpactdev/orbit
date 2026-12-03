@@ -6,6 +6,8 @@ namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
+use App\Domain\Instances\RustInstanceFleet;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
@@ -68,8 +70,11 @@ final readonly class Engine
         if ($rustSync) {
             $definition->publishRustCredential($operation, $this->bus);
         }
-        $rustPlan = $rustSync ? TaskSyncEngineFlow::RustPlan
-            : RustHostControl::admittedPlan($operation);
+        $rustPlan = match (true) {
+            $rustSync => TaskSyncEngineFlow::RustPlan,
+            $bind !== null && RustInstanceDestroy::binds($operation) => RustInstanceDestroy::Plan,
+            default => RustHostControl::admittedPlan($operation),
+        };
         DB::transaction(function () use ($operation, $specs, $bind, $rustPlan): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
@@ -625,8 +630,9 @@ final readonly class Engine
             return true;
         }
         $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
+            || RustInstanceDestroy::owns($operation)
             || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));
-        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation)) {
+        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation) && ! RustInstanceFleet::projects($operation)) {
             return false;
         }
         if (! $operation->status->terminal()) {

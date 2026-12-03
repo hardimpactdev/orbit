@@ -9,6 +9,7 @@ use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteHostSteps;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\MetricsFootprint;
+use App\Infrastructure\Metrics\PrometheusConfigRenderer;
 use App\Models\NodeRole;
 use App\Support\ValidatedData;
 use SensitiveParameter;
@@ -48,7 +49,7 @@ final readonly class RustMetricsEnableAdmission
                 'file.create_if_absent', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure', 'file.private.match',
                 'file.read', 'file.sealed.ensure', 'http.probe', 'package.ensure', 'package.read', 'systemd.manager.ensure',
                 'systemd.unit.ensure', 'systemd.unit.restart', 'tls.ensure_csr', 'ufw.ensure_rule',
-            ], ['docker.container.expected_id', 'file.private.match_numeric_owner', 'file.sealed.ensure_numeric_owner',
+            ], ['docker.container.expected_id', 'docker.promtool.validate_rules', 'file.private.match_numeric_owner', 'file.sealed.ensure_numeric_owner',
                 'package.ensure_verify_only', 'systemd.manager.ensure_files', 'tls.csr_input', 'ufw.ensure_rule_untagged_input'])) {
             return null;
         }
@@ -110,7 +111,8 @@ final readonly class RustMetricsEnableAdmission
         $digest = hash('sha256', $files[$prometheus]);
         $prepare['stage-prometheus'] = RustReceiptPlan::createFile($candidate, $files[$prometheus]);
         $prepare['validate-prometheus'] = self::step('docker.promtool.validate', [
-            'name' => 'orbit-metrics-check-'.$assignment->id, 'image' => $pinned['services'][0]['image'], 'path' => $candidate, 'timeout_seconds' => 30,
+            'name' => 'orbit-metrics-check-'.$assignment->id, 'image' => $pinned['services'][0]['image'], 'path' => $candidate,
+            'rules_path' => PrometheusConfigRenderer::HostPoolRulesPath, 'timeout_seconds' => 30,
         ]);
         $prepare['publish-prometheus'] = self::step('file.ensure', [
             'state' => 'file', 'path' => $prometheus, 'source_path' => $candidate, 'source_sha256' => $digest,
@@ -216,7 +218,7 @@ final readonly class RustMetricsEnableAdmission
     private static function reload(string $nonce, array $units): array
     {
         return self::step('systemd.manager.ensure', ['reloaded' => true, 'budget_ms' => 30_000,
-            'files' => ['nonce' => $nonce, 'marker' => '/var/lib/orbit/executor/metrics-systemd.marker', 'units' => $units]]);
+            'files' => ['nonce' => substr(hash('sha256', $nonce), 0, 32), 'marker' => '/var/lib/orbit/executor/metrics-systemd.marker', 'units' => $units]]);
     }
 
     /** @return array<string,mixed> */

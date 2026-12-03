@@ -74,17 +74,23 @@ def settle(operation, kind):
 
 
 prior = index()
+detect_started = time.monotonic()
 detect = request("projects/32/maintenance/inspect", 202, {}, "proof-detect")["id"]
 detect_run, detect_result = settle(detect, "project.detect")
+detect_duration_ms = round((time.monotonic() - detect_started) * 1000)
+observe_started = time.monotonic()
 observe = int(subprocess.check_output(
     ["php", str(bundle / "scenario.php"), "observe", str(base)], timeout=15, text=True,
 ))
 observe_run, observe_result = settle(observe, "project.observe")
+observe_duration_ms = round((time.monotonic() - observe_started) * 1000)
 current = index()
 assert current["publication_id"] != prior["publication_id"]
 assert current["batch_pr"]["checked_at"] > prior["batch_pr"]["checked_at"]
+merge_started = time.monotonic()
 merge = request("projects/32/pr-merge", 202, {"pull_request": 42, "head_sha": "b" * 40}, "proof-merge")["id"]
 merge_run, merge_result = settle(merge, "project.pr_merge")
+merge_duration_ms = round((time.monotonic() - merge_started) * 1000)
 assert merge_result == {"pull_request_number": 42, "head_sha": "b" * 40, "merged": True, "merge_sha": "c" * 40}
 with sqlite3.connect(base / "gateway.sqlite") as db:
     assert db.execute("select source_commit from project_inspections where project_id=32").fetchone()[0] == "b" * 40
@@ -95,6 +101,7 @@ for event, total in {"head_read": 1, "tree_read": 1, "watched_pr_read": 1, "writ
     assert events.count(event) == total, (event, events.count(event))
 print(json.dumps({
     "owner": owner,
+    "duration_ms": {"detect": detect_duration_ms, "observe": observe_duration_ms, "pr_merge": merge_duration_ms},
     "native_runs": {"detect": detect_run, "observe": observe_run, "pr_merge": merge_run},
     "findings_refreshed": True,
     "public": {"detect": detect_result, "observe": observe_result, "pr_merge": merge_result},

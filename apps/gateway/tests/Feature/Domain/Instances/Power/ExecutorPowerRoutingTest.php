@@ -13,6 +13,7 @@ use App\Domain\Instances\Deployment\InstanceDeployProjection;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\NestedFleetIntent;
+use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\ExecutorWake;
@@ -22,6 +23,7 @@ use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Executor\ExecutorReply;
@@ -41,6 +43,7 @@ use App\Jobs\Operations\RereadExecutorJournal;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Queue;
@@ -150,6 +153,39 @@ it('projects a signed sleep and keeps its engine for the wake after disabling ne
     Queue::assertNotPushed(StartAdmittedSwampRun::class);
     config(['orbit.executor.power_enabled' => false]);
     expect(app(InstanceWake::class)->admitDeferred($instance, 'conn', null)->input[ExecutorPowerIntent::Managed])->toBeTrue();
+});
+
+it('refuses to freeze a scheduled guest when managed executor power is disabled', function (): void {
+    $instance = managedPowerFixture();
+    $runtime = $instance->runtime()->firstOrFail();
+    $runtime->update(['power_state' => InstanceRuntimePowerState::Running]);
+    Schedule::query()->create([
+        'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+        'name' => 'scheduled-work', 'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60,
+        'status' => 'active', 'desired_timer_state' => 'enabled', 'trigger' => 'container',
+    ]);
+    config(['orbit.executor.power_enabled' => false]);
+
+    expect(fn () => app(ContainerSchedulePower::class)->admit('sleep', $instance, $runtime, [], 'cli', null))
+        ->toThrow(ResourceOperationException::class, 'Managed executor power is required');
+    expect(Operation::query()->where('kind', InstanceSleep::Kind)->exists())->toBeFalse();
+});
+
+it('keeps lifecycle ownership for a receipt-bound freeze after disabling new signed power admissions', function (): void {
+    $instance = managedPowerFixture();
+    $runtime = $instance->runtime()->firstOrFail();
+    $runtime->update(['power_state' => InstanceRuntimePowerState::Stopped]);
+    $sleep = Operation::query()->create([
+        'kind' => InstanceSleep::Kind, 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+        'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'frozen'],
+    ]);
+    config(['orbit.executor.power_enabled' => false]);
+
+    expect(ExecutorPowerIntent::action($sleep))->toBeNull()
+        ->and(ExecutorPowerIntent::lifecycle($instance, $runtime))->toBe([
+            'signed_power' => true, 'executor_lifecycle_phase' => 'resume',
+        ]);
 });
 
 it('projects the residual-memory safety stop as stopped, with no frozen plan for the next wake', function (): void {
@@ -284,6 +320,33 @@ it('signs a headless wake without relaxing a web Instance readiness check', func
             // A web wake carries its readiness bound to the executor; a headless one probes nothing.
             ->and($payload['input'] ?? null)->toBe($web === null ? null : ['web' => ['ready_seconds' => 30]]);
     }
+});
+
+it('queues the Rust stopped Wake on the same held Operation only once', function (): void {
+    $instance = managedPowerFixture();
+    $wake = app(InstanceWake::class)->admitDeferred($instance, 'conn', null);
+    $hold = $wake->lock_key;
+    $start = $wake->state['executor_native_swamp_start'];
+    $receipt = ['status' => 'failed', 'code' => 'instance.container_stopped', 'action' => 'wake',
+        'target' => (string) $instance->id, 'operation' => (string) $wake->id];
+    $wake->forceFill(['status' => OperationStatus::Running, 'executor_result' => $receipt,
+        'state' => [...$wake->state, 'swamp_run_id' => 'engine-'.$wake->id,
+            'engine' => ['owner' => 'rust', 'wake_boot_pending' => true]]])->save();
+
+    $settlement = app(RustInstanceSettlement::class);
+    $settlement->apply($wake->id, InstanceWake::Kind);
+    $settlement->apply($wake->id, InstanceWake::Kind);
+
+    expect($hold)->not->toBeNull()
+        ->and($wake->refresh()->lock_key)->toBe($hold)
+        ->and($wake->status)->toBe(OperationStatus::Queued)
+        ->and($wake->executor_result)->toBe($receipt)
+        ->and($wake->state)->not->toHaveKey('swamp_run_id')
+        ->and($wake->state['engine'])->not->toHaveKey('wake_boot_pending')
+        ->and($wake->state[ExecutorWake::Recovery])->toBeTrue()
+        ->and($wake->state['swamp_start'])->toBe($start);
+    Queue::assertPushed(StartAdmittedSwampRun::class, 1);
+    expect(Queue::pushed(StartAdmittedSwampRun::class)->sole()->operationId)->toBe($wake->id);
 });
 
 it('hands a wake that found its container stopped to the Swamp boot and signs only a fresh order for the bound run', function (): void {

@@ -1,7 +1,7 @@
 id: 41863c02-74ad-410d-a554-a57032161e0d
 name: stock-gateway-release
 version: 1
-description: Stock PHP proof scaffold for retained-recovery-protocol-refusal.
+description: Paired proof for retained-recovery-protocol-refusal, run once per Gateway owner.
 inputs:
   type: object
   properties:
@@ -18,7 +18,7 @@ jobs:
       inputs:
         env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" create'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" create'
 - name: check
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
@@ -29,7 +29,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" before'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" before'
   - name: assert-before
     dependsOn: [{step: before, condition: *ok}]
     task:
@@ -47,7 +47,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" request'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" request'
   - name: assert-request
     dependsOn: [{step: request, condition: *ok}]
     task:
@@ -65,14 +65,15 @@ jobs:
       inputs:
         env: *fixture
         timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" terminal'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" terminal'
   - name: assert-terminal
     dependsOn: [{step: terminal, condition: *ok}]
     task:
       type: assert
       expr: >-
         "failed_build_the_release" in steps.terminal.outputs.stdout.trim().split("\n") &&
-        "prepare_recovery_incompatible" in steps.terminal.outputs.stdout.trim().split("\n")
+        "phase=prepare" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "code=gateway.release_recovery_incompatible" in steps.terminal.outputs.stdout.trim().split("\n")
       message: retained-recovery-protocol-refusal terminal observations did not match.
       severity: high
   - name: observe
@@ -83,7 +84,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" observe'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" observe'
   - name: assert-observe
     dependsOn: [{step: observe, condition: *ok}]
     task:
@@ -91,6 +92,7 @@ jobs:
       expr: >-
         "prior_live_sha_and_units_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
         "retained_old_still_stopped" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "no_preparation_or_switch" in steps.observe.outputs.stdout.trim().split("\n") &&
         "no_activation_publication_migration_token_or_fleet_enqueue" in steps.observe.outputs.stdout.trim().split("\n")
       message: retained-recovery-protocol-refusal observe observations did not match.
       severity: high
@@ -106,7 +108,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/gateway-release "$FIXTURE" cleanup'
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" cleanup'
   - name: assert-empty
     dependsOn: [{step: cleanup, condition: *ok}]
     task:

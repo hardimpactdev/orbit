@@ -52,15 +52,56 @@ jobs:
             tar -C "$dir/published" -cf - . | fx target -- bash -c "$(cat "$BUNDLE/route/publish-prior")"
             before=$(site secondary.parity.test)
             sibling_before=$(site sibling.parity.test)
-            response=$(request -w '\n%{http_code}' -X DELETE -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
-              -d '{}' "$url/routes/2")
+            submit() {
+              request -w '\n%{http_code}' -X DELETE -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
+                -d '{}' "$url/routes/2"
+            }
+            # Hold the target's publication lock until the running replay returns.
+            fx target -- timeout 45 bash -ec '
+              exec 9>/etc/caddy/.orbit-publish.lock
+              flock -x 9
+              touch /run/route-replay-held
+              until test -e /run/route-replay-release; do sleep .1; done
+            ' >/dev/null &
+            publication_lock=$!
+            for attempt in {1..100}; do
+              if fx target -- test -e /run/route-replay-held; then break; fi
+              sleep .1
+            done
+            fx target -- test -e /run/route-replay-held
+            response=$(submit)
             status=$(tail -n1 <<<"$response")
             test "$status" = 202 || { jq -c '{status: $status, error: .error.code}' --arg status "$status" <<<"$(sed '$d' <<<"$response")"; exit 1; }
             admitted=$(sed '$d' <<<"$response")
             id=$(jq -er '.data.id' <<<"$admitted")
             [[ $id =~ ^[0-9]+$ ]]
             admission=$(jq -c --argjson status "$status" '[$status,.data.status,.data.kind]' <<<"$admitted")
+            assert_replay() {
+              local response expected=$1
+              response=$(submit)
+              local status body
+              status=$(tail -n1 <<<"$response")
+              body=$(sed '$d' <<<"$response")
+              if [[ $status != 202 ]] || ! jq -e --argjson id "$id" --arg expected "$expected" '
+                .data.id == $id and .data.status == $expected
+              ' <<<"$body" >/dev/null; then
+                jq -c --arg http "$status" --arg expected "$expected"                   '{http: $http, phase: $expected, status: .data.status, error: .error.code}' <<<"$body" >&2
+                return 1
+              fi
+            }
             deadline=$((SECONDS + 120))
+            while (( SECONDS < deadline )); do
+              running=$(request "$url/operations/$id" | jq -er '.data.status')
+              [[ $running == queued ]] || break
+              sleep .1
+            done
+            if [[ $running != running ]]; then
+              jq -c '{phase: "await-running", status: .data.status, error: .data.error_code}' <<<"$(request "$url/operations/$id")" >&2
+              exit 1
+            fi
+            assert_replay running
+            fx target -- touch /run/route-replay-release
+            wait "$publication_lock"
             while (( SECONDS < deadline )); do
               show=$(request "$url/operations/$id")
               if jq -e '.data.status | IN("succeeded","failed","cancelled","interrupted")' <<<"$show" >/dev/null; then break; fi
@@ -70,8 +111,9 @@ jobs:
             if [[ $owner != "$BACKEND" ]]; then echo "engine owner: ${owner:-unbound}" >&2; exit 1; fi
             terminal=$(jq -c '.data | {kind,status,result,error_code}' <<<"$show")
             if ! jq -e '.status == "succeeded"' <<<"$terminal" >/dev/null; then
-              sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code,substr(error_detail,1,160) FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
+              sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
             fi
+            assert_replay succeeded
             after=$(site secondary.parity.test)
             sibling_after=$(site sibling.parity.test)
             catalog=$(sqlite3 -cmd '.timeout 5000' -json "$db" 'SELECT domain, publication, status FROM routes ORDER BY domain')

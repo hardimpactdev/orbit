@@ -8,13 +8,14 @@ use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\DatabaseConnections\DatabaseDriver;
+use App\Domain\DatabaseConnections\RustDatabaseScope;
 use App\Domain\DatabaseServers\DatabaseServerProcess;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Processes\ProcessSpecification;
 use App\Domain\Processes\ProcessTargetResolver;
+use App\Domain\Schedules\RustScheduleCron;
 use App\Http\Requests\Activities\ListActivitiesRequest;
-use App\Http\Requests\DatabaseConnections\ImportDatabaseConnectionRequest;
 use App\Http\Requests\DatabaseConnections\StoreDatabaseConnectionRequest;
 use App\Http\Requests\DatabaseConnections\StoreDatabaseUserRequest;
 use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
@@ -31,7 +32,6 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
-use App\Models\DatabaseConnection;
 use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Schedule;
@@ -73,8 +73,43 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if ($family === 'database_import') {
-            return $this->forward($request, 'database', $socket, ['file' => app(ImportDatabaseConnectionRequest::class)->dumpFile()]);
+        if (in_array($family, ['database_server', 'database_server_create'], true)) {
+            $reply = $this->forward($request, $family, $socket);
+            // These declines are returned before Rust admits the operation.
+            if ($reply->getStatusCode() === 409 && in_array($request->attributes->get('orbit.error_code'), [
+                'database.candidate_scope_unavailable', 'database.executor_unavailable',
+            ], true)) {
+                $request->attributes->remove('orbit.error_code');
+                $request->attributes->remove('orbit.error_message');
+
+                return $next($request);
+            }
+
+            return $reply;
+        }
+
+        if (in_array($family, ['database', 'database_import'], true)) {
+            return app(HandleOperationIdempotency::class)->handle(
+                $request, function (Request $request) use ($route, $socket, $next): Response {
+                    $input = RustDatabaseScope::input($route);
+                    if ($input === null) {
+                        return $next($request);
+                    }
+
+                    $reply = $this->forward($request, 'database', $socket, $input === [] ? null : $input);
+                    // The listener emits this only from pre-admission checks, before it records any Operation.
+                    if ($reply->getStatusCode() === 422 && in_array($request->attributes->get('orbit.error_code'), [
+                        'database.candidate_scope_unsupported', 'database.candidate_scope',
+                    ], true)) {
+                        $request->attributes->remove('orbit.error_code');
+                        $request->attributes->remove('orbit.error_message');
+
+                        return $next($request);
+                    }
+
+                    return $reply;
+                },
+            );
         }
 
         if ($family === 'database_create') {
@@ -117,19 +152,13 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if ($family === 'database' && $route->named('database:destroy')
-            && DatabaseConnection::query()->where('slug', $route->originalParameter('database_connection'))
-                ->whereNull('database_server_id')->exists()) {
-            return $next($request);
-        }
-
-        if ($family === 'route' && $route->named('route:target:set')) {
+        if ($family === 'route') {
             return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket));
         }
 
         if ($family === 'schedule') {
             $schedule = $route->parameter('schedule');
-            if (! $route->named('schedule:disable') || ! $schedule instanceof Schedule || $schedule->target_type !== Node::class) {
+            if (! $route->named('schedule:disable') || ! $schedule instanceof Schedule || $schedule->target_type !== Node::class || RustScheduleCron::owns($schedule)) {
                 return $next($request);
             }
 

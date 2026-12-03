@@ -297,3 +297,23 @@ it('signs the held reboot assessment reads for the selected Node', function (str
     'marker time' => ['file.stat', ['path' => '/var/run/reboot-required']],
     'failed units' => ['systemd.unit.failed_list', ['timeout_seconds' => 4]],
 ]);
+
+it('signs the Ingress probe status mode and IPv4 interface rule with their routing terms intact', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $signer = new ExecutorOrderSigner($secret);
+    $probe = ['url' => 'https://ingress.example/', 'budget_ms' => 2000, 'method' => 'HEAD',
+        'status' => 'non5xx', 'resolve' => 'ingress.example:443:192.0.2.10', 'ca' => '/etc/ssl/certs/orbit.pem'];
+    $rule = ['action' => 'allow', 'interface_in' => 'orbit', 'source' => 'any', 'destination' => '10.253.0.12',
+        'port' => 'any', 'protocol' => 'any', 'comment' => 'orbit:wireguard-members', 'ensure' => 'present'];
+
+    foreach ([
+        [$signer->signRead(12, 'http.probe', '12', $probe), 'http.probe', 'read:12', $probe],
+        [$signer->signStep(executor_operation(), 12, 'target-member-trust', 'ufw.ensure_rule', '12', $rule),
+            'ufw.ensure_rule', '42:target-member-trust', $rule],
+    ] as [$order, $action, $operation, $input]) {
+        [$payload, $bytes, $signature] = executor_split($order->wire);
+        expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+            ->and($payload)->toMatchArray(['action' => $action, 'node' => '12', 'target' => '12', 'operation' => $operation])
+            ->and($payload['input'])->toBe($input);
+    }
+});

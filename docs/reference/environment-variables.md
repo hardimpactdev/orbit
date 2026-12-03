@@ -119,7 +119,9 @@ Orbit never merges into `.env.testing` and never deletes it (even after the Inst
 
 ### Production runtime refresh
 
-Development synchronization writes files only. Production synchronization refreshes the runtime on every request, even when `.env` is unchanged:
+On a development host checkout, synchronization writes files only. In a development container, a changed `.env` clears Laravel's config cache as the app account when PHP and `artisan` exist. Orbit then asks systemd to restart the running web and Process units.
+
+Production synchronization refreshes the runtime on every request, even when `.env` is unchanged:
 
 1. If the current release contains `bootstrap/cache/config.php`, Orbit runs `php artisan config:cache` as the Instance user. Uncached applications stay uncached, and a missing current release skips this step.
 2. Orbit reloads the Instance's PHP runtime (resetting OPcache).
@@ -168,7 +170,13 @@ Orbit generates a Laravel `APP_KEY` only during create or when import sees an em
 
 The Gateway's own `.env` file and local contributor tooling variables are completely separate from Instance environment variables; never set them in an Instance's `.env`. See [Gateway environment](/reference/gateway-environment) for the full Gateway variable reference, and each feature page for feature-specific Gateway settings ([Tasks](/reference/tasks#configuration), [Gateway queue](/reference/gateway-queue), [Gateway recovery](/reference/gateway-recovery), [Self-update](/reference/self-update#how-the-gateway-resolves-it), [Proof run](/cli/proof/run#the-execution-switch), [Project Documents](/reference/project-documents#restore-time-cleanup-gate), [Browser access](/reference/browser-access#web-app-development-server), and [Contributor guide](/contributor-guide#checks-that-need-no-network)).
 
+The PHP Index candidate uses `ORBIT_RUST_RECEIPT_PLANS` on the Gateway. Its guest build runs under the workspace account with the admitted PATH and home.
+
+When `ORBIT_RUST_RECEIPT_PLANS` includes `instance.finalize`, the Gateway checks worker and executor capability before selecting Rust for an eligible Conn reservation's default branch rename.
+
 The Gateway's development worker settings belong to its own environment file. See [Gateway Rust development sockets](/reference/gateway-environment#rust-development-sockets). The Route, engine, and WebSocket socket settings select their respective development listeners. [WebSocket registry admission](/reference/websocket-apps#rust-development-admission)
+
+In the Instance migration proofs, `DB_DATABASE` names the disposable Gateway SQLite file shared by PHP and the Rust worker during a run. Configure `ORBIT_RUST_RECEIPT_PLANS` in that Gateway's environment to select the cases under test. [Receipt-bound Instance plans](/reference/gateway-engine#receipt-bound-instance-plans-in-the-development-spike)
 
 For Gateway self-releases, `ORBIT_GATEWAY_RELEASES_KEEP` defaults to `3` (minimum `2`), always retaining the current release, previous release, and the build served by `web/current`. Each release build requires 1 GiB plus a copy of the database above a floor of 2 GiB and 10% free disk, retains the two newest [database snapshots](/reference/gateway-recovery#migrations-and-the-snapshot) (plus any paused snapshot), and verifies `/up` and Gateway status at `https://gateway.orbit` using `/etc/caddy/orbit-cert-current/root-ca.pem`.
 
@@ -222,7 +230,7 @@ Pulling ad-hoc edits from a Node during a write would overwrite stored intent wi
 
 ### Synchronization runs no framework
 
-Development synchronization must work before dependencies are installed, so it only writes files. Production PHP disables OPcache timestamp validation, so writing `.env` alone cannot activate a cached Laravel config. Production synchronization therefore rebuilds any existing config cache before reloading PHP and restarting opted-in Processes.
+Development synchronization works before dependencies are installed. A development container skips the Laravel cache clear when its app has no `artisan` file. Production PHP disables OPcache timestamp validation, so production synchronization rebuilds any existing config cache before reloading PHP and restarting opted-in Processes.
 
 ### The Node role decides isolation
 

@@ -11,8 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
 
-#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
-mod add;
+pub(crate) mod add;
 #[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
 mod base_inventory;
 mod inventory_receipt;
@@ -25,16 +24,17 @@ mod control_ssh;
 mod ssh_fixture_tests;
 pub(crate) mod agent_rekey;
 pub(crate) mod converge;
+pub(crate) mod role_relocate;
+mod role_relocate_dns;
 mod roles;
-#[allow(dead_code, reason = "removal candidate remains private until fleet qualification")]
-mod remove;
+pub(crate) mod remove;
 mod scope;
 pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[add::HANDLER, worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER, remove::HANDLER, role_relocate::worker::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {

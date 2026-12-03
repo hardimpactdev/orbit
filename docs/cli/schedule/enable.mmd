@@ -12,6 +12,8 @@ sequenceDiagram
   participant GW as Gateway<br/>Laravel API
   participant SW as Swamp<br/>serve on Node 209
   participant N as Target Node<br/>reached over ssh
+  %% lane EX icon=server pill=executes tone=amber
+  participant EX as Executor<br/>Node agent
   CLI->>GW: schedule:enable 7f3c…<br/>Schedule UUID
   %%> Command:
   %%> - `orbit schedule:enable 7f3c9a2e-41d0-4b8a-9c11-2f6e0d5b7a10`
@@ -22,6 +24,11 @@ sequenceDiagram
   %%> - after `schedule:create --no-start`, or for a copy that production preparation created disabled
   %%> Disable:
   %%> - `schedule:disable` is the same flow in reverse; see its own chart
+  alt running development container
+    GW->>EX: Enable and start timer
+    EX-->>GW: Confirm timer is active
+    GW-->>CLI: Operation result
+  else host or retained release Schedule
   Note over GW: Validate the Schedule<br/>Schedule 7f3c… · Instance 42
   %%> Requirements:
   %%> - your Node has an access grant to Node 12, which runs Instance 42
@@ -110,4 +117,5 @@ sequenceDiagram
       %%> - each fire becomes a task, with trigger `schedule`, recorded when it ends
       %%> - `last_run_at` and `last_run_status` of Schedule 7f3c… are set
     end
+  end
   end

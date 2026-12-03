@@ -9,9 +9,15 @@ id=$(( 800000000 + 16#${hex:0:7} ))
 name=instance-$id
 unit=$fixture.service
 project=orbit-instances
-image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
 read -r case_name step extra <<<"${SSH_ORIGINAL_COMMAND:-$*}"
-[[ $case_name =~ ^(sleep|wake)$ && -z $extra ]]
+[[ $case_name =~ ^(sleep|wake|wake-stopped|container-schedule|container-native)$ && -z $extra ]]
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+memory=128MiB
+if [[ $case_name == container-native ]]; then
+    # The nested development image already carries the agent account and Git.
+    image=59cca0c27e888b5539f033776ace24f2094b79bc21eab17a00ed706cf992cdf3
+    memory=384MiB
+fi
 exec 2>>"$base/driver.stderr"
 inc() { incus --project "$project" "$@"; }
 inside() {
@@ -30,27 +36,64 @@ case "$step" in
     setup)
         guests=$(inc list -f csv -c n)
         if grep -Fxq "$name" <<<"$guests"; then exit 1; fi
-        inc init "$image" "$name" --no-profiles --storage orbit-instances \
-            -c security.idmap.isolated=true -c limits.memory=128MiB \
+        placement=(--no-profiles --storage orbit-instances)
+        if [[ $case_name == wake-stopped ]]; then
+            placement=(--profile default)
+            image=orbit-instance
+        fi
+        inc init "$image" "$name" "${placement[@]}" \
+            -c security.idmap.isolated=true -c "limits.memory=$memory" \
             -c user.orbit.power-proof="$fixture" >"$base/incus.log" 2>&1
+        if [[ $case_name == container-native ]]; then
+            acl="schedule-proof-$hex"
+            incus --project default network acl create "$acl" --description "$fixture" >>"$base/incus.log" 2>&1
+            inc config device add "$name" eth0 nic network=orbitinst0 "security.acls=$acl" \
+                security.acls.default.egress.action=reject security.acls.default.ingress.action=reject >>"$base/incus.log" 2>&1
+        fi
         inc start "$name" >>"$base/incus.log" 2>&1
         for _ in {1..100}; do
-            ready=$(timeout 2 incus --project "$project" exec "$name" -- systemctl is-system-running || true)
-            [[ $ready == running || $ready == degraded ]] && break
+            if [[ $case_name == container-native ]]; then
+                ready=$(timeout 2 incus --project "$project" exec "$name" -- systemctl show basic.target -p ActiveState --value || true)
+                [[ $ready == active ]] && break
+            else
+                ready=$(timeout 2 incus --project "$project" exec "$name" -- systemctl is-system-running || true)
+                [[ $ready == running || $ready == degraded || ($case_name == wake-stopped && $ready == starting) ]] && break
+            fi
             sleep .5
         done
-        [[ $ready == running || $ready == degraded ]]
+        [[ $ready == active || $ready == running || $ready == degraded || ($case_name == wake-stopped && $ready == starting) ]]
+        if [[ $case_name == wake-stopped ]]; then
+            inc exec "$name" -- /bin/bash -s -- install <"$base/reboot-web"
+            for _ in {1..30}; do
+                if address=$(incus query "/1.0/instances/$name/state?project=$project" |
+                    python3 -c 'import ipaddress,json,sys
+entries=json.load(sys.stdin)["network"].get("eth0", {}).get("addresses", [])
+ips=[address["address"] for address in entries if address["family"] == "inet" and address["scope"] == "global"]
+assert len(ips) == 1 and ipaddress.IPv4Address(ips[0]) in ipaddress.IPv4Network("10.253.1.0/24")
+print(ips[0])'); then break; fi
+                sleep 1
+            done
+            [[ -n ${address:-} ]]
+            printf '%s\n' "$address" >"$base/address"
+            systemd-run --quiet --unit="$fixture-web.service" --property=RuntimeMaxSec=15min \
+                /usr/bin/python3 "$base/bridge.py" host "$base" "$address"
+            for _ in {1..20}; do
+                [[ ! -S $base/web.sock ]] || break
+                sleep .25
+            done
+            [[ -S $base/web.sock ]]
+        fi
         systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min \
             --property="WorkingDirectory=$base" --property="StandardOutput=append:$base/services.log" \
             --property="StandardError=append:$base/services.log" \
             unshare --net --mount -- "$base/services" "$base" "$id" "$case_name"
-        for _ in {1..180}; do
+        for _ in {1..360}; do
             [[ -f $base/ready ]] && break
             systemctl is-active --quiet "$unit" || break
             sleep .25
         done
         [[ -f $base/ready ]]
-        if [[ $case_name == wake ]]; then
+        if [[ $case_name == wake || $case_name == container-schedule ]]; then
             guest=$(incus query "/1.0/instances/$name/state?project=$project" | python3 -c 'import json,sys; pid=json.load(sys.stdin)["pid"]; assert pid > 0; print(pid)')
             inside ip link add pn type veth peer name ethproof
             inside ip link set ethproof netns "$guest"
@@ -76,13 +119,26 @@ case "$step" in
             done
             inside curl --noproxy "*" -fsS --max-time 1 http://10.253.99.2:8080/ >/dev/null
         fi
+        if [[ $case_name == container-* ]]; then
+            printf '%s\n' guest_ready
+        else
         inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
+        fi
+        ;;
+    schedule)
+        [[ $case_name == container-* ]]
+        inside python3 "$base/container-schedule.py" "$base" "$id" "$case_name" 2>>"$base/observe.log"
         ;;
     request-and-poll|observe)
         inside python3 "$base/observe.py" "$base" "$id" "$case_name" "$step" 2>>"$base/observe.log"
         ;;
     cleanup)
         failed=0
+        if [[ $(systemctl show "$fixture-web.service" -p LoadState --value) != not-found ]]; then
+            systemctl stop "$fixture-web.service" || failed=1
+            systemctl reset-failed "$fixture-web.service" 2>/dev/null || true
+        fi
+        [[ $(systemctl show "$fixture-web.service" -p LoadState --value) == not-found ]] || failed=1
         if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
             systemctl stop "$unit" || failed=1
         fi
@@ -103,6 +159,19 @@ case "$step" in
         volumes=$(inc storage volume list orbit-instances -f csv -c tn) || failed=1
         if grep -Fxq "$name" <<<"$guests" || grep -Fxq "container,$name" <<<"$volumes"; then
             failed=1
+        fi
+        if [[ $case_name == container-native ]]; then
+            acl="schedule-proof-$hex"
+            if incus --project default network acl show "$acl" >"$base/acl-check" 2>/dev/null; then
+                if grep -Fxq "description: $fixture" "$base/acl-check"; then
+                    incus --project default network acl delete "$acl" >/dev/null || failed=1
+                else
+                    failed=1
+                fi
+            fi
+            if incus --project default network acl show "$acl" >/dev/null 2>&1; then failed=1; fi
+            rm -rf -- "$base/native" || failed=1
+            [[ ! -e $base/native ]] || failed=1
         fi
         rm -rf -- "$base"/{gateway.sqlite*,orbit-data,orbit-etc,markers,run,home,storage,signing,websocket.json} || failed=1
         [[ ! -e $base/gateway.sqlite && ! -e $base/orbit-data && ! -e $base/markers ]] || failed=1

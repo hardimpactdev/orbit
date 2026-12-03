@@ -1,6 +1,121 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crypto_box::{aead::OsRng, SecretKey};
+use std::os::unix::fs::symlink;
+
+#[test]
+fn netns_ensure_recovers_an_owned_slot_after_a_failed_mount() {
+    let system = Fake::new();
+    fs::create_dir(system.path("/leases")).expect("protected parent");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    let owner = "a".repeat(64);
+    let mut order = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    let command = [
+        "/usr/bin/unshare".to_owned(),
+        format!("--net={}", system.path("/leases/probe/pin").display()),
+        "/usr/bin/true".to_owned(),
+    ];
+
+    for _ in 0..2 {
+        assert_eq!(netns_ensure(&system, &order).expect_err("no mount performed").code, "netns.ensure_failed");
+        assert!(system.path("/leases/probe/pin").is_file());
+    }
+    assert_eq!(system.ran.borrow().as_slice(), &[command.clone(), command]);
+    order["state"] = json!("absent");
+    order["from"] = json!({"device":1,"inode":2});
+    for _ in 0..2 {
+        assert!(matches!(netns_ensure(&system, &order).expect("cleanup"), Namespace::Absent));
+    }
+    assert_eq!(fs::read_dir(system.path("/leases")).expect("parent").count(), 0);
+    assert_eq!(system.ran.borrow().len(), 2);
+}
+
+#[test]
+fn netns_ensure_refuses_foreign_paths_owners_and_extra_entries() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/leases/foreign")).expect("foreign directory");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    let owner = "a".repeat(64);
+    let foreign = json!({"path":"/leases/foreign/pin","owner":owner,"state":"absent"});
+    assert_eq!(netns_ensure(&system, &foreign).expect_err("foreign slot").code, "netns.conflict");
+    assert!(system.path("/leases/foreign").exists());
+    assert!(system.ran.borrow().is_empty());
+
+    let mut order = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    let _ = netns_ensure(&system, &order).expect_err("failed mount");
+    order["state"] = json!("absent");
+    order["owner"] = json!("b".repeat(64));
+    assert_eq!(netns_ensure(&system, &order).expect_err("different owner").code, "netns.conflict");
+
+    order["owner"] = json!(owner);
+    system.write("/leases/probe/foreign", b"unrelated");
+    assert_eq!(netns_ensure(&system, &order).expect_err("unknown entry").code, "netns.conflict");
+    assert_eq!(system.read("/leases/probe/foreign"), b"unrelated");
+    assert_eq!(system.ran.borrow().len(), 1);
+}
+
+#[test]
+fn netns_ensure_refuses_path_traversal_and_untrusted_parents_before_effects() {
+    let system = Fake::new();
+    fs::create_dir(system.path("/leases")).expect("protected parent");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    symlink(system.path("/leases"), system.path("/link")).expect("linked parent");
+    let owner = "a".repeat(64);
+    for path in ["/leases/../probe/pin", "/link/probe/pin", "/leases/pin"] {
+        let input = json!({"path":path,"owner":owner,"state":"present"});
+        assert!(netns_ensure(&system, &input).is_err());
+    }
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o777)).expect("unprotected parent");
+    let input = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    assert_eq!(netns_ensure(&system, &input).expect_err("unprotected").code, "netns.conflict");
+    assert!(system.ran.borrow().is_empty());
+}
+
+#[test]
+fn bridge_link_read_qualifies_the_exact_local_identity() {
+    let system = Fake::new();
+    system.answers.replace(vec![("/usr/sbin/ip", r#"[{
+        "ifname":"br0","ifindex":42,"linkinfo":{"info_kind":"bridge"},
+        "addr_info":[{"family":"inet","local":"10.0.0.2"},{"family":"inet","local":"10.0.0.3"}]
+    }]"#.to_owned())]);
+    let input = json!({"interface":"br0","address":"10.0.0.3","ifindex":42});
+    let result = bridge_link_read(&system, &input).expect("matching bridge");
+    assert_eq!(serde_json::to_value(result).expect("answer"), input);
+    assert_eq!(system.ran.borrow().as_slice(), &[
+        ["/usr/sbin/ip", "-json", "-details", "-4", "address", "show", "dev", "br0"].map(str::to_owned)
+    ]);
+
+    for different in [
+        json!({"interface":"br0","address":"10.0.0.4"}),
+        json!({"interface":"br0","address":"10.0.0.3","ifindex":41}),
+        json!({"interface":"br1","address":"10.0.0.3"}),
+    ] {
+        assert_eq!(bridge_link_read(&system, &different).expect_err("identity mismatch").code, "bridge.link_mismatch");
+    }
+
+    system.answers.replace(vec![("/usr/sbin/ip", r#"[{
+        "ifname":"br0","ifindex":42,"linkinfo":{"info_kind":"veth"},
+        "addr_info":[{"family":"inet","local":"10.0.0.3"}]
+    }]"#.to_owned())]);
+    assert_eq!(bridge_link_read(&system, &input).expect_err("wrong link kind").code, "bridge.link_mismatch");
+
+    system.answers.replace(vec![("/usr/sbin/ip", "[]".to_owned())]);
+    assert_eq!(bridge_link_read(&system, &input).expect_err("missing link").code, "bridge.link_read_failed");
+}
+
+#[test]
+fn bridge_link_read_refuses_invalid_orders_before_ip() {
+    let system = Fake::new();
+    for invalid in [
+        json!({"interface":"--help","address":"10.0.0.3"}),
+        json!({"interface":"br0","address":"0.0.0.0"}),
+        json!({"interface":"br0","address":"10.0.0.3","ifindex":0}),
+        json!({"interface":"br0","address":"10.0.0.3","extra":true}),
+    ] {
+        assert!(bridge_link_read(&system, &invalid).is_err());
+    }
+    assert!(system.ran.borrow().is_empty());
+}
 
 #[test]
 fn authorized_key_preserves_options_comments_unmanaged_bytes_and_mode() {
@@ -102,7 +217,10 @@ fn sealed_file_checks_recipient_expected_revision_and_match_only_output() {
     let failed = sealed_file_ensure(&system, &invalid).expect_err("damaged box");
     assert_eq!(failed.code, "file.sealed_failed");
     assert_eq!(system.read("/private"), b"new revision");
+    let observer = fs::File::open(system.root()).expect("observer directory");
+    observer.try_lock().expect("observer singleton");
     assert_eq!(sealed_file_ensure(&system, &input).expect("guarded"), 1);
+    drop(observer);
 
     std::os::unix::fs::symlink("private", system.path("/link")).expect("link");
     assert!(private_file_match(&system, &json!({"path": "/link", "sha256": digest})).is_err());
@@ -186,24 +304,59 @@ fn platform_and_symlink_evidence_match_only_the_admitted_resource() {
 fn private_dns_requires_exact_owner_type_and_answer_and_rejects_public_servers() {
     let system = Fake::new();
     let mut query = json!({"server": "100.64.0.2", "name": "site.example", "address": "10.0.0.8"});
-    let answers = |answer: &str| {
-        system
-            .answers
-            .replace(vec![("/usr/bin/dig", answer.to_owned())])
+    let answers = |status: &str, flags: &str, records: &str| {
+        system.answers.replace(vec![(
+            "/usr/bin/dig",
+            format!(";; ->>HEADER<<- opcode: QUERY, status: {status}, id: 1\n;; flags: {flags}; QUERY: 1\n{records}"),
+        )]);
     };
-    answers("SITE.example. IN A 10.0.0.8\n");
-    let matches = |input| {
+    let result = |input| {
         serde_json::to_value(private_dns_query(&system, input).expect("query")).expect("answer")
     };
-    assert_eq!(matches(&query), json!({"matches": true}));
-    answers("site.example. IN A 10.0.0.8\nsite.example. IN A 10.0.0.9\n");
-    assert_eq!(matches(&query), json!({"matches": false}));
-    answers("other.example. IN A 10.0.0.8\n");
-    assert_eq!(matches(&query), json!({"matches": false}));
-    assert_eq!(system.ran("/usr/bin/dig"), 3);
+    answers("NOERROR", "qr aa", "SITE.example. IN A 10.0.0.8\n");
+    assert_eq!(
+        result(&query),
+        json!({"matches": true, "rcode": "NOERROR", "authoritative": true})
+    );
+    for records in [
+        "site.example. IN A 10.0.0.8\nsite.example. IN A 10.0.0.9\n",
+        "other.example. IN A 10.0.0.8\n",
+        "site.example. IN A 10.0.0.9\n",
+        "",
+    ] {
+        answers("NOERROR", "qr aa", records);
+        assert_eq!(
+            result(&query),
+            json!({"matches": false, "rcode": "NOERROR", "authoritative": true})
+        );
+    }
+    for flags in ["qr aa", "qr rd ra"] {
+        answers("NXDOMAIN", flags, "");
+        assert_eq!(
+            result(&query),
+            json!({"matches": false, "rcode": "NXDOMAIN", "authoritative": flags == "qr aa"})
+        );
+    }
+    for (status, flags, records) in [
+        (
+            "NXDOMAIN",
+            "qr aa",
+            "site.example. IN CNAME other.example.\n",
+        ),
+        ("NXDOMAIN", "qr aa tc", ""),
+        ("SERVFAIL", "qr", ""),
+        ("REFUSED", "qr", ""),
+    ] {
+        answers(status, flags, records);
+        assert_eq!(
+            private_dns_query(&system, &query).unwrap_err().code,
+            "dns.query_failed"
+        );
+    }
+    let count = system.ran("/usr/bin/dig");
     query["server"] = json!("8.8.8.8");
     assert!(private_dns_query(&system, &query).is_err());
-    assert_eq!(system.ran("/usr/bin/dig"), 3);
+    assert_eq!(system.ran("/usr/bin/dig"), count);
 }
 
 #[test]
@@ -282,7 +435,75 @@ fn wireguard_reconciles_public_peers_and_refuses_a_mismatched_interface_key() {
 }
 
 #[test]
-fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
+fn guarded_wireguard_reconciliation_repairs_settings_and_refuses_peer_drift() {
+    let system = std::rc::Rc::new(Fake::new());
+    let observed = std::rc::Rc::downgrade(&system);
+    let hub = STANDARD.encode([1; 32]);
+    let neighbor = STANDARD.encode([2; 32]);
+    let departed = STANDARD.encode([3; 32]);
+    let revision = format!("{neighbor}\t10.0.0.2/32\n{departed}\t10.0.0.3/32\n");
+    let expected_key = hub.clone();
+    let expected_departure = departed.clone();
+    let repaired = std::cell::Cell::new(false);
+    system.on_run.replace(Some(Box::new(move |argv| {
+        let reply = match &argv[1..] {
+            [show, name, field] if show == "show" && name == "wg0" => match field.as_str() {
+                "public-key" => expected_key.clone(),
+                "allowed-ips" if repaired.get() => format!("{neighbor}\t10.0.0.2/32\n"),
+                "allowed-ips" => revision.clone(),
+                "listen-port" if repaired.get() => "51820".into(),
+                "listen-port" => "51999".into(),
+                "fwmark" if repaired.get() => "0xca6c".into(),
+                "fwmark" => "off".into(),
+                _ => panic!("unexpected field: {field}"),
+            },
+            _ => {
+                assert_eq!(
+                    &argv[1..],
+                    [
+                        "set",
+                        "wg0",
+                        "listen-port",
+                        "51820",
+                        "fwmark",
+                        "51820",
+                        "peer",
+                        &expected_departure,
+                        "remove"
+                    ],
+                );
+                assert!(!repaired.replace(true));
+                String::new()
+            }
+        };
+        observed
+            .upgrade()
+            .expect("fixture")
+            .answers
+            .replace(vec![("/usr/bin/wg", reply)]);
+    })));
+    let neighbor = STANDARD.encode([2; 32]);
+    let mut input = json!({
+        "interface": "wg0",
+        "public_key": hub,
+        "peers": [{"public_key": neighbor, "allowed_ips": ["10.0.0.2/32"]}],
+        "settings": {"listen_port": 51820, "fwmark": 51820},
+        "from_peers": {(neighbor): ["10.0.0.2/32"]},
+    });
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input).unwrap_err().code,
+        "owned_revision_conflict"
+    );
+    input["from_peers"][departed] = json!(["10.0.0.3/32"]);
+    assert_eq!(
+        wireguard_peers_ensure(&*system, &input).expect("repair and verify"),
+        3
+    );
+    assert_eq!(wireguard_peers_ensure(&*system, &input).expect("repeat"), 0);
+}
+
+#[test]
+fn wireguard_link_read_observes_administrative_state_and_public_settings() {
     let system = Fake::new();
     let key = STANDARD.encode([1; 32]);
     let input = json!({"interface": "wg0"});
@@ -291,12 +512,14 @@ fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
             "/usr/sbin/ip",
             r#"[{"ifname":"wg0","flags":["UP","NOARP"],"operstate":"UNKNOWN"}]"#.to_owned(),
         ),
-        ("/usr/bin/wg", format!("{key}\n")),
+        ("public-key", format!("{key}\n")),
+        ("listen-port", "51820\n".to_owned()),
+        ("fwmark", "0xca6c\n".to_owned()),
     ]);
     let state = wireguard_link_read(&system, &input).expect("live link");
     assert_eq!(
         serde_json::to_value(state).expect("answer"),
-        json!({"up": true, "public_key": key})
+        json!({"up": true, "public_key": key, "listen_port": 51820, "fwmark": 51820})
     );
 
     system.answers.replace(vec![
@@ -304,14 +527,35 @@ fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
             "/usr/sbin/ip",
             r#"[{"ifname":"wg0","flags":["NOARP"]}]"#.to_owned(),
         ),
-        ("/usr/bin/wg", "(none)\n".to_owned()),
+        ("public-key", "(none)\n".to_owned()),
+        ("listen-port", "0\n".to_owned()),
+        ("fwmark", "off\n".to_owned()),
     ]);
     let state = wireguard_link_read(&system, &input).expect("down link");
     assert_eq!(
         serde_json::to_value(state).expect("answer"),
-        json!({"up": false, "public_key": null})
+        json!({"up": false, "public_key": null, "listen_port": 0, "fwmark": 0})
     );
 
+    for (port, mark) in [
+        ("65536", "off"),
+        ("51820", "0x100000000"),
+        ("51820", "unknown"),
+    ] {
+        system.answers.replace(vec![
+            (
+                "/usr/sbin/ip",
+                r#"[{"ifname":"wg0","flags":["UP"]}]"#.to_owned(),
+            ),
+            ("listen-port", port.to_owned()),
+            ("fwmark", mark.to_owned()),
+        ]);
+        assert_eq!(
+            wireguard_link_read(&system, &input).unwrap_err().code,
+            "wireguard.command_failed"
+        );
+    }
+    let count = system.ran("/usr/bin/wg");
     system
         .answers
         .replace(vec![("/usr/sbin/ip", "[]".to_owned())]);
@@ -321,7 +565,7 @@ fn wireguard_link_read_observes_administrative_state_and_only_the_public_key() {
             .code,
         "wireguard.command_failed"
     );
-    assert_eq!(system.ran("/usr/bin/wg"), 2);
+    assert_eq!(system.ran("/usr/bin/wg"), count);
     assert_eq!(
         wireguard_link_read(&system, &json!({"interface": "all"}))
             .expect_err("reserved name")
@@ -372,4 +616,30 @@ fn resolved_query_reports_the_link_on_an_uncached_lookup() {
         assert_eq!(reply, json!({"on_link": on_link}));
     }
     assert!(system.ran.borrow().iter().all(|argv| argv.iter().any(|arg| arg == "--cache=no")));
+}
+
+#[test]
+fn local_bearer_refuses_readable_or_symlinked_credentials_before_connecting() {
+    let system = Fake::new();
+    system.write("/credential", &[b'a'; 64]);
+    fs::set_permissions(system.path("/credential"), fs::Permissions::from_mode(0o644))
+        .expect("public mode");
+    let mut input = json!({
+        "destination": "127.0.0.1:99",
+        "path": "/v1/responses",
+        "credential_path": "/credential",
+        "budget_ms": 1000,
+    });
+    let refuse = |input: &serde_json::Value| {
+        let error = local_bearer_read(&system, input).expect_err("unsafe credential");
+        assert_eq!(error.code, "http.local_bearer.credential_unavailable");
+        assert_eq!(error.detail, "local private bearer credential unavailable");
+    };
+    refuse(&input);
+
+    fs::set_permissions(system.path("/credential"), fs::Permissions::from_mode(0o600))
+        .expect("private mode");
+    std::os::unix::fs::symlink("credential", system.path("/link")).expect("link");
+    input["credential_path"] = json!("/link");
+    refuse(&input);
 }

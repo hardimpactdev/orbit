@@ -158,6 +158,9 @@ pub fn guest_session_issue(system: &impl System, input: &Value) -> Result<Issued
     let at = at.ok_or_else(|| invalid("at is required"))?;
     let request: crate::guest_conn::SessionRequest = typed(&input)?;
     check_session(&request.session)?;
+    if request.verify_port == Some(0) {
+        return Err(invalid("verify_port must be a nonzero loopback port"));
+    }
     let server = crate::guest_conn::Server::open(system, &at, &request)?;
     let answer = issue_session(&request.session, |op, args| server.json(op, args))?;
     let unknown = || Failure::new("conn.issue_outcome_unknown", "the issuer gave no verified private result");
@@ -170,6 +173,9 @@ pub fn guest_session_issue(system: &impl System, input: &Value) -> Result<Issued
     expected.sort_unstable();
     if granted != expected || answer.get("subject").and_then(Value::as_str) != Some(request.session.subject.as_str()) {
         return Err(unknown());
+    }
+    if let Some(port) = request.verify_port {
+        server.verify_session(port, &token, &expires_at, &request.session.scopes)?;
     }
     let sealed = seal(&request.session.seal_to, &serde_json::json!({"token": token, "expires_at": expires_at}), "conn.issue_outcome_unknown")?;
     Ok(IssuedSession { session_id, scopes: request.session.scopes, sealed })
@@ -200,11 +206,24 @@ fn issue_session(input: &SessionTerms, call: impl Fn(&'static str, &[&str]) -> R
 /// `host.input_invalid`, before anything runs; `conn.binary_untrusted`; or `conn.project_failed` when the list cannot be read,
 /// `project add` fails, or the read-back lacks the project.
 pub fn project_ensure(system: &impl System, input: &Value) -> Result<u32, Failure> {
+    if input.get("at").is_some() {
+        let (input, at) = crate::at::take(input)?;
+        let at = at.ok_or_else(|| invalid("at"))?;
+        if !crate::at::objects(&input, &[&["server"]]) {
+            return Err(invalid("server"));
+        }
+        let request: crate::guest_conn::ProjectRequest = typed(&input)?;
+        check_workspace(&request.workspace, &request.title)?;
+        if request.marker.as_deref().is_some_and(|path| !crate::bounded(path)) {
+            return Err(invalid("project marker"));
+        }
+        let server = crate::guest_conn::Server::open_project(system, &at, &request.server)?;
+        return server.project_ensure(&request.workspace, &request.title, request.marker.as_deref());
+    }
+
     let input: ProjectInput = typed(input)?;
     checked_server(&input.server)?;
-    if !absolute(&input.workspace) || !label(&input.title) || input.title.trim() != input.title || input.title.contains('\u{feff}') {
-        return Err(invalid("workspace or title"));
-    }
+    check_workspace(&input.workspace, &input.title)?;
     let real = std::fs::canonicalize(system.path(&input.workspace)).ok();
     let expected = std::fs::canonicalize(system.root()).ok().map(|root| root.join(input.workspace.trim_start_matches('/')));
     if real.is_none() || real != expected || !real.as_deref().is_some_and(Path::is_dir) {
@@ -220,6 +239,13 @@ pub fn project_ensure(system: &impl System, input: &Value) -> Result<u32, Failur
         return Err(Failure::new(code, "conn.project.add left the project unlisted"));
     }
     Ok(1)
+}
+
+fn check_workspace(workspace: &str, title: &str) -> Result<(), Failure> {
+    if !absolute(workspace) || !label(title) || title.trim() != title || title.contains('\u{feff}') {
+        return Err(invalid("workspace or title"));
+    }
+    Ok(())
 }
 
 /// Issues one pairing link: `auth pairing list` and `auth session list` first, then `auth pairing create` with the order's label, scopes and code

@@ -12,6 +12,7 @@ use App\Infrastructure\Ssh\SshExecutor;
 use App\Infrastructure\Ssh\SshKeyProvider;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use JsonException;
 use RuntimeException;
 
@@ -58,14 +59,26 @@ final readonly class ExecutorJournalLookup
      *
      * @throws RuntimeException when the Node cannot be read.
      */
-    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null, ?string $target = null): array|string
+    public function find(Operation $operation, string $action, int $publishedAtMs, ?int $signedSinceMs = null, ?string $identity = null, ?string $target = null, ?int $executorNode = null): array|string
     {
-        $node = $operation->node_id === null ? null : Node::query()->find($operation->node_id);
+        return $this->findOnNode($executorNode ?? $operation->node_id, $action, $publishedAtMs, $signedSinceMs,
+            $identity ?? (string) $operation->id, $target ?? (string) $operation->target_id);
+    }
+
+    /** @return array<string, mixed>|self::Open|self::Absent */
+    public function findStep(OperationEngineStep $step, int $expiresMs): array|string
+    {
+        return $this->findOnNode($step->node_id, $step->action, $expiresMs - ExecutorOrderSigner::ExpiresAfterMs,
+            $step->first_sent_ms, $step->operation_id.':'.$step->name, $step->target);
+    }
+
+    /** @return array<string, mixed>|self::Open|self::Absent */
+    private function findOnNode(?int $nodeId, string $action, int $publishedAtMs, ?int $signedSinceMs, string $identity, string $target): array|string
+    {
+        $node = $nodeId === null ? null : Node::query()->find($nodeId);
         if ($node === null || ! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
             throw new RuntimeException('The Operation has no reachable Node.');
         }
-        $identity ??= (string) $operation->id;
-        $target ??= (string) $operation->target_id;
         $key = sprintf('"operation":"%s","action":"%s","target":"%s"', $identity, $action, $target);
         $result = $this->ssh->execute(new SshConnection($node->wireguard_ip, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path(),
             connectTimeout: self::ConnectTimeoutSeconds),

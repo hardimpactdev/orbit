@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+link=/opt/orbit-clients/bin/proof-client
+if [[ $# != 3 || $1 != -T || $2 != "$link.next" || $3 != "$link" ]]; then
+    exec /run/router-tool/stock-mv "$@"
+fi
+base=$(cat /run/router-tool/release-fixture)
+case $(cat "$base/release-scenario") in
+    before-publication) ;;
+    after-publication) /run/router-tool/stock-mv "$@" ;;
+    *) exit 2 ;;
+esac
+touch "$base/publication/reached"
+for ((i=0; i<300; ++i)); do
+    [[ ! -e $base/publication/resume ]] || break
+    sleep .1
+done
+exit 1

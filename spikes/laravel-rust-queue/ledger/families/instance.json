@@ -1,9 +1,6 @@
 {
-  "schema_version": 1,
+  "branch": "migration/instance",
   "family": "instance",
-  "branch": "feat/gateway-rust-migration",
-  "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T07:24:45Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -1250,5 +1247,8 @@
         }
       ]
     }
-  }
+  },
+  "owner_instance": "mig-instance-shark",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T23:02:19Z"
 }

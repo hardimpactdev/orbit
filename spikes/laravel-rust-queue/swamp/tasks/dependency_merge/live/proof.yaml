@@ -1,0 +1,31 @@
+id: 0dac1d80-2375-4ba8-b010-ea8b7db69333
+name: tasks-pr-live
+version: 1
+description: Verify dependency policy, scoped grant ordering, and a guarded squash on the disposable TLS forge.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-pr-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: pull-request
+  steps:
+  - name: ordinary-api
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-pr-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 125000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: forge-and-operation-results
+    dependsOn:
+    - {step: ordinary-api, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-api"].outputs.stdout.contains("task_pr_live=passed")'
+      message: The pinned dependency update passed policy and its exact head was squashed once.
+      severity: high

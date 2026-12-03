@@ -11,6 +11,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\WireGuard\NativeWireGuardPeerDnsRepairer;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -39,3 +40,17 @@ it('fences occupied peers through terminal settlement', function (string $kind):
     $operation->forceFill(['lock_key' => null, 'state' => ['native_timeout' => ['native_terminal_status' => 'cancelled']]])->save();
     expect($fence->hold([42], fn () => 'settled'))->toBe('settled');
 })->with(PeerConfigurationFence::Kinds);
+
+it('holds the peer across synchronous work without keeping a database transaction open', function (): void {
+    $id = SwampNodeFixture::ensure()->id;
+    $fence = app(PeerConfigurationFence::class);
+    $depth = DB::transactionLevel();
+
+    $fence->hold([$id], function () use ($fence, $id, $depth): void {
+        expect(DB::transactionLevel())->toBe($depth);
+        expect(fn () => $fence->hold([$id], fn () => null))->toThrow(ResourceOperationException::class, 'Another Operation owns');
+        expect($fence->hold([$id + 1], fn () => 'independent'))->toBe('independent');
+    });
+
+    expect($fence->hold([$id], fn () => 'released'))->toBe('released');
+});

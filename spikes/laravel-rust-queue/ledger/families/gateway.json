@@ -3,10 +3,7 @@
   "family": "gateway",
   "operations": {
     "gateway.release": {
-      "blockers": [
-        "The nested checkout has no adopted release layout. Needs an isolated stopped-old fixture, exact refusal transport and fixture driver.",
-        "Host retained-refusal lease landed in 4f9a6b6ad1. PHP admission and settlement, Rust handler, and adopted stopped-old release fixture remain outstanding."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -19,26 +16,26 @@
       },
       "family": "gateway",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Close the cross-process release-generation lease across publication that has already passed check-load, and supply signed authoritative preparation and switch evidence."
+        "commit": "bb0a5259a2",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/gateway/release.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "gateway.release",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "retained-recovery-protocol-refusal",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/gateway/release/evidence/paired-retained-refusal.json",
+          "notes": "Both public rollback requests were admitted and failed at Build the release / prepare with gateway.release_recovery_incompatible. Serving SHA and unit identities held, side effects were absent, and both teardowns verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "cc068bef-dccf-4c6b-852d-57c60942a6e7",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:53:09Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/gateway/release/proof.yaml"
         }
       ]
@@ -46,5 +43,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:49:27Z"
+  "updated_at": "2026-12-02T22:55:52Z"
 }

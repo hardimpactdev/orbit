@@ -1,0 +1,141 @@
+{
+  "run_id": "32f6ea63-baa1-4b45-800b-978868464775",
+  "workflow": "metrics-role-zfs-paired",
+  "status": "succeeded",
+  "stock_gateway_commit": "e3aaf8baa385dc666224ee38fdf0f98e5aa29bf3",
+  "candidate_gateway_commit": "e3aaf8baa385dc666224ee38fdf0f98e5aa29bf3",
+  "executor_sha256": "f4d453f144411e72c369ec2101a57faf5f52f90f0c3714e89e4eeb024a06117d",
+  "rust_binary_sha256": "e7607e8a975f43c42e0a7a7a26fc531544a33e135ca44139d9aac468360090ae",
+  "workflow_sha256": "bb29f77f9d1029a3c5024c53853658d5022572a5f4ca9558f0a60af5bb3a9967",
+  "php_vs_rust_parity": true,
+  "observed": [
+    {
+      "owner": "stock-php",
+      "enable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "run_id": "c926dd04-60e6-4c8c-b4e9-a878435b0dbc",
+        "host_engine_steps": 0,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 81658,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2,
+          "zfs_pool_alerts": true
+        }
+      },
+      "disable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "run_id": "97a1c6c2-1d59-4913-9950-e1ab37f10d2d",
+        "host_engine_steps": 0,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 33602,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true
+        }
+      }
+    },
+    {
+      "owner": "rust",
+      "enable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "run_id": "engine-1",
+        "host_engine_steps": 64,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 36357,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2,
+          "zfs_pool_alerts": true
+        }
+      },
+      "disable": {
+        "http_status": 202,
+        "status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "run_id": "engine-2",
+        "host_engine_steps": 55,
+        "same_receipt": true,
+        "fences_released": true,
+        "terminal_ms": 10112,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true
+        }
+      }
+    }
+  ],
+  "coverage": [
+    "Installed timer active and enabled",
+    "Synthetic orbit-instances at 85% fires warning only",
+    "Synthetic orbit-instances at 95% fires critical only",
+    "Healthy second pool fires neither alert",
+    "Missing ZFS device removes stale pool samples"
+  ],
+  "cleanup": {
+    "leftovers": 0,
+    "fixture_cgroups_remaining": 0,
+    "note": "The Swamp cleanup job removed both product fixtures. A root-owned cache directory prevented the original stager from removing the outer workspace as orbit. Scoped root cleanup removed the outer directory and verified no fixture cgroups or directories remained."
+  }
+}

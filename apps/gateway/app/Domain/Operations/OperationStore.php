@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Operations;
 
 use App\Domain\Engine\RustHostControl;
+use App\Domain\Fleet\FleetPublicationLease;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\Instances\Deployment\InstanceDeployExecutionCopies;
@@ -42,7 +43,7 @@ final readonly class OperationStore
      * @param  array<string,mixed>  $input
      * @param  array<string,mixed>  $initialState  Trusted caller-owned admission state.
      */
-    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, array $initialState = [], bool $bindRuntimeAtAdmission = false): Operation
+    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, array $initialState = [], bool $workerPublication = false, bool $bindRuntimeAtAdmission = false): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
@@ -57,7 +58,7 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $initialState, $bindRuntimeAtAdmission): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $initialState, $workerPublication, $bindRuntimeAtAdmission): Operation {
                 RustWorkerKnownHosts::assertWriterAvailable($kind);
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
@@ -76,6 +77,9 @@ final readonly class OperationStore
                     'input' => $input, 'state' => [...$initialState, ...($beside === [] ? [] : ['admitted_beside' => $beside]), ...RustProofEvaluator::reportBinding($kind, $version, $parent)], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
                 ]);
+                if (! $workerPublication) {
+                    app(FleetPublicationLease::class)->admit($operation);
+                }
                 // Every Operation under the Node's admission lock may change what a converge phase applied, so the next converge runs every
                 // phase (docs/reference/node-provisioning.md#skip-a-phase-whose-input-did-not-change).
                 if ($lockKey !== null && str_starts_with($lockKey, 'node:')) {
@@ -206,6 +210,7 @@ final readonly class OperationStore
                 $changes = ExecutorFence::settle($current, $changes);
             }
             $operation->forceFill([...$changes, 'sequence' => $current->sequence + 1])->save();
+            app(FleetPublicationLease::class)->settle($operation);
             if ($operation->kind === InstanceMigration::Kind && ! $current->status->terminal() && $operation->status->terminal()) {
                 app(InstanceMigrateProjection::class)->terminal($operation, $current);
             }

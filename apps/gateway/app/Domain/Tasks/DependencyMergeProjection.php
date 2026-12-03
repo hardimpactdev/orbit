@@ -6,14 +6,20 @@ namespace App\Domain\Tasks;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 
 /** Public intent and bounded result recording. Swamp owns merge policy. */
-final readonly class DependencyMergeProjection implements DirectOperationProjection, NativeOperationProjection
+final readonly class DependencyMergeProjection implements DirectOperationProjection, DirectOperationWorkflowChoice, NativeOperationProjection
 {
+    public function workflow(Operation $operation): string
+    {
+        return TaskRustDependencyMerge::ownsProvider($operation) ? TaskRustDependencyMerge::Workflow : 'operation-dependency-merge';
+    }
+
     public function native(Operation $operation): bool
     {
         return true;
@@ -28,6 +34,9 @@ final readonly class DependencyMergeProjection implements DirectOperationProject
     {
         $native = ValidatedData::object($data['result'] ?? []);
         if (($data['status'] ?? null) === 'succeeded') {
+            if (TaskRustDependencyMerge::ownsProvider($operation)) {
+                return app(TaskRustDependencyMerge::class)->qualified($operation, $data);
+            }
             $receipt = ValidatedData::object(json_decode(ValidatedData::string($native['merge_receipt']), true, flags: JSON_THROW_ON_ERROR));
             $head = $receipt['head_sha'] ?? null;
             $merge = $receipt['merge_sha'] ?? null;

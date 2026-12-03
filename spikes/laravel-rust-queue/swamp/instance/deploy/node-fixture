@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Runs on the disposable app-dev Node while the proof launcher holds the fleet lock.
+set -Eeuo pipefail
+umask 077
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ && $base == "/var/lib/mig-host-deploy/$fixture" ]]
+instance=$((1000000000 + 16#${fixture:3:7}))
+owned=/home/orbit/mig-host-deploy/$fixture
+checkout=$owned/checkout
+repository=https://github.com/octocat/Hello-World.git
+branch=master
+proxy=${MIG_HOST_DEPLOY_PROXY:-http://10.253.4.1:3128}
+phase=${1:?}
+trap 'printf "Host Deploy Node fixture %s failed at line %s\n" "$phase" "$LINENO" >&2' ERR
+
+orbit() {
+    runuser -u orbit -- env -i HOME=/home/orbit USER=orbit LOGNAME=orbit PATH=/usr/local/bin:/usr/bin:/bin \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0 "$@"
+}
+git_at() { orbit git -C "$checkout" "$@"; }
+
+case "$phase" in
+    prepare)
+        [[ $proxy =~ ^http://[0-9.]+:[0-9]+$ ]]
+        df -P / | awk 'NR > 1 {sub(/%/, "", $5); exit ($5 + 0 >= 75)}'
+        [[ ! -e $owned && ! -L $owned && ! -e $base/owns-checkout ]]
+        install -d -o orbit -g orbit -m 0700 /home/orbit/mig-host-deploy
+        mkdir -m 0700 "$owned"
+        touch "$base/owns-checkout"
+        chown orbit:orbit "$owned"
+        orbit git -c "http.proxy=$proxy" clone --quiet --single-branch --no-tags --branch "$branch" \
+            "$repository" "$checkout"
+        git_at config http.proxy "$proxy"
+        git_at config credential.helper ''
+        after=$(git_at rev-parse --verify HEAD)
+        before=$(git_at rev-parse --verify HEAD^1)
+        [[ $before =~ ^[0-9a-f]{40}$ && $after =~ ^[0-9a-f]{40}$ && $before != "$after" ]]
+        git_at reset --hard "$before" >/dev/null
+        git_at update-ref "refs/remotes/origin/$branch" "$before" "$after"
+        orbit sh -ec 'printf "preserve unrelated checkout file\n" >"$1/orbit-proof-sentinel"' _ "$checkout"
+        printf '%s\n' "$after" >"$base/after"
+        python3 -c 'import json,sys; print(json.dumps(dict(id=int(sys.argv[1]),home=sys.argv[2],branch=sys.argv[3],before=sys.argv[4],after=sys.argv[5],repository=sys.argv[6])))' \
+            "$instance" "$checkout" "$branch" "$before" "$after" "$repository"
+        ;;
+    observe)
+        [[ -f $base/owns-checkout && ! -L $owned ]]
+        IFS= read -r after <"$base/after"
+        [[ $(git_at rev-parse --verify HEAD) == "$after" ]]
+        [[ $(git_at symbolic-ref HEAD) == "refs/heads/$branch" ]]
+        [[ $(git_at rev-parse --verify "refs/remotes/origin/$branch") == "$after" ]]
+        [[ $(orbit cat "$checkout/orbit-proof-sentinel") == "preserve unrelated checkout file" ]]
+        [[ $(orbit cat "$checkout/.git/orbit-proof-head") == "$after" ]]
+        printf '{"branch_preserved":true,"checkout_fast_forwarded":true,"unrelated_file_preserved":true,"project_script_observed_head":true}\n'
+        ;;
+    cleanup)
+        if [[ -f $base/owns-checkout ]]; then
+            [[ ! -L $owned ]]
+            rm -rf -- "$owned"
+            # Other fixtures may share the parent. Its existence carries no proof state.
+            rmdir /home/orbit/mig-host-deploy 2>/dev/null || :
+            rm -f -- "$base/owns-checkout" "$base/after"
+        fi
+        [[ ! -e $owned && ! -L $owned ]]
+        printf '{"leftovers":0}\n'
+        ;;
+    *) exit 2 ;;
+esac

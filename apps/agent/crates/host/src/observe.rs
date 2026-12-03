@@ -197,7 +197,16 @@ struct DnsInput {
 
 #[derive(Debug, Serialize)]
 pub struct DnsMatch {
+    rcode: DnsRcode,
+    authoritative: bool,
     matches: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum DnsRcode {
+    NoError,
+    NxDomain,
 }
 
 /// Checks an exact single-address A or AAAA answer from an explicit private resolver.
@@ -250,12 +259,42 @@ pub fn private_dns_query(
         "+tries=1".to_owned(),
         "+noall".to_owned(),
         "+answer".to_owned(),
+        "+comments".to_owned(),
         "+nottlid".to_owned(),
     ];
+    let failed = || Failure::new("dns.query_failed", "private DNS query failed");
     let answer = system
         .run_clean(Duration::from_secs(3), &argv)
-        .map_err(|_| Failure::new("dns.query_failed", "private DNS query failed"))?;
-    let mut lines = answer.lines().filter(|line| !line.trim().is_empty());
+        .map_err(|_| failed())?;
+    let status = answer
+        .lines()
+        .find_map(|line| line.strip_prefix(";; ->>HEADER<<- "))
+        .and_then(|line| line.split_once(", status: "))
+        .and_then(|(_, rest)| rest.split_once(','))
+        .map(|(status, _)| status);
+    let rcode = match status {
+        Some("NOERROR") => DnsRcode::NoError,
+        Some("NXDOMAIN") => DnsRcode::NxDomain,
+        _ => return Err(failed()),
+    };
+    let flags = answer
+        .lines()
+        .find_map(|line| line.strip_prefix(";; flags: "))
+        .and_then(|line| line.split_once(';'))
+        .map(|(flags, _)| flags)
+        .ok_or_else(failed)?;
+    if !flags.split_ascii_whitespace().any(|flag| flag == "qr")
+        || flags.split_ascii_whitespace().any(|flag| flag == "tc")
+    {
+        return Err(failed());
+    }
+    let authoritative = flags.split_ascii_whitespace().any(|flag| flag == "aa");
+    let mut lines = answer
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with(';'));
+    if matches!(rcode, DnsRcode::NxDomain) && lines.next().is_some() {
+        return Err(failed());
+    }
     let matches = lines.next().is_some_and(|line| {
         let mut fields = line.split_ascii_whitespace();
         fields
@@ -266,5 +305,9 @@ pub fn private_dns_query(
             && fields.next().and_then(|value| value.parse::<IpAddr>().ok()) == Some(address)
             && fields.next().is_none()
     }) && lines.next().is_none();
-    Ok(DnsMatch { matches })
+    Ok(DnsMatch {
+        rcode,
+        authoritative,
+        matches,
+    })
 }

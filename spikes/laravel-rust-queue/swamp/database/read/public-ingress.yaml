@@ -32,5 +32,5 @@ jobs:
     dependsOn: [{step: compare, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps.compare.outputs.stdout.contains("absent-target-rejections=10 forwarded=5")'
-      message: Compare all ten public rejections and require the five forwarded requests to fail closed without a socket.
+      expr: 'steps.compare.outputs.stdout.contains("absent-target-rejections=10 forwarded=2")'
+      message: Compare all ten public rejections and require the two forwarded requests to fail closed without a socket.

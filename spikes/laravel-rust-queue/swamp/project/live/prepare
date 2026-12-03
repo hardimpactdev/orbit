@@ -8,7 +8,6 @@ for owner in stock rust; do
     (
         base="$bundle/$owner"
         mkdir -p "$base"/{repo,config,private}
-        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/config"
         cd "$base/repo"
         swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
         cp -a "$bundle/swamp/extensions" "$bundle/swamp/models" .

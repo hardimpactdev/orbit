@@ -1,0 +1,47 @@
+{
+  "case_id": "tasks-check-live-pair",
+  "scope": "Fixed passing local baseline on a clean ready copy",
+  "fixture_leftovers": 0,
+  "php_vs_rust_parity": true,
+  "candidate": {
+    "result": {
+      "operation": 1,
+      "owner": "rust",
+      "observed": {
+        "outcome": "passed",
+        "exit_code": 0,
+        "head": "be4a84d2c490013665aa2cabfefa3cdd32608c33",
+        "tree": "c996623e0e73e707ae03833edfc97718d0b472db",
+        "changed_paths": [],
+        "output": "Task check PASSED"
+      },
+      "signed_steps": [
+        "snapshot-before",
+        "launch-check",
+        "observe-check",
+        "remove-check",
+        "snapshot-after"
+      ],
+      "seconds": 8.8
+    },
+    "workflow_run": "02063408-14c2-42c3-add5-3374d160a578"
+  },
+  "stock": {
+    "result": {
+      "operation": 1,
+      "owner": "stock",
+      "observed": {
+        "outcome": "passed",
+        "exit_code": 0,
+        "head": "be4a84d2c490013665aa2cabfefa3cdd32608c33",
+        "tree": "c996623e0e73e707ae03833edfc97718d0b472db",
+        "changed_paths": [],
+        "output": "Task check PASSED"
+      },
+      "signed_steps": [],
+      "seconds": 35.37
+    },
+    "workflow_run": "b1ccc0a9-7fac-4ac6-a4c3-979d63856e5e"
+  },
+  "verdict": "passed"
+}

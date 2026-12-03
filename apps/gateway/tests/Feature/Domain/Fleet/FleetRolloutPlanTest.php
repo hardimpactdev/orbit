@@ -32,6 +32,8 @@ use App\Domain\Nodes\CiRunnerStateFiles;
 use App\Domain\Nodes\NativeNodeRoleRuntimeInput;
 use App\Domain\Nodes\NodeRoleRuntimeInput;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Problems\ProblemRecovery;
 use App\Domain\Problems\ProblemSource;
 use App\Domain\Projects\ProjectSourceReader;
@@ -1158,4 +1160,58 @@ it('bounds the admission job by time, so a pass of full Node converges never run
     // Each poll while a converge runs is one attempt: 360 attempts of 10 s ended a pass after an hour.
     expect(property_exists($job, 'tries'))->toBeFalse()
         ->and($job->retryUntil()->getTimestamp())->toBe(now()->addHours(AdmitFleetRollout::RetryHours)->getTimestamp());
+});
+
+it('holds the same publication lease across native rollout, CLI convergence and Node convergence', function (): void {
+    $store = app(OperationStore::class);
+    $node = $this->nodes['dev'];
+    $rollout = $store->create('fleet.rollout', 'fleet', $node, $node, ['nodes' => [['node_id' => $node]]], null, null);
+    $cli = ['nodes' => [['node_id' => $node, 'release' => ['version' => '1.0.0']]]];
+    $startCli = fn () => $store->create('fleet.cli_converge', 'fleet', $node, $node, $cli, null, null);
+    $startConverge = fn () => $store->create('node.converge', 'node', $node, $node, [], null, null);
+
+    expect($startCli)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+    expect($startConverge)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+    expect(DB::table('fleet_publication_leases')->where('node_id', $node)->value('operation_id'))->toBe($rollout->id);
+
+    $store->change($rollout, ['status' => OperationStatus::Failed,
+        'error_code' => 'operation.timed_out', 'state' => ['native_timeout' => []]]);
+    expect($startCli)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+
+    $store->change($rollout, ['state' => ['native_timeout' => ['native_terminal_status' => 'failed']]]);
+    $cliOperation = $startCli();
+    expect($startConverge)->toThrow(ResourceOperationException::class, 'A Node publication is already running.');
+
+    $store->change($cliOperation, ['status' => OperationStatus::Succeeded]);
+    $converge = $startConverge();
+    expect(DB::table('fleet_publication_leases')->where('node_id', $node)->value('operation_id'))->toBe($converge->id);
+});
+
+it('projects an ordered CLI receipt result and settles its publication lease', function (): void {
+    $store = app(OperationStore::class);
+    $first = $this->nodes['dev'];
+    $second = $this->nodes['prod'];
+    $operation = $store->create('fleet.cli_converge', 'fleet', $first, $first, ['nodes' => [
+        ['node_id' => $first, 'release' => ['version' => '0.9001.0']],
+        ['node_id' => $second, 'release' => ['version' => '0.9001.0']],
+    ]], null, null, lockKey: 'cli-receipt-proof', prepareNativeStart: false, workerPublication: true);
+    DB::table('fleet_publication_leases')->insert(['node_id' => $first, 'operation_id' => $operation->id]);
+    $rows = [
+        ['node_id' => $first, 'outcome' => 'failed', 'ok' => false, 'step' => 'cli',
+            'cli_version' => null, 'agent_version' => null, 'error_code' => 'cli.install_failed'],
+        ['node_id' => $second, 'outcome' => 'pending', 'ok' => false, 'step' => 'admission',
+            'cli_version' => null, 'agent_version' => null, 'error_code' => null],
+    ];
+    $now = now()->getTimestampMs();
+    $store->change($operation, ['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => \App\Domain\Engine\EngineRun::runIdOf($operation->id), 'engine' => [
+        'owner' => 'rust', 'started_ms' => $now - 1000, 'finished_ms' => $now, 'cli_nodes' => $rows,
+        'receipt_plan' => ['kind' => 'fleet.cli_converge'],
+        'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => $first.'-profile'],
+    ]]]);
+    app(\App\Infrastructure\Engine\RustReceiptSettlement::class)->apply($operation->id);
+
+    $operation->refresh();
+    expect($operation->status)->toBe(OperationStatus::Failed)
+        ->and($operation->result)->toBe(['nodes' => $rows, 'error_code' => 'cli.install_failed'])
+        ->and(DB::table('fleet_publication_leases')->where('operation_id', $operation->id)->exists())->toBeFalse();
 });

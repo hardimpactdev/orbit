@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Execute both implementations against independently provisioned fixtures.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+scenario=${1:-fresh}
+[[ $scenario =~ ^(fresh|refresh)$ ]]
+stock=$(MIG_SEED_COPY_OWNER=php MIG_SEED_COPY_SCENARIO="$scenario" "$here/run-stock")
+rust=$(MIG_SEED_COPY_OWNER=rust MIG_SEED_COPY_SCENARIO="$scenario" "$here/run-stock")
+jq -cen --argjson php "$stock" --argjson rust "$rust" '
+    select($php.owner == "php" and $rust.owner == "rust" and $php.scenario == $rust.scenario)
+    | select($php.leftovers == 0 and $rust.leftovers == 0)
+    | select(($php.observed | del(.operation_id)) == ($rust.observed | del(.operation_id)))
+    | {scenario:$php.scenario,php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}
+'

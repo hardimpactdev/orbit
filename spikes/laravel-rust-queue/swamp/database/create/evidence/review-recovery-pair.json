@@ -1,0 +1,147 @@
+{
+  "case_id": "migration-database-create-signed",
+  "run_id": "782fa602-55f5-46b5-b0ce-299e65252c7d",
+  "status": "succeeded",
+  "duration_ms": 141441,
+  "fixture": "database-create.mHA0VkeZ",
+  "binaries_sha256": {
+    "worker": "82e545f3f3d7fac42e4e2486bc2485e7607498d7ccb8b4cee9cf70cd6190ca3f",
+    "executor": "9a01754fcec6824fe25db9e7d3235f1fc2db4fd021b1e34037d9a6c7969cef5b",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": 13424,
+        "observed": {
+          "http": 202,
+          "idempotent": true,
+          "owner_and_acls": true,
+          "owner_login": true,
+          "result": {
+            "backend": "active"
+          },
+          "sibling_unchanged": true
+        },
+        "operation": 684
+      },
+      "rust": {
+        "elapsed_ms": 12211,
+        "observed": {
+          "http": 202,
+          "idempotent": true,
+          "owner_and_acls": true,
+          "owner_login": true,
+          "result": {
+            "backend": "active"
+          },
+          "sibling_unchanged": true
+        },
+        "operation": 695
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.role.read",
+        "postgres.database.read",
+        "postgres.role.create",
+        "postgres.role.create",
+        "postgres.role.credential.ensure",
+        "postgres.database.create",
+        "postgres.acl.restrict",
+        "postgres.acl.restrict",
+        "postgres.acl.restrict",
+        "postgres.login.read"
+      ]
+    },
+    "before-role": {
+      "create": 688,
+      "database_absent_before_recovery": true,
+      "exact_attempt_and_oid": true,
+      "mismatched_role_removal": null,
+      "removal": 689,
+      "reservation_removed": true,
+      "role_absent": true,
+      "sibling_unchanged": true
+    },
+    "before-database": {
+      "create": 690,
+      "database_absent_before_recovery": true,
+      "exact_attempt_and_oid": true,
+      "mismatched_role_removal": 691,
+      "removal": 692,
+      "reservation_removed": true,
+      "role_absent": true,
+      "sibling_unchanged": true
+    },
+    "definitive-failure": {
+      "error_code": "database.server_admin_failed",
+      "failed_connection_removed": true,
+      "fence_released": true,
+      "operation": 693,
+      "sibling_unchanged": true
+    },
+    "receipt-recovery": {
+      "fault_injection": "discard_persisted_role_receipt_and_age_replay",
+      "operation": 695,
+      "same_attempt": true,
+      "same_role_oid": true
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "source_commit": "5ed91801ab0cadf68596d04c723f66b224cc48d8",
+  "php_vs_rust_parity": true,
+  "verified_at": "2026-12-03T00:11:49Z"
+}

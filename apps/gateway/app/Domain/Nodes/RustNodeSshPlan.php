@@ -28,7 +28,9 @@ final readonly class RustNodeSshPlan
 
     public const string Access = 'node.ssh_access_converge';
 
-    private const array Plans = [self::Inventory => 'node.base_inventory.services.v1', self::Access => 'node.ssh_access_converge.linux.v1'];
+    public const string Enrollment = 'node.add';
+
+    private const array Plans = [self::Inventory => 'node.base_inventory.services.v1', self::Access => 'node.ssh_access_converge.linux.v1', self::Enrollment => 'node.add.existing_mac.v1'];
 
     private const string Source = '602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417';
 
@@ -121,9 +123,38 @@ final readonly class RustNodeSshPlan
         } else {
             $input['rust_ssh']['verifier'] = Crypt::encryptString(json_encode([$operation->id, $node->id, $verifier], JSON_THROW_ON_ERROR));
         }
+        $this->bind($store, $operation, $input);
+
+        return $operation;
+    }
+
+    /** @param array{mode:string,candidate:array<string,mixed>} $spec */
+    public function selectsEnrollment(Node $node, array $spec): bool
+    {
+        if ($spec['mode'] !== 'macos' || getenv('ORBIT_RUST_NODE_ADD_NAME') !== $node->name
+            || $spec['candidate']['ssh_jump_node_id'] !== null) {
+            return false;
+        }
+        $control = getenv('ORBIT_RUST_NODE_SSH_CONTROL_NODE');
+
+        return $control !== false && $control === (string) SwampNode::idOrNull()
+            && app(RustEngineWorker::class)->supportsLocalPlan(self::Plans[self::Enrollment]);
+    }
+
+    public function createEnrollment(OperationStore $store, Node $node, ?string $requestId): Operation
+    {
+        app(DirectOperation::class)->writer(self::Enrollment);
+
+        return $store->create(self::Enrollment, 'node', $node->id, $node->id, ['name' => $node->name],
+            'operator', $requestId, OperationStore::lockKey('node', $node->id), prepareNativeStart: false);
+    }
+
+    /** @param array<string,mixed> $input */
+    public function bind(OperationStore $store, Operation $operation, array $input): void
+    {
         $now = now()->getTimestampMs();
         $store->change($operation, ['input' => $input, 'state' => [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id),
-            'engine' => ['owner' => 'rust', 'plan' => self::Plans[$kind], 'admitted_ms' => $now, 'deadline_ms' => $now + 120_000,
+            'engine' => ['owner' => 'rust', 'plan' => self::Plans[$operation->kind], 'admitted_ms' => $now, 'deadline_ms' => $now + 120_000,
                 'budget_seconds' => 120, 'start_pending' => true]]]);
         DB::afterCommit(static function () use ($operation): void {
             try {
@@ -132,8 +163,6 @@ final readonly class RustNodeSshPlan
                 report($exception);
             }
         });
-
-        return $operation;
     }
 
     public function settle(int $id): void
@@ -151,7 +180,8 @@ final readonly class RustNodeSshPlan
             $data = ['run_id' => EngineRun::runIdOf($id), 'status' => $outcome['status'],
                 'started_at' => Carbon::createFromTimestampMs(ValidatedData::integer($engine['started_ms'] ?? null))->toIso8601ZuluString(),
                 'finished_at' => Carbon::createFromTimestampMs(ValidatedData::integer($engine['finished_ms']))->toIso8601ZuluString(),
-                'error_code' => $outcome['error_code'] ?? null, 'result' => $outcome['result'] ?? []];
+                'error_code' => $outcome['error_code'] ?? null, 'result' => $outcome['result'] ?? [],
+                'failure' => isset($outcome['failed_step']) ? ['failed_step' => $outcome['failed_step'], 'detail' => 'The enrollment check failed.', 'stderr_recorded' => false] : null];
             app(DirectOperation::class)->projection($operation)->apply($operation, $data);
             unset($engine['node_outcome']);
             app(OperationStore::class)->change($operation->refresh(), ['state' => [...($operation->state ?? []), 'engine' => $engine]]);

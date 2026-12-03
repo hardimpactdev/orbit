@@ -8,8 +8,10 @@
 //! uid or gid change, which `usermod` would carry into the home folder, refuses while that folder exists.
 
 use serde::Deserialize;
+use std::time::Duration;
 
 use crate::account::{group_entry, passwd_entry, primaries, uid_owner, Entry, Passwd};
+use crate::at::At;
 use crate::{invalid, parse, strings, Failure, System, NAME};
 
 /// Each change command's time limit, in seconds.
@@ -25,6 +27,17 @@ enum Input {
     Absent(Absent),
     /// A group that is not a user's primary group.
     Group(Group),
+    Member(Member),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    at: At,
+    user: String,
+    uid: u32,
+    group: String,
+    gid: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +110,7 @@ enum GroupChange {
 /// primary group is another one or that runs processes; and `account.ensure_failed` for a lookup, a change or a read-back
 /// that fails.
 pub fn account_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if !input.is_object() {
+    if !crate::at::objects(input, &[&["at"], &["at", "instance"]]) {
         return Err(invalid("input"));
     }
     match parse(input)? {
@@ -120,7 +133,63 @@ pub fn account_ensure(system: &impl System, input: &serde_json::Value) -> Result
             }
             group_ensure(system, &input)
         }
+        Input::Member(input) => ensure_guest_member(system, &input),
     }
+}
+
+fn ensure_guest_member(system: &impl System, input: &Member) -> Result<u32, Failure> {
+    if !input.at.valid() || !NAME.is_match(&input.user) || !NAME.is_match(&input.group)
+        || input.uid == 0 || input.gid == 0 || input.uid == u32::MAX || input.gid == u32::MAX {
+        return Err(invalid("guest supplementary membership"));
+    }
+
+    let limit = Duration::from_secs(5);
+    let failed = || Failure::new("account.ensure_failed", "guest account or group could not be verified");
+    let call = |argv: &[&str]| {
+        let argv = input.at.exec_local(limit, &strings(argv));
+        let answer = system.exec_bounded(5, &argv, 8192).map_err(|_| failed())?;
+        if answer.code != Some(0) {
+            return Err(failed());
+        }
+        String::from_utf8(answer.stdout).map_err(|_| failed())
+    };
+    let member = || -> Result<bool, Failure> {
+        let passwd = call(&["/usr/bin/getent", "-s", "files", "--", "passwd", &input.user])?;
+        let group = call(&["/usr/bin/getent", "-s", "files", "--", "group", &input.group])?;
+        if !account_id_matches(&passwd, &input.user, input.uid)
+            || !account_id_matches(&group, &input.group, input.gid)
+            || call(&["/usr/bin/id", "-u", "--", &input.user])?.trim().parse::<u32>() != Ok(input.uid)
+            || !account_id_matches(&call(&["/usr/bin/getent", "--", "group", &input.group])?, &input.group, input.gid) {
+            return Err(Failure::new("account.not_local", "guest account or group identities differ"));
+        }
+        Ok(call(&["/usr/bin/id", "-G", "--", &input.user])?.split_ascii_whitespace()
+            .any(|gid| gid.parse::<u32>() == Ok(input.gid)))
+    };
+    if member()? {
+        return Ok(0);
+    }
+    call(&["/usr/sbin/usermod", "-a", "-G", &input.group, "--", &input.user])?;
+    if !member()? {
+        return Err(failed());
+    }
+    Ok(1)
+}
+
+fn account_id_matches(record: &str, name: &str, id: u32) -> bool {
+    let mut lines = record.lines();
+    let Some(line) = lines.next().filter(|_| lines.next().is_none()) else { return false; };
+    let mut fields = line.split(':');
+    fields.next() == Some(name) && fields.nth(1).and_then(|value| value.parse::<u32>().ok()) == Some(id)
+}
+
+#[cfg(test)]
+#[test]
+fn guest_account_identity_requires_one_matching_local_record() {
+    assert!(account_id_matches("app:x:33:33::/var/www:/bin/sh\n", "app", 33));
+    assert!(account_id_matches("app:x:33:worker\n", "app", 33));
+    assert!(!account_id_matches("different:x:33:worker\n", "app", 33));
+    assert!(!account_id_matches("app:x:34:worker\n", "app", 33));
+    assert!(!account_id_matches("app:x:33:worker\napp:x:34:\n", "app", 33));
 }
 
 fn present(system: &impl System, input: &Present) -> Result<u32, Failure> {

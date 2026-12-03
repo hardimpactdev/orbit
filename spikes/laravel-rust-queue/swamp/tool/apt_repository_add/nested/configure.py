@@ -30,7 +30,8 @@ recipe["instances"]["agent"]["proof-client"] = {
 recipe_path.write_text(json.dumps(recipe))
 (base / "case").write_text(case)
 (base / "config.json").write_text(json.dumps({
-    "case": case, "owner": owner, "oversized_plan": oversized, "url": "https://127.0.0.2", "node_id": 1, "cluster_id": 1,
+    "case": case, "owner": owner,
+    "release_scenario": (base / "release-scenario").read_text().strip() if (base / "release-scenario").exists() else None, "oversized_plan": oversized, "url": "https://127.0.0.2", "node_id": 1, "cluster_id": 1,
     "ubuntu_codename": "resolute", "artifact_path": f"/var/cache/apt/archives/{deb.name}",
     "artifact_digest": sha(deb), "package_floors": {"caddy": "2.9.0", "openssl": "3.5.0"},
     "name": "proof", "repository_id": 1, "keyring_digest": sha(public / "repository.gpg"),

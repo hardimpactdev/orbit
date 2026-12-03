@@ -40,9 +40,9 @@ it('pins the normal image definition and its complete digest', function (): void
     // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f. The GitHub read token's refresher changed them from
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
     // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a.
-    expect($normal['alias'])->toBe('orbit-instance-25768013a3b6')
+    expect($normal['alias'])->toBe('orbit-instance-34a3c96b20c6')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('3cfbd6fbcf4c26f15a42d6076c226b7a9831b844538af7fd3eaa40b22ce20e25');
+        ->toBe('451b6be5e82b26fde997fa21d673eec6ac2467ad7a1f13a78effb0c8287ccca5');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -68,9 +68,16 @@ it('names the runtime folder\'s trust module in agent\'s NSS store of both image
         ->and($normal['browser_trust']['library'])->toBe($part?->trustModule['library'] ?? null);
 });
 
+it('masks the network wait in both Instance images', function (): void {
+    foreach ([null, nestedImageIncus()] as $packages) {
+        expect(InstanceImage::for('10.253.0.1', $packages)['finish'])
+            ->toContain(['systemctl', 'mask', 'systemd-networkd-wait-online.service']);
+    }
+});
+
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-b2927fc86ebb');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-1424d197864b');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {
@@ -117,17 +124,12 @@ it('builds the nested-fleet variant with the pinned inner Incus, agent authority
         ->and($files['/etc/orbit/apparmor-off']['content'])->toBe("N\n")
         // One grant for both images (ADR 0268, amendment): the nested image's is the normal image's shared file.
         ->and($files[InstanceImage::SudoGrant])->toBe(array_column($normal['files'], null, 'path')[InstanceImage::SudoGrant])
-        // The network wait asks only for a route on eth0: the DNS that netplan's wait asks for never comes, and held each start for 120 s.
-        ->and($files[InstanceImage::NestedWaitOnline]['content'])
-        ->toBe("# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --interface=eth0:routable --timeout=30\n")
-        // It sorts after netplan's drop-in, so its ExecStart replaces netplan's.
-        ->and(strcmp(basename(InstanceImage::NestedWaitOnline), '10-netplan.conf'))->toBeGreaterThan(0)
         // A stop of nftables leaves the inner Incus's tables alone.
         ->and($files['/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']['content'])
         ->toBe("# Managed by Orbit.\n[Service]\nExecStop=\nExecStop=/usr/sbin/nft destroy table inet orbit_agent_guard\n")
         // Every other file and step is the normal image's.
         ->and(array_values(array_diff_key($files, array_flip(['/etc/nftables.conf', '/etc/subuid', '/etc/subgid', '/etc/orbit/apparmor-off',
-            InstanceImage::NestedWaitOnline, '/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']))))
+            '/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']))))
         ->toBe(array_values(array_filter($normal['files'], fn (array $file): bool => ! in_array($file['path'], ['/etc/nftables.conf', '/etc/sysctl.d/90-orbit-no-userns.conf'], true))))
         ->and($nested['finish'])->toBe($normal['finish']);
 

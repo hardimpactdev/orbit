@@ -2910,6 +2910,23 @@ fn promtool_runs_only_the_fixed_check_and_cleans_up_on_success_and_failure() {
 }
 
 #[test]
+fn promtool_mounts_pool_rules_at_the_fixed_read_only_path() {
+    let fake = Fake::new();
+    let mut order = validator_order(&fake);
+    let rules = fake._dir.path().join("pool-rules.yml");
+    std::fs::write(&rules, "groups: []\n").expect("stage rules");
+    order["rules_path"] = json!(rules);
+
+    assert_eq!(promtool_validate(&order, "42:validate").expect("validate with rules"), 0);
+    let state = fake.state.lock().expect("state");
+    let sent: Value = serde_json::from_str(&state.create_bodies[0]).expect("create spec");
+    assert_eq!(sent["HostConfig"]["Mounts"][1], json!({
+        "Type": "bind", "Source": rules,
+        "Target": "/etc/prometheus/rules.yml", "ReadOnly": true
+    }));
+}
+
+#[test]
 fn promtool_reclaims_its_own_stale_container_and_preserves_a_foreign_one() {
     let fake = Fake::new();
     let order = validator_order(&fake);

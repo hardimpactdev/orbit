@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "cluster",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:15:24Z",
+  "commit": "98210a187bfe83fe3cbc6b4d781283dce0218805",
+  "blocking_findings": [],
+  "notes": "Reviewed stock APT upgrades, Gateway writer handoff, idle notice recovery and focused admission tests. Both live pairs passed on the Cluster slice before integration."
+}

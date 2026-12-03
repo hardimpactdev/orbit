@@ -1,0 +1,32 @@
+id: 39c45f81-8ace-4229-9f8c-fb7fb6ac3c2d
+name: tasks-maintenance-finish-live
+version: 1
+description: Drive a Project observe and verify one atomic maintenance finish in the selected worker.
+inputs:
+  type: object
+  properties:
+    base: {type: string, pattern: '^/home/orbit/tasks-maintenance-finish\.[A-Za-z0-9]{8}/(stock|rust)$'}
+    owner: {type: string, enum: [stock, rust]}
+  required: [base, owner]
+jobs:
+- name: observe
+  steps:
+  - name: settle
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-maintenance-finish-live-observe
+      methodName: execute
+      inputs:
+        env:
+          PROOF_BASE: '${{ inputs.base }}'
+          PROOF_OWNER: '${{ inputs.owner }}'
+        timeout: 80000
+        run: 'python3 "$PROOF_BASE/../observe.py" "$PROOF_BASE" "$PROOF_OWNER"'
+  - name: finish-and-replay
+    dependsOn: [{step: settle, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.settle.outputs.stdout.contains("maintenance_finish=settled replay=stable node_orders=0")'
+      message: One finish row settles the group and survives a replay without dispatching a Node order.
+      severity: high

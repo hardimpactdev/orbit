@@ -13,6 +13,9 @@ use App\Domain\Analytics\AnalyticsPublicationHold;
 use App\Domain\Analytics\AnalyticsTrackingHosts;
 use App\Domain\Analytics\AnalyticsTrackingIntent;
 use App\Domain\Analytics\AnalyticsTrackingUpstream;
+use App\Domain\Analytics\RustAnalyticsEnable;
+use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Routes\PrivateDnsPublicationNodes;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
@@ -56,14 +59,30 @@ final readonly class RecordAnalyticsIntentAction
         }
 
         return DB::transaction(function () use ($instance, $enabled, $desired, $timezone, $goals, $owner, $analytics): Operation {
+            $kind = $enabled ? 'analytics.enable' : 'analytics.disable';
+            if (($replay = app(OperationIdempotency::class)->replay($kind)) !== null) {
+                return $replay;
+            }
+            EngineTargetFence::free(RustAnalyticsEnable::fence($instance->id));
             $existing = $this->tracking->snapshot($instance);
             if (Route::query()->whereIn('domain', array_diff($desired, array_map(static fn (array $route): string => ValidatedData::string($route['domain']), $existing)))->exists()) {
                 throw new ResourceOperationException('analytics.host_taken', 'A tracking hostname belongs to another Route.', 409);
             }
             $binding = $this->settings->get(new SettingScope(SettingScopeType::Gateway), "analytics.site.{$instance->id}");
             $nodeId = $analytics->id ?? $instance->node_id;
-            $kind = $enabled ? 'analytics.enable' : 'analytics.disable';
             $input = $this->capture($instance, $analytics, $owner, $binding, $existing, $enabled, $desired, $timezone, $goals);
+
+            if ($enabled) {
+                $rust = app(RustAnalyticsEnable::class);
+                if (($plan = $rust->plan($owner, $analytics, $input)) !== null) {
+                    $operation = $rust->admit($instance, $nodeId, $input, $plan);
+                    if ($operation->wasRecentlyCreated) {
+                        $this->enableCredentials($input);
+                    }
+
+                    return $operation;
+                }
+            }
 
             // R1: an Instance without tracking hosts has nothing to withdraw, so disabling ends at once with no run.
             if (! $enabled && $existing === []) {
@@ -81,13 +100,23 @@ final readonly class RecordAnalyticsIntentAction
             if ($enabled && $operation->wasRecentlyCreated) {
                 app(AnalyticsPublicationHold::class)->acquire($operation);
                 $reference = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'])['plausible_credentials']);
-                $credentials = app(AnalyticsPlausibleCredentials::class)->forSite(ValidatedData::string(ValidatedData::object($input['site'])['domain']), $goals !== []);
                 app(SwampCommandStep::class)->executionCopy(ValidatedData::string($reference['vault']), ValidatedData::string($reference['key']),
-                    json_encode($credentials, JSON_THROW_ON_ERROR));
+                    json_encode($this->enableCredentials($input), JSON_THROW_ON_ERROR));
             }
 
             return $operation;
         });
+    }
+
+    /**
+     * @param  array<string,mixed>  $input
+     * @return array{email:string,password:string,apiKey:string,plugins?:array{domain:string,token:string}}
+     */
+    private function enableCredentials(array $input): array
+    {
+        $site = ValidatedData::object($input['site']);
+
+        return app(AnalyticsPlausibleCredentials::class)->forSite(ValidatedData::string($site['domain']), $site['goals'] !== []);
     }
 
     /**

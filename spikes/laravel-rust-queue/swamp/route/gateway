@@ -42,6 +42,10 @@ Path(sys.argv[2]).write_text(json.dumps({
 PYMANIFEST
 export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
 launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
 if [[ $backend == rust ]]; then
     mkdir -m700 "$D/sockets"
     export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_ROUTE_SOCKET="$D/sockets/route.sock"
@@ -49,10 +53,6 @@ if [[ $backend == rust ]]; then
     launch rust-worker "$B" engine:worker
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ROUTE_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
-php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
-printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
-launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
-timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
 launch consumer php artisan orbit:engine-consume
 launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=120
 setsid "$B" bus:tap </dev/null >"$D/tap.jsonl" 2>"$D/tap.err" &

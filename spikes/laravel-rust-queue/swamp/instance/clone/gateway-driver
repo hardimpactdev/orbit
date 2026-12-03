@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+phase=${1:?} fixture=${2:?}
+[[ $# == 2 && $fixture =~ ^p1-[a-f0-9]{16}$ && $phase =~ ^(ping|setup|act|observe|cleanup)$ ]]
+base="/home/orbit/mig-clone-$fixture"
+[[ $(realpath -- "$0") == "$base/driver" ]]
+ssh_command=(ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes
+    -o "UserKnownHostsFile=$base/known_hosts" -o StrictHostKeyChecking=yes
+    -i "$base/client" orbit@10.45.0.3)
+if [[ $phase == observe ]]; then
+    "${ssh_command[@]}" "$phase" "$fixture" >"$base/observed.json"
+    cat "$base/observed.json"
+else
+    "${ssh_command[@]}" "$phase" "$fixture"
+    if [[ $phase == act ]]; then printf '%s\n' 'operation-checked'; fi
+fi

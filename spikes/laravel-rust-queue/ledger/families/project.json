@@ -16,7 +16,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+        "commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -52,7 +52,7 @@
         {
           "case_id": "project-selector-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/selector-pair-evidence.json",
-          "notes": "Pinned stock Swamp behavior capture matched locked Rust. Ordinary PHP admission, ownership and projection await the Gateway adapter.",
+          "notes": "Pinned stock Swamp behavior capture matched locked Rust. Ordinary PHP admission, ownership and projection await the Gateway adapter. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "cc6837ea-955f-45bf-853b-b4d97f4445db",
           "verdict": "passed",
@@ -62,7 +62,7 @@
         {
           "case_id": "project-selector-pair-settlement-rerun",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/settlement-pair-evidence.json",
-          "notes": "Stock selector captures matched Rust. The isolated SQLite test passed settlement, cancellation and replay. Ordinary Gateway admission and effects remain outside this proof.",
+          "notes": "Stock selector captures matched Rust. The isolated SQLite test passed settlement, cancellation and replay. Ordinary Gateway admission and effects remain outside this proof. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "11b57b5b-4ad0-4681-a5c7-74abb12fd6dc",
           "verdict": "passed",
@@ -92,7 +92,7 @@
         {
           "case_id": "project-selector-pair-parent-worker",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/parent-worker-evidence.json",
-          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures.",
+          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "c5ce075a-c1d9-42cf-b3d7-3039d5303ee0",
           "verdict": "passed",
@@ -112,7 +112,7 @@
         {
           "case_id": "project-configured-provider-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/configured-provider-pair.json",
-          "notes": "Public inspect admission and polling, identical terminal result and persisted source SHA for an unchanged-source receipt, repeated engine start preserves sequence.",
+          "notes": "Public inspect admission and polling, identical terminal result and persisted source SHA for an unchanged-source receipt, repeated engine start preserves sequence. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "149f5b59-8c27-47dc-928d-7ef034ea2be6",
           "verdict": "passed",
@@ -122,7 +122,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
-          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
@@ -132,7 +132,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
-          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
           "verdict": "passed",
@@ -142,11 +142,21 @@
         {
           "case_id": "project-native-forge-pair-detect",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
-          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "54178c87-f616-4fd2-9f92-8ea97fbd7513",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-project-maintenance-inspect.yaml"
+        },
+        {
+          "case_id": "project-sabre-source-bound-detect",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/sabre-source-bound-native-pair.json",
+          "notes": "Paired live PHP and Rust Gateway legs at the combined source revision with native Swamp run IDs, per-leg timings, public results and independent TLS forge and settlement assertions. Private staging and PID namespace removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "59873d0e-5fe7-40c8-8d5f-5f346ef1af12",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:38:28.572Z",
           "workflow_path": "swamp/workflows/workflow-project-maintenance-inspect.yaml"
         }
       ]
@@ -165,7 +175,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+        "commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -222,7 +232,7 @@
         {
           "case_id": "project-selector-pair-parent-worker",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/parent-worker-evidence.json",
-          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures.",
+          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "c5ce075a-c1d9-42cf-b3d7-3039d5303ee0",
           "verdict": "passed",
@@ -242,7 +252,7 @@
         {
           "case_id": "project-configured-provider-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/configured-provider-pair.json",
-          "notes": "Admission through a projected scheduled tick, identical terminal result and persisted closed watched PR, same-tick replay and repeated engine start preserve the operation.",
+          "notes": "Admission through a projected scheduled tick, identical terminal result and persisted closed watched PR, same-tick replay and repeated engine start preserve the operation. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "149f5b59-8c27-47dc-928d-7ef034ea2be6",
           "verdict": "passed",
@@ -252,7 +262,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
-          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
@@ -262,7 +272,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
-          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
           "verdict": "passed",
@@ -272,11 +282,21 @@
         {
           "case_id": "project-native-forge-pair-observe",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
-          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "ec55cbfa-0f43-4306-8b72-06b6975906ea",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-project-observe.yaml"
+        },
+        {
+          "case_id": "project-sabre-source-bound-observe",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/sabre-source-bound-native-pair.json",
+          "notes": "Paired live PHP and Rust Gateway legs at the combined source revision with native Swamp run IDs, per-leg timings, public results and independent TLS forge and settlement assertions. Private staging and PID namespace removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "65b31605-80ea-420f-ae8c-c00cc50ae19c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:38:28.572Z",
           "workflow_path": "swamp/workflows/workflow-project-observe.yaml"
         }
       ]
@@ -295,7 +315,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "4510badcb4",
+        "commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -352,7 +372,7 @@
         {
           "case_id": "project-selector-pair-parent-worker",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/parent-worker-evidence.json",
-          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures.",
+          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "c5ce075a-c1d9-42cf-b3d7-3039d5303ee0",
           "verdict": "passed",
@@ -372,7 +392,7 @@
         {
           "case_id": "project-configured-provider-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/configured-provider-pair.json",
-          "notes": "Keyed public merge admission and polling, identical successful result and lock release for a squash receipt, and identical refusal result with no Rust ownership or JetStream start. Public and engine replays preserve the operation.",
+          "notes": "Keyed public merge admission and polling, identical successful result and lock release for a squash receipt, and identical refusal result with no Rust ownership or JetStream start. Public and engine replays preserve the operation. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "149f5b59-8c27-47dc-928d-7ef034ea2be6",
           "verdict": "passed",
@@ -382,7 +402,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave6-forge-pair.json",
-          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary.",
+          "notes": "Paired ordinary Gateway and TLS forge behavior. Swamp control frames remain a fixture boundary. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "fbdc34bd-c6d3-44ad-90ed-2bd3e22f7385",
           "verdict": "passed",
@@ -392,7 +412,7 @@
         {
           "case_id": "project-forge-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-forge-rerun.json",
-          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open.",
+          "notes": "TLS forge rerun with fixture Swamp frames. Live delivery remains open. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "3d4958b9-c757-46da-bf1c-2b0919402b65",
           "verdict": "passed",
@@ -402,11 +422,21 @@
         {
           "case_id": "project-native-forge-pair-pr-merge",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/wave7-native-pair.json",
-          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run.",
+          "notes": "Scoped live Project pair. The Rust leg's native run ID anchors the evidence, which also records the stock native run. Runner: spikes/laravel-rust-queue/swamp/project/live/run. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "539d2fe2-1426-4bec-9541-afc0b3a3f57d",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:03:56.650Z",
+          "workflow_path": "swamp/workflows/workflow-operation-task-pr-merge.yaml"
+        },
+        {
+          "case_id": "project-sabre-source-bound-pr-merge",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/sabre-source-bound-native-pair.json",
+          "notes": "Paired live PHP and Rust Gateway legs at the combined source revision with native Swamp run IDs, per-leg timings, public results and independent TLS forge and settlement assertions. Private staging and PID namespace removed.",
+          "php_vs_rust_parity": true,
+          "run_id": "e938d529-85d8-4c3a-b1ea-9207d21bc3de",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:38:28.572Z",
           "workflow_path": "swamp/workflows/workflow-operation-task-pr-merge.yaml"
         }
       ]
@@ -425,7 +455,7 @@
       },
       "family": "project",
       "implementation": {
-        "commit": "ca3955c0bb1cc252c5d7a288950f2bc38930ec85",
+        "commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/conn_tasks/project.rs",
@@ -461,7 +491,7 @@
         {
           "case_id": "project-selector-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/selector-pair-evidence.json",
-          "notes": "Pinned stock Swamp behavior capture matched locked Rust. Ordinary PHP admission, ownership and projection await the Gateway adapter.",
+          "notes": "Pinned stock Swamp behavior capture matched locked Rust. Ordinary PHP admission, ownership and projection await the Gateway adapter. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "cc6837ea-955f-45bf-853b-b4d97f4445db",
           "verdict": "passed",
@@ -471,7 +501,7 @@
         {
           "case_id": "project-selector-pair-settlement-rerun",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/settlement-pair-evidence.json",
-          "notes": "Stock selector captures matched Rust. The isolated SQLite test passed settlement, cancellation and replay. Ordinary Gateway admission and effects remain outside this proof.",
+          "notes": "Stock selector captures matched Rust. The isolated SQLite test passed settlement, cancellation and replay. Ordinary Gateway admission and effects remain outside this proof. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "11b57b5b-4ad0-4681-a5c7-74abb12fd6dc",
           "verdict": "passed",
@@ -501,7 +531,7 @@
         {
           "case_id": "project-selector-pair-parent-worker",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/parent-worker-evidence.json",
-          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures.",
+          "notes": "Nested Rust SQLite settlement and stock Detect and Routine selector captures. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": false,
           "run_id": "c5ce075a-c1d9-42cf-b3d7-3039d5303ee0",
           "verdict": "passed",
@@ -531,11 +561,21 @@
         {
           "case_id": "project-configured-routine-pair",
           "evidence_path": "spikes/laravel-rust-queue/swamp/project/evidence/configured-routine-pair.json",
-          "notes": "Keyed public admission, pinned stock Swamp selector capture and PHP projection, identical persisted Rust result for a fulfilled manual slot, one unchanged group and no child admissions. Public polling and keyed replay retain the operation ID, and the repeated JetStream start preserves sequence.",
+          "notes": "Keyed public admission, pinned stock Swamp selector capture and PHP projection, identical persisted Rust result for a fulfilled manual slot, one unchanged group and no child admissions. Public polling and keyed replay retain the operation ID, and the repeated JetStream start preserves sequence. Historical evidence retains its original source identifier. The missing Git object is superseded by the source-bound Sabre proof below.",
           "php_vs_rust_parity": true,
           "run_id": "94b21b03-edb8-4cb5-998f-72c5851bc931",
           "verdict": "passed",
           "verified_at": "2026-12-02T17:01:38.523Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml"
+        },
+        {
+          "case_id": "project-sabre-source-bound-routine",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/project/routine/evidence/sabre-source-bound-worker-pair.json",
+          "notes": "Paired SQLite results from keyed PHP admission and projection and the authenticated Rust worker, with the original fulfilled group, stable replay, both durable receipts, elapsed workflow timing, and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "483cd4be-34ef-4c6e-abc0-2ea02ca7aaa1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:35:12.291Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml"
         }
       ]
@@ -543,5 +583,5 @@
   },
   "owner_instance": "mig-conn-tasks",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:01:38.523Z"
+  "updated_at": "2026-12-02T23:38:46Z"
 }

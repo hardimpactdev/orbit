@@ -34,7 +34,65 @@ pub(crate) async fn publish_step_before(
     fence: &str,
     first_dispatch_deadline: i64,
 ) -> laravel::Result<bool> {
-    let (wire, nonce, expiry) = match sign(id, step, input) {
+    publish_bound_step(id, step, input, Some(fence), first_dispatch_deadline).await
+}
+
+pub(crate) async fn publish_plan_step(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: Option<&str>,
+) -> laravel::Result<bool> {
+    publish_bound_step(id, step, input, fence, i64::MAX).await
+}
+
+async fn publish_bound_step(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: Option<&str>,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
+    let signed = if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+        use orbit_nats::machine::PowerCheck;
+        let check = match (step.action.as_str(), input["power_check"].as_str()) {
+            ("sleep", Some("route")) => PowerCheck::Route,
+            ("wake", Some("no_web")) => PowerCheck::NoWeb,
+            _ => PowerCheck::Default,
+        };
+        let payload = if input["input"]["web"].is_object() {
+            json!({"web": input["input"]["web"]})
+        } else {
+            Value::Null
+        };
+        super::sign_order_with(id, &step.name, step.node_id, &step.action, &step.target, payload, |order| {
+            order.power_check = check;
+            Ok(())
+        })
+    } else {
+        sign(id, step, input).await
+    };
+    publish_signed_step_with_fence(id, step, signed, fence, first_dispatch_deadline).await
+}
+
+pub(crate) async fn publish_signed_step(
+    id: i64,
+    step: &StepRow,
+    signed: laravel::Result<(String, String, u64)>,
+    fence: &str,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
+    publish_signed_step_with_fence(id, step, signed, Some(fence), first_dispatch_deadline).await
+}
+
+async fn publish_signed_step_with_fence(
+    id: i64,
+    step: &StepRow,
+    signed: laravel::Result<(String, String, u64)>,
+    fence: Option<&str>,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
+    let (wire, nonce, expiry) = match signed {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
     };
@@ -61,7 +119,12 @@ pub(crate) async fn publish_step_before(
         let changed = tx.query("update operation_engine_steps
             set first_order_expires_ms=coalesce(first_order_expires_ms,?), updated_at=?
             where id=? and status='sent' and sends=? and resend_at_ms is not null
-            and exists (select 1 from operations where id=? and lock_key=? and status='running'
+            and exists (select 1 from operations where id=? and lock_key is ? and status='running'
+                and (lock_key is not null or (kind='instance.deploy'
+                    and json_extract(input, '$.deployment.variant')='development'
+                    and json_type(input, '$.origin') is null
+                    and json_extract(state, '$.engine.receipt_plan.dynamic')=1
+                    and json_type(state, '$.engine.receipt_plan.fence')='null'))
                 and json_extract(state,'$.engine.owner')='rust'
                 and (json_extract(state,'$.swamp_run_id')='engine-' || operations.id
                     or (operations.kind='instance.register'
@@ -71,9 +134,11 @@ pub(crate) async fn publish_step_before(
                 and json_extract(state,'$.engine.finished_ms') is null
                 and (json_extract(state,'$.engine.receipt_plan') is null
                     or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (operations.kind='process.upgrade' and json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.rollback_from') = 'text')
                     or (cancel_requested_at is null and json_extract(state,'$.engine.deadline_ms') > ?))
                 and (operation_engine_steps.first_order_expires_ms is not null or operation_engine_steps.on_failure=1
                     or json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.cleanup_after') = 'text'
+                    or (operations.kind='process.upgrade' and json_type(state, '$.engine.receipt_plan.steps.' || operation_engine_steps.name || '.rollback_from') = 'text')
                     or (cancel_requested_at is null and not exists (select 1 from operation_engine_steps failed
                         where failed.operation_id=operations.id and failed.status='failed'
                         and failed.on_failure=0 and failed.optional=0))))")
@@ -83,9 +148,9 @@ pub(crate) async fn publish_step_before(
             return Ok(false);
         }
         tx.query("update operations set state=json_set(state, '$.engine.receipt_publication',
-            json_object('step', ?, 'expires_ms', ?, 'sends', ?)) where id=?
+            json_object('step', ?, 'expires_ms', ?, 'sends', ?, 'node', ?, 'target', ?)) where id=?
             and json_type(state, '$.engine.receipt_plan')='object'")
-            .bind(&step.name).bind(expiry).bind(step.sends).bind(id).statement().await?;
+            .bind(&step.name).bind(expiry).bind(step.sends).bind(step.node_id).bind(&step.target).bind(id).statement().await?;
         tx.commit().await?;
     }
     publish(
@@ -140,7 +205,24 @@ pub(crate) fn result(
     if reply["operation"] != identity || reply["action"] != step.action || reply["target"] != step.target {
         return None;
     }
+    if success == "schedule-power" && step.action == "sleep" && reply["status"] == "done" {
+        return match reply["receipt"]["sleep"].as_str() {
+            Some("frozen" | "stopped") => Some(Receipt::Done(reply["receipt"].to_string())),
+            _ => failure("executor.sleep_receipt_missing"),
+        };
+    }
     match serde_json::from_value::<Outcome>(reply.clone()).ok()? {
+        Outcome::Slept { receipt } if success == "schedule-power" && step.action == "sleep" => {
+            if matches!(receipt["sleep"].as_str(), Some("frozen" | "stopped")) {
+                Some(Receipt::Done(receipt.to_string()))
+            } else {
+                failure("executor.sleep_receipt_missing")
+            }
+        }
+        Outcome::Done | Outcome::Partial { .. } if success == "schedule-power" && step.action == "wake" => {
+            Some(Receipt::Done("{}".into()))
+        }
+        Outcome::Done if success == "done" => Some(Receipt::Done(String::new())),
         Outcome::Applied { changes } if success == "applied" => {
             Some(Receipt::Done(changes.to_string()))
         }

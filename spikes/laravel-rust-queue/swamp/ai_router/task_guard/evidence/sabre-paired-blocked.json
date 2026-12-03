@@ -1,0 +1,135 @@
+{
+  "scenario": "ai_router.task_guard.first_install_and_remove",
+  "workflow": "ai-router-task-guard-gateway-paired",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/task_guard/fixture/paired.yaml",
+  "workflow_sha256": "09980bea51eba66f781b6f5f8c6a23c964dfeb025bd33fb817512487e022b2ca",
+  "fixture_commit": "05d68feee80f526445dc7542d64b52bc445d310c",
+  "job": "compare",
+  "step": "observe-lifecycle",
+  "run_id": "04a06bef-7a0f-4495-84bf-7b0e1e310542",
+  "status": "failed",
+  "observed_at": "2026-12-03T04:31:58Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "2d7c6e26109c59ca8d9785c410a21d6b9367d478",
+  "agent_commit": "da11fd238e9b7981f57b9576344f694939dfcb55",
+  "agent_sha256": "20eb275820b2a2954e872d82845e1d01e5a3673ed7de5d0cbdf03da5013680f9",
+  "worker_commit": "67f2a988d79a06c5aa7ef0e289abb2f8c01dc9b1",
+  "rust_binary_sha256": "f17f676ca2c65f739a39b115375e4d7f490d22c78935415d99131dcc9f0247d0",
+  "expected": {
+    "apply_remove_operation_lifecycle": "succeeded",
+    "allowed_with_key": 204,
+    "fixtures_remaining": 0
+  },
+  "observed": [
+    {
+      "owner": "stock-php",
+      "operation_lifecycle": "succeeded",
+      "apply": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "27f721bf-e27d-455b-b900-ba8909fdb659",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 0,
+        "terminal_ms": 22043,
+        "ssh_outside": true,
+        "outside_timeout": true,
+        "allowed_no_key": 401,
+        "allowed_with_key": 401,
+        "local_with_key": 403,
+        "owner_mode_verified": true,
+        "firewall_order_verified": true
+      },
+      "remove": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "79a65a26-33b2-4719-a716-24ae74443d50",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 0,
+        "terminal_ms": 9866,
+        "ssh_outside": true,
+        "outside_closed": true,
+        "guard_absent": true,
+        "trust_preserved": true
+      }
+    },
+    {
+      "owner": "rust",
+      "operation_lifecycle": "succeeded",
+      "apply": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "engine-1",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 14,
+        "terminal_ms": 7688,
+        "ssh_outside": true,
+        "outside_timeout": true,
+        "allowed_no_key": 401,
+        "allowed_with_key": 401,
+        "local_with_key": 403,
+        "owner_mode_verified": true,
+        "firewall_order_verified": true
+      },
+      "remove": {
+        "http_status": 202,
+        "result": {
+          "origin": "http://10.44.0.3:8318"
+        },
+        "run_id": "engine-2",
+        "same_operation": true,
+        "lock_released": true,
+        "redacted": true,
+        "engine_steps": 8,
+        "terminal_ms": 2227,
+        "ssh_outside": true,
+        "outside_closed": true,
+        "guard_absent": true,
+        "trust_preserved": true
+      }
+    }
+  ],
+  "cleanup": {
+    "job": "cleanup",
+    "verified_fixture_cgroups_and_namespaces_absent": true,
+    "outer_and_product_fixtures_remaining": 0
+  },
+  "credential_diagnostics": {
+    "caddy_version": "2.11.7",
+    "systemd_version": "259.9-0ubuntu0.1",
+    "isolated_caddy_matchers_http_status": {
+      "file_header": 204,
+      "original_path_and_query": 204,
+      "combined_task_matcher": 204
+    },
+    "stock_live_probe_run_id": "5f6cc1a1-3dc2-4136-96c8-89bc71437b4c",
+    "stock_live_caddy_result": "permission denied reading the task credential",
+    "live_caddy_credentials_directory_environment_present": false,
+    "live_caddy_credentials_parent_mode": "0000",
+    "live_caddy_credential_slot_paths_present": false,
+    "synthetic_service": "Type=oneshot; DynamicUser=yes; ProtectSystem=strict; ProtectHome=true; PrivateTmp=true; LoadCredential=probe:<scratch source>",
+    "synthetic_outcomes": {
+      "nested_gateway_private_systemd": {
+        "credentials_directory_environment_present": false,
+        "exit_status": 2
+      },
+      "nested_app_dev_normal_incus_systemd": {
+        "credentials_directory_environment_present": false,
+        "exit_status": 2
+      }
+    },
+    "normal_incus_diagnostic_unit_load_state_after_cleanup": "not-found",
+    "synthetic_diagnostic_fixtures_remaining": 0
+  }
+}

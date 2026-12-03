@@ -4,17 +4,22 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances\Environment;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\OperationStatus;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Builds the public result from Swamp's own run data; no Gateway probe, effect or completion contract. */
-final readonly class NativeInstanceEnvironmentProjection implements DirectOperationProjection, DirectOperationWorkflowChoice
+final readonly class NativeInstanceEnvironmentProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationWorkflowChoice
 {
     public function __construct(private DirectOperation $direct, private NativeInstanceEnvironmentSync $sync) {}
 
@@ -26,6 +31,41 @@ final readonly class NativeInstanceEnvironmentProjection implements DirectOperat
     public function input(Operation $operation): array
     {
         return $this->sync->inputs($operation);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== RustInstanceEnvironmentSync::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.environment_outcome_invalid');
+            }
+            $result = [];
+            $code = null;
+            if ($status === 'succeeded') {
+                $write = OperationEngineStep::query()->where('operation_id', $current->id)
+                    ->where('name', RustInstanceEnvironmentSync::Write)->where('action', 'file.ensure')->where('status', 'done')->sole();
+                if (! in_array($write->output, ['0', '1'], true)) {
+                    throw new RuntimeException('engine.environment_outcome_invalid');
+                }
+                $result['environment_write'] = $write->output === '0' ? 'compliant' : 'applied';
+            } elseif ($status === 'failed') {
+                $code = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out' : 'operation.native_failed';
+            }
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status, 'error_code' => $code, 'result' => $result,
+            ]);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation

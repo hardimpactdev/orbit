@@ -16,7 +16,7 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": "0700f695e1",
+        "commit": "7366c6ea8b",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/cluster/router_set.rs",
@@ -29,6 +29,16 @@
       "kind": "cluster.router_set",
       "stage": "proven",
       "swamp_proofs": [
+        {
+          "case_id": "cluster-router-set-stock-apt-candidates",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/evidence/current-source-pair.json",
+          "notes": "Both Gateway owners refreshed both signed APT source indexes and upgraded Caddy and OpenSSL from the same prequalified fixture versions. The ordinary HTTPS receipt, Router assignment, pinned artifact and replay matched. The Rust worker emitted seven signed reads and three correlated durable orders and receipts. Both fixture legs and the staging directory retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "1895283b-2571-40ef-8181-83d015bcce6b",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:07:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/proof.yaml"
+        },
         {
           "case_id": "cluster-router-set-first-empty-cluster",
           "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_set/evidence/nested-gateway-live-pair.json",
@@ -53,7 +63,6 @@
     },
     "cluster.router_unset": {
       "blockers": [
-        "Production PHP selection and idle notice recovery are outside the staged Gateway proof.",
         "Independent managed-host observations in this live fixture cover the private network configuration."
       ],
       "chart": {
@@ -68,7 +77,7 @@
       },
       "family": "cluster",
       "implementation": {
-        "commit": "d2424ef5716760ee1cbdd5112f5d27ad2d3f671e",
+        "commit": "7366c6ea8b",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/cluster_router_unset.rs",
@@ -82,6 +91,16 @@
       "kind": "cluster.router_unset",
       "stage": "proven",
       "swamp_proofs": [
+        {
+          "case_id": "cluster-router-unset-production-idle-recovery",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/evidence/current-source-pair.json",
+          "notes": "Both legs used the current PHP Gateway source. PHP run 469dec99-d48d-4ff1-b5d0-cfecd3435878 matched the Rust owner on ordinary keyed DELETE, replay, exact assignment deletion, write_nodes, Activity and notices. Rust verified sender-close reservation rollback and idle Gateway recovery of the ordered notices after request delivery was interrupted and the writer stopped. Both fixtures retired.",
+          "php_vs_rust_parity": true,
+          "run_id": "cea41541-422d-4d5e-bd3e-3c76257c8cbc",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:03:08Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/cluster/router_unset/proof.yaml"
+        },
         {
           "case_id": "cluster-router-unset-no-residue",
           "evidence_path": "spikes/laravel-rust-queue/cluster-tool-node-design/cluster-router-unset-r2-proof/native-pair.json",
@@ -117,5 +136,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-02T14:19:58Z"
+  "updated_at": "2026-12-02T23:07:10Z"
 }

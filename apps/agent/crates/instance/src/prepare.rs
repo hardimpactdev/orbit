@@ -181,6 +181,11 @@ pub fn prepare(system: &impl System, input: &Value) -> Result<String, Failure> {
         Some(listed) => remove(&files, &input, listed)?,
         None => purge(&files, &input)?,
     };
+    changes += u32::from(files.ensure_link(
+        "/etc/systemd/system/systemd-networkd-wait-online.service",
+        "/dev/null",
+        "instance.prepare_failed",
+    )?);
     let uuid = copy
         .pointer("/config/volatile.uuid")
         .and_then(Value::as_str)

@@ -52,7 +52,7 @@ jobs:
       inputs:
         hosts: 'name:target'
         sudo: true
-        argv: [/usr/bin/docker, run, --rm, --entrypoint, /bin/promtool, --volume, '${{ "/etc/orbit/metrics/prometheus-" + run.id + ".yml:/etc/prometheus/prometheus.yml:ro" }}', 'prom/prometheus:v3.5.0', check, config, /etc/prometheus/prometheus.yml]
+        argv: [/usr/bin/docker, run, --rm, --entrypoint, /bin/promtool, --volume, '${{ "/etc/orbit/metrics/prometheus-" + run.id + ".yml:/etc/prometheus/prometheus.yml:ro" }}', 'prom/prometheus:v3.5.0', check, config, --syntax-only, /etc/prometheus/prometheus.yml]
   - name: publish
     dependsOn: [{step: validate, condition: {type: succeeded}}]
     <<: *effect

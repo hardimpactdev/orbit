@@ -17,6 +17,8 @@ export PATH="$base/bin:$base:$PATH" LD_LIBRARY_PATH="$base"
 export ORBIT_RUST_VAULT_CLI="$base/bitwarden/node_modules/.bin/bw"
 [[ $("$ORBIT_RUST_VAULT_CLI" --version 2>"$base/bw-version.log") == 2026.6.0 ]]
 export DATA_FOLDER="$base/vault-data" ROCKET_ADDRESS=127.0.0.1 ROCKET_PORT=8222 WEB_VAULT_ENABLED=false SIGNUPS_ALLOWED=true LOG_LEVEL=off
+# The paired suite creates more disposable CLI sessions than the production one-per-minute budget.
+export LOGIN_RATELIMIT_SECONDS=1
 "$base/vaultwarden" >"$base/vaultwarden.log" 2>&1 &
 timeout 20 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8222/alive; do sleep .3; done'
 node "$base/seed.mjs" "$base/credentials.json" >"$base/account.log" 2>&1
@@ -56,6 +58,25 @@ https://swamp.orbit {
 https://vault-proof.orbit {
     bind 127.0.0.1
     tls $base/root.pem $base/tls.key
+    @outside not path /identity/connect/token /api/sync
+    @login path /identity/connect/token
+    @sync path /api/sync
+    log_skip @outside
+    log_append @login phase login
+    log_append @sync phase sync
+    log {
+        output file $base/vault-status.log {
+            mode 0600
+        }
+        format filter {
+            wrap json
+            fields {
+                request delete
+                resp_headers delete
+                user_id delete
+            }
+        }
+    }
     reverse_proxy 127.0.0.1:8222
 }
 CADDY
@@ -72,6 +93,24 @@ touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/observe.php" "$base" seed >"$base/seed.log" 2>&1
 if [[ $owner == rust ]]; then
+    cat >"$base/bin/bw-fault-fixture" <<'DISPATCH'
+#!/usr/bin/env bash
+set -eu
+base=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+case "${1:-}" in
+    --version|config|login|unlock|status|list|sync|create|edit|delete|logout)
+        printf '%s\n' "$1" >>"$base/bw-fixture-phases.log"
+        ;;
+esac
+if [[ ${1:-} == create && ${2:-} == item && -f $base/refuse-cipher-create ]]; then
+    rm -- "$base/refuse-cipher-create"
+    touch "$base/cipher-create-refused"
+    exit 1
+fi
+exec "$base/bitwarden/node_modules/.bin/bw" "$@"
+DISPATCH
+    chmod 700 "$base/bin/bw-fault-fixture"
+    export ORBIT_RUST_VAULT_CLI="$base/bin/bw-fault-fixture"
     export ORBIT_NATS_PORT=14222
     php -r '
         require "vendor/autoload.php";

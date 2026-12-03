@@ -1,7 +1,7 @@
 use laravel::routing::Routing;
 
 mod create;
-mod credentials;
+pub(super) mod credentials;
 mod destroy;
 mod engine;
 mod import;
@@ -73,12 +73,21 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandl
 }];
 
 async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::Definition>> {
-    let kind = crate::activity_http::gateway_db()?
-        .query("select kind from operations where id=?")
+    let binding = crate::activity_http::gateway_db()?
+        .query("select kind, case when kind=? then case
+            when json_type(input,'$.recovery_binding')='object' then 'drop'
+            when json_type(input,'$.create_binding.database_oid')='null' then 'create'
+            end end from operations where id=?")
+        .bind(destroy::KIND)
         .bind(id)
-        .scalar::<String>()
+        .select_one_as::<(String, Option<String>)>()
         .await?;
-    kind.map(|kind| {
+    binding.map(|(kind, recovery)| {
+        match recovery.as_deref() {
+            Some("drop") => return Ok(&destroy::RECOVERY),
+            Some("create") => return Ok(&destroy::CREATE_RECOVERY),
+            _ => {}
+        }
         engine_definition(&kind).ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
     })
     .transpose()

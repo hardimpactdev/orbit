@@ -1,12 +1,13 @@
 id: 431da5b3-b455-40d8-a8ab-9c96314d3dc3
-name: stock-fleet-rollout
+name: observer-delivery-in-order
 version: 1
-description: Stock PHP proof scaffold for observer-delivery-in-order.
+description: Paired proof for the ordered observer-only fleet rollout.
 inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
-  required: [fixture]
+    driver: {type: string}
+  required: [fixture, driver]
   additionalProperties: false
 jobs:
 - name: setup
@@ -16,9 +17,9 @@ jobs:
       <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
       behaviorName: '${{ "stock-fleet-rollout-create-" + inputs.fixture }}'
       inputs:
-        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}', DRIVER: '${{ inputs.driver }}'}
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" create'
+        run: '"$DRIVER" "$FIXTURE" create'
 - name: check
   dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
   steps:
@@ -29,7 +30,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" before'
+        run: '"$DRIVER" "$FIXTURE" before'
   - name: assert-before
     dependsOn: [{step: before, condition: *ok}]
     task:
@@ -47,7 +48,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" request'
+        run: '"$DRIVER" "$FIXTURE" request'
   - name: assert-request
     dependsOn: [{step: request, condition: *ok}]
     task:
@@ -65,7 +66,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 480000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" terminal'
+        run: '"$DRIVER" "$FIXTURE" terminal'
   - name: assert-terminal
     dependsOn: [{step: terminal, condition: *ok}]
     task:
@@ -83,7 +84,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 60000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" observe'
+        run: '"$DRIVER" "$FIXTURE" observe'
   - name: assert-observe
     dependsOn: [{step: observe, condition: *ok}]
     task:
@@ -107,7 +108,7 @@ jobs:
       inputs:
         env: *fixture
         timeout: 120000
-        run: '/home/orbit/mig-instance-fleet-proof/bin/fleet-rollout "$FIXTURE" cleanup'
+        run: '"$DRIVER" "$FIXTURE" cleanup'
   - name: assert-empty
     dependsOn: [{step: cleanup, condition: *ok}]
     task:

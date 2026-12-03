@@ -3,9 +3,7 @@
   "family": "vault",
   "operations": {
     "vault.setup": {
-      "blockers": [
-        "Advertise vault.setup.r1 from the matching Rust worker and run the paired ordinary Gateway proof against the qualified disposable Vaultwarden fixture."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -13,23 +11,24 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-setup-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-setup.mmd",
         "revision": "R1",
-        "scope_notes": "First-time setup in a private collection, including KDF and scope refusals, probe settlement and old configuration retention. Remote execution remains pending.",
+        "scope_notes": "First-time setup in a private collection, including KDF and scope refusals, probe settlement and old configuration retention.",
         "status": "approved"
       },
       "family": "vault",
       "implementation": {
+        "commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "vault.setup",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "vault-setup-stock-native",
@@ -40,14 +39,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T21:07:18Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-setup-paired-private-collection",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/paired-gateway.json",
+          "notes": "Both ordinary Gateways configured the disposable Vaultwarden private collection and the independent Bitwarden session observed zero probe ciphers. Cleanup verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "dbf1c633-f410-4cc7-b378-d8d1fb2add62",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:06:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-setup-paired-negative-readback",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/sabre-remediation-paired.json",
+          "notes": "Both ordinary Gateways verified the private collection and removed setup probes. The Rust pre-write CLI refusal settled with a confirmed negative readback, preserved empty inventory and released the fence before clean setup succeeded.",
+          "php_vs_rust_parity": true,
+          "run_id": "de1439d8-1764-4880-824e-08dbadc4e405",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:06:39.116Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
         }
       ]
     },
     "vault.sync": {
-      "blockers": [
-        "Advertise vault.sync.r1 from the matching Rust worker and run the paired ordinary Gateway proof against the qualified disposable Vaultwarden fixture.",
-        "Extend candidate parity to existing ledger entries and admitted deletes. The current candidate covers one wanted Database item with an empty ledger."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -55,23 +71,24 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-sync-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/vault-sync.mmd",
         "revision": "R1",
-        "scope_notes": "One published Database item in a configured private collection, including deletion and write reconciliation, scheduler admission and ledger completion. Remote execution remains pending.",
+        "scope_notes": "One published Database item in a configured private collection, including deletion and write reconciliation, scheduler admission and ledger completion.",
         "status": "approved"
       },
       "family": "vault",
       "implementation": {
+        "commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
           "spikes/laravel-rust-queue/src/families/core_ops/vault_result.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": false
       },
       "kind": "vault.sync",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "vault-sync-stock-native",
@@ -81,6 +98,26 @@
           "run_id": "0ea581e4-4e84-420e-a5ff-42a152d18c09",
           "verdict": "passed",
           "verified_at": "2026-12-02T21:07:18Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-sync-paired-private-collection",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/paired-gateway.json",
+          "notes": "Both ordinary Gateways published one Database item, rotated its password in the same cipher, and deleted it. Independent Bitwarden readback confirmed the item, revision, active and trash absence, public redaction and released fences. Scope is at most one wanted item and one ledger row.",
+          "php_vs_rust_parity": true,
+          "run_id": "dbf1c633-f410-4cc7-b378-d8d1fb2add62",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:06:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-sync-paired-replacement-adoption",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/sabre-remediation-paired.json",
+          "notes": "Both ordinary Gateways passed create, in-place edit, trashed cipher replacement, kept-marker adoption, and delete. The Rust pre-write CLI refusal settled with a confirmed negative readback, preserved empty inventory and released the fence before clean sync succeeded.",
+          "php_vs_rust_parity": true,
+          "run_id": "de1439d8-1764-4880-824e-08dbadc4e405",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:06:39.116Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
         }
       ]
@@ -118,11 +155,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:28:50.258Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
+        },
+        {
+          "case_id": "vault-teardown-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/teardown/evidence/sabre-fresh.json",
+          "notes": "Fresh Sabre proof against the remediation branch passed keep-items admission, replay, key conflict, terminal receipt and notice parity. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "be8ea7b6-3010-49bc-a2fd-e9606ded9f2d",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:34:39.852Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
+        },
+        {
+          "case_id": "vault-teardown-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/teardown/evidence/sabre-remediation-paired.json",
+          "notes": "Both Gateways passed explicit keep-items admission, replay, key conflict, terminal receipt and notice parity on the exact candidate worker used for setup and sync. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "64d86795-8074-4077-871b-88e8e766fa62",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:07:08.146Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:07:18Z"
+  "updated_at": "2026-12-03T03:07:08.146Z"
 }

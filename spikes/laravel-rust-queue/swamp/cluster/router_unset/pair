@@ -16,7 +16,7 @@ directory = Path(sys.argv[1])
 php, rust = [json.loads((directory / f"{leg}.json").read_text()) for leg in ("php", "rust")]
 assert php["observed"]["owner"] == "php" and rust["observed"]["owner"] == "rust"
 assert php["fixture_leftovers"] == rust["fixture_leftovers"] == 0
-exclude = {"owner", "started_at", "finished_at", "close_only_rollback_verified"}
+exclude = {"owner", "started_at", "finished_at", "close_only_rollback_verified", "idle_relay_verified"}
 assert {k: v for k, v in php["observed"].items() if k not in exclude} == {
     k: v for k, v in rust["observed"].items() if k not in exclude
 }

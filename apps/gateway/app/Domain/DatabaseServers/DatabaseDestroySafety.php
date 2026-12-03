@@ -7,6 +7,7 @@ namespace App\Domain\DatabaseServers;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Models\DatabaseConnection;
 use App\Models\DatabaseServer;
 use App\Models\Operation;
 use Illuminate\Support\Arr;
@@ -69,6 +70,16 @@ final readonly class DatabaseDestroySafety
             ->where('target_type', 'database_server')->where('target_id', $server->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
             throw new ResourceOperationException('database.server_in_use', 'Database creation is unfinished on this server.', 409);
+        }
+    }
+
+    public function assertOwnsConnection(DatabaseConnection $connection): void
+    {
+        if (Operation::query()->where('kind', 'database.create')->where('status', OperationStatus::Failed->value)
+            ->where('target_type', 'database_server')->where('target_id', $connection->database_server_id)
+            ->where('error_code', 'database.name_conflict')->where('state->engine->owner', 'rust')
+            ->where('input->connection_id', $connection->id)->exists()) {
+            throw new ResourceOperationException('database.ownership_unproven', 'The Database connection has no exclusive recorded owner.', 409);
         }
     }
 

@@ -1,0 +1,133 @@
+{
+  "case_id": "migration-database-server-create-signed",
+  "run_id": "0c44c73b-74bf-4e38-832a-f1d86836ee5a",
+  "fixture": "mdbd-cce8bd81852f3a5a",
+  "status": "succeeded",
+  "duration_ms": 25325,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "authenticated_ping": true,
+        "credential_redacted": true,
+        "dedicated_mount": true,
+        "healthy": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.create",
+        "php_spec_hash_matches": true,
+        "private_acl": true,
+        "private_publication": true,
+        "process_active": true,
+        "published_noauth": true,
+        "result": {
+          "backend": "active"
+        },
+        "server_active": true,
+        "status": "succeeded"
+      },
+      "elapsed_ms": {
+        "candidate": 8547,
+        "stock": 9740
+      },
+      "matched": true,
+      "operation_ids": {
+        "php": 663,
+        "rust": 664
+      },
+      "owners": {
+        "candidate": "rust",
+        "stock": "php"
+      },
+      "receipted_actions": [
+        "docker.image.ensure",
+        "docker.volume.dedicated",
+        "valkey.acl_file.create",
+        "docker.container.configured.create",
+        "docker.container.configured.health",
+        "valkey.endpoint.read",
+        "valkey.endpoint.authenticate"
+      ],
+      "scenario": "create",
+      "stock": {
+        "authenticated_ping": true,
+        "credential_redacted": true,
+        "dedicated_mount": true,
+        "healthy": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.create",
+        "php_spec_hash_matches": true,
+        "private_acl": true,
+        "private_publication": true,
+        "process_active": true,
+        "published_noauth": true,
+        "result": {
+          "backend": "active"
+        },
+        "server_active": true,
+        "status": "succeeded"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "source_commit": "db6351075d8287ab15d1b29fcb8474ff96c5dbcb",
+  "binary_sha256": {
+    "executor": "bdf3850817475fad657313cd29de62e3593b23e2f0c9020da01e8db6c9c42a2a",
+    "worker": "2833a9f6653097a77e4e9b5cdcb840fed69faa6ee5acc420edcfb53730a0692d",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "verified_at": "2026-12-02T23:56:03Z",
+  "fixture_image_digest": "sha256:cd72dd9f4fa15dfe776f68333e28646c5581b6bea392b626946734fc69bf75bc"
+}

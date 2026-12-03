@@ -2,15 +2,18 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\NestedFleetIntent;
+use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
+use App\Domain\Instances\Power\RustInstanceStart;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationRunBudgets;
@@ -21,6 +24,7 @@ use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\GatewayReleases\GatewayReleaseLock;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -240,6 +244,61 @@ it('records a started copy as running with what it did with the key and the flee
 
     expect($operation->status->value)->toBe('succeeded')
         ->and($operation->result)->toBe(['power_state' => 'running', 'nested_fleet_club_key' => 'written', 'fleet_seconds' => 91.4])
+        ->and($clone->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Running);
+});
+
+it('binds only the Node-scoped Club content reference when a Rust start is prepared', function (): void {
+    [, $clone] = startPair(true);
+    $operation = app(InstanceStart::class)->start($clone, null, null);
+    $operation->forceFill(['state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'deadline_ms' => now()->addMinute()->getTimestampMs(),
+            'receipt_plan' => ['kind' => InstanceStart::Kind, 'dynamic' => true]],
+    ]])->saveOrFail();
+    $fixture = 'fake-nested-club-for-rust-start';
+    startClubKey($fixture);
+    $reference = ['sha256' => hash('sha256', $fixture)];
+    $this->mock(MachineBus::class)->shouldReceive('putContent')->once()
+        ->with($clone->node_id, $fixture)->andReturn($reference);
+
+    $admission = app(RustInstanceStart::class);
+    expect($admission->prepare($operation))->toBeTrue()
+        ->and($admission->prepare($operation))->toBeTrue();
+    $state = $operation->refresh()->state;
+    expect($state['engine']['receipt_plan']['intent']['rust_start']['club']['key'])->toBe(['blob' => $reference])
+        ->and(json_encode($state, JSON_THROW_ON_ERROR))->not->toContain($fixture)
+        ->and($operation->input)->not->toHaveKey('rust_start');
+});
+
+it('projects a Rust boot from the correlated discard and the ready fleet verdict', function (): void {
+    [, $clone] = startPair(true);
+    $clone->runtime()->update(['power_state' => 'stopped']);
+    $operation = app(InstanceStart::class)->start($clone, null, null);
+    $started = now()->subSecond()->getTimestampMs();
+    $operation->forceFill([
+        'status' => 'running',
+        'input' => [...$operation->input, ExecutorPowerIntent::Managed => true, ExecutorPowerIntent::LifecyclePhase => 'boot'],
+        'state' => [
+            'swamp_run_id' => 'engine-'.$operation->id,
+            'engine' => ['owner' => 'rust', 'started_ms' => $started, 'finished_ms' => $started + 1000,
+                'receipt_plan' => ['kind' => InstanceStart::Kind, 'dynamic' => true],
+                'receipt_outcome' => ['status' => 'succeeded'],
+                'receipt_result' => ['wake' => 'started', 'club_key' => 'changed', 'fleet_seconds' => 0.9]],
+        ],
+    ])->saveOrFail();
+    OperationEngineStep::query()->create([
+        'operation_id' => $operation->id, 'name' => 'discard', 'node_id' => $operation->node_id,
+        'action' => 'discard', 'target' => (string) $clone->id, 'status' => 'done', 'after' => [],
+        'budget_ms' => 180000, 'resend_ms' => 10000, 'first_order_expires_ms' => $started + 8000, 'success' => 'done',
+    ]);
+
+    app(InstanceStart::class)->applyReceipt($operation);
+
+    $operation->refresh();
+    expect($operation->status->value)->toBe('succeeded')
+        ->and($operation->result)->toMatchArray(['power_state' => 'running', 'nested_fleet_club_key' => 'written', 'fleet_seconds' => 0.9,
+            'executor' => ['action' => 'discard', 'operation' => (string) $operation->id, 'target' => (string) $clone->id, 'status' => 'done']])
+        ->and($operation->lock_key)->toBeNull()
         ->and($clone->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Running);
 });
 

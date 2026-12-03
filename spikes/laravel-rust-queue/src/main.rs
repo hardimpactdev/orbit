@@ -542,6 +542,7 @@ fn main() -> ExitCode {
         .booted(move |app| async move {
             if worker {
                 engine::check_worker_dependencies().await?;
+                families::core_ops::schedule_cron::start();
             }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
@@ -560,7 +561,14 @@ fn main() -> ExitCode {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
+                    route.post("/engine/role-relocate/manifest", families::node_tool::role_relocate::worker::describe);
+                    route.post("/engine/instance-php-index/qualify", families::instance_fleet::instance_php_index::qualify);
+                    route.post("/engine/instance-restore-plan", families::instance::restore::plan);
+                    route.post("/engine/instance-clone-plan", families::instance::clone::plan);
+                    route.post("/engine/instance-create-plan", families::instance::create::plan);
+                    route.post("/engine/instance-transfer-preparation", families::instance::transfer::preparation_plan);
                 });
+                families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
                 return;
             }

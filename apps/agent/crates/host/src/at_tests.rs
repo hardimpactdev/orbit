@@ -32,6 +32,9 @@ struct Incus {
     bounds: RefCell<Vec<Option<u64>>>,
     /// What goes wrong in the next pull, if anything.
     fault: RefCell<Option<Fault>>,
+    status: Cell<&'static str>,
+    directory_names: RefCell<Vec<u8>>,
+    config_cache: Cell<Option<(i32, i32)>>,
 }
 
 /// One failure a test sets up for `file.read` with `at`.
@@ -58,6 +61,9 @@ impl Incus {
             unmapped: Cell::new(false),
             bounds: RefCell::default(),
             fault: RefCell::default(),
+            status: Cell::new("Running"),
+            directory_names: RefCell::default(),
+            config_cache: Cell::new(None),
         };
         std::fs::create_dir_all(incus.path("/tmp")).expect("tmp");
         std::fs::create_dir_all(incus.path("/var/scratch")).expect("scratch");
@@ -135,8 +141,37 @@ impl System for Incus {
         Err(format!("unexpected {argv:?}"))
     }
 
-    fn run_clean(&self, _limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+    fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        if argv == strings(&["/usr/bin/incus", "query", "local:/1.0/instances/copy-1/state?project=copies"]) {
+            assert_eq!(limit, std::time::Duration::from_secs(5));
+            return Ok(json!({"status": self.status.get()}).to_string());
+        }
         Err(format!("unexpected {argv:?}"))
+    }
+
+    fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<Exit, String> {
+        if let Some((check, refresh)) = self.config_cache.get() {
+            assert_eq!(seconds, 5);
+            assert_eq!(limit, 8192);
+            assert!(argv.windows(2).any(|fields| fields == ["--cwd", "/srv/workspace/current"]));
+            assert!(argv.windows(3).any(|fields| fields == ["/usr/sbin/runuser", "-u", "orbit"]));
+            let code = if argv.ends_with(&strings(&["/usr/bin/test", "-f", "bootstrap/cache/config.php"])) {
+                check
+            } else {
+                assert!(argv.ends_with(&strings(&["/runtime/php", "artisan", "config:cache", "--no-interaction"])));
+                refresh
+            };
+            self.calls.borrow_mut().push(argv.to_vec());
+            return Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() });
+        }
+        assert_eq!(seconds, 10);
+        assert_eq!(limit, 32 * 1024);
+        assert_eq!(argv, strings(&[
+            "/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "local:copy-1", "--",
+            "/usr/bin/env", "-i", "/usr/bin/timeout", "10.000", "/usr/bin/find", "/etc/systemd/system/multi-user.target.wants",
+            "-mindepth", "1", "-maxdepth", "1", "-name", "app-*.service", "-printf", "%f\\0",
+        ]));
+        Ok(Exit { code: Some(0), stdout: self.directory_names.borrow().clone(), stderr: Vec::new() })
     }
 
     fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
@@ -657,3 +692,49 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
     }
 }
 
+
+#[test]
+fn a_stopped_guest_write_refuses_to_change_a_running_or_frozen_guest() {
+    let incus = Incus::new();
+    let mut input = bundle(0, 0, "0640");
+    input["require_stopped"] = json!(true);
+    for status in ["Running", "Frozen"] {
+        incus.status.set(status);
+        assert_eq!(code(file_ensure(&incus, &input)), Err("file.guest_state_unmet"));
+        assert_eq!(incus.entry("/tmp/scratch/base.bundle"), None);
+    }
+    incus.status.set("Stopped");
+    assert_eq!(file_ensure(&incus, &input), Ok(1));
+    assert_eq!(file_ensure(&incus, &input), Ok(0));
+}
+
+#[test]
+fn guest_directory_enumeration_is_bounded_and_preserves_exact_names() {
+    let incus = Incus::new();
+    let input = json!({
+        "at": at(), "path": "/etc/systemd/system/multi-user.target.wants",
+        "guest_entries": {"pattern": "app-*.service"}
+    });
+    *incus.directory_names.borrow_mut() = b"app-z.service\0app-a.service\0".to_vec();
+    let output = serde_json::to_value(file_read(&incus, &input).unwrap()).unwrap();
+    assert_eq!(output, json!({"state": "present", "names": ["app-a.service", "app-z.service"]}));
+    *incus.directory_names.borrow_mut() = b"app-a.service".to_vec();
+    assert_eq!(file_read(&incus, &input).unwrap_err().code, "file.read_failed");
+}
+
+
+#[test]
+fn refreshes_only_an_existing_guest_laravel_cache_as_the_application_account() {
+    let incus = Incus::new();
+    incus.file("/etc/passwd", b"orbit:x:1000:1000:Orbit:/home/orbit:/bin/bash\n", 0, 0, 0o644);
+    incus.file("/etc/group", b"orbit:x:1000:\n", 0, 0, 0o644);
+    let order = json!({"at":{"instance":{"project":"copies","name":"copy-1"}},
+        "application":"/srv/workspace/current","php":"/runtime/php","user":"orbit","timeout_seconds":5});
+    incus.config_cache.set(Some((1, 0)));
+    assert_eq!(crate::laravel_config_cache(&incus, &order), Ok(0));
+    assert!(!incus.calls().iter().any(|args| args.iter().any(|arg| arg == "config:cache")));
+    incus.config_cache.set(Some((0, 0)));
+    assert_eq!(crate::laravel_config_cache(&incus, &order), Ok(1));
+    incus.config_cache.set(Some((0, 1)));
+    assert_eq!(crate::laravel_config_cache(&incus, &order).unwrap_err().code, "laravel.config_cache_failed");
+}

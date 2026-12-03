@@ -9,6 +9,7 @@ use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\WebSocket\NativeWebSocketCredentialManager;
 use App\Infrastructure\WebSocket\WebSocketDnsTarget;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\DatabaseConnection;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -24,6 +25,10 @@ $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 
 [$script, $mode, $dir, $id] = $argv;
+if ($mode === 'reconcile-native') {
+    $app->call([new ReconcileSwampOperations, 'handle']);
+    exit;
+}
 if ($mode === 'nats-seed') {
     file_put_contents("$dir/nats-seed", NatsCredentials::newSeed());
     exit;
@@ -62,26 +67,38 @@ if ($mode === 'websocket') {
 
 $hostKey = explode(' ', trim(file_get_contents($dir."/host.pub")), 3)[1];
 $fingerprint = 'SHA256:'.rtrim(base64_encode(hash('sha256', base64_decode($hostKey, true), true)), '=');
+$stopped = is_file("$dir/address");
+$bridge = $stopped ? trim(file_get_contents("$dir/address")) : '10.253.99.2';
 $node = static fn (int $id, string $address): Node => Node::withoutEvents(static fn (): Node => Node::query()->forceCreate([
     'id' => $id, 'name' => $id === 1 ? 'sleep-gateway' : 'sleep-app-dev',
     'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
-    'wireguard_ip' => $address, 'public_ssh_host' => $address, 'user' => 'orbit',
+    'wireguard_ip' => $address, 'public_ssh_host' => $address, 'user' => $stopped && $id === 2 ? 'root' : 'orbit',
     'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => $hostKey, 'ssh_host_fingerprint' => $fingerprint,
-    'instance_bridge' => $id === 2 ? '10.253.99.0/24' : null,
+    'instance_bridge' => $id === 2 ? ($stopped ? '10.253.1.0/24' : '10.253.99.0/24') : null,
     'settings' => ['apps' => ['path' => '/home/orbit/apps']],
 ]));
-$node(1, '127.0.0.1')->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+$gateway = $node(1, '127.0.0.1');
+$gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+$native = is_dir($dir.'/native');
+if ($native || $stopped) {
+    $gateway->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+}
 $node(2, '127.0.0.2')->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
 $project = Project::withoutEvents(static fn (): Project => Project::query()->forceCreate([
     'name' => 'Sleep fixture', 'slug' => 'sleep-fixture', 'code' => 'SLP',
-    'type' => 'laravel-app', 'php_version' => '8.5', 'repository_url' => 'https://github.com/orbit-fixture/sleep.git',
+    'type' => $native ? 'node-package' : 'laravel-app', 'php_version' => $native ? null : '8.5',
+    'repository_url' => $native ? 'https://127.0.0.1:18443/source.git' : 'https://github.com/orbit-fixture/sleep.git',
     'default_branch' => 'main', 'root' => '.', 'source_facts_captured_at' => now(),
 ]));
-$instance = Instance::query()->forceCreate(['id' => (int) $id, 'node_id' => 2, 'project_id' => $project->id, 'name' => 'power-proof',
-    'checkout_path' => "/home/orbit/$id", 'root' => '.', 'status' => 'active', 'first_setup_pending' => false]);
+$instance = Instance::query()->forceCreate(['id' => (int) $id, 'node_id' => 2, 'project_id' => $project->id, 'name' => $native ? 'default' : 'power-proof',
+    'checkout_path' => $native ? '/srv/workspace' : "/home/orbit/$id", 'root' => '.', 'status' => 'active', 'provisioning_step' => 'active', 'first_setup_pending' => false]);
 InstanceRuntime::query()->create(['instance_id' => $instance->id, 'node_id' => 2, 'incus_project' => 'orbit-instances',
-    'container_name' => "instance-$id", 'bridge_address' => '10.253.99.2', 't3_port' => null,
+    'container_name' => "instance-$id", 'bridge_address' => $bridge, 't3_port' => null,
     'runtime_version' => 'fixture', 'agent_version' => 'fixture', 'power_state' => InstanceRuntimePowerState::Running]);
+if ($native) {
+    require $dir.'/native/native-fixture.php';
+    exit;
+}
 $route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'node_id' => 2, 'provenance' => 'explicit',
     'publication' => 'private', 'domain' => 'power-fixture.test', 'status' => 'pending']);
 $route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);

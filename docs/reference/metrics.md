@@ -17,7 +17,7 @@ The `metrics` role runs Prometheus and Grafana on one managed Linux Node and col
 
 ## What runs where
 
-The role runs two Docker containers on the Metrics Node and two systemd units on each selected exporter Node:
+The role runs two Docker containers on the Metrics Node and two exporter services and a ZFS sampling timer on each selected exporter Node:
 
 | Part | Where | Listens on | Image / Binary |
 | --- | --- | --- | --- |
@@ -29,6 +29,10 @@ The role runs two Docker containers on the Metrics Node and two systemd units on
 Both containers use host networking, `json-file` logging (3 × 10 MB), and Docker health checks (`--health-start-period 30s --health-interval 5s --health-retries 12`). Prometheus scrapes node exporters and cAdvisor every 10 seconds, retains samples for 7 days, and labels each target with `node`. Grafana ships with one Prometheus datasource and three dashboards: `Orbit Node Resources`, `Orbit Caddy Traffic`, and `Orbit PHP Capacity`. None of these create Orbit `Process` or `Tool` records.
 
 ## Enable and recover
+
+On each selected exporter Node, a timer samples all visible ZFS pools every 30 seconds. Prometheus evaluates allocated bytes divided by pool size for each `node` and `pool`, including `orbit-instances`. `OrbitZfsPoolFillWarning` fires from 85% up to 95%, and `OrbitZfsPoolFillCritical` fires at 95% or above. Nodes without ZFS publish no pool samples. Query `ALERTS{alertname=~"OrbitZfsPoolFill.*"}` in Grafana Explore with the Prometheus datasource. External notifications require a separately configured alert receiver.
+
+For an existing Metrics role, run `orbit node:role:add <metrics-node> metrics --converge` to install the Prometheus rules mount and refresh the selected exporters.
 
 Enable the singleton role on an active managed Linux Node (`metrics` can share a Node with any other role):
 

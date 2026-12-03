@@ -1,0 +1,18 @@
+groups:
+  - name: orbit-zfs-pools
+    rules:
+      - alert: OrbitZfsPoolFillWarning
+        expr: |
+          (orbit_zfs_pool_allocated_bytes{job="orbit-node-exporter"} / orbit_zfs_pool_size_bytes{job="orbit-node-exporter"} >= 0.85)
+          and
+          (orbit_zfs_pool_allocated_bytes{job="orbit-node-exporter"} / orbit_zfs_pool_size_bytes{job="orbit-node-exporter"} < 0.95)
+        labels:
+          severity: warning
+        annotations:
+          summary: 'ZFS pool {{ $labels.pool }} on {{ $labels.node }} is at least 85% full'
+      - alert: OrbitZfsPoolFillCritical
+        expr: orbit_zfs_pool_allocated_bytes{job="orbit-node-exporter"} / orbit_zfs_pool_size_bytes{job="orbit-node-exporter"} >= 0.95
+        labels:
+          severity: critical
+        annotations:
+          summary: 'ZFS pool {{ $labels.pool }} on {{ $labels.node }} is at least 95% full'

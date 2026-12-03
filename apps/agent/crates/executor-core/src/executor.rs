@@ -420,12 +420,19 @@ impl<R: Run> Executor<R> {
             let _ = self.finish(order.nonce(), &key, replay, &outcome, now_ms);
             return Ok(reply(&key, outcome, Source::Ran));
         }
+        let mut input = order.input().clone();
+        if matches!(key.action, Action::ConnGuestThreadRead | Action::ConnGuestThreadSend) {
+            // Neither action is replayed after its open record. Only the live verified order can open its envelope.
+            if let Some(input) = input.as_object_mut() {
+                input.remove("sealed");
+            }
+        }
         let open = Record::Open {
             nonce: order.nonce(),
             key: key.clone(),
             expires_ms: order.expires_ms(),
             power_check: order.power_check(),
-            input: order.input().clone(),
+            input,
         };
         // An at-most-once action is spent once its open record is on disk, synced before it acts: recovery never runs it
         // again, even after a power loss. A once-per-order action's open record is synced too, so a recovery after a power
@@ -615,14 +622,22 @@ mod tests {
         fields["target"] = match action {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
-            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.guest_session.issue" | "conn.session.issue" | "conn.pairing.issue" | "ufw.ensure_rule" => "7",
+            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.guest_session.issue" | "conn.session.issue"
+            | "conn.pairing.issue" | "conn.guest_project.inspect" | "conn.guest_thread.send" | "conn.guest_thread.read" | "ufw.ensure_rule" => "7",
             _ => "12",
         }
         .into();
         fields["operation"] = format!("42:{step}").into();
         fields["nonce"] = nonce.into();
         fields["expires_ms"] = expiry.into();
-        fields["input"] = serde_json::json!({});
+        fields["input"] = match action {
+            "ufw.ensure_rule" => serde_json::json!({
+                "action":"allow", "interface_in":"wg0", "source":"any", "destination":"192.0.2.1",
+                "port":"any", "protocol":"any", "comment":"acme:members", "ensure":"absent"
+            }),
+            "conn.guest_thread.send" | "conn.guest_thread.read" => serde_json::json!({"sealed": "ciphertext-fixture", "incarnation": "witness.fixture"}),
+            _ => serde_json::json!({}),
+        };
         let keys = pinned(1);
         let enabled = Enabled::parse("instance\nroute\ndns\nhost\nfirewall\n").expect("valid");
         let node = "7".parse().expect("id");
@@ -1241,7 +1256,10 @@ mod tests {
 
     #[test]
     fn an_interrupted_conn_issue_is_never_run_again_and_its_repeat_answers_the_refusal() {
-        for action in ["conn.guest_session.issue", "conn.session.issue", "conn.pairing.issue"] {
+        for action in [
+            "conn.guest_session.issue", "conn.session.issue", "conn.pairing.issue", "conn.guest_project.inspect",
+            "conn.guest_thread.send", "conn.guest_thread.read",
+        ] {
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let first = sync_order(action, "t3", N1, NOW + 5000);
@@ -1259,6 +1277,23 @@ mod tests {
             assert!(reply.repeat, "{action}");
             assert_eq!(reply.outcome, Outcome::failed(ISSUE_OUTCOME_UNKNOWN), "{action}");
             assert_eq!(runs.load(Ordering::SeqCst), 0, "{action}: nothing is issued again");
+        }
+    }
+
+    #[test]
+    fn conn_guest_thread_journal_omits_the_sealed_envelope_and_keeps_the_first_result() {
+        for action in ["conn.guest_thread.send", "conn.guest_thread.read"] {
+            let directory = tempfile::tempdir().expect("scratch");
+            let path = directory.path().join("journal");
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+            assert_eq!(executor.handle(&sync_order(action, "handoff", N1, NOW + 5000), NOW).expect("run").outcome, Outcome::Done);
+            let replay = executor.handle(&sync_order(action, "handoff", N2, NOW + 5000), NOW).expect("stored answer");
+            assert!(replay.repeat);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            let journal = std::fs::read_to_string(&path).expect("journal");
+            assert!(journal.contains("witness.fixture"));
+            assert!(!journal.contains("ciphertext-fixture"));
         }
     }
 

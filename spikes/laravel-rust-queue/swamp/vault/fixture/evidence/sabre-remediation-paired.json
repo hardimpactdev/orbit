@@ -1,0 +1,102 @@
+{
+  "case_id": "vault-private-collection-effect-remediation",
+  "verified_at": "2026-12-03T03:06:39.116Z",
+  "workflow": "vault-setup-sync-paired",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "33c517d68e95b6d6b7a627729994e303f479d3c1",
+  "candidate_worker_commit": "33c517d68e95b6d6b7a627729994e303f479d3c1",
+  "candidate_sha256": "c40bf7c67caa1b97840967b316e5109116bb80709abfc555a52278b44cea37b5",
+  "run": {
+    "id": "de1439d8-1764-4880-824e-08dbadc4e405",
+    "workflowName": "vault-setup-sync-paired",
+    "status": "succeeded",
+    "jobs": [
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "setup-and-sync"
+          },
+          {
+            "status": "succeeded",
+            "name": "verify-observations"
+          }
+        ],
+        "name": "compare"
+      },
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "remove-fixtures"
+          },
+          {
+            "status": "succeeded",
+            "name": "zero-leftovers"
+          }
+        ],
+        "name": "cleanup"
+      }
+    ]
+  },
+  "job": "compare",
+  "assert_step": "verify-observations",
+  "stock": {
+    "owner": "stock-php",
+    "setup_run": "1c35e571-95b5-4cce-802a-360800c36c73",
+    "sync_run": "d7d4f817-77a0-491c-847d-3ba591838c16",
+    "setup": "configured",
+    "sync": "synced",
+    "edit_run": "840632b5-f24a-4257-9096-768ded9664a7",
+    "edited_existing_cipher": true,
+    "replace_run": "887194ba-b868-4698-912a-5c22d6e0b583",
+    "replaced_trashed_cipher": true,
+    "adopt_run": "b18a1c52-27b1-4848-80f5-2393559db0ca",
+    "adopted_kept_marker": true,
+    "fault_runs": [],
+    "delete_run": "09ed8fe8-e8c5-43a6-abff-dae6abf310a8",
+    "deleted_existing_cipher": true,
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true
+  },
+  "rust": {
+    "owner": "rust",
+    "setup_run": "engine-2",
+    "sync_run": "engine-4",
+    "setup": "configured",
+    "sync": "synced",
+    "edit_run": "engine-5",
+    "edited_existing_cipher": true,
+    "replace_run": "engine-6",
+    "replaced_trashed_cipher": true,
+    "adopt_run": "engine-7",
+    "adopted_kept_marker": true,
+    "fault_runs": {
+      "setup": "engine-1",
+      "sync": "engine-3"
+    },
+    "delete_run": "engine-8",
+    "deleted_existing_cipher": true,
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true
+  },
+  "candidate_negative_readback": {
+    "setup": "vault.setup_failed",
+    "sync": "vault.sync_failed",
+    "durable_effect_phase": "not_applied",
+    "inventory_changed": false,
+    "operation_fences_released": true
+  },
+  "cleanup": {
+    "job": "cleanup",
+    "assert_step": "zero-leftovers",
+    "outer_and_product_fixtures_left": 0
+  },
+  "fixture_login_rate_limit_seconds": 1,
+  "php_vs_rust_parity": true,
+  "verdict": "passed"
+}

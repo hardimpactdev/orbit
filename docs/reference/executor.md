@@ -98,6 +98,8 @@ Orders for the same target execute serially under a per-target lock; different t
 
 `discard` accepts a canonical positive Instance ID even after Incus has removed its container. This lets a new order recover a lost receipt or finish cleanup without weakening the live-target check for sleep, wake, or graceful stop.
 
+The executor journal belongs to the Node that ran the step. An Operation can target a departing Node record while its signed orders target the VPN Hub. To settle a missing receipt, the Gateway looks up the step identity and target in the Hub journal.
+
 ## Primitives
 
 The executor holds primitives, and the Gateway holds Operations. A primitive changes or reads one resource on a Linux host. The Gateway composes primitives into the steps of an Operation ([Gateway engine](/reference/gateway-engine#steps-and-transitions)), so a new Operation kind normally needs no Rust and no agent release. [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#the-owners-decisions) decision N3 owns this rule.
@@ -122,6 +124,8 @@ The only exception to one resource is the tree scope of `posix.acl.ensure`: one 
 
 On 2026-11-29 Nick widened it for hard links only. With `hard_links: change`, the tree walk changes a plain file that has more than one name, so the entry also reaches the file's names outside the tree. Main's `setfacl -R -m` over a checkout and its served roots does the same. Package managers such as bun and pnpm install `node_modules` as hard links, and a Route that refused them would fail where main succeeds. No other primitive acts on a tree, and the tree scope takes no other entry, root or command.
 
+Nick approved one exception to typed input for host Schedule execution through `systemd.transient.exec.start`. It covers one transient service using the Node's root-owned profile catalogue, one verified non-root account, and at most 4,096 bytes of stdin sealed to that Node. The order selects a catalogue entry by name and digest. The executable and argument list come from that entry.
+
 Desired state applies wherever the resource allows it; a restart, for example, is bound to its order instead. A workspace folder and a unit name pattern are examples of Orbit paths and names that arrive in the input. The order of the steps, the content of each file, and what a failure means for the Operation belong to the Operation's flow in the Gateway.
 
 ### The catalogue
@@ -133,18 +137,31 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `apt.apply` | Apply an exact conditional Debian package change under the frontend lock. | Built ([contract](#conditional-apt-change)) | |
-| `apt.index_refresh` | Refresh one system APT source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.candidates_install` | Install named Debian package candidates in one APT transaction with removals forbidden. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `apt.index_refresh` | Refresh the configured APT sources or one system source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `archive.checkout.read` | One checkout directory's Git layout and identity, read only | Built; [its contract](#an-archive) | Read the physical checkout before a transfer |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
+| `archive.unpack.new` | One new directory unpacked from a digest-checked local archive with the specified owner | Built; [its contract](#an-archive) | Publish the absent destination of a transfer and bind compensation to the installed inode |
+| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
+| `bridge.link.read` | One Linux bridge with an exact local IPv4 address | Built | Qualify a bridge for a path observation |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
+| `conn.guest_project.inspect` | One existing Conn project and provider catalogue in a verified local Incus guest | Built ([contract](#the-conn-server-primitives)) | Workspace preparation of `conn.launch_inspect` |
 | `conn.guest_session.issue` | One Conn Server or T3 session in a verified local Incus guest | Built ([contract](#the-conn-server-primitives)) | The local session issue of `conn.environment_renew` |
+| `conn.guest_thread.read` | The acceptance of one exact first message in a verified guest Conn thread | Built ([contract](#the-conn-server-primitives)) | Acceptance recovery for `conn.launch_dispatch` |
+| `conn.guest_thread.send` | Submit one first message to a verified guest Conn thread | Built ([contract](#the-conn-server-primitives)) | First-message submission for `conn.launch_dispatch` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
+| `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
+| `directory.read` | One directory's device and inode, read only | Built; [its contract](#a-directory) | Bind a checkout's identity to retirement or discard |
+| `directory.retire` | One directory renamed to a vacant path by device and inode | Built; [its contract](#a-directory) | Preserve the previous host checkout during migration |
+| `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
@@ -153,50 +170,69 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
-| `docker.promtool.validate` | Validate one staged Prometheus configuration in a container from a pinned image | Built; [its contract](#the-docker-family) | Configuration validation for `metrics` |
+| `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
-| `docker.volume.read` | Observe one named Docker volume and verify its ownership labels | Built; [its contract](#the-docker-family) | Read-only volume verification |
+| `docker.volume.read` | One named Docker volume and its ordered ownership labels | Built. [Its contract](#dockervolumeread) | Retained-volume observation of `metrics.disable` |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `dotenv.guest.merge` | Merge one private render into an observed guest dotenv file | Built | Preserve unrelated lines and report key names only |
+| `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
 | `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
+| `file.executable.version` | One digest-pinned executable run under its non-root owner to confirm a version | Built ([contract](#conditional-files-and-apt-observations)) | Check a prepared Process release |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
 | `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
-| `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
+| `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
+| `git.config.read` | Whether one guest account has a nonblank global Git identity setting | Built ([the git family](#the-git-family)) | Verify the guest Git identity after Instance completion |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
+| `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
+| `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
+| `http.local_bearer.read` | One status from a local IPv4 endpoint using a protected bearer credential | Built | Local credential-backed guard checks |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.bridge_endpoint.ensure` | One network ACL endpoint and its confirmed generation record | Built | Shared bridge endpoint admission |
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.image.read` | One local container image alias and its full fingerprint | Built; [its contract](#incus-image-launch) | Read the image identity before checkout migration |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.launch` | One stopped container from a pinned local Incus image | Built; [its contract](#incus-image-launch) | Create the destination container before checkout migration |
+| `incus.instance.push` | One stopped Incus instance at a pinned remote | Built; [its contract](#incus-push) | The remote holder of `instance.seed_copy` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.listener.read` | One Incus listener's address and public TLS identity, read only | Built; [its contract](#incus-push) | Qualifying the destination of `instance.seed_copy` |
 | `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.profile.ensure` | One profile's description, configuration and devices, or its absence | Built; [its contract](#incusprofileensure) | The container-host default profile, merging the keys and device properties named |
 | `incus.profile.read` | One profile's description, configuration, devices and users, or its absence, read only | Built; [its contract](#incusprofileread) | A read of one profile, including keys the order leaves in place |
 | `incus.project.ensure` | Selected configuration of one project, or its absence | Built; [its contract](#incusprojectensure) | The container-host project: its feature flags, restrictions and the disk-path key that stays unset |
 | `incus.project.read` | One project's description, configuration and users, or its absence, read only | Built; [its contract](#incusprojectread) | The project read that precedes `incus.project.ensure` |
+| `incus.remote.read` | One remote Incus connection's TLS identity and client trust, read only | Built; [its contract](#incus-push) | Verify the pin and client before renaming any destination snapshots |
 | `incus.snapshot.ensure` | One snapshot of one instance, or its absence | Built; [its contract](#incussnapshotensure) | Creating and deleting one instance snapshot. The caller stages a retake under next- and keeps the old seed |
 | `incus.snapshot.rename` | Rename one instance snapshot within its instance | Built; [its contract](#incussnapshotrename) | Promote a staged snapshot during a seed retake |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
+| `incus.volume.push` | One custom volume at a pinned remote | Built; [its contract](#incus-push) | The remote holder volume of `instance.seed_copy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
+| `incus.volume.snapshot.rename` | One custom volume snapshot name | Built; [its contract](#incusvolumesnapshotrename) | Renaming one custom volume snapshot while preserving its creation time |
+| `ipv4.address.ensure` | One IPv4 host address on an owned veth in a pinned namespace | Built | Give a private network witness its source address |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
+| `laravel.config.cache` | One existing Laravel configuration cache in a running local guest | Built | Retained release preparation |
+| `laravel.config.clear` | One Laravel application's configuration cache in a running local guest | Built | The best-effort configuration clear before refreshing a guest web unit |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
@@ -205,21 +241,27 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `netns.ensure` | One privately owned Linux network namespace pin, present or absent | Built | Isolate a network path observation |
+| `nft.chain.read` | Compare the base policy and first rule of one inet chain in a guest | Built; [its contract](#one-nftables-table) | The nested app-account guard |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `php.extensions.read` | The loaded extensions of one pinned PHP CLI in a local guest | Built ([contract](#reading-a-guest-executable)) | The PHP verification of `instance.rollback` |
+| `php.version.read` | Run the nominated PHP CLI with `-v` as a non-root account in one verified guest. | Built; [its contract](#bounded-host-reads) | Check the PHP runtime for composed Instance completion |
+| `phpactor.index.ensure` | Build one Phpactor index in a verified local guest, with checked `user`, `uid`, `gid` and `home`, and the account's supplementary groups. | Built | The Phpactor build of `instance.php_index` |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `postgres.acl.ensure` | Direct privilege of one identified PostgreSQL resource | Built | |
 | `postgres.acl.read` | Direct privilege read of one identified PostgreSQL resource | Built | |
-| `postgres.acl.restrict` | Converge one typed PUBLIC or owner privilege on an identified PostgreSQL resource | Built | |
+| `postgres.acl.restrict` | Converge one PUBLIC or owner privilege on an identified PostgreSQL database or schema | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.catalog.read` | The table names of one PostgreSQL database in one exact container run | Built | |
-| `postgres.database.create` | Create a fresh database for the identified PostgreSQL owner | Built | |
+| `postgres.database.availability.read` | The OIDs and availability of selected databases in one exact container run | Built | The availability check of `instance.restore` |
+| `postgres.database.create` | Create one fresh database for an OID-bound owner in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
-| `postgres.database.read` | Read a named PostgreSQL database's OID or verify its absence | Built | |
+| `postgres.database.read` | Read the OID or absence of one database in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
@@ -232,6 +274,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `postgres.schema_acl.read` | One PostgreSQL schema and its bounded relation inventory | Built | |
+| `program.version.read` | The version of one executable on a read-only mount in a guest, read as the admitted account | Built | The pinned server version read of `instance.server_switch` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
@@ -239,20 +282,26 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
-| `systemd.guest_service.read` | Read the exit facts of one transient guest service | Built | Bounded guest check observation for `tasks.check` |
-| `systemd.guest_service.start` | Start one bounded transient guest service as a non-privileged user | Built | Bounded guest check start for `tasks.check` |
-| `systemd.guest_service.stop` | Stop the identified invocation of one transient guest service | Built | Bounded guest check cancellation for `tasks.check` |
+| `systemd.guest_service.read` | Observe the invocation and exit state of one transient systemd service in an identified Incus guest | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check observation for `tasks.check` |
+| `systemd.guest_service.start` | Submit one bounded transient guest service as a non-privileged account | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check start for `tasks.check` |
+| `systemd.guest_service.stop` | Stop and remove one matching transient guest service invocation | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check cancellation for `tasks.check` |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
 | `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
 | `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `t3.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
+| `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
+| `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
@@ -262,11 +311,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `valkey.endpoint.authenticate` | Authenticate and require PONG at one exact run’s published Valkey TCP endpoint | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
+| `veth.pair.ensure` | One owned veth pair across an admitted bridge and pinned network namespace | Built | Attach a private namespace for a bridge path observation |
+| `vite.node.install` | Install one exact Vite+ Node version in the nominated guest account's private store. | Built | Fetch a missing captured Process runtime during composed Instance completion |
+| `vite.node.select` | Resolve the Vite+ Node version and provenance for one guest account and working directory. | Built | Resolve a captured Process's Node demand during composed Instance completion |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
-| `wireguard.link.read` | The administrative state and public key of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
-| `wireguard.peers.ensure` | The public keys and allowed IPs of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
+| `wireguard.link.read` | The administrative state and public settings of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Peer DNS preflight |
+| `wireguard.peers.ensure` | The public settings and peer set of one live WireGuard interface | Built ([contract](#host-identity-and-network-checks)) | Hub peer update of `node.remove` |
 | `wireguard.peers.read` | The public keys and allowed IPs of one live WireGuard interface, read only | Built ([contract](#host-identity-and-network-checks)) | Independent Hub peer check of `node.remove` |
 
 Three notes apply to every row.
@@ -281,13 +333,15 @@ A rewrite may refine a planned primitive's input. It may not weaken the five con
 
 ### Primitives that span more than one file or call
 
-Three groups of primitives hold work that splitting would break. Each names one resource, and each takes explicit input once its rewrite lands.
+These primitives hold work that splitting would break. Each names one resource, and each takes explicit input once its rewrite lands.
 
 | Primitive | What it holds together | Why it stays one call |
 | --- | --- | --- |
 | `config.apply` | The files with the digest each must still hold, their validators from a fixed list (Caddy, PHP-FPM, dnsmasq, sudoers), the units to reload or restart, and a lock path | It holds the lock from the first check to the reload and restores the old files on failure. Separate steps would let two Operations interleave. |
 | `sleep`, `wake`, `discard` | A container's frozen state, its memory plan and its marker | A wake runs inside a visitor's request and holds that state under one lock ([The wake inside the request](#the-wake-inside-the-request)). |
 | `conn.session.issue`, `conn.pairing.issue` | The call to the Conn Server and the sealing of its answer | The answer is sealed to the Gateway's key on the Node, so a token never travels in a readable receipt. |
+| `conn.guest_project.inspect` | One guest project observation and its database incarnation witness | The same guest and server identity must enclose session acquisition, the witness write, the observation and session revocation. |
+| `conn.guest_thread.send`, `conn.guest_thread.read` | One first message in one guest thread | The same incarnation fences session acquisition, the send or acceptance read, and session revocation. |
 
 ### Add a primitive
 
@@ -430,14 +484,18 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 | `interface_in` | `in on <interface>`, an exact name |
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
 | `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
-| `port`, `protocol` | One port; `tcp` or `udp` |
+| `port`, `protocol` | One port with `tcp` or `udp`. Both can be `any` for the IPv4 interface rule described below. |
 | `position` | The 1-based place in `ufw status numbered`. An expanded application profile is one number. Left out, the rule is appended and not moved |
 
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
 
+The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `protocol: "any"` together on an exact inbound rule with a named interface and a specific IPv4 destination address. The source can be `any`, a canonical IPv4 address or a canonical IPv4 CIDR. The primitive omits the `port` and `proto` clauses and checks ownership against the stored IPv4 record. `ufw.rule.list` returns the record as an exact tuple. Require this capability on the serving Node before signing an order with these values.
+
 #### Placing one rule
 
 An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and `position` on the exact form. An older executor refuses `position` as a field it does not know, and refuses `deny` and a CIDR as a rule it does not write.
+
+An executor that reports `ufw.ensure_rule_untagged_input` also accepts an empty `comment` on the exact form for an inbound TCP allow from a single IPv4 address to `any`. Supply `route: false` and omit interfaces and position. The primitive refuses a tagged rule with the same traffic as `firewall.rule_foreign`.
 
 The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
 
@@ -502,6 +560,8 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 | `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
+| `ufw.ensure_rule_interface_ipv4_any` | `ufw.ensure_rule` | A named inbound interface and IPv4 destination with any port and protocol |
+| `ufw.ensure_rule_untagged_input` | `ufw.ensure_rule` | An exact inbound TCP allow with an empty comment |
 
 ### The host family
 
@@ -513,10 +573,13 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
+| `archive.member.read` | `archive`, `sha256`, and exact relative `member` | Verifies the pinned gzip tar archive and returns `{"member", "sha256"}` for one regular member. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `laravel.config.cache` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
+| `laravel.config.clear` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Runs `artisan config:clear` as that account with its supplementary groups. Skips missing executables or artisan files. Reports zero changes and omits command output. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
@@ -525,6 +588,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
+| `netns.ensure` | Absolute pin path, owner, state and optional prior identity | Claims or removes one owned namespace pin. See [Network observation](#network-observation). |
+| `nft.chain.read` | Guest `at`, inet `table`, `chain`, and the expected numeric `base` and `first_rule` lines | Reports `{"matched":true}` only when both lines match in order. Other rule text stays on the Node. |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -534,6 +599,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `postgres.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
+| `program.version.read` | Guest `at`, `trusted_root`, executable `path`, account `home`, `uid`, `gid`, and `budget_seconds` from 1 to 30 | Runs `--version` as that account from the verified read-only mount. Returns one version line, up to 512 bytes. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)); `reset_failed` (feature `systemd.unit.ensure_reset_failed`); `try_restart` with `from_invocation` (feature `systemd.unit.ensure_try_restart`) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`, and [The systemd manager](#the-systemd-manager) for `reset_failed` and `try_restart`. |
@@ -542,6 +608,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
+| `http.local_bearer.read` | Local IPv4 destination, path, credential path and budget | Sends one credential-backed loopback POST and returns its status. See [Network observation](#network-observation). |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
@@ -550,10 +617,18 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 | `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
+| `tcp.connect.read` | A literal source IP, destination socket address and budget of 1–15000 ms | Reports `connected`, `refused` or `timed_out`. The source must bind locally. No application bytes are sent. |
+| `bridge.link.read` | Interface name, local IPv4 `address` and optional positive `ifindex` | Returns `interface`, `address` and `ifindex` if the Linux bridge matches. An unreadable link fails with `bridge.link_read_failed`. A different link kind, address or index fails with `bridge.link_mismatch`. |
+| `veth.pair.ensure` | Endpoint names, bridge identity, namespace identity, state and optional prior indexes | Attaches or removes one owned veth pair. See [Network observation](#network-observation). |
+| `ipv4.address.ensure` | IPv4 `address`, `state` (`present` or `absent`), and `target` with `interface`, `ifindex` and the namespace pin | Adds or removes one global-scope /32 address with prefix-route creation disabled. Verifies the pinned endpoint's kind, index and ownership and observes the exact address before removal. |
+| `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
+
+`resolve: true` (feature `file.read_resolve`) reads one existing host path without other options. It follows each symlink component and returns `{"state":"present","resolved_path":"/absolute/path"}`. An unresolved component fails the read.
+`ipv4.route.ensure` takes the bridge's `interface`, IPv4 `address` and `ifindex` for `bridge`, or the peer's `interface`, `ifindex` and `namespace` pin for `namespace_veth`. The latter requires the same owner as the pin. The route has numeric protocol 242 and a 32-bit metric derived from the supplied 64-digit lowercase hexadecimal owner. The action refuses competing routes at the same destination or a mismatched route's properties. A retried order can observe its exact existing route or confirm its absence. Keep the namespace and peer in place until their route and address cleanup settles.
 
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
 
@@ -561,7 +636,7 @@ The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
 
-`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64, and it is sent alone: not with `content`, `at`, `filesystem` or `seal_to`. The path is confined: absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
+`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64. Use `at` with feature `file.read.guest_entries` to list one path in a verified local guest. An entries read takes neither `content`, `filesystem` nor `seal_to`. The path must be absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
 
 A symlink answers `listing` `{"state": "target", "target"}`. The stored text comes from `readlinkat` on the open descriptor with an empty path, so a replaced name cannot supply a different target, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
 
@@ -620,23 +695,33 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
-| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
+| `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Returns `rcode` as `NOERROR` or `NXDOMAIN` and `authoritative` from the DNS AA flag. The `matches` field is true for a single direct A or AAAA answer with the requested name and address. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
-| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
+| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and updates the managed hook or inserts it after the Interface header (feature `wireguard.dns_hook.insert`). Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
-| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
-| `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
+| `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
+| `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
+
+The WireGuard link read returns zero for a disabled mark and null for `public_key` on a live interface without an installed key. Unavailable or malformed state fails with `wireguard.command_failed`.
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner.
+The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+
+Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
 Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
 
 Private DNS queries accept private, loopback and shared-address IPv4 servers and unique-local and loopback IPv6 servers.
 
 #### Conditional files and APT observations
+
+`directory.publish_if_absent` takes absolute `source` and `path` names and the source directory's numeric `uid` and `gid`. Both parents must exist without symlink components. The caller validates the prepared contents and reserves the two names against other writers.
+
+The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`.
 
 These actions take object inputs on the Node. Signed reads run outside the journal. Writes are fenced and answer a change count.
 
@@ -645,14 +730,15 @@ These actions take object inputs on the Node. Signed reads run outside the journ
 | `package.read` | `package` | `present`, the exact installed `coordinate` (or null), and `held`. Installed architectures must agree on the coordinate. |
 | `apt.manager_version` | Empty object | `version` is the first line of the APT version banner. |
 | `apt.plan` | `package`, `state` (`present` or `absent`), and optional exact `version` for `present` | `candidate` is the exact Debian version or null. `install` lists package names and exact versions. `remove` lists package names. |
-| `apt.index_refresh` | `source_list`, a plain system source file, and optional `require_package_index` | Refreshes the named source and returns 1 on success. APT skips other source files and retains their cached lists. |
+| `apt.candidates_install` | `packages`, 1 to 32 distinct objects with `name` and optional `minimum_version` | Uses APT candidates with no removals or recommended packages. Verifies presence and version floors after APT succeeds. Returns 1 for a successful transaction. |
+| `apt.index_refresh` | `source_list` (a plain system source file or null) and optional `require_package_index` | Returns 1 on success. With a named source, APT retains the cached lists for other sources. With null, APT refreshes all configured sources and fails on any update error. |
 | `file.create_if_absent` | `path`, blob `content`, and `owner` as for `file.ensure` | Publishes the complete file with its owner and mode. An existing regular file with those bytes, owner and mode answers 0. |
 | `file.delete_if_digest` | `path` and lower-case SHA-256 `sha256` | Unlinks a regular file with that digest. Absence answers 0. |
 | `symlink.publish_if_absent` | `path`, absolute `target`, `user` and `group` | Publishes a symlink with the requested owner. An existing symlink holding the exact target text answers 0. |
 
 Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default candidate and simulate installation of that exact version. Adding `version` checks for the exact archive pin. An unavailable candidate produces empty action lists. The install list includes upgrades and downgrades. APT can qualify plan names with an architecture. The plan reflects the current package state, so it can change before a later order applies it. A plan that exceeds the executor reply limit fails with `apt.plan_too_large`. The Gateway requires a complete reply to select the Rust worker for an APT Tool mutation. The stock workflow keeps the request on an oversized reply. [Tool plan selection](/reference/gateway-engine#receipt-bound-tool-and-router-plans)
 
-Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`.
+Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`. The `apt.index_refresh_all_sources` feature supports `source_list: null`. Use a named source with `require_package_index`.
 
 Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
@@ -672,6 +758,8 @@ Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combi
 The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
+
+The `apt.apply_local_archive` capability adds `desired.archive` with an absolute `.deb` path and its SHA-256. The executor checks the digest and uses a private snapshot for simulation, coordinate verification and installation. The same prior-state and single-package guards apply. The snapshot is limited to 64 MiB. The caller downloads the archive separately and requires the capability before signing the install.
 
 A successful change returns one. An unavailable lock returns `apt.lock_unavailable`. The executor journals the receipt and settles an interrupted open order using the at-most-once rule.
 
@@ -779,12 +867,40 @@ An `absent` order that also names a `gid` fails `host.input_invalid`. An older e
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one account and its primary group, or one standalone group. The name holds no Orbit path. The Gateway sends every name, path and numbered id. It reads, changes only a difference, and reads back. The shadow tools are fixed in Rust. When the order omits a number, the shadow tool assigns it and the read-back records that id.
 
+### Guest T3 thread actions
+
+These actions address a single thread in a running Incus instance. The input names the Incus project, instance and generation, the guest account, numeric UID and home, the workspace, and the paths of the installed Node and T3 programs. The executor checks the current generation and account before running a bundled client as that account. The client connects to the guest's loopback orchestration API with a scoped one-minute session and revokes it at exit. T3 still applies its managed runtime policy to every command.
+
+| Action | Additional input | Result |
+| --- | --- | --- |
+| `t3.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
+| `t3.thread.send` | The same request and a `sealed_text` content blob opened with the enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
+| `t3.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
+
+The sealed message binds the signed action, step, Node and complete input with `sealed_text` set to null. The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
+
 #### Bounded host reads
 
 | Action | Input | Answer |
 | --- | --- | --- |
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
+
+With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
+
+With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: true` to read the final guest entry without following a symlink. The result adds `metadata` with the guest UID, GID, mode, link count, and a `revision` containing the device, inode, and change time.
+
+With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
+
+With `file.ensure.guest_directory_copy`, send `at`, `state: "copy_directory"`, and `copy: {source, path, uid, gid}`. The source must be a real canonical directory and the destination must be absent in a directory owned by the guest account. The copy preserves interior symlinks. The caller owns cleanup of incomplete staging.
+
+With `file.ensure.guest_directory_publish`, send `at`, `state: "publish_directory"`, and `publication: {path, staged, from_revision, uid}`. The executor publishes the staged sibling directory at an absent name or atomically exchanges it with the symlink identified by `replacing`. The old symlink remains at the staging name for cleanup.
+
+`php.version.read` takes `at`, an absolute `php` path with that basename, an absolute `home`, and non-root numeric `uid` and `gid`. It initializes supplementary groups and returns only `{"version": "8.5.0"}` from the PHP CLI banner. A failed command, stale guest, or malformed banner returns `php.version_unavailable`.
+
+`vite.node.select` takes `at`, non-root numeric `uid` and `gid`, absolute `home`, `store`, `cache`, `directory`, and `vite` paths, and an optional `version_hint`. The executor runs the nominated `vp env current node --json` in the guest account. It returns the numeric version, private store binary path, and the source of the selection. Invalid selections and unavailable executables return `vite.node_unavailable`.
+
+`vite.node.install` takes that same account and working-directory input as `context` and one exact numeric `version`. It returns zero changes if the expected binary already exists. Otherwise it runs `vp env install <version>` under the guest account and checks that binary before reporting one change.
 
 #### The machine boot id
 
@@ -811,13 +927,36 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | Not `{}` for a read, not one absolute `marker` for a reboot, or a step reference outside 1 to 128 of `[A-Za-z0-9._:-]`. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### A directory
+
+`directory.read` takes one absolute `path`. It returns `state: absent` for a missing name under an existing parent, or `state: present` with `identity` containing the device and inode. Every ancestor and the named directory must be free of symlinks.
+
+`directory.create.private` takes an absolute `path` and an optional `parent_identity`. With an identity it verifies the opened parent's device and inode. Without an identity the executor must own the parent, and a group- or world-writable parent must have its sticky bit set. The action requires a vacant name, creates the directory with mode `0700` under the executor's account, and returns its device and inode for cleanup. The signed order runs at most once and its reply is journaled.
+
+`directory.retire` takes absolute paths `source` and `destination` with the observed source `identity`. The destination is either a sibling or a name inside a sibling directory. The latter requires `destination_parent` with the observed identity of an executor-owned directory with mode `0700`. The action opens that parent without following symlinks, moves the source atomically to the vacant name, and checks its identity there. When that directory already occupies the destination and the source is absent, a repeat answers zero changes.
+
+`directory.discard` takes `path`, a private sibling `staging` path and the observed `identity`. It claims the matching directory in the private stage, checks its identity, and removes it without descending into other mounts. A retry can finish removing a matching staged directory. An already absent directory and stage answer zero changes.
+
 #### An archive
+
+`archive.member.read` checks the digest before scanning. It bounds the compressed input to 128 MiB, expanded data to 256 MiB and the scan to 4096 entries. It accepts GNU long names up to 4096 bytes and refuses duplicate matches or other extended tar metadata.
+
+`archive.unpack` makes one directory from one local archive. The required inputs are `archive`, `sha256`, `destination` and `format`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Invalid inputs fail with `host.input_invalid` before any write.
+
+With `owner: {uid, gid}` (feature `archive.unpack_owner`), the archive and destination must be distinct names in one canonical directory owned by the executor and protected from group or other writes. Both entries must share that directory's mount. The executor assigns the positive numeric owner and group to the staged tree, including its root and links. An identical existing tree answers 0. A different existing tree is refused.
+`archive.checkout.read` takes the absolute checkout `source` and an optional admitted `common_dir` for a linked worktree. It reads the Git layout controls without invoking Git or following a symlink ancestor. It verifies both sides of a linked worktree's registration, then reports its `source`, `git_dir`, `common_dir` and checkout `identity`.
+
+`archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
+
+With `at` (feature `archive.unpack.new.at`), the archive stays on the Node and the destination is inside the specified running guest. The owner gives numeric guest `uid` and `gid` plus `mode`. The executor opens the destination parent through the verified guest root, without crossing mounts or following links. It checks the guest and parent again at publication, and reads back the installed tree against the digest-checked archive manifest.
+
+The guest order may set `replace_empty: true` (feature `archive.unpack.new.replace_empty`) for an empty workspace supplied by an image. The executor checks the empty directory's device and inode before the exchange and reads the displaced directory again before committing publication. A nonempty directory is refused.
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
 The executor opens the archive file and the destination parent, and proves those descriptors disjoint. It refuses when the two are the same location or one lies inside the other, including a bind of a descendant and a mount on the archive file. Higher ancestors are read from the opened directories. If a higher ancestor or a mount source cannot be proved disjoint, the executor refuses before it writes. Staging and the exchange use the opened parent. When that parent changes before publication, the unpack publishes into the opened directory and the original source entry stays.
 
-The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
+Place the local archive with `file.download.ensure` for an HTTPS asset or `file.ensure` for a blob or a host file. Use a separate `file.ensure` order for the activation link.
 
 The opened archive is copied to a private snapshot, hashing the bytes as they are copied. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
 
@@ -842,7 +981,13 @@ The previous tree is kept until the destination reads back and the parent direct
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
-`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
+`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must sit outside the source. The primitive writes to the local path.
+
+The optional `source_identity` binds a full-directory pack to the device and inode observed by `directory.read` (feature `archive.pack.source_identity`). A mismatch fails before packing. This form returns the archive's path and byte length with its digest.
+
+The `archive.pack.checkout` feature accepts `checkout` with the absolute `git_dir` and `common_dir` and checkout `identity` from `archive.checkout.read`, plus the relative `environment` path to omit. A different device or inode causes the pack to refuse. The executor verifies the Git layout and refuses a standalone checkout that owns other worktrees or a repository that uses object alternates.
+
+The archive places the common Git directory at `.git`, omits worktree registrations and lock files, and overlays the linked worktree's own HEAD, index, ORIG_HEAD and HEAD reflog when present. An archived file that aliases the excluded environment causes the pack to refuse. The receipt adds the `archive` path and length in `bytes` for transfer.
 
 The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
 
@@ -875,6 +1020,8 @@ So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is o
 | `user.tty.read` | Exactly one of `{"session"}` (1 to 4194304) and `{"tty"}` (`pts/<n>`, `tty<n>`, `ttyS<n>`, `tty` or `console`) | `active` for a process that still has that session or controlling terminal on a second read; `idle` for none; `absent` when `/proc` cannot be read |
 
 Any other input answers `host.input_invalid` before a descriptor opens. A read that cannot finish answers `cgroup.busy.read_failed`, `tcp.listen.read_failed` or `user.tty.read_failed`.
+
+`tcp.connect.read` binds the requested source with an ephemeral port and makes one TCP handshake to the destination. It closes the connection without application data. An unavailable source returns `tcp.connect.source_unavailable`. Network errors other than connection refusal or the probe deadline return `tcp.connect.read_failed`, so a missing route cannot look like a refused connection. The optional `at: {"instance": {"project", "name"}}` takes `connect_ms` at least two seconds shorter than the total budget. It requires `tcp.connect.read_at` and verifies that the local Incus container’s network namespace is distinct and held by the same init after the read.
 
 The cgroup path compared with a process is the mounted subtree's root joined to the path under the mount point. Mountinfo field 4 is that root and field 5 is the mount point. A subtree bind therefore stays busy while a member is still in the mounted cgroup.
 
@@ -939,14 +1086,18 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 | --- | --- | --- | --- |
 | `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
 | `postgres.acl.read` | Same as `postgres.acl.ensure` | `password` | `identity`, `role_oid`, and `present`. |
+| `postgres.acl.restrict` | `cluster`, `database`, `database_oid`, `owner`, `owner_oid`, optional `schema_oid`, and `restriction` | Administrative `password` | `cluster`, `database_oid`, `owner_oid`, and `schema_oid`. |
 | `postgres.catalog.read` | `database`, `selector: "tables_current_schema"`, `seal_to` | `password` | `id`, `started_at`, `database` and `sealed`. The box opens to ordered `tables` and a boolean `truncated`, with at most 500 names and a 44,000-byte plaintext limit. |
-| `postgres.database.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
-| `postgres.database.guard` | `database`, `owner` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.database.availability.read` | `databases`, a list of up to 128 distinct names. `run.user` is `postgres`. | `password` | `databases` in input order. Each item has `name`, `oid` and `allow_connections`. An absent database has null `oid` and `allow_connections`. |
+| `postgres.database.create` | `cluster`, `database`, `role`, `role_oid`, and optional `attempt` | Administrative `password` | `cluster`, `database_oid`, and `role_oid`. |
+| `postgres.database.drop` | `database`, `owner`, `identity`, and `fence_journal: {schema, table}` | `password` | `absent: true` and the admitted identity. |
+| `postgres.database.guard` | `database`, `owner`, optional `fence_before_check`, and optional `create_binding` | `password` | PostgreSQL system ID, postmaster start in microseconds, database OID and role OID. |
+| `postgres.database.read` | `cluster` and `database` | Administrative `password` | `cluster` and `database_oid`, with null recording absence. |
 | `postgres.login.read` | `database`, `schema`, `role`, `database_oid`, `owner_oid`, `schema_oid`, `role_oid`, and `epoch` | The named role's `password` | `database_oid`, `role_oid`, `epoch`, and `authenticated: true`. |
 | `postgres.plain.load` | `database`, `owner`, `identity`, absolute `path`, Node login `file_account` | `password`, `owner_password` | `exit_code: 0`, `bytes_read`, `tables`. |
-| `postgres.role.create` | `cluster` and `role` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
+| `postgres.role.create` | `cluster`, `role`, and optional `attempt` | Administrative `password` | `cluster` and the OID assigned by this order as `role_oid`. |
 | `postgres.role.credential.ensure` | `cluster`, `role`, and `role_oid` | Administrative `password` and SCRAM `verifier` | `cluster`, `role_oid`, and `assigned: true`. |
-| `postgres.role.drop` | `database`, `owner`, `identity` | `password` | `absent: true` and the admitted identity. |
+| `postgres.role.drop` | `database`, `owner`, and `identity` with optional `confirm_role_absence`, or `create_binding` | `password` | `absent: true` and the admitted identity or creation binding. |
 | `postgres.role.read` | `role`. `run.user` is `postgres`. | `password` | `system_id`, postmaster `epoch` in microseconds, and `role_oid`. A null OID records absence at the time of the read. |
 | `postgres.row.update` | `database`, `schema`, `table`, `key_column`, `value_column` | `password`, signed 64-bit integer `key` and `value` | `committed: true`, `row_count` of 0 or 1. |
 | `postgres.schema_acl.read` | `cluster`, `database`, `owner`, and `schema` | `password` | `cluster`, `identity`, and at most 64 ordered `relations` with `oid`, `name`, and `kind`. |
@@ -955,10 +1106,18 @@ The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a 
 
 PostgreSQL creation actions take a `cluster` with the PostgreSQL `system_id` as a decimal string and the postmaster start time as `epoch` in microseconds. The ACL `identity` contains `database_oid`, `owner_oid`, and `schema_oid`. The `resource.kind` selects `database` for CONNECT, `schema` for USAGE, `relation` with a `relation` object for SELECT, or `default` with `object` set to `table` or `sequence` for default SELECT. The schema inventory requires owner-controlled tables and sequences and refuses PUBLIC grants outside the supported scope. Run these actions with quiescent DDL and exclusive administrative writers.
 
-These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Role creation requires the name to be absent in its transaction. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
+These actions use the exact container's service address inside its network namespace. Set `run.user` to `postgres`. The login action opens a fresh session as the named role and requires a SCRAM exchange. Credential assignment binds the issued role OID and takes its verifier only in the sealed order. The executor suppresses statement and parameter logging in that transaction and refuses configured preload libraries.
 
+A role creation with `attempt` (feature `postgres.role.create_attempt`) records the 32-character lowercase hex identity as a role comment in the same transaction. An exact repeat reads the marked unprivileged role and its OID. Database creation with `attempt` (feature `postgres.database.create_attempt`) requires that marked role and its admitted OID. It accepts an existing database only when that role owns it. A timeout once the write has been submitted returns `postgres.write_outcome_unknown`.
 
-The PostgreSQL guard, drops and plain load use the single IPv4 address of the inspected Docker container to reach PostgreSQL from its network namespace. The removal actions use the `postgres` login in the maintenance database. The guard checks the dedicated login role, live database ownership, active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The drop actions take the guard's `identity` fields `system_id`, `epoch`, `database_oid` and `role_oid`. Database drop uses PostgreSQL's native non-forced command, which refuses concurrent connections without changing the database's connection policy.
+The PostgreSQL guard, drops and plain load use the inspected container run. The guard checks the dedicated login role and live database ownership. With `fence_before_check: true`, it returns that identity before checking active connections, replication slots, prepared transactions, subscriptions and the role's dependencies outside the database. The database drop checks those blockers after it fences new connections.
+
+The database drop journals the original `ALLOW_CONNECTIONS` setting under the exact database name and OID, disables new connections, and then checks blockers and runs PostgreSQL's native non-forced drop. On refusal it restores the journaled setting for the same database. Once the database is confirmed absent, it clears the journal row. The schema and table for the journal come from `fence_journal`.
+
+Role drop locks the role catalogue and checks database absence. `confirm_role_absence` allows a fresh order to settle an already absent role after the Gateway has a prior database-drop receipt for the same identities. The order checks the role by both name and OID. For a definitively failed create, `create_binding` carries the attempt, optional cluster, and recorded role and database OIDs. A binding with a database OID goes to the guard (feature `postgres.database.guard_create_binding`). A binding without one goes to role drop (feature `postgres.role.drop_create_binding`), which verifies that the named database is absent and requires the recorded OID and attempt comment before dropping any role.
+
+These primitives act on one named PostgreSQL database or role. The SQL journal records the setting of that database only. The inputs describe PostgreSQL resources and use no Orbit names. The Gateway supplies the names, identities and journal location. Each drop changes a present resource and confirms its absence, including a verified repeat. Each order carries typed data and the executor selects fixed SQL statements.
+Journal clear locks the database catalogue in one transaction. It refuses missing databases with `postgres.database_missing` and closed databases with `postgres.database_closed`. It deletes only journal rows whose `oid` and `datname` match both the live database and the admitted name list. An absent journal clears zero rows.
 
 Role drop checks database absence and locks the role catalogue during its own write. Each drop journals the admitted identity before it acts and checks absence by name and OID. These actions assume that any other administrator with PostgreSQL DDL privileges coordinates through the Gateway fence.
 
@@ -1027,6 +1186,7 @@ Both actions validate the typed input before the first `nft` command. Invalid in
 | `nft.ensure_failed` | `nft` or `getent` fails, or the check refuses the script |
 | `nft.not_converged` | The table read back is not the one asked for, or a deleted table is still there |
 | `nft.table_absent` | `nft.counter.read` names a table that is not there |
+| `nft.chain_read_failed` | The executor could not read a complete numeric listing of the named guest chain |
 | `nft.counter_read_failed` | The counter read fails, or the table has more than 256 counters |
 
 The commands are fixed in Rust. The order carries no script, no `nft` argument and no ruleset text. Each `nft` command runs within 10 seconds on `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
@@ -1138,6 +1298,8 @@ A link at the path answers `symlink`. A reader that follows the link, such as `g
 
 `systemd.unit.read` (feature `systemd.unit.read_at`), `systemd.unit.restart` (feature `systemd.unit.restart_at`) and `systemd.unit.signal` (feature `systemd.unit.signal_at`) take the same optional `at`, `{"instance": {"project", "name"}}`, with the same naming rules and refusals as [Inside an instance](#inside-an-instance). The unit is then the unit of that instance's system manager. Only an omitted `at` selects the Node. An `at` of `null`, an array, or an extra field fails `host.input_invalid` before any call.
 
+With `systemd.unit.read_guest_diagnostics`, pass `diagnostics: true` and `at` to read one guest service's `active_state`, `sub_state`, `result`, `exec_main_status`, and `n_restarts` from the same systemd query.
+
 Each call runs the same fixed `systemctl` argv as on the Node, as root inside the instance with an empty environment:
 
 `incus --project <project> exec --disable-stdin <name> -- /usr/bin/env -i /usr/bin/timeout <limit> /usr/bin/systemctl <fixed verb and properties> -- <unit>`
@@ -1215,6 +1377,8 @@ Both are read back. The file's bytes, uid, gid and mode must all be the ones wri
 
 **`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. `incus query` first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
 
+With `systemd.unit.ensure_activity_at`, a strict guest order can omit `enabled` and set `state` to `running` or `stopped`. The executor changes only the unit's activity and checks that its boot policy stayed the same.
+
 Each read must answer `NeedDaemonReload` as `yes` or `no`; a missing or other value fails the read's code. When the first read answers `yes`, `systemctl daemon-reload` runs once inside the instance and counts one change, and the read after it is taken as found. A reload that fails is `unit.apply_failed`. The final read must answer `no`, else `unit.state_mismatch`. The rest is the strict form's.
 
 **`systemd.unit.restart` with a nested `at`** (feature `systemd.unit.restart_at_nested`): `at: {"instance": {"project", "name"}, "socket_root", "socket"}` names an instance of an inner Incus, such as the one a nested-fleet copy runs. The project and name follow the rules of [Inside an instance](#inside-an-instance). `socket_root` and `socket` are absolute in their one spelling, with no `.` or `..` component and the same bounds as above.
@@ -1244,6 +1408,14 @@ Over 200 sealed reads, while a link and a file were swapped at the path, every s
 
 Real check after the round-4 review, 2026-11-30, on the same guest: a regular file bind-mounted inside the container at a sealed path failed `file.read_failed`, and the same path read sealed once unmounted.
 
+#### Transient services in Incus guests
+
+Send all three guest service actions to the Node hosting the Incus guest. The shared `service` object names the Incus `project`, container `name`, exact `generation` from `volatile.uuid`, a unique 32-digit hexadecimal `token`, and a transient `unit` ending in `-<token>.service`. The executor checks the guest generation at admission and readback.
+
+Start also accepts numeric `uid` and `gid` of at least 1000, an absolute working `directory`, a bounded `argv` beginning with an absolute executable, and `seconds` from 1 to 3600. The order can submit the service at most once. Systemd bounds the service runtime and discards all three standard streams.
+
+Read accepts an optional `invocation` for recovery after an ambiguous start. It reports null for absence when the caller supplied no invocation. Start and read return the systemd invocation, service state, result and exit code when available. Stop requires the matching invocation and confirms the unit is gone.
+
 #### The systemd manager
 
 The `systemd.manager.ensure_force` feature accepts `force: true` with `reloaded: true` and `budget_ms`. It runs one explicit `daemon-reload` without inspecting the loaded units and reports one change on success. Use `force` without `files`.
@@ -1251,6 +1423,8 @@ The `systemd.manager.ensure_force` feature accepts `force: true` with `reloaded:
 `systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`, and optionally `files` (feature `systemd.manager.ensure_files`). `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field, a null `files` or any other shape fails `host.input_invalid` before a call.
 
 The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
+
+With `force: true` and `at` naming a local Incus guest (feature `systemd.manager.ensure_force_at`), the action verifies that the guest is running, runs a bounded `systemctl daemon-reload` inside it, and requires a successful exit. The `files` marker mode is available on the host.
 
 | Answer | When |
 | --- | --- |
@@ -1260,6 +1434,8 @@ The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. I
 | `manager.state_mismatch` | A unit still answers `yes` after the reload |
 
 A repeat with no `files` request is the `0` row. `daemon-reload` takes no unit and never starts a service. The commands are that show and, when a reload is still required, `daemon-reload`.
+
+With `systemd.manager.ensure_force_at`, pass `force: true` and `at` to reload the manager inside one running Incus instance. The executor verifies that the guest is running and requires the fixed reload command to exit successfully. Omit `files` for this explicit reload.
 
 `show '*'` expands names already in memory. A unit file written since the last reload can be absent while every returned unit answers `no`. The Gateway sends `files` for that change. `nonce` is 32 lowercase hex digits, one per file change, and the same value on every delivery of that change. `marker` is one absolute path. `units` names those files, from one to eight.
 
@@ -1289,9 +1465,17 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 #### Download an immutable file
 
+`executable.inspect` takes an absolute `path`, a non-root `user` and an alphanumeric `banner` label. It runs only `--version` and `self-update --help` without privilege elevation. Each probe has a one-second timeout and a 16 KiB output limit. The receipt contains a bounded version token or null, whether the version line was the entire trimmed version output, and whether help succeeded.
+
+For `file.ensure` with `state: link`, the optional `expected` guard accepts `{"state":"absent"}` or `{"state":"symlink","sha256":"…"}` (feature `file.ensure_expected_link`). Read the stored target digest with `file.read` and `link_revision: true`. The caller holds its publication lease across these orders. The executor verifies the revision, atomically renames a sibling link with the requested ownership, and checks the published link. An already matching link reports zero changes.
+
 `file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits.
 
 The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+
+`file.executable.version` takes absolute `path` and `working_directory`, a SHA-256 digest, positive numeric `uid` and `gid`, a typed `probe`, a `version` string and `seconds` from 1 to 10. The probe is one of `long_version` (`--version`), `short_version` (`-V`), `version_subcommand` (`version`) or `help` (`--help`). Nodes advertise `file.executable.version_typed_probe` for this input contract.
+
+The executable must be beneath the working directory. The executor checks owner, mode and digest before starting it with the requested identity, then checks the file again. The transient service has a bounded runtime, runs without capabilities and cannot gain privileges. The command must succeed and write the requested version within the output limit. The fenced order runs at most once and exposes only the verdict.
 
 #### One line of a file
 
@@ -1309,10 +1493,12 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
-| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. | Refused |
+| `line` and `existing` | Uses the guarded section edit described below. | Refused |
 | `line` and `first_key` | Requires `from_sha256` and UTF-8. Replaces the first line whose first whitespace-delimited field is `first_key`, or prepends `line` if there is no match. A changed file uses LF endings and a final newline. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
+
+A guarded section edit matches one literal `existing.prefix` inside the single named `existing.section`. It requires `from_sha256` and a line with the same prefix. A Node reporting `file.line.ensure_section_insert` can accept `existing.insert_if_missing` to insert the line immediately after the section header.
 
 A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
 
@@ -1353,7 +1539,7 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 `resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
 
-`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to replace the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions.
+`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to persist the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions and `wireguard.dns_hook.insert`.
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 
@@ -1398,6 +1584,14 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one resourc
 An executor reports `hostname.ensure` in its actions from agent 0.42.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
 
 #### The Conn Server primitives
+
+`conn.guest_project.inspect` takes the Incus guest in `at`, the absolute `workspace`, and a `server` with its pinned `binary`, state `home`, non-root numeric `uid` and `gid`, expected `environment_id`, and a leaf `witness_folder`. It connects to the server's literal loopback origin inside the verified guest and uses a one-minute session with orchestration read access. It creates an empty mode-0600 marker named for the probe session in the supplied witness folder. The marker is part of the incarnation fence and lives with the database state through recovery. The result returns the existing unarchived project's identity and the witness. The requested `seal_to` key encrypts the bounded provider catalogue. The Gateway selects the model from that catalogue.
+
+`conn.guest_thread.send` and `conn.guest_thread.read` take the same guest and server fields, the expected `incarnation`, and one sealed request. The envelope binds the action, target, Operation and expected incarnation. The open journal record omits the envelope, so recovery answers an interrupted send as uncertain. The read checks the exact project, thread, message ID and message digest in the Conn thread projection. If the projection omits the message, Conn 0.7.0’s bounded history window is read by its turn-item ID. The transport caps each reply at 1 MiB under the same deadline. Both actions return the accepted timestamp and incarnation.
+
+These guest actions address one Conn project or one message in one Conn thread. The signed input names the guest, account, binary, workspace, witness folder and message identities. The RPC methods and session commands are fixed. The Gateway owns provider selection, workspace policy and recovery decisions. Inspect creates one marker for its probe session and reads it back. A repeat of the same order returns its recorded outcome, and a new inspect establishes a new witness. Send is also bound to its order, and read observes acceptance without changing the thread.
+
+The executor opens the envelope with the Node's `conn.key` beside its pinned Gateway public key. The file contains the raw 32-byte X25519 private key and belongs to root with mode 0600. The capability report names `conn.guest_thread.recipient.<sha256>` for the public key fingerprint. Set `ORBIT_CONN_LAUNCH_RECIPIENTS` to a JSON object keyed by Node ID with each Node's base64-encoded raw public key as its value, such as `{"42":"<base64 public key>"}`. The Gateway requires the reported fingerprint to match before admitting either action.
 
 `conn.session.issue`, `conn.project.ensure` and `conn.pairing.issue` act on one Conn Server on the Node. Each takes `server`: `{"binary", "home", "user", "group"}`. The binary and the state home are absolute paths, and the account owns the home. They run the server's own local control plane, the commands `instance.t3` runs, with a fixed argv: `/usr/bin/setpriv --reuid <uid> --regid <gid> --clear-groups -- /proc/self/fd/<n> <command…> --base-dir <home>`. Each call runs under `timeout` 15 s with an empty environment.
 
@@ -1572,21 +1766,37 @@ The read reports `pending`, `running`, `quiescent`, `exited`, `signalled`, or `t
 
 #### Transient service start and stop
 
+Each transient action targets one generic systemd service. The Gateway supplies the unit identity and launch inputs. Start is fenced and journaled once per launch, read observes that launch, and stop verifies quiescence of the same invocation. The manager calls are fixed. Start's Node-sealed stdin is the approved typed-input exception described above.
+
 `systemd.transient.exec.start` takes the service and boot and launch IDs, a local `profile` and `profile_sha256`, the exact runtime `account` with `user`, `uid`, `gid`, and `shell`, a `working_directory`, `journal_identifier`, and `runtime_seconds` from 1 to 86,400. It takes a `budget_ms` from 1,000 to 300,000 for the manager submission. The Node must resolve the admitted non-root account.
 
-The executor uses the root-owned profile catalogue at `/etc/orbit/executor/transient-profiles.json` and the recipient key at `/etc/orbit/executor/transient.key`. Both files require mode `0600`. Each catalogue key names a fixed profile with an absolute `executable` and an `arguments` array. The executable must be owned by root and executable. The key file holds one base64 X25519 private key. The executor advertises `systemd.transient.exec.protected_stdin` for the host family after it can validate both files. The Gateway supplies the Node public key through its trusted provisioning.
+The executor uses the root-owned profile catalogue at `/etc/orbit/executor/transient-profiles.json` and the recipient key at `/etc/orbit/executor/transient.key`. Both files require mode `0600`. Each catalogue key names a fixed profile with an absolute `executable` and an `arguments` array. The executable must be owned by root and executable. The key file holds one base64 X25519 private key. After it validates both files, the host executor advertises `systemd.transient.exec.protected_stdin`, `systemd.transient.exec.catalogue.<sha256>` for the catalogue bytes, and `systemd.transient.exec.recipient.<sha256>` for the derived public key. The Gateway enrolls the Node public key through trusted provisioning.
 
-The `stdin` object names the `recipient` public-key digest, `command_sha256`, and a `ciphertext` blob reference. Seal a JSON object with `command` and `context`. The context contains the signed `action`, logical `step`, target `node`, and `input` with `stdin.ciphertext` set to null. The command can be up to 4,096 bytes. The executor passes its bytes to systemd through a sealed anonymous file descriptor. The journal stores the pre-submit identity and prevents another submission after recovery. The manager returns the submitted job path. The caller reads the invocation separately to determine its result.
+The `stdin` object names the `recipient` public-key digest, `command_sha256`, and a `ciphertext` blob reference. Seal a JSON object with `command` and `context`. The context contains the signed `action`, logical `step`, target `node`, and `input` with `stdin.ciphertext` set to null. The command can be up to 4,096 bytes. The executor passes its bytes to systemd through a sealed anonymous file descriptor. The journal stores the pre-submit identity and prevents another submission after recovery. The executor submits once over the private manager socket and confirms the exact launch with an independent, bounded manager read. The receipt contains that observation. The caller reads the invocation separately to determine its terminal result.
 
 `systemd.transient.exec.stop` takes the same identity as the read, with a required invocation ID and a budget of 3,000 to 300,000 ms. It refuses to stop a pending or mismatched invocation. It verifies quiescence after the manager completes the stop. Each launch must have its own service name and keep that name under the same fence through retirement.
 
+#### Reading a guest TCP send queue
+
+`tcp.send_queue.read` takes `at`, `port` and `budget_seconds` from 1 to 10 seconds. It answers `pending` when a connected or closing socket holds queued send bytes and `drained` when the complete read finds none. The read excludes listening and time-wait sockets. An unreadable table fails with `tcp.send_queue.read_failed`.
+
+#### Reading a guest executable
+
+`program.version.read` and `php.extensions.read` each take `at`, `trusted_root`, `path`, `home`, `uid`, `gid` and `budget_seconds`. The bound is 1 to 30 seconds. The path must resolve within a root-owned, read-only guest mount. The executor verifies the guest and executable before and after the call. The account must have a nonzero UID and GID.
+
+`program.version.read` runs `--version` on `conn-server` or `t3` and returns one line in `version`. `php.extensions.read` runs the pinned `php -m` and returns the loaded module names in `extensions`. Names are lowercase, sorted and unique. An unverified answer fails with `program.version_unreadable` or `php.extensions_unreadable`, respectively.
+
 #### systemd.unit.read and restart parity
+
+`systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property over the system bus and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
 
 `systemd.unit.executable.read` reads an active service on the Node. It hashes the executable through a held procfs process directory, then checks the unit invocation, MainPID and executable identity again. The optional expected invocation must be 32 lowercase hexadecimal characters with at least one nonzero digit. The reply contains the digest and identity fields. Invalid input fails with `host.input_invalid`. An inactive, unreadable, changing or oversized executable, or an expired read, fails with `unit.executable_unreadable`.
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read.
+
+`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
 `systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature. With `"replay": "first"` (feature `systemd.unit.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
@@ -1648,9 +1858,11 @@ A failed write, read-back or validation puts every file back to its recorded pri
 
 #### Staged Caddy publication
 
+A Node that reports `config.apply_guarded_link` accepts one `guarded_link` in the configuration set. Supply its absolute `path`, desired `target`, the prior link-text digest `from_link_sha256`, and the numeric owner `uid` and `gid`. The executor checks the configuration lock’s owner and inode before it reads the existing link. After the files validate, it replaces the link before loading the units. The recovery record keeps the prior link target with the prior file bytes, so a failed load or replay restores both before reloading the previous configuration.
+
 A Node that reports `config.caddy_staged_publication` accepts a `config.apply` order with a single member, `caddy_publication`. This form manages one Caddyfile. The order supplies the absolute live `path`, an absolute sibling `lock`, a `content` blob, an `owner` with mode `0640`, a `validator_user`, a service `unit` and a `replace` policy. The containing folder must belong to the requested file owner and allow writes only by its owner.
 
-The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. Send `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
+The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. A Node that reports `file.read_link_revision` accepts `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
 
 Under the lock, publication accepts the guarded revision or a regular file that already has the desired digest, owner and mode. It validates a reserved sibling with the fixed Caddy validator, checks the candidate and live revision again, and promotes by rename. `replace: "if_different"` preserves an already matching inode. `replace: "always"` promotes the validated file even when its bytes and metadata match. Both policies reload the named unit and verify the installed inode, bytes and metadata. The answer counts promotions.
 
@@ -1674,6 +1886,10 @@ A request's members have one shape each. Only an omitted `at` selects the Node. 
 
 `at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
 
+Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
+
+With `at` and `account: {uid, gid}` (feature `http.probe.guest_account`), a credential-free GET to `http://127.0.0.1:<port>/<path>` runs the guest's curl as that numeric account. This lets a guest's loopback policy admit the read without changing its firewall. The same budget and identity checks apply.
+
 The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 
 `method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 1 KiB of raw bytes, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses. An order with a 1 KiB body fits the 4096 bytes that `ExecutorOrderSigner` signs, which a Rust test checks; the `instance.fleet` flow sends `{}`.
@@ -1684,7 +1900,9 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
-`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With a numeric `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
+The `http.probe.status_mode` capability extends `status` with `"any"` for final codes 100 through 599 and `"non5xx"` for final codes 100 through 499. Both modes omit curl's `--fail` and require curl to complete successfully. A request that only checks the status discards the body. Requests with body checks or `answer: "body"` keep the body limit. Require this capability on the serving Node before signing either mode. A signed HEAD request with an address pin and a CA file also requires `http.probe.expect`.
 
 `ca` is an absolute PEM path, sent as `--cacert`. `ca` with `insecure: true` fails `host.input_invalid` before curl runs, because curl would skip certificate and hostname verification. Neither `ca` nor `resolve` adds `--insecure`, so TLS hostname checking stays on.
 
@@ -1708,6 +1926,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
+| `account.ensure_guest_member` | `account.ensure` | `state: member` adds one local guest user to a group. The executor pins both IDs against NSS and reads back the membership. |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
@@ -1716,25 +1935,37 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
+| `systemd.unit.read_template` | `systemd.unit.read` | `template: true`: one concrete host template instance |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
+| `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
 | `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
+| `http.probe.guest_account` | `http.probe` | `account: {uid, gid}` runs a loopback GET as the guest account |
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
+| `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
+| `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
+| `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service or socket's loaded paths, listener, running state and invocation |
+| `tcp.listen.read_at` | `tcp.listen.read` | `at` reads matching TCP listeners inside one running local guest |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
 | `file.line.ensure_first_key` | `file.line.ensure` | `first_key` replaces the first match or prepends a missing line |
 | `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
+| `file.line.ensure_section_insert` | `file.line.ensure` | `existing.insert_if_missing` inserts after the section header |
+| `wireguard.dns_hook.insert` | `wireguard.dns_hook.ensure` | Inserts a missing DNS hook after the Interface header |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
+| `systemd.unit.ensure_preserve_enabled` | `systemd.unit.ensure` | `preserve_enabled: true` with `strict: true` and `enabled: false` keeps the observed boot policy during an activity change or a failed-state reset |
 | `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `systemd.unit.ensure_try_restart_at` | `systemd.unit.ensure` | `try_restart` with `from_invocation` for one unit inside a running Incus instance |
@@ -1742,14 +1973,35 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
+| `file.read_resolve` | `file.read` | `resolve: true` reads the canonical host path |
+| `archive.unpack_owner` | `archive.unpack` | `owner: {uid, gid}` sets tree ownership in protected sibling staging |
+| `file.read.guest_entries` | `file.read` | `entries: {limit, after}` with `at` for one path in a verified local guest |
+| `file.read_guest_entries` | `file.read` | `guest_entries: {pattern}` and `at` return sorted immediate names matching one glob. The read fails after 10 s, above 32 KiB, or on a directory read error. |
+| `file.ensure.guest_stopped` | `file.ensure` | `require_stopped: true` on a guest file or directory checks its local Incus state before changing it. Revision guards and expected-absent file writes require a running guest and cannot combine with this option. |
+| `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
+| `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
+| `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
+| `file.read_entries_at` | `file.read` | Set `entries.allow_stopped: true` to read bounded directory names or a symlink target through Incus file access, including on stopped instances |
+| `file.ensure.link_at` | `file.ensure` | One symlink created through Incus file access, with its exact target read back |
+| `file.ensure.private_at` | `file.ensure` | A `0600` guest file with `private: true`, supplied to the Node without writing the content to the executor cache |
+| `ca.trust.ensure_guest_bundle` | `ca.trust.ensure` | A certificate appended to one existing guest bundle under a digest guard, with numeric ownership preserved |
+| `ca.trust.ensure_guest_nss` | `ca.trust.ensure` | One NSS module block in a stopped guest with the admitted package version |
+| `json.ensure_stopped` | `json.ensure` | One stopped guest JSON file merged through Incus file access, optionally carrying its intended keys in private content |
+| `conn.project.guest` | `conn.project.ensure` | One workspace registered in the verified guest environment under its admitted numeric account |
+| `conn.guest_session.verify` | `conn.guest_session.issue` | `verify_port` verifies the issued session against the guest’s loopback endpoint with its bearer on stdin |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
+| `dotenv.ensure_guest_report` | `dotenv.ensure` | `content`: a private blob of rendered lines, with a receipt of key names and status |
+| `dotenv.ensure_guest_literal` | `dotenv.ensure` | `literal_exchange`: exact alternatives for one dotenv key after a safe assignment prefix |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
+| `systemd.unit.read_guest_runtime` | `systemd.unit.read` | `runtime: true` with `at` returns the unit runtime properties from one bounded guest call, including `active_state` and `job`. |
+| `systemd.unit.read_guest_active_services` | `systemd.unit.read` | `active_services: "prefix-*.service"` with `at` returns up to 64 sorted names of loaded active services. Budget is 1–10 seconds. |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 | `systemd.manager.ensure_force` | `systemd.manager.ensure` | `force: true`: one explicit reload without checking for changed units |
+| `systemd.manager.ensure_force_at` | `systemd.manager.ensure` | `force: true` with `at` reloads the systemd manager inside a running local guest |
 
 ### The git family
 
@@ -1760,17 +2012,34 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into`, `source`, `create`, and optional `layout` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, optional `branch`, `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file`, `detach`, and `add` or `remove` with `repository` | `{"changes"}`, plus `branch` and `head` when the work tree is left on a branch or at a commit |
 | `git.config.ensure` | `scope` (`global` or `file`), `key`, `state`, `values`, `at` required for `global`, `file` with `scope` `file` (feature `git.config.file`), optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
+| `git.config.read` | Guest account `at` and `key` set to `user.name` or `user.email` | `{"present": true}` for a nonblank value. No value bytes are returned. |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
+| `git.cleanup_entry` | `worktree`, pinned host `account`, observed `branch` and full `head`, `entry_hex`, and `change` of `make_writable` or `remove` | `{"changes": 1}`. An already absent removal returns `{"changes": 0}`. |
+| `git.tree.read` | `repository`, a full `commit` ID, `budget_ms`, `limit` from 1 to 128, optional `skip` and `account` | Lists directories in tree order as `directories_hex`, with `next_skip` null at the end. An incomplete listing or a scan above 8 MiB fails. |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
 | `git.export.scan` | `root`, `repository`, `head`, `start`, `user`, `objects_sha256`, `sources`, optional `body`, optional `discover` | `{"verdict", "count"}` |
 
+With features `git.fetch.host_user` and `git.checkout.host_user`, a host fetch or checkout can name a non-root identity as `user: {uid, gid}`. Git runs with those IDs and without the account's global Git configuration. This option takes no `at` and applies to an existing work tree for checkout.
+
+With feature `git.fetch.private_credential`, an HTTPS source can use `private_credential` in place of its ordinary `credential` blob reference. The Node verifies the digest and holds the bytes in memory for the signed order. The fetch checks the credential against the requested HTTPS host and delivers it through Git askpass.
+
+`tracking_heads: true` (feature `git.fetch.tracking_heads`) mirrors the HTTPS remote's heads atomically into `refs/remotes/origin/` and prunes missing tracking refs. It takes a host `user` and a matching selected `ref` and `into`, and returns the selected commit after the mirror. With `create` it initializes a work tree in the remote's object format.
+
+`git.config.file_origin` permits a file-scoped `present` order for `remote.origin.url`. It takes one plain HTTPS URL, `keep_existing: true` and a host `user` to initialize the missing key. A different existing value refuses without exposing that value.
+
 `git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
+
+Use `git.cleanup_entry` to change one entry below the worktree root from the `others_page` listing. Keep the trailing slash for a directory. Each call takes the nonblocking worktree lock, checks the branch, HEAD and tracked state, and rechecks the exact untracked entry. A held lock returns `git.checkout_busy`. The action opens the entry's parent without following links and runs the fixed mutation as the pinned account within 10 seconds. Split a directory cleanup into `make_writable` followed by `remove`.
+
+Set `others_page: {"limit": 128, "skip": 0}` on `git.worktree.read` with a pinned host `account` and `budget_ms`. The executor reports this mode as `git.worktree.others_page`. It returns `{"state": "others", "entries_hex", "next_skip"}` for one page of untracked entries, including ignored entries. The entry bytes retain Git's trailing slash for directories. Keep the same work tree and options and use the returned `next_skip` until it is null. The limit accepts 1 through 128, and a complete scan must fit within 8 MiB.
 
 An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip`, `git.history.reachable_sets` `git.fetch.objects_only` and `git.at_safe_directory` features. Earlier agents do not report them, and refuse `reachable`'s `not_remotes`, `skip`, `tips_refs` and blob lists with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
+
+For HTTPS fetches on the Node, Git can use the executor service's `HTTPS_PROXY`. The value must name a plain `http://host:port` relay without credentials. A repository's own HTTP or credential settings still refuse before contacting the remote.
 
 `into` may be left out with a bundle source, on the Node or with `at`. An explicit `"into": null`, a URL source or `create: true` then fails `git.input_invalid`. Without `into`, the fetch imports the bundle's objects for `ref` into the existing repository and writes no ref and no `FETCH_HEAD`. It runs `fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules -- <bundle> <ref>`, with no destination. That call also sets `gc.auto=0` and `maintenance.auto=false`, beside the fixed settings and the bundle transport.
 
@@ -1783,6 +2052,10 @@ An existing repository is checked before that first call. A repository path exis
 Without `layout`, or with `layout` `bare`, the new repository is bare (`init --quiet --bare`). `layout` `worktree` (feature `git.fetch.init`) runs `init --quiet --template=` so the new repository has a work tree and is not bare. `layout` without `create: true` fails `git.input_invalid`. The fetch still checks out no files. Without `create`, a missing repository fails `git.repository_missing`. Leaving `into` out needs feature `git.fetch.objects_only`.
 
 `git.checkout` puts `HEAD` on `branch`, which must exist as `refs/heads/<branch>`: a `HEAD` that names an unborn branch refuses `git.checkout_refused`. It reads the branch `HEAD` names itself, one level (`symbolic-ref --no-recurse`), so a `HEAD` on an alias refuses `git.ref_symbolic` and the alias's referent is never certified, reset or renamed. It renames `rename_from` when the work tree is on it and `branch` does not exist yet. Otherwise it switches to an existing `branch`, or makes it at `start`, an object id or a full ref.
+
+With `git.checkout.guarded_rename`, send `worktree`, destination `branch`, a guest `at` account, and `guarded_rename: {source, expected_commit, transaction, instance_uuid}`. The guest must hold a standalone repository using Git's files backend. The executor verifies a read-only mount of its running binary and invokes the rename helper as the guest account.
+
+The helper takes Git's native locks and checks the symbolic HEAD, expected commit and destination before publishing. It preserves branch configuration and reflogs. Replay uses the same transaction ID to recover an interrupted publication. A replay already at the expected destination and commit returns zero changes.
 
 `reset`, an object id, resets hard, and `clean` removes untracked files that are not ignored. Each runs only when the work tree differs, and both need `destructive: true`, else `git.destructive_not_allowed`. A clean is an order of its own, on the branch `HEAD` is already on: with `reset`, `start` or `rename_from`, or on another branch, it fails `git.input_invalid`. So the flow sends it after the switch or reset, and its candidates follow the tree's current ignore rules. A repeat answers 0 changes.
 
@@ -1883,6 +2156,8 @@ Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `up
 
 No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified. Only the implicit `--remotes` of `not_remotes`, in `count_set` and `reachable`, reads through one: it names no ref, and excludes what every ref under `refs/remotes/` reaches, a symbolic `refs/remotes/origin/HEAD` included. A symbolic ref named in a list, under `refs/heads/` for `tips_refs`, or at `refs/stash`, still refuses.
 
+`source_identity` (feature `git.worktree.source_identity`) requires `counts_only`. It takes the expected repository identity as `host/path` and adds `origin_matches` and `has_gitlinks` to the receipt. An absent, invalid or credential-bearing origin returns `origin_matches: false`. The receipt contains neither the configured URL nor its Git diagnostics. Any index entry for a submodule sets `has_gitlinks: true`, including an uninitialized submodule.
+
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
 
 `"renames": true` detects renames and copies as `git status --porcelain=v1` does. The status call then passes no rename flag instead of `--no-renames`, so Git applies the repository's own `status.renames`, then `diff.renames`, then its default: renames, and no copies. Neither key is refused, and the [configuration scan](#git-inside-an-instance) still runs first.
@@ -1922,7 +2197,11 @@ These are the facts main's `tasks.sync` reads of a copy in `instance/src/sync.rs
 
 The last fact is the whole of `refs/heads/`, and no count stands for it: two reads can match in number while a branch moved. So it needs the listing, which the full read gives within its bound. `counts_only` answers only whether `HEAD`'s branch exists and the commit it names.
 
+`head_tree: true` (feature `git.worktree.head_tree`) extends a `counts_only` answer with the committed tree object ID of the observed head. The executor resolves the tree from that head’s full object ID. An unborn branch omits the tree.
+
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
+
+On a Node advertising `git.worktree.index_flags`, send `index_flags: true` alongside `counts_only` to include `hidden_index_flags`. It reports whether any tracked index entry uses skip-worktree or assume-unchanged. The counts include submodule changes even if the repository normally ignores them. The read returns no path names.
 
 `"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref. Git checks the raw ref instead: when `symbolic-ref HEAD` through every level names another ref than `--no-recurse` does, the ref `HEAD` names is symbolic, existing or dangling, and the read refuses `git.ref_symbolic`.
 
@@ -1976,9 +2255,11 @@ On the Node, Git refuses a repository that the executor's user does not own (`sa
 
 #### Writing a bundle
 
-`git.bundle.ensure` runs on the Node only and takes no `at`. It writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
+`git.bundle.ensure` writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
 
-Git writes the bundle into a new private folder (mode 0700) in the target's own folder, so its bytes are never readable through that folder from the first write on. It is checked with `git bundle verify` against the repository, given exactly `mode`, and renamed over `path`.
+With `guest` (feature `git.bundle.from_guest`), send `at`, `expected_head`, `max_bytes` (1 to 16777216), and `budget_ms` (1 to 10000). Use Node file mode `0600`. Git runs in the named guest as the declared user and streams a bounded bundle to the executor. The executor verifies the exact ref and head before publishing the Node file and returns its SHA-256 digest.
+
+The executor stages the new bundle in a private folder (mode 0700), sets its final `mode`, and renames it over `path`. A Node-local export also runs `git bundle verify` before the rename.
 
 When `path` already holds the same bytes, the new file is removed, `path` takes exactly `mode` (any setuid, setgid or sticky bit is cleared), and the answer has `changes: 0`: `changes` counts bytes only. The header is read as bytes, and only its object ids and ref names are decoded, so a prerequisite whose subject is not UTF-8 is read. The answer names the file's `sha256` and `bytes`, the `heads` it carries (each `{"ref", "commit"}`) and the `prerequisites` a receiver must hold. A missing repository fails `git.repository_missing`, a symbolic `ref` `git.ref_symbolic`, a missing one `git.ref_missing`, and any other failure, such as an empty bundle, `git.bundle_failed`. `git.fetch` with a bundle source reads it back.
 
@@ -2129,6 +2410,16 @@ More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails 
 
 A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
 
+#### Push one remote Git branch
+
+`git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, the scan’s `start` and `objects_sha256`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It checks the scan covers the range through the expected remote commit and verifies the local object-set digest. It submits a push with an explicit lease on that branch, then reads the ref back independently.
+
+The `git.ref.push_stable_base` feature accepts `stable_base: {ref, commit}`, where the other branch's commit is the scan start. A receipt includes that `base_commit` after the executor independently observes it before pushing. If that commit differs, the executor refuses with `git.push_base_changed`. The branch lease still guards the named update.
+
+With that feature the order can use `credential_file: {path, sha256}` in place of its blob. The file sits beside the scratch repository in a root-owned 0700 directory and must be a single-link root-owned 0600 file of at most 8192 bytes. The executor opens it without following a link and verifies its digest. The Gateway uses sealed file placement and owns removal and token retirement. The action changes only the ordered branch. Its fixed Git calls get the repository, ref, expected head and credential binding from the order.
+
+A read that already observes the desired head succeeds with `submitted: false`. Both outcomes record `ref`, `head`, and `objects_sha256`. A push attempt returns `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
+
 #### Git inside an instance
 
 `at` is `{"instance": {"project", "name"}, "user"}`. Without it, nothing changes. With it, the primitive runs Git inside that Incus instance on this Node, as that user. Driver decision (a), 2026-11-28, holds that this is targeting ("the Node, or one Incus instance on it") and not a generic command: the argument list is fixed and the user is checked.
@@ -2189,8 +2480,13 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
+| `git.host_account` | `git.fetch`, `git.checkout`, `git.history.read`, `git.worktree.read`, `git.tree.read` | `account: {name, uid, gid, home}` pins the non-root checkout identity against the current host passwd entry. A mismatch fails with `git.account_changed`. |
+| `git.checkout.lock_worktree` | `git.checkout` | `lock_worktree: true` holds the host checkout directory's nonblocking flock through checkout. Contention fails with `git.checkout_busy`. |
+| `git.checkout.guard_head` | `git.checkout` | `from_checkout: {branch, head}` guards a locked recreation at a full commit. A changed revision or tracked change fails with `git.checkout_changed`. |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
+| `git.worktree.head_tree` | `git.worktree.read` | `head_tree` with `counts_only` |
+| `git.bundle.from_guest` | `git.bundle.ensure` | Bounded `guest` stream with the exact admitted head |
 | `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |
 | `git.worktree.untracked_except` | `git.worktree.read` | `untracked_except` |
 | `git.worktree.heads_bound` | `git.worktree.read` | `heads_bound` |
@@ -2217,10 +2513,12 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` or `inherit_snapshot_settings` and optional `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
+
+A stop uses at most 30 seconds for graceful shutdown and reserves part of the order budget for a forced stop and final state read. If graceful shutdown fails, the executor reads the instance again and forces it off only if it is still running and non-ephemeral.
 
 ##### The socket inside a root
 
@@ -2267,6 +2565,8 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 It holds the id-map shift of a copy's root behind its own option: see [The id-map shift](#the-id-map-shift). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 #### Instance configuration
+
+With `inherit_snapshot_settings: true` (feature `incus.instance.inherit_snapshot_settings`), the copy uses the ordered profile list read from the exact source snapshot and keeps its isolated ID map policy when set. It refuses a simultaneous explicit profile list or a snapshot without an admitted profile list.
 
 `incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values from the Gateway. The keys form a closed list, each with its value grammar:
 
@@ -2351,6 +2651,10 @@ A version 3 file capability goes back to the namespace root, which the nested No
 Without `unshift`, every request, body and answer is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports `incus.instance.unshift`. The feature has no version gate.
 
 #### incus.instance.read
+
+With `ipv4_interface`, the executor also reads the instance's current state and returns `ipv4_addresses` for the one named interface. The list includes only global IPv4 addresses. Each reported address must parse as IPv4. This option requires `incus.instance.read_ipv4`.
+
+With `last_used_at: true`, the instance read includes Incus's recorded start time. This option requires `incus.instance.read_last_used_at`.
 
 `incus.instance.read` takes the same `project`, `name`, `socket` and `timeout_seconds` checks as `incus.instance.ensure`; an unknown field fails `incus.input_invalid` before any request. It never writes. It reads in three steps, none of them recursive:
 
@@ -2612,6 +2916,8 @@ It meets the [five conditions](#what-a-primitive-may-be): one project, no Orbit 
 
 `incus.snapshot.ensure` takes `project`, `instance`, `name`, `state`, `timeout_ms` (1000 to 600000) and optionally `socket`. The project and instance are checked as `incus.device.ensure` checks them. The snapshot `name` is an [Incus resource name](#incus-resource-names), so a timestamp such as `2026-11-28T13:00:00Z` passes. Present also takes `stateful` (`true` or `false`). Absent takes no `stateful`. An unknown field fails `incus.input_invalid` before any request.
 
+With `incus.snapshot.ensure_created_at`, an absent order can include the snapshot's observed `created_at`. The executor reads the snapshot before deletion and refuses a different creation time. A missing snapshot returns zero changes.
+
 It sends `GET /1.0/instances/<instance>/snapshots/<name>?project=<project>`. Incus 7.0.2 unescapes that snapshot segment twice, in the router and again with `QueryUnescape`, so the name is percent-encoded twice. A single encoding does not round-trip a literal percent, such as `release%candidate1`. A missing snapshot is created with `POST /1.0/instances/<instance>/snapshots?project=<project>` and `{name, stateful}`. The body carries the snapshot name, not the encoded path.
 
 An existing snapshot whose `stateful` flag already matches is not converged while a `Snapshotting instance` operation for that snapshot is still running. The action reads `GET /1.0/operations?project=<project>&recursion=1` and waits for each running operation whose `instances_snapshots` resource is this snapshot. It then reads the snapshot again and answers 0 only when that snapshot is still there with the same flag. Incus writes the snapshot record before the storage operation and removes the record if that operation fails, so a failure answers `incus.api_failed` and is not success.
@@ -2646,11 +2952,35 @@ It sends `GET /1.0/storage-pools/<pool>/volumes/custom/<volume>/snapshots/<name>
 
 A snapshot row that is already there is not converged by that GET. Incus 7.0.2 inserts the row before the storage driver and removes it if that driver fails. A recovered order lists `GET /1.0/operations?project=<project>&recursion=1` and waits for a running `Creating storage volume snapshot` whose resources name this snapshot. The project in that query is percent-encoded once. One that fails answers `incus.api_failed`. One still running at the deadline answers `incus.operation_timeout`. When no such operation is running, the action answers 0. A waited create that succeeds, and whose read-back still names this snapshot, also answers 0.
 
-This action creates or deletes one custom volume snapshot. Deleting one and creating the same name again stores the volume as it is now. That new snapshot does not hold the bytes the deleted one saved. The delete can also remove the only recovery point. Rename and restore are separate operations, and neither is built here.
+Deleting a snapshot and creating the same name again stores the volume as it is now and can remove the only recovery point. To preserve the saved bytes under another name, use [snapshot rename](#incusvolumesnapshotrename).
 
 The seed phase stages a new volume snapshot under another name when the seed name is taken, and renames that pair only after both the container snapshot and the volume snapshot exist. `incus.volume.read` already lists snapshot names and creation times. A container volume's snapshot is not this resource.
 
 It meets the [five conditions](#what-a-primitive-may-be): one custom volume snapshot, no Orbit name, the project, pool, volume and name from the Gateway, desired state with a read-back, and fixed requests.
+
+#### incus.volume.snapshot.rename
+
+`incus.volume.snapshot.rename` takes `project`, `pool`, `volume`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.volume.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks that the project owns its volumes before reading either name. It returns `incus.snapshot_conflict` if the destination is occupied or the source creation time has changed.
+
+The executor waits for the rename and verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes.
+
+#### Incus image launch
+
+`incus.image.read` takes the `project`, local image `alias`, `timeout_ms` and optional Incus `socket`. It returns the alias and full fingerprint after checking the referenced local container image.
+
+`incus.instance.launch` takes the `project`, container `name`, local image `fingerprint`, exact `profiles`, creation `identity`, `timeout_ms` and optional local Incus `socket`. The admitted `root` supplies the disk `device`, `pool` and optional `size`. An optional `nic` supplies a `device`, `network`, IPv4 `address` and an ordered list of `acls`. Its address and MAC filters are enabled, with reject as the ingress and egress defaults. Optional `config` takes the same resource limits, boot flag and proxy keys as `incus.instance.ensure`.
+
+The container is initialized stopped, non-ephemeral and with an isolated ID map. The executor verifies its pinned base image, creation identity and supplied configuration and devices. A repeat answers zero changes when the container still satisfies the order. The Gateway prepares runtime resources before ordering the start.
+
+#### Incus push
+
+`incus.listener.read` takes the expected socket `address`, `timeout_ms` and optional local Incus `socket`. It reads the local daemon and returns the address and public server certificate when the configured listener matches.
+
+`incus.remote.read` takes `remote`, `address`, `certificate`, `client_config` and `project`. It uses the same temporary configuration as a push and performs an authenticated TLS probe. A successful response contains the admitted address and `trusted: true`.
+
+Each push takes a `destination` with `remote`, `address`, `certificate`, `client_config` and `project`, plus `source_project`, `source_name` and `target_name`. The client uses its own temporary remote configuration, with the supplied certificate as its TLS trust root and the existing local client credentials from `client_config`. It verifies the authenticated server identity before it sends a copy. Both actions push and refresh snapshots.
+
+`incus.volume.push` also takes `source_pool` and `target_pool`. The destination project must own its custom volumes. The executor retries only Incus filesystem freeze contention. `incus.instance.push` refuses a running destination. It takes the `nic` and `nic_acl` for the NIC address and ACL override, and an optional `disk` with its `name` and replacement `source`.
 
 #### Caller steps
 
@@ -2948,6 +3278,14 @@ The fenced `docker.container.configured.create` order takes the container `name`
 
 The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
 
+#### docker.promtool.validate
+
+`docker.promtool.validate` takes the disposable container `name`, a local digest-pinned `image`, the absolute `path` of one regular configuration file, and `timeout_seconds`. It also accepts `socket`. The time budget must exceed five seconds to leave time for cleanup. The executor runs the image's fixed `/bin/promtool check config` command with the configuration mounted read-only and networking disabled.
+
+The `docker.promtool.validate_rules` feature accepts an absolute regular file at `rules_path`. The validator mounts it read-only at `/etc/prometheus/rules.yml` so promtool checks the referenced alert rules.
+
+A nonzero validator exit returns `docker.promtool_invalid_config`. The executor removes the disposable container and its anonymous volumes before returning the result. A repeat can reclaim a container labeled for the same operation reference. A name owned by another operation returns `docker.promtool_name_in_use`.
+
 #### docker.volume.ensure
 
 `docker.volume.ensure` converges one named Docker volume. The order decides retention with `state`: `present` keeps the volume, and `absent` removes it. `name` is one volume name, in the same shape as a container name. `socket` and `timeout_seconds` follow the checks above. An unknown field fails `docker.input_invalid` before any request. The driver is `local`, fixed in Rust. The order sends no driver or command.
@@ -2968,6 +3306,10 @@ The fenced `docker.container.configured.health` order takes that same `profile` 
 `RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+
+#### docker.volume.read
+
+`docker.volume.read` takes `name`, the expected `labels`, `timeout_seconds` and optional `socket`, with the same input checks as `docker.volume.ensure`. Docker HTTP 404 returns JSON `null`. A successful match returns `{name, labels}` with only the ordered labels. A different name or a label mismatch returns the same error as `docker.volume.ensure`. The action sends only an inspect request.
 
 #### Features of the docker family
 
@@ -2996,6 +3338,8 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.checkout` | Checks out the branch inside the copy, merges `.env` from the seed and Gateway render, and excludes `.env` in `info/exclude` |
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
 | `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent`; answers the reader's JSON. Sent only where [the composed read](/reference/gateway-engine#the-workspace-read) is not reported |
+
+`instance.prepare` masks the guest network wait by linking `/etc/systemd/system/systemd-networkd-wait-online.service` to `/dev/null` on a stopped copy. This also covers seed snapshots made before the image mask was added.
 
 `instance.prepare` writes a link only when it is missing or names another file, compared by the resolved target, and a failed inspection fails the order. It takes no agent folder: an order that names one is refused (`instance.prepare_input_invalid`), because a clone inherits the folder from its seed ([Agent instructions](/reference/development-containers#agent-instructions)).
 
@@ -3027,11 +3371,13 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.connect.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
 
 When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
+
+The journal for a signed mutation belongs to the Node that received the order. The Gateway looks up the operation identity, action and target on that Node when recovering a [receipt-bound step](/reference/gateway-engine#receipt-bound-tool-and-router-plans).
 
 The Gateway's whole read ends 4 s after it starts. The capability lookup (at most 1 s), the content publication and each send run on a connection of their own (`DeadlineRequest`). Its connect, the server's greeting, the handshake and the request all end by that deadline, and a reply after it is dropped. A request that never went out whole, that the server refuses (`-ERR`) or that nobody subscribes to is a failure to send. A connection that closes after the order went out, or a missing content acknowledgement, counts as a lost reply.
 
@@ -3058,6 +3404,36 @@ A read that saw run A answers A after B replaced the run, and a failed read neve
 The record stays small. An answer whose encoded outcome is over 4 KiB (`MAX_FIRST_ANSWER_BYTES`) is journaled and answered as `executor.answer_too_large`; the read of a run is a few short fields, and a failure keeps only its code. The signed-read path refuses a journaled read (`executor.not_a_read`): its `operation` `read:<target>` is the same for every read of the target, so the order takes the durable order stream as an Operation's step. Without `replay`, a read is unchanged: outside the journal and the target lock, and a resend is a fresh read.
 
 The option keeps the reads within the [five conditions](#what-a-primitive-may-be). Each still reads one unit or one container and holds no Orbit name. It takes one more typed value from the order and changes nothing. The answer is kept in the executor's own journal, which every order already uses.
+
+## Network observation
+
+Build a temporary network path with a namespace pin, a veth pair and a route. Each action verifies its own resource identity.
+
+### Namespace pin
+
+`netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
+
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+
+### Veth pair
+
+`veth.pair.ensure` takes `host` and `peer` interface names, `state` and an optional `from` with `host_ifindex` and `peer_ifindex`. The `bridge` has `interface`, IPv4 `address` and `ifindex`. The `namespace` has `path`, `owner`, `device` and `inode`.
+
+The kernel creates both endpoints with owner-derived MAC addresses in one request. A retry verifies those MACs and the reciprocal indexes before finishing the aliases and bridge attachment. A foreign endpoint or a mismatched `from` returns `veth.pair_conflict`.
+
+The action returns `state` and both endpoint indexes when present. Keep the namespace pinned until removal confirms that both endpoints are absent.
+
+### IPv4 route
+
+`ipv4.route.ensure` takes `owner`, `state`, `target` and either `destination` or `gateway`. The target kind is `bridge` or `namespace_veth`. A destination selects a direct /32 route in the main table. A gateway selects an on-link default route and requires a pinned veth.
+
+The response contains `state`, the CIDR `destination` and the route `metric`.
+
+### Local HTTP observation
+
+`http.local_bearer.read` takes a local IPv4 `destination`, an origin-relative `path`, a `credential_path` and `budget_ms` up to 15 seconds. It sends one empty POST from `127.0.0.1` over loopback and returns `{"status"}`.
+
+The token comes from a root-owned mode-0600 file and must be 64 lowercase hexadecimal digits. The action follows no redirects and keeps the token out of orders, command lines and replies.
 
 ## The observer pass-through
 

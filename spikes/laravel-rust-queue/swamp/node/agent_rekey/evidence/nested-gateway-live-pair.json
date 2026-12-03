@@ -1,0 +1,91 @@
+{
+  "case_id": "agent-rekey-fresh-attempt",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "job": "cleanup",
+    "leftovers": 0,
+    "outer_repo_removed": true,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "succeeded"
+  },
+  "environment": "nested-gateway",
+  "expected": {
+    "replay_same_operation": true,
+    "rust_orders_receipts_reads": [
+      2,
+      2,
+      2
+    ],
+    "stock_orders_receipts_reads": [
+      0,
+      0,
+      0
+    ],
+    "terminal_status": "succeeded"
+  },
+  "gateway_source": "c324526f1d2d633e83bb0ad2af09c7d06866b1c8",
+  "observations": {
+    "rust": {
+      "agent_authenticated": true,
+      "independent_recipient_verified": true,
+      "independent_recovery_verified": true,
+      "native_run_id": null,
+      "native_steps": [],
+      "new_invocation": true,
+      "no_secret_spill": true,
+      "normalized_result": {
+        "rekeyed": true,
+        "restarted": true
+      },
+      "owner": "rust",
+      "previous_verifier_retired": true,
+      "private_file_metadata_matches": true,
+      "private_handoff_retired": true,
+      "replay_same_operation": true,
+      "signed_orders": 2,
+      "signed_reads": 2,
+      "signed_receipts": 2,
+      "status": "succeeded",
+      "terminal_ms": 2836,
+      "verifier_promoted": true
+    },
+    "stock-php": {
+      "agent_authenticated": true,
+      "independent_recipient_verified": true,
+      "independent_recovery_verified": true,
+      "native_run_id": "3670662a-820b-4df1-8d95-5fc395b04ff1",
+      "native_steps": [
+        "Write the new agent key",
+        "Restart the Node agent",
+        "Check the Node agent",
+        "Check the new key",
+        "Prove the new key"
+      ],
+      "new_invocation": true,
+      "no_secret_spill": true,
+      "normalized_result": {
+        "rekeyed": true,
+        "restarted": true
+      },
+      "owner": "stock-php",
+      "previous_verifier_retired": true,
+      "private_file_metadata_matches": true,
+      "private_handoff_retired": true,
+      "replay_same_operation": true,
+      "signed_orders": 0,
+      "signed_reads": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 6194,
+      "verifier_promoted": true
+    }
+  },
+  "run_id": "54d40b88-6cea-4cc4-8b5f-0f99a88ecc80",
+  "sealed_file_source_blob": "b7d8a0af52162806a20601550e825d125698bbb2",
+  "secret_values_in_evidence": 0,
+  "verified_at": "2026-12-02T22:29:55Z"
+}
