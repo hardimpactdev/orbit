@@ -297,6 +297,12 @@ if [[ $phase == router-config ]]; then
     exit
 fi
 if [[ $phase == guard-apply ]]; then
+    read -r router_address < "$base/router-address"
+    [[ $router_address == 10.231.251.2 ]]
+    printf '%s ' "$router_address" > "$base/router-known-hosts"
+    cat "$base/router-host.pub" >>"$base/router-known-hosts"
+    ssh -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+        -o "UserKnownHostsFile=$base/router-known-hosts" -i "$base/identity" "orbit@$router_address" sudo -n true
     ao=$(php "$base/finalize-fixture.php" "$base" guard-apply)
 elif [[ $phase == reserve || $phase == finalize ]]; then
     [[ -f $base/finalize ]]
@@ -385,7 +391,34 @@ for _ in {1..240}; do
             python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert re.fullmatch(r"[a-f0-9-]{36}",d["run_id"]); print(json.dumps({**d,"instance_id":int(sys.argv[1]),"operation_id":int(sys.argv[2])}))' "$iid" "$ao" <"$base/$phase-state.json"
             exit 0 ;;
         queued|running|waiting) sleep 2 ;;
-        *) cat "$base/$phase-state.json" >&2; exit 1 ;;
+        *)
+            cat "$base/$phase-state.json" >&2
+            if [[ $phase == guard-apply ]]; then
+                guard_run=$(field run_id <"$base/$phase-state.json")
+                if [[ $guard_run =~ ^[a-f0-9-]{36}$ ]]; then
+                    timeout 12 swamp workflow history get "$guard_run" --repo-dir "$product" --json \
+                        >"$base/guard-history-private.json" 2>"$base/guard-history-error" || :
+                    python3 -c '
+import json,re,sys
+try:
+    with open(sys.argv[1]) as file:
+        data=json.load(file)
+except (ValueError,OSError):
+    sys.exit(0)
+serialized=json.dumps(data)
+tasks=sorted(set(re.findall(r"TASK \[([A-Za-z0-9 _-]{1,80})\]", serialized)))
+for task in tasks:
+    print("Guard task",task)
+for text in ("UNREACHABLE", "Permission denied", "Host key verification failed", "connection timed out",
+    "Connection refused", "not permitted", "No such file or directory", "Invalid value",
+    "not recognized", "unrecognized directive", "ERROR", "failed to validate", "Timeout when waiting",
+    "exit code 2", "exit code 4", "Variables marked no_log", "Output hidden"):
+    if text.lower() in serialized.lower():
+        print("Guard diagnostic",text)
+' "$base/guard-history-private.json" >&2
+                fi
+            fi
+            exit 1 ;;
     esac
 done
 exit 1

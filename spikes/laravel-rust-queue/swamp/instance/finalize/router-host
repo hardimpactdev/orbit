@@ -32,6 +32,17 @@ if [[ $action == cleanup ]]; then
     test ! -e "$scratch"
     exit
 fi
+if [[ $action == inspect ]]; then
+    [[ -f $scratch/owns-guest ]]
+    router sh -ec '
+        [ ! -f /etc/orbit/ai-router-guard/Caddyfile ] || printf "%s\n" "Guard Caddyfile present."
+        systemctl show orbit-ai-router-guard.service -p LoadState -p ActiveState -p SubState -p ExecMainStatus
+        ufw status numbered | grep -oE "orbit:ai-router-[a-z-]+" | sort -u || :
+        journalctl -u orbit-ai-router-guard.service -n 25 -o cat --no-pager |
+            grep -oiE "permission denied|address already in use|failed to parse|failed to start|no such file|error" | sort -u || :
+    '
+    exit
+fi
 if [[ $action == upstream ]]; then
     [[ -f $scratch/owns-guest ]]
     python3 -c '

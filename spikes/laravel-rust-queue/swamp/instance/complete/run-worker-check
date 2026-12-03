@@ -356,7 +356,10 @@ if [[ $mode == finalize-* ]]; then
     printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
     run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
     printf '%s\n' 'Applying the stock task guard.' >&2
-    guard=$(run_phase guard-apply)
+    if ! guard=$(run_phase guard-apply); then
+        "$here/../finalize/router-host" inspect "$fixture" >&2 || :
+        exit 1
+    fi
 fi
 create=$(run_phase create)
 if [[ $mode == composed-runtime-* ]]; then
