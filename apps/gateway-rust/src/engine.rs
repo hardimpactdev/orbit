@@ -1809,17 +1809,28 @@ async fn reconcile_graph_runs() -> laravel::Result<()> {
         id: i64,
         status: String,
         updated_at: String,
+        kind: String,
     }
 
     let runs = gateway_db()?.query(
-        "select id,status,updated_at from operations where status in ('queued','running')
+        "select id,status,updated_at,kind from operations where status in ('queued','running')
          and json_extract(state,'$.engine.owner')='rust' and json_extract(state,'$.swamp_run_id')='engine-'||id
          and (kind in ('route.create','route.update','route.destroy',?,?)
-              or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable'))
+              or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable')
+              or (kind = 'metrics.credentials_reset' and json_extract(state,'$.engine.local_plan') = kind))
          and updated_at <= datetime('now','-5 seconds')",
     ).bind(route_caddy::KIND).bind(route_target_set::KIND).select_as::<Run>().await?;
     for run in runs {
-        if run.status == "queued" {
+        if run.kind == "metrics.credentials_reset" {
+            let id = run.id;
+            let tick = now_ms().div_euclid(5_000);
+            publish(
+                subjects::ENGINE_START.into(),
+                headers(&[("Nats-Msg-Id", format!("nudge-metrics-reset-{id}-{tick}"))]),
+                json!({"operation":id}).to_string().into_bytes(),
+            )
+            .await?;
+        } else if run.status == "queued" {
             publish_start(run.id).await?;
         } else {
             let id = run.id;
