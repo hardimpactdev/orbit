@@ -105,7 +105,7 @@ OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-
                       'agent-test-caches'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
 UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5}
-PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
+PROOF_GATE_TIMEOUT = """${{ vars.ORBIT_PROOF_ENABLED == 'true' && contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"""
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
 
