@@ -432,8 +432,16 @@ try {
     } else if (command === "usage") {
         // Each provider turn's usage as T3 keeps it, or null without one; only the fields the result step reads.
         const projection = await rpc.call("orchestration.getThreadProjection", { threadId });
-        out = { turns: (projection.providerTurns ?? []).map(({ turnTokenUsage: usage }) => usage == null ? null : { usageStatus: usage.usageStatus,
-            inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens }) };
+        out = { turns: (projection.providerTurns ?? []).map(({ turnTokenUsage: usage, model }) => usage == null ? null : {
+            usageStatus: usage.usageStatus,
+            model: usage.model ?? model ?? null,
+            inputTokens: usage.inputTokens,
+            cachedInputTokens: usage.cachedInputTokens ?? null,
+            cacheCreationTokens: usage.cacheCreationTokens ?? null,
+            outputTokens: usage.outputTokens,
+            reasoningTokens: usage.reasoningTokens ?? null,
+            costUsd: usage.costUsd ?? null,
+        }) };
     } else if (command === "interrupt") {
         // Only the run whose questions the phase stored, while it waits for exactly those: a run that someone answered meanwhile, or that
         // now asks something else, goes on.

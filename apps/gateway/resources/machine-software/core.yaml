@@ -1298,11 +1298,11 @@
                 }
             },
             "composer": {
-                "version": "2.9.5",
+                "version": "2.10.3",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://getcomposer.org/download/2.9.5/composer.phar",
-                        "sha256": "c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a"
+                        "url": "https://getcomposer.org/download/2.10.3/composer.phar",
+                        "sha256": "7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6"
                     }
                 },
                 "bin": {
@@ -1345,6 +1345,52 @@
                 },
                 "bin": {
                     "phpactor": "phpactor.phar"
+                }
+            },
+            "rust": {
+                "dev_only": true,
+                "version": "1.100.1",
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+                        "sha256": "cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea"
+                    }
+                },
+                "install": {
+                    "argv": [
+                        "sh",
+                        "rust-1.100.1-x86_64-unknown-linux-gnu/install.sh",
+                        "--prefix={part}/rust",
+                        "--disable-ldconfig",
+                        "--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,clippy-preview,rustfmt-preview"
+                    ],
+                    "remove": [
+                        "rust/lib/rustlib/install.log",
+                        "rust/lib/rustlib/manifest-*",
+                        "rust/lib/rustlib/uninstall.sh"
+                    ]
+                },
+                "bin": {
+                    "cargo": "rust/bin/cargo",
+                    "rustc": "rust/bin/rustc",
+                    "rustdoc": "rust/bin/rustdoc",
+                    "rustfmt": "rust/bin/rustfmt",
+                    "cargo-fmt": "rust/bin/cargo-fmt",
+                    "cargo-clippy": "rust/bin/cargo-clippy",
+                    "clippy-driver": "rust/bin/clippy-driver"
+                }
+            },
+            "cargo-nextest": {
+                "dev_only": true,
+                "version": "0.9.105",
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.105/cargo-nextest-0.9.105-x86_64-unknown-linux-gnu.tar.gz",
+                        "sha256": "5c578aaf83b676e84af24f8f544ac2ad2408f789f6722a34ed4160c1bc5664ab"
+                    }
+                },
+                "bin": {
+                    "cargo-nextest": "cargo-nextest"
                 }
             },
             "php-data-bridge": {
@@ -1739,15 +1785,15 @@
                 }
             },
             "conn-server": {
-                "version": "0.6.6",
+                "version": "0.7.1",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.6.6/conn-server-0.6.6-linux-x64.tar.gz",
-                        "sha256": "7c01249ca6d12f441e0c4fbd6be1122b5f96d3d5cff23ccdae27df00bd4b6d4a"
+                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.1/conn-server-0.7.1-linux-x64.tar.gz",
+                        "sha256": "af1c17eb104bf92a8ffb2967d5292bffe38b80697f939be9a79f1cd511e17f5d"
                     }
                 },
                 "bin": {
-                    "conn-server": "conn-server-0.6.6-linux-x64/conn-server"
+                    "conn-server": "conn-server-0.7.1-linux-x64/conn-server"
                 }
             },
             "chrome-headless-shell": {

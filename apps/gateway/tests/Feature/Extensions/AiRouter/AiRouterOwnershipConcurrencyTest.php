@@ -11,8 +11,8 @@ use App\Models\Node;
 use App\Models\Process;
 use App\Models\Project;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process as ShellProcess;
@@ -21,8 +21,14 @@ use Orbit\Extensions\AiRouter\Domain\AiRouterProcess;
 use Orbit\Extensions\AiRouter\Domain\AiRouterSettings;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 
+// The class prepares the migrated in-memory database once per process, before any test's 5 s limit starts (TestCase::setUpBeforeClass).
+// A migrate:fresh in each beforeEach took 1.4 to 3.3 s of that limit on an idle host and failed it under parallel CI load.
+uses(RefreshDatabase::class);
+
 beforeEach(function (): void {
-    expect(Artisan::call('migrate:fresh'))->toBe(0);
+    // VACUUM refuses to run inside the test's transaction. The test writes only through its two file connections, so the shared
+    // in-memory database stays as it was migrated.
+    DB::rollBack();
     $file = tempnam(sys_get_temp_dir(), 'orbit-owner-claim-');
     unlink($file);
     DB::statement('VACUUM INTO ?', [$file]);
@@ -39,6 +45,9 @@ beforeEach(function (): void {
             DB::purge($name);
         }
         DB::setDefaultConnection($default);
+        // RefreshDatabase's teardown found its default connection outside a transaction, as the test left it, and marked the database
+        // unmigrated. It is as migrated as it was: the next test must not migrate again.
+        RefreshDatabaseState::$migrated = true;
         foreach ([$file, $file.'-wal', $file.'-shm'] as $path) {
             if (is_file($path)) {
                 unlink($path);
@@ -46,10 +55,6 @@ beforeEach(function (): void {
         }
     });
     DB::setDefaultConnection('ownership-holder');
-});
-
-afterEach(function (): void {
-    RefreshDatabaseState::$migrated = false;
 });
 
 it('serializes a real attach between the ownership check and owner writes, including a rolled-back claim', function (bool $rollback): void {

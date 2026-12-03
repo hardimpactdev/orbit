@@ -163,6 +163,35 @@ it('shows one provider and omits a window the snapshot did not return', function
         ->and($output)->not->toContain('5h', 'Primary', 'Secondary', ' 0% remaining');
 });
 
+it('shows an antigravity provider with a long multi-byte window label', function (): void {
+    $label = 'Claude and GPT models · Weekly limit';
+    $windows = [
+        ['label' => $label, 'used_percent' => 25.0, 'remaining_percent' => 75.0, 'resets_at' => '2026-09-27T00:00:00Z'],
+    ];
+
+    MockClient::global([
+        ListExtensionsRequest::class => ai_router_cli_extensions_response(),
+        ShowAiRouterProviderRequest::class => MockResponse::make([
+            'data' => [
+                'provider' => 'antigravity',
+                'windows' => $windows,
+                'accounts' => [[
+                    ...ai_router_cli_account_payload($windows),
+                    'id' => 'antigravity.json',
+                    'provider' => 'antigravity',
+                    'label' => 'antigravity',
+                ]],
+            ],
+            'meta' => ['request_id' => ai_router_cli_request_id()],
+        ]),
+    ]);
+
+    [$exit, $output] = ai_router_cli_display('ai-router:provider:show', ['provider' => 'antigravity']);
+
+    expect($exit)->toBe(0)
+        ->and($output)->toContain('antigravity.json', $label, '75% remaining');
+});
+
 it('updates an account from cache after the status patch', function (): void {
     $mock = MockClient::global([
         ListExtensionsRequest::class => ai_router_cli_extensions_response(),

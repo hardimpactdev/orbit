@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Domain\Managed;
 
-use App\Domain\Engine\RelayTargetAuthenticator;
+use App\Domain\Engine\NatsTargetAuthenticator;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
@@ -16,7 +16,7 @@ use Orbit\Extensions\Conn\Models\ConnManagedTarget;
  * Authenticates a managed target request ([Target routes](/reference/conn#target-routes)): the WireGuard peer is the
  * serving Node, the bearer is that environment's service credential, and the generation is the current one.
  */
-final class ConnManagedTargets implements RelayTargetAuthenticator
+final class ConnManagedTargets implements NatsTargetAuthenticator
 {
     public static function enabled(): bool
     {
@@ -35,7 +35,7 @@ final class ConnManagedTargets implements RelayTargetAuthenticator
         return $this->verify($this->peer($request), $request->input('environment_id'), $request->input('generation'), (string) $request->bearerToken());
     }
 
-    public function authorizeRelay(Node $peer, string $environment, int $generation, #[\SensitiveParameter] string $credential): void
+    public function authorizeNats(Node $peer, string $environment, int $generation, #[\SensitiveParameter] string $credential): void
     {
         self::requireEnabled();
         if (! app(ExtensionStore::class)->enabled('conn')) {

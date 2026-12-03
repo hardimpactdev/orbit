@@ -17,6 +17,8 @@ Completing task group...
 │
 ├  Status              completed
 │
+├  Task mode           automatic
+│
 ├  Preview             no
 │
 ├  Last activity       —

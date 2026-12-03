@@ -103,15 +103,19 @@ final readonly class NodeBusAccess
                 if (! is_int($client['id'] ?? null) || $client['id'] < 1) {
                     throw new InvalidArgumentException('engine.connection_refused');
                 }
-                [$role, $stream, $scope] = self::relayIdentity($node, $credentials);
+                [$role, $stream, $scope, $ttl] = self::realtimeIdentity($node, $credentials);
             } catch (\Throwable) {
                 return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'engine.connection_refused');
             }
             // Both peers receive this server-assigned pair, including on reconnect.
             $name = "conn-{$role}-{$server}-{$client['id']}";
-            $publish = ["relay.open.{$stream}.{$name}.{$scope}", "relay.INFO.{$stream}.{$name}", "relay.MSG.NEXT.{$stream}.{$name}"];
-            $jwt = NatsCredentials::userJwt($seed, $userKey, $name, 'RELAY_CLIENTS', $publish, ["_INBOX.{$name}.>"], $now,
-                $now + self::LifetimeSeconds, respond: false);
+            // The same three subjects under each prefix, each fixed to this connection's stream, consumer and scope.
+            $publish = [];
+            foreach (GatewayBus::ClientPrefixes as $prefix) {
+                array_push($publish, "{$prefix}.open.{$stream}.{$name}.{$scope}", "{$prefix}.INFO.{$stream}.{$name}", "{$prefix}.MSG.NEXT.{$stream}.{$name}");
+            }
+            $jwt = NatsCredentials::userJwt($seed, $userKey, $name, GatewayBus::RealtimeClientsAccount, $publish, ["_INBOX.{$name}.>"], $now,
+                $now + min(self::LifetimeSeconds, $ttl), respond: false);
         } else {
             return NatsCredentials::authorizationResponse($seed, $userKey, $server, $now, null, 'engine.connection_refused');
         }
@@ -121,18 +125,27 @@ final readonly class NodeBusAccess
 
     /**
      * @param  array<string, mixed>  $credentials
-     * @return array{string, string, string}
+     * @return array{string, string, string, int}
      */
-    private static function relayIdentity(Node $node, #[\SensitiveParameter] array $credentials): array
+    private static function realtimeIdentity(Node $node, #[\SensitiveParameter] array $credentials): array
     {
         if ($credentials === [] || $credentials === ['user' => 'conn-client']) {
             if (! app(ExtensionStore::class)->enabled('conn')) {
                 throw new InvalidArgumentException('extension.disabled');
             }
 
-            return ['c', 'EVENTS', 'events'];
+            return ['c', 'EVENTS', 'events', self::LifetimeSeconds];
         }
         $user = $credentials['user'] ?? null;
+        if (count($credentials) === 1 && is_string($user) && preg_match('/\Aconn-profile:([0-9a-f]{32})\z/D', $user, $profileMatches) === 1) {
+            $eventKey = $profileMatches[1];
+            $ttl = app(NatsProfileAuthenticator::class)->authorizeProfileNats($node, $eventKey);
+            if ($ttl < 1) {
+                throw new InvalidArgumentException('engine.connection_refused');
+            }
+
+            return ['p', 'PROFILE_NOTICES', EngineBus::profileUpdatedSubject($eventKey), $ttl];
+        }
         $password = $credentials['pass'] ?? null;
         if (count($credentials) !== 2 || ! is_string($user) || ! is_string($password)
             || preg_match('/\Aconn-target:(\S+):([1-9][0-9]*)\z/D', $user, $matches) !== 1
@@ -140,9 +153,9 @@ final readonly class NodeBusAccess
             throw new InvalidArgumentException('engine.connection_refused');
         }
         [, $environment, $generation] = $matches;
-        app(RelayTargetAuthenticator::class)->authorizeRelay($node, $environment, (int) $generation, $password);
+        app(NatsTargetAuthenticator::class)->authorizeNats($node, $environment, (int) $generation, $password);
 
-        return ['t', 'TARGET_NOTICES', EngineBus::revocationSubject($environment, (int) $generation)];
+        return ['t', 'TARGET_NOTICES', EngineBus::revocationSubject($environment, (int) $generation), self::LifetimeSeconds];
     }
 
     /**

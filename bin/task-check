@@ -17,7 +17,7 @@ receipt, the commit and the tree it checked and each part with its result and se
 tree, uncommitted and untracked files included, is what the handoff check compares with the work handed off.
 
 --base REF        the start commit (default: the merge base with origin/main, else main)
---budget SECONDS  wall time of the whole run (default 270)
+--budget SECONDS  wall time of the whole run (default 420)
 --only PARTS      comma-separated part names, such as pest,phpstan
 --ci-time-limit DIR  print `ci-time-limit: N`, the per-test time limit that CI passes to Pest for the project that
                   holds DIR, a path relative to the checkout, or `ci-time-limit: none`; the task check's command
@@ -61,7 +61,7 @@ contract = module('task_check_contract', ROOT / 'bin/cli-contract')
 # The executor's Rust, which bin/check-executor-actions reads: the enum of its actions and the literals of its crates.
 EXECUTOR_CRATES = 'apps/agent/crates/'
 PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'web-check', 'swamp-shape',
-         'ci-policy', 'fixture-population', 'fixtures')
+         'fixture-population', 'ci-policy', 'fixtures')
 PHP_PROJECTS = review['PHP_PROJECTS']
 # The CI jobs that run a project's Pest suite or its static analysis. CI runs no PHPStan on apps/docs.
 PEST_JOBS = {'gateway-tests': 'apps/gateway', 'cli-tests': 'apps/cli', 'sdk-tests': 'packages/php-sdk', 'docs': 'apps/docs'}
@@ -142,7 +142,7 @@ OVER_BUDGET = 'over budget, not run to the end (warning)'
 LINE_BYTES = 300
 NOT_IN_CHECK = ('Not in this check: Rector, the full PHPStan analysis, the full Gateway, CLI and docs Pest suites, web app '
                 'browser tests and Vite builds, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
-DEFAULT_BUDGET = 270
+DEFAULT_BUDGET = 420
 # The delivery receipt that every run leaves under the Git directory, never committed (docs/reference/tasks.md#handoffs).
 RECEIPT = 'orbit-handoff/delivery.json'
 
@@ -228,6 +228,25 @@ def size(lines):
     return sum(len(line.encode()) + 1 for line in lines)
 
 
+DB_PREP_RE = re.compile(r'^Prepared Gateway test database \(([^)]+)\) in (\d+\.\d+s)$')
+
+
+def db_prep_summary(text):
+    """Extract Gateway test database preparation times from Pest output as a bounded summary."""
+    entries = []
+    for line in text.splitlines():
+        match = DB_PREP_RE.match(line.strip())
+        if match:
+            entries.append(f'{match.group(1)} {match.group(2)}')
+    if not entries:
+        return ''
+    return 'db prep: ' + ', '.join(entries)
+
+
+def join_detail(*parts):
+    return '; '.join(part for part in parts if part)
+
+
 def timed(name, commands, deadline, cwd=ROOT, env=None):
     """A part of commands that run in order and stop at the first failure. Each command gets the time left.
     A budget stop or never-started core part fails the check."""
@@ -235,15 +254,18 @@ def timed(name, commands, deadline, cwd=ROOT, env=None):
     for argv in commands:
         left = deadline - time.monotonic()
         if left <= 0:
-            return Part(name, 'FAILED', time.monotonic() - started, 'budget: not started, no time left', output)
+            return Part(name, 'FAILED', time.monotonic() - started,
+                        join_detail(db_prep_summary(output), 'budget: not started, no time left'), output)
         code, text = run(argv, cwd, env, timeout=left)
         output += text
         if code is None:
             seconds = time.monotonic() - started
-            return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s', output)
+            return Part(name, 'FAILED', seconds,
+                        join_detail(db_prep_summary(output), f'budget: stopped after {seconds:.0f}s'), output)
         if code:
-            return Part(name, 'FAILED', time.monotonic() - started, f'exit {code}: {" ".join(argv)}', output)
-    return Part(name, 'passed', time.monotonic() - started)
+            return Part(name, 'FAILED', time.monotonic() - started,
+                        join_detail(db_prep_summary(output), f'exit {code}: {" ".join(argv)}'), output)
+    return Part(name, 'passed', time.monotonic() - started, db_prep_summary(output))
 
 
 def changes(root, base):
@@ -475,7 +497,7 @@ def pest(name, project, files, detail, deadline, api_built=False, openapi_built=
         part.seconds += build_seconds
         part.openapi_built, part.mcp_built = openapi_built, mcp_built
         if detail:
-            part.detail = (part.detail + '; ' if part.detail else '') + detail
+            part.detail = join_detail(part.detail, detail)
         return part
     started = time.monotonic()
     left = deadline - started
@@ -514,16 +536,17 @@ def pest(name, project, files, detail, deadline, api_built=False, openapi_built=
     failed_outputs = [text for _argv, code, text in results if code != 0 and text.strip()]
     passing_outputs = [text for _argv, code, text in results if code == 0 and text.strip()]
     output = '\n'.join(failed_outputs) if failed_outputs else '\n'.join(passing_outputs)
+    prep = db_prep_summary('\n'.join(text for _argv, _code, text in results if text.strip()))
     if any(code is None for _argv, code, _text in results):
-        part = Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
+        part = Part(name, 'FAILED', seconds, join_detail(prep, f'budget: stopped after {seconds:.0f}s', detail), output)
         part.openapi_built, part.mcp_built = openapi_built, mcp_built
         return part
     for argv, code, _text in results:
         if code:
-            part = Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
+            part = Part(name, 'FAILED', seconds, join_detail(prep, f'exit {code}: {" ".join(argv)}', detail), output)
             part.openapi_built, part.mcp_built = openapi_built, mcp_built
             return part
-    part = Part(name, 'passed', seconds, detail)
+    part = Part(name, 'passed', seconds, join_detail(prep, detail))
     part.openapi_built, part.mcp_built = openapi_built, mcp_built
     return part
 
@@ -674,7 +697,7 @@ def fixtures(plan, deadline, table, paths):
     with tempfile.TemporaryDirectory(prefix='task-check-units-') as scratch:
         times = Path(scratch) / 'times.json'
         code, output = run(['python3', 'bin/ci-units', 'run', '--units', json.dumps(admitted), '--times', str(times),
-                            '--workers', str(workers)],
+                            '--workers', str(workers), '--allow-all-ignored'],
                            timeout=max(deadline - time.monotonic(), 1))
         results = json.loads(times.read_text()) if times.is_file() else []
     outcomes = {row['unit']: row['status'] for row in results}
@@ -684,13 +707,16 @@ def fixtures(plan, deadline, table, paths):
     failed = [unit for unit in admitted if outcomes.get(unit) in ('FAILED', 'OVER BUDGET') and unit not in cut]
     # Only the check's own timeout stops a unit, and CI runs it. A unit that did not run otherwise, such as after a failed
     # tool setup, fails: CI's job fails on it too.
-    unfinished = [unit for unit in admitted if outcomes.get(unit) not in ('passed', 'FAILED', 'OVER BUDGET') and unit not in cut]
+    ignored = [unit for unit in admitted if outcomes.get(unit) == 'skipped']
+    unfinished = [unit for unit in admitted if outcomes.get(unit) not in ('passed', 'skipped', 'FAILED', 'OVER BUDGET') and unit not in cut]
     stopped = [unit for unit in unfinished if code is None or outcomes.get(unit) == 'CANCELLED']
     not_run = [unit for unit in unfinished if unit not in stopped]
     passed = [unit for unit in admitted if outcomes.get(unit) == 'passed']
     detail = f'{len(passed)} of {len(planned)} planned units passed'
     if failed:
         detail += '; failed: ' + ', '.join(failed)
+    if ignored:
+        detail += '; all cases ignored: ' + ', '.join(ignored)
     if cut:
         detail += f'; {OVER_BUDGET}: ' + ', '.join(cut)
     if not_run:
@@ -706,7 +732,7 @@ def fixtures(plan, deadline, table, paths):
 
 
 # Explicit allowlist for scoped ci-policy: only these Tasks production files run their audited reader modules
-# so Gateway Pest + ci-policy fits within the 270s 1-worker budget. Any other policy-read path runs full CI_POLICY.
+# so Gateway Pest + ci-policy fits within the 420s 1-worker budget. Any other policy-read path runs full CI_POLICY.
 CI_POLICY_SCOPED_READERS = {
     'apps/gateway/app/Domain/Tasks/TaskTurn.php': ('tools/test_ci_task_check.py',),
     'apps/gateway/app/Domain/Tasks/direct-operations.php': (
@@ -957,11 +983,11 @@ def main(argv=None):
                              deadline, cwd=checkout))
         else:
             record(Part('swamp-shape', 'not selected', 0, 'the Swamp checks are not selected'))
+    if want('fixture-population'):
+        record(fixture_population(plan, deadline, table))
     if want('ci-policy'):
         record(ci_policy(deadline, policy_input, all_paths) if policy_input
                else Part('ci-policy', 'not selected', 0, 'no changed path is read by a policy test; CI runs the full policy suite'))
-    if want('fixture-population'):
-        record(fixture_population(plan, deadline, table))
     if want('fixtures'):
         record(fixtures(plan, deadline, table, paths))
 

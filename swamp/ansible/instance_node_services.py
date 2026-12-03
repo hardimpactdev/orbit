@@ -513,7 +513,7 @@ def apply(container, bundle, run=command, state=Path('/var/lib/orbit/instance-no
                 continue
             run(['ufw', '--force', 'route', 'delete', rule['rule'], 'in', 'on', rule['interface_in'],
                  'out', 'on', rule['interface_out'], 'from', rule['from_ip'],
-                 'to', rule['to_ip'], 'port', rule['to_port'], 'proto', rule['proto']])
+                 'to', rule['to_ip'], 'port', rule['to_port'], 'proto', rule['proto'], 'comment', rule['comment']])
     config_changed = False
     if direct:
         changes = [f'environment.{key}={value}' for key, value in plan['proxy_environment'].items()

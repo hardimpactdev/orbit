@@ -1,0 +1,16 @@
+file = "swamp/tests/task_pr_merge_queue_test.py"
+cost = 5
+inputs = [
+  "swamp/workflows/workflow-operation-task-pr-merge.yaml",
+]
+cases = [
+  "test_direct_squash_intent_issues_put_merge_without_graphql",
+  "test_enqueue_accepts_awaiting_checks_with_synthetic_merge_group_head_commit",
+  "test_enqueue_http_error_and_malformed_mutation_responses_fail_without_direct_fallback",
+  "test_enqueue_intent_sends_graphql_mutation_and_emits_pending_receipt",
+  "test_enqueue_lookup_wrong_pr_number_or_head_fails_with_zero_graphql_posts",
+  "test_enqueue_moved_head_graphql_error_fails_without_direct_fallback",
+  "test_project_direct_intent_without_group_id_squashes_without_graphql",
+  "test_unknown_merge_mode_fails_closed_without_any_github_write",
+  "test_workflow_preserves_token_mint_and_cleanup_on_all_outcomes",
+]

@@ -69,6 +69,8 @@
         mode: "0600"
       loop: "{{ intent.authorized_keys }}"
       loop_control: { label: "{{ item.split(' ')[0] }}" }
+    - name: Install the locked UFW frontend
+      ansible.builtin.import_tasks: tasks/node-ufw.yml
     - name: Open public recovery SSH
       ansible.builtin.command: { argv: "{{ intent.public_ssh_argv }}" }
       register: recovery

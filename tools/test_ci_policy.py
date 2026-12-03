@@ -186,7 +186,7 @@ class RequiredGateTest(unittest.TestCase):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         job = workflow['jobs']['web']
-        self.assertEqual(('ubuntu-26.04', 4), (job['runs-on'], job['timeout-minutes']))
+        self.assertEqual(('ubuntu-26.04', 12), (job['runs-on'], job['timeout-minutes']))
         steps = job['steps']
         commands = [step.get('run', '') for step in steps]
         required = [

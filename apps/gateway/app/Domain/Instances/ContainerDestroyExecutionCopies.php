@@ -67,9 +67,10 @@ final readonly class ContainerDestroyExecutionCopies
                 }
             }
         }
-        // A task copy's publish holds the copy's rendered .env as a run-start copy (TaskPublishProjection::workflowInput).
+        // A task copy's publish holds its rendered .env and its read credential as run-start copies (TaskPublishProjection::workflowInput).
         foreach (Operation::query()->where('kind', 'tasks.publish')->where('input->instance_id', $destroy->target_id)->get(['id']) as $publish) {
             $keys[] = 'task-publish-environment-'.$publish->id;
+            $keys[] = 'task-publish-read-'.$publish->id;
         }
         // A proof run in a task copy holds each development deploy step's command as a run-start copy (ProofCopies::input), one key per
         // step index of the Project's list, which the key pattern bounds to 32.

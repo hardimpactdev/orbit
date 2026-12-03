@@ -183,10 +183,8 @@
             # By the rule itself, not its number: another removal on the Node deletes rules at the same time and shifts the numbers.
             - name: Delete only this Instance's rules
               ansible.builtin.command:
-                argv: "{{ ['ufw', '--force'] + ((['route', 'delete'] + rule[2:]) if rule[1] == 'route' else (['delete'] + rule[1:])) }}"
+                cmd: "{{ item | regex_replace('^ufw (route )?', 'ufw --force \\1delete ') }}"
                 stdin: ""
-              vars:
-                rule: "{{ (item | regex_replace(\" comment '.*$\", '')).split() }}"
               loop: "{{ destroy_firewall.stdout_lines | select('search', \" comment '\" ~ (container.firewall_prefix | regex_escape)) | list }}"
               changed_when: true
             - name: Remove this Instance's pending mail activation state

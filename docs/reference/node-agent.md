@@ -14,7 +14,7 @@ covers:
 
 # Node agent
 
-The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-relay` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands.
+The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands.
 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
@@ -198,6 +198,8 @@ A Gateway architecture test blocks direct SSH or process execution outside `Agen
 Standard input carries one JSON envelope line (`agent_sha256`, `deadline_ms`, optional `stream_bytes`, and typed `input`), optionally followed by exact raw binary bytes. Standard output returns one JSON result (`{"ok": true, "data": {...}}` or `{"ok": false, "error": {...}}`) with exit code `0`, even on declared refusals.
 
 Before parsing input or reading binary bytes, the agent verifies its own executable's SHA-256 against `agent_sha256` and returns `agent.version_mismatch` if it differs. On Linux, mutating commands run inside isolated transient systemd services (`orbit-command-<name>-<random>`, `KillMode=control-group`) with `flock` locks in `/run/orbit-agent/locks/<uid>` and 30-day idempotent effect receipts (`effect_key`, readable via `agent.effect-receipt`).
+
+Agent `0.56.0` uses standard UFW syntax before and after a Node upgrade. Once the Node installs the locked frontend, it records the ownership comments from the numbered status read by that agent command. Under the same firewall lock, a numbered delete must match the comment that the same systemd invocation observed. A missing observation or changed owner stops the delete. Retry the command if it read stock UFW just before the frontend was installed.
 
 ### The contract
 

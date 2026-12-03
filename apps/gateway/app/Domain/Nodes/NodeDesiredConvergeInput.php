@@ -7,7 +7,6 @@ namespace App\Domain\Nodes;
 use App\Data\Fleet\DesiredCliReleaseData;
 use App\Domain\Fleet\CliConvergePlan;
 use App\Domain\GatewayReleases\GatewayReleaseHost;
-use App\Domain\Instances\ContainerNodes;
 use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Tools\ToolConvergeIntent;
 use App\Infrastructure\AgentCommands\AgentDelivery;
@@ -25,8 +24,8 @@ use Illuminate\Support\Facades\DB;
 /** Immutable, recorded desired state. No live reads and no Instance publication payloads. */
 final readonly class NodeDesiredConvergeInput
 {
-    /** The bound of the roles phase on an Instance fleet Node, in seconds. */
-    public const int FleetHostRolesSeconds = 1800;
+    /** The bound of the roles phase on a Node that runs the Instance host branch, in seconds. */
+    public const int InstanceHostRolesSeconds = 1800;
 
     /** @param list<string> $roles
      * @return array{intent:array<string,mixed>,execution_secrets:array<string,mixed>}
@@ -177,8 +176,10 @@ final readonly class NodeDesiredConvergeInput
             // Only a Node whose roles enable an executor family carries the install (docs/reference/executor.md).
             ...(($executor = NodeExecutorInput::for($node)) === null ? [] : ['executor' => $executor]),
             ...($playbook === null ? [] : ['playbook' => $playbook]),
-            // The roles phase of an Instance fleet Node may build its first Instance host, the stock and Instance images included
-            // (docs/reference/development-containers.md#instance-host-in-the-fleet); every other converge keeps 900 s.
-            ...(ContainerNodes::fleetNode($node) && in_array(RoleName::AppDev->value, $roles, true) ? ['roles_seconds' => self::FleetHostRolesSeconds] : [])];
+            // The roles phase that runs the Instance host branch (InstanceHostIntent::role) may rebuild the stock, Instance and nested images
+            // and the runtime folder, as a changed image package list or recipe makes it (docs/reference/development-containers.md#the-roles-phase-bound);
+            // every other converge keeps 900 s.
+            ...(($hostRole = app(InstanceHostIntent::class)->role($node)) !== null && in_array($hostRole->value, $roles, true)
+                ? ['roles_seconds' => self::InstanceHostRolesSeconds] : [])];
     }
 }

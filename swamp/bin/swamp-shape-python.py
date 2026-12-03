@@ -15,7 +15,7 @@ from swamp_shape_polling import (
 SECRET = re.compile(r"secret|password|passwd|credential|private.?key|api.?key|token|identity", re.I)
 # Guide rule 6: these are existing per-host tool transactions, not workflow locks.
 HOST_TOOL_LOCKS = {
-    "/run/lock/orbit-firewall.lock": "UFW numbered-rule transaction",
+    "/run/orbit-firewall/lock": "UFW numbered-rule transaction",
     "/run/lock/orbit-self-update.lock": "atomic observer binary/config transaction",
     "/run/lock/orbit-wireguard-peer.lock": "WireGuard peer config/syncconf transaction",
     "/run/orbit/project-documents/execution.lock": "documents cleanup tool inode",

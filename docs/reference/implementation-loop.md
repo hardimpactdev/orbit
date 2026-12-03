@@ -50,6 +50,8 @@ Address every blocking finding and repeat affected checks before merging.
 
 Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
 
+The agent jobs, the agent release builds and the development containers build with one Rust version, the pin of the shared runtime folder, which the cache action and the release workflow read with `bin/rust-pin rust` ([The Rust toolchain](/reference/development-containers#the-rust-toolchain)). The CI policy tests fail when a CI file selects another, and a change of the recipe, `bin/rust-pin` or its reader selects the agent jobs.
+
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 
 ### One PHP build in CI
@@ -92,7 +94,11 @@ When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proo
 
 ### The scoped task check
 
-In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `270`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It runs changed, pin, and Tasks-domain-mapped PHP tests before `bin/swamp-shape-gate` and CI policy, alongside Pint, PHPStan, `bin/docs-impact`, flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), and API fixtures. When web or API files change, `web-check` ensures `docs/openapi.json` is fresh, runs `bun run types` and `tsc --noEmit` in `apps/web`, and fails if `bun` or `apps/web/node_modules` is missing. Any core part cut or skipped by the budget fails with exit `1`; only deferred fixture units exit `0`.
+In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `420`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It runs changed, pin, and Tasks-domain-mapped PHP tests before `bin/swamp-shape-gate`, `fixture-population`, and CI policy, alongside Pint, PHPStan, `bin/docs-impact`, flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), and API fixtures.
+
+The fixtures part lists a Deno unit as skipped when Deno exits successfully and its receipt marks every selected case as ignored. This lets a task copy run without the native Swamp proof binary. A failed case, an incomplete receipt, or a mix of passed and ignored cases still fails the unit. CI requires every selected case to pass.
+
+When Gateway Pest workers prepare their in-memory test database, the summary preserves each worker's preparation time on both passing and failing runs. When web or API files change, `web-check` ensures `docs/openapi.json` is fresh, runs `bun run types` and `tsc --noEmit` in `apps/web`, and fails if `bun` or `apps/web/node_modules` is missing. Any core part cut or skipped by the budget fails with exit `1`; only deferred fixture units exit `0`.
 
 ### The candidate gate
 

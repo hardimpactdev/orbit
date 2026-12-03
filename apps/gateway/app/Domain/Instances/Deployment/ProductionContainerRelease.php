@@ -101,7 +101,8 @@ final readonly class ProductionContainerRelease
         if ($rollback && ($instance->production_release['old'] ?? null) !== $sha) {
             throw new ResourceOperationException('rollback.release_not_retained', 'This Instance does not retain the selected rollback container.', 422);
         }
-        $environment = app(NativeInstanceEnvironmentSync::class)->plan(app(InstanceEnvironmentContextResolver::class)->resolve($instance, requireActiveNode: true, lockRoute: true, productionContainer: true), includeRuntime: false);
+        $environment = app(NativeInstanceEnvironmentSync::class)->plan(app(InstanceEnvironmentContextResolver::class)->resolve($instance, requireActiveNode: true, lockRoute: true, productionContainer: true),
+            includeRuntime: false, releaseMembers: $rollback ? self::members($instance, $sha) : null);
 
         $steps = $material['steps'];
         if (! is_array($steps) || ! array_is_list($steps)) {
@@ -135,6 +136,16 @@ final readonly class ProductionContainerRelease
         ]];
     }
 
+    /** The members (`target:connection`) that a confirmed serving receipt recorded for this release; none for a release
+     * that no receipt recorded them for, which predates any routed Valkey attachment.
+     *
+     * @return list<string>
+     */
+    public static function members(Instance $instance, string $sha): array
+    {
+        return ValidatedData::stringList(ValidatedData::object($instance->production_release['members'] ?? [])[$sha] ?? []);
+    }
+
     private function owner(Instance $instance): void
     {
         $roles = $instance->node->roles->where('status', LifecycleStatus::Active)->pluck('role');
@@ -149,7 +160,7 @@ final readonly class ProductionContainerRelease
     private function material(Instance $instance, bool $rollback): array
     {
         $configuration = app(InstanceDeploymentConfigResolver::class)->resolve($instance);
-        $members = app(ProductionContainerUnits::class)->forInstance($instance);
+        $members = app(ProductionContainerUnits::class)->forInstance($instance, $rollback ? self::members($instance, $instance->production_release['old'] ?? '') : null);
         $routes = $instance->routes()->where('routes.status', RouteStatus::Active)->orderBy('routes.id')->get()
             ->filter(fn (Route $route): bool => $route->isApp() && $route->project_id === $instance->project_id)
             ->map(function (Route $route) use ($instance): array {
@@ -288,7 +299,14 @@ final readonly class ProductionContainerRelease
             $result = app(DirectOperation::class)->project($locked, $data, $facts);
             if ($status !== 'running') {
                 if ($receipt !== null) {
-                    $instance->forceFill(['production_release' => ['live' => $receipt['live'], 'old' => $receipt['old'], 'artifact' => $receipt['artifact']],
+                    // The confirmed live release served with this run's members only when this run selected it, even if a later step failed.
+                    $members = [];
+                    foreach (array_filter([$receipt['live'], $receipt['old']], is_string(...)) as $sha) {
+                        $members[$sha] = $sha === $release['sha'] && $sha === $receipt['live']
+                            ? ValidatedData::stringList(ValidatedData::object($locked->input['direct_environment'])['sql_members'] ?? [])
+                            : self::members($instance, $sha);
+                    }
+                    $instance->forceFill(['production_release' => ['live' => $receipt['live'], 'old' => $receipt['old'], 'artifact' => $receipt['artifact'], 'members' => $members],
                         'environment_owned_keys' => ValidatedData::object($locked->input['direct_environment'])['keys'], 'environment_runtime_pending_at' => null])->saveOrFail();
                 }
                 if ($status !== 'succeeded' && $instance->production_release === null && $release['expected_live'] === null

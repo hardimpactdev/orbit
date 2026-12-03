@@ -9,7 +9,7 @@ covers:
   - swamp/{tests/instance_github_token_test.py,ansible/{files/instance-github-token.py,instance-container.yml,instance_php_index.py,instance-container-destroy.yml,instance_node_runtime.py,instance_fleet_shrink.py,instance_fleet_runtime.py,tasks/instance-fleet-runtime.yml,instance_migrate_git.py,tasks/instance-node-runtime.yml,tasks/instance-container-phase.yml,tasks/instance-container-run-phase.yml},scripts/instance_clone{,_guest}.py,ansible/instance_{bridge,network,node_services}.py,extensions/behaviors/operations/instance-dev-command/result.ts,ansible/task-copy-turn.yml,workflows/workflow-operation-{task-copy-turn,instance-php-index}.yaml,extensions/behaviors/operations/task-copy-turn/*}
   - apps/gateway/{config/instances.php,database/migrations/{2027_02_03_000000_create_instance_runtimes,2027_02_11_000001_add_workspace_baseline_to_instance_runtimes,2027_02_12_000000_add_idle_watch_started_at_to_instance_runtimes,2027_02_15_000000_add_t3_port_last_to_nodes,2027_02_16_000000_add_idmap_size_to_instance_runtimes,2027_02_16_000001_add_id_ranges_to_nodes}.php,resources/instances/{notes/**,frankenphp.Caddyfile,workspace-git-read.py,id-map-read.py},app/Infrastructure/Instances/{ContainerWorkspaceRead,NodeIdMapRead}.php,app/Http/{Controllers/Api/InstanceGitHubTokenController,Middleware/RequireInstanceGitHubKey}.php,routes/api/github-token.php,database/migrations/2027_04_01_000000_add_github_key_to_instance_runtimes.php}
   - swamp/ansible/tasks/{instance-host,instance-folder,instance-image,instance-egress,instance-network-check,instance-network-nic-check,instance-network-move,instance-network-move-nic,instance-bridge-rules,instance-bridge-refresh,instance-mail}.yml
-  - '{bin/conn-release-pin,apps/gateway/app/{Domain/ConnServer/**,Models/ConnServerNode.php,Http/Requests/Fleet/AdmitConnServerRolloutRequest.php,Infrastructure/MachineSoftware/ConnServerRelease*.php},apps/gateway/resources/machine-software/conn-server-releases.yaml,apps/gateway/database/migrations/{2027_03_25_000000_create_conn_server_nodes_table,2027_03_26_000000_rename_node_8_conn_server_service,2027_03_27_000001_add_conn_server_withdrawal}.php,swamp/{workflows/workflow-operation-fleet-conn-server-rollout.yaml,ansible/{t3_copy_rpc.mjs,conn-server-rollout.yml,files/conn-server-probe.py,tasks/conn-server-*.yml},tests/workflow_conn_server_rollout_test.ts}}'
+  - '{bin/{conn-release-pin,rust-pin},tools/{check_rust_pins,test_ci_rust_pins}.py,apps/gateway/app/{Domain/ConnServer/**,Models/ConnServerNode.php,Http/Requests/Fleet/AdmitConnServerRolloutRequest.php,Infrastructure/MachineSoftware/ConnServerRelease*.php},apps/gateway/resources/machine-software/conn-server-releases.yaml,apps/gateway/database/migrations/{2027_03_25_000000_create_conn_server_nodes_table,2027_03_26_000000_rename_node_8_conn_server_service,2027_03_27_000001_add_conn_server_withdrawal}.php,swamp/{workflows/workflow-operation-fleet-conn-server-rollout.yaml,ansible/{t3_copy_rpc.mjs,conn-server-rollout.yml,files/conn-server-probe.py,tasks/conn-server-*.yml},tests/workflow_conn_server_rollout_test.ts}}'
 ---
 
 # Instance containers
@@ -33,6 +33,10 @@ All development container features are active on `app-dev` and CI proof Nodes. T
 - Installs bridge ACL `orbitinst0-egress`, NIC ACL `orbitinst0-proxy`, Squid egress proxy on `<gateway>:3128`, the bridge refresh timer (every 15 s under `/var/lib/orbit/instance-bridge/writer.lock`, writing `/var/lib/orbit/instance-bridge/health.json`), and shared folders.
 - Installs `/usr/local/libexec/orbit-instance-power` and fast-wake units, and builds the stock (and optional nested-fleet) container images.
 
+### The roles phase bound
+
+A converge bounds its `roles` phase at 900 s. The converge of a Node that runs the container branch above (`InstanceHostIntent::role` names the selected role: `app-dev`, or `ci-runner` on a `ciOnly` Node) sends `intent.roles_seconds: 1800` instead, whether the Node is a nested-fleet Node or any other container host. That phase may rebuild the stock, Instance and nested-fleet images and the runtime folder: a change to the [image packages](#image-packages) makes a new alias, and each build waits about 2 minutes for cloud-init, then about 2 minutes for apt, before it publishes. The workflow takes `roles_seconds` from 900 to 1800 and refuses any other value.
+
 ### Admission
 
 ### Container-only admission
@@ -53,7 +57,7 @@ Each unprivileged container receives 4 CPUs, 4,096 processes, 40 GiB root disk (
 
 ### Image packages
 
-The container image adds `acl`, `git`, `nftables`, `sudo`, and `bind9-dnsutils` (`dig`, which the Swamp fixtures run, as CI runners have it) to the stock Ubuntu image. A nested-fleet image adds `wireguard-tools`, `sqlite3`, `zstd`, and `btrfs-progs`. A change to the list is a new image alias that a Node converge builds.
+The container image adds `acl`, `git`, `nftables`, `sudo`, and `bind9-dnsutils` (`dig`, which the Swamp fixtures run, as CI runners have it) to the stock Ubuntu image. It also adds the C toolchain that the [pinned Rust](#the-rust-toolchain) links with: `gcc` (the `cc` that `rustc` calls, and that C build scripts compile with), `libc6-dev` and `binutils` (`InstanceImage::BuildPackages`). It adds no `pkg-config`: the Rust Gateway builds without it. A nested-fleet image adds `wireguard-tools`, `sqlite3`, `zstd`, and `btrfs-progs`. A change to the list is a new image alias that a Node converge builds.
 
 ### Isolated ID ranges
 
@@ -76,7 +80,47 @@ Incus mounts two recipe folders built on the host read-only into every container
 
 ### The pinned shape tools
 
-The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.
+The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, Rust (`rustc`, `cargo`, Clippy, `rustfmt`), `cargo-nextest`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.
+
+#### The Rust toolchain
+
+An agent that starts in a new Instance installs no toolchain. The runtime folder carries the standalone Rust release `1.100.1` (`rustc`, `cargo`, `rustdoc`, `rustfmt`, `cargo-fmt`, `cargo-clippy`, `clippy-driver`, with the `x86_64-unknown-linux-gnu` standard library) and `cargo-nextest` `0.9.105` as the `dev_only` parts `rust` and `cargo-nextest`, so their programs are on every container's `PATH` and an `app-prod` Node's [production runtime folder](/reference/production-containers#the-pinned-runtime) has neither. The release is the standalone `rust-<version>-x86_64-unknown-linux-gnu.tar.xz` from `static.rust-lang.org`, pinned by its SHA-256 at the dated URL of its release, not `rustup`: `rustup` needs a writable home and the network, and the folder is read-only. `rustc` finds its standard library from the real path of its own binary, so the links in `current/bin` work.
+
+The toolchain links with the container's `cc`, from the [image packages](#image-packages). Its Cargo home and `target` folder are the project's own, in a writable place such as `$HOME/.cargo` or the workspace; nothing writes into the runtime folder. Crates download through the [egress proxy](#egress-and-dns).
+
+CI builds with the same compiler. The recipe's pin is the one version: a CI step reads it with `bin/rust-pin rust` (the agent's cache action does), or names it exactly. `tools/check_rust_pins.py`, in the CI policy tests (`tools/test_ci_rust_pins.py`), fails when no CI file selects a toolchain, when a selection is a channel such as `stable`, a loose version or a value it cannot trace, and when an exact version differs from the recipe's.
+
+It reads the agent's cache action and the release workflow, which it parses as YAML job by job. A `dtolnay/rust-toolchain` step there with no `toolchain` input, which floats to `stable`, fails it. So does a step output that no earlier step of the same job writes, under exactly that key, from a strict read of `bin/rust-pin rust`.
+
+The release workflow's `ORBIT_RUST_FALLBACK`, for release commits that predate the reader, must be workflow-level `env` and equal the recipe's pin.
+
+CI that runs `cargo nextest` must install it the same way (`bin/rust-pin cargo-nextest`, or an exact `get.nexte.st/<version>/linux`), and the check fails when it does not. While no CI file runs nextest, the check prints that its pin is not tied yet. To move Rust, change the recipe pin: CI follows it, and a CI file that names its own version changes in the same commit.
+
+#### Parts that ship an installer
+
+A part with an `install` object (`FolderPin::$install`) pins an archive whose programs only its own installer places, as the Rust release's `install.sh` does. `argv` is an argument vector: a program name from the host's `PATH` first, then arguments. `remove` lists the installer's own records to delete afterwards.
+
+Only the scratch folder the installer runs in and the part's folder are for it to write. `{part}`, the part's folder, is the one absolute location an argument may name, and the vector must use it. Every other path in an argument, the value of a `--name=` option included, is relative to the scratch folder. The recipe loader refuses a space, a quote, `..`, an absolute path (`--bindir=/usr/local/bin`), a path attached to a short option (`-C/etc`), another placeholder, or a part that is not a tarball or ZIP.
+
+The loader cannot confine the installer script itself: that is code from the archive, which the pinned SHA-256 vouches for, and it runs with an environment of its own (`env -i`, a minimal `PATH`, `HOME` in the scratch folder).
+
+The host unpacks the archive into a scratch folder under the staging version (`.<version>.stage/.install/<part>`) and runs the vector there. The scratch folder goes before the version is made whole, so what the installer left out, 1.9 GiB for the Rust release, never reaches the shared volume. A part's `bin` paths are relative to the part's folder, so Rust's `rust/bin/cargo` is what `--prefix={part}/rust` wrote. A failing installer fails the run with the staging version unfinished, and `current` stays where it was. The vector and `remove` are part of the folder version's digest.
+
+An installer records where it installed, and the staging path is different in every version. Rust's `install.log` and `manifest-*` files would make each version of the same pin differ byte for byte, and the comparison of the version in use with the new one would restart the Orbit Processes of every running container. So the host deletes each `remove` path (a `*` only in the last segment) and fails when one matches nothing. It then fails the build if any file of the part still holds the staging path, or any link points into it. Two builds of one pin therefore give identical trees.
+
+#### A default that already runs
+
+A Node converge builds the runtime folder, so every container sees the Rust toolchain once its Node converges. The `gcc` packages come with the image, and an image is built once per alias: a default that runs an older alias does not get them. It also refreshes in place and never gets a new image. The runtime folder carries a program for that, `install-build-toolchain`, in the `bin` of development Nodes only (`InstanceFolderPlan::buildToolchain`, built from `InstanceImage::BuildPackages`). Converge the Node, then run it as one development deploy step in that Project, by its absolute path:
+
+```bash
+orbit project:dev-deploy-step:create build-toolchain --project=<project-id> --command="/opt/orbit-runtime/current/bin/install-build-toolchain" --timeout=600
+```
+
+The program returns at once when every package has the dpkg status `install ok installed`. `dpkg -s` would also pass for a package that a timeout left unpacked or half configured, so the program asks `dpkg-query -W -f='${Status}'`. Otherwise it runs `dpkg --configure -a` to finish any unfinished setup. When that fails, as for an unpacked package that lacks a dependency, it runs `apt-get -f install` and configures again. It then installs with `sudo apt-get`, and fails unless every package is then installed. A deploy step runs as `agent`, whose passwordless sudo is the one root path.
+
+The step is required, so a Node that has not converged (no program, `command not found`) or an install that fails fails the deployment and does not pass silently. It has no `inputs` because the status check is the guard.
+
+The step runs at the default's next deployment (`orbit instance:deploy <default-instance-id>` starts one). The default takes its seed after the deploy steps, and clones are ZFS clones of that seed, so the clones made after that deployment carry the packages. A container made from the new image has them already and the step does nothing.
 
 #### Laravel language server
 
@@ -191,7 +235,7 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 
 ### Network
 
-Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
+Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers. Clone creation verifies that UFW saved each forwarding rule before it reports success.
 
 ### Private names of the access plan
 
@@ -217,7 +261,7 @@ The answer holds `token` and `expires_at`. The token is an App installation toke
 
 #### The refresher
 
-`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay.
+`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, which Composer uses to authenticate GitHub API downloads. The token is never a command argument. Other entries in the file stay.
 
 The refresher writes only inside `agent`'s home, after it resolves every link. It skips a Composer home under the workspace, inside any Git checkout (including when `agent`'s home is itself a checkout or lies inside one), or outside the home, such as one that `COMPOSER_HOME` names, and logs why.
 
@@ -227,7 +271,7 @@ If it finds one, Orbit stands down: it removes only its own entry from `auth.jso
 
 The refresher's unit sets no `COMPOSER_AUTH` or other Composer setting of its own. A `COMPOSER_AUTH` that `agent` sets only in a shell does not reach the timer's run, and it needs no stand-down: Composer ranks it above `auth.json`, so `agent`'s own Composer runs use it. Otherwise it asks Composer which `github-oauth.github.com` credential Composer would use, from `auth.json` or `config.json`. It writes only when Composer has none, or the credential is one of Orbit's. Just before it writes, it asks Composer again, so a credential that `agent` sets during the fetch wins.
 
-`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
+`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. The refresher locates the global home directly from `COMPOSER_HOME` or Composer’s Linux home-directory rules. Before running Composer or contacting the token route, it removes its own expired or malformed entry. If the route is unavailable, Composer can still run and download anonymously.
 
 #### Limits
 
@@ -298,6 +342,8 @@ Withdrawal does not modify a container or uninstall its shared Conn Server. The 
 A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl.t3-headless` to `com.nckrtl.conn-server`. It leaves other service records and the loaded job itself alone.
 
 A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
+
+A Gateway migration enrolls Node 9 (`beast`), a Linux host, as a non-canary Conn Server: path `/opt/conn-server/current`, unit `conn-server`, port 3773, user `nckrtl`. It changes nothing when Node 9 is missing or already has a record.
 
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
@@ -393,6 +439,8 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
+The Gateway projects a turn's `usage` onto its agent thread through the shared thread usage mapper. A family snapshot applies only when its revision is strictly higher than the thread's (so equal-revision copy turns never reprice), and five legacy counts still apply on unversioned threads ([task:turn](/cli/task/turn), [Thread usage](/reference/conn#thread-usage)).
+
 #### Idle task copies
 
 A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.
@@ -449,7 +497,7 @@ Existing host-checkout defaults move to containers via [`instance:migrate`](/cli
 
 ### Create
 
-Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot, sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
+Non-default container creation (`instance.create`) clones the default's `seed-<commit>` snapshot on the default's Node, or on another active `app-dev` Node that holds the default's current [proof seed](#the-seed-on-each-ci-node), sets up ACLs, NICs, T3 proxy, and branch checkout, and hands off to `instance.complete`.
 
 #### The address during the create
 

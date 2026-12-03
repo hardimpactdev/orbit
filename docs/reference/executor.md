@@ -2,7 +2,7 @@
 title: "Executor"
 description: "How orbit-executor verifies callers and signed orders, maintains its journal, connects to the machine bus, handles signed container sleep and wake, and rolls out across Nodes."
 covers:
-  - apps/agent/{crates/orbit-relay/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
+  - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
@@ -256,7 +256,7 @@ A new primitive ships in an agent release and reaches a Node through the pin. A 
 
 `bin/check-executor-actions` also holds the executor's Rust to [explicit input](#what-a-primitive-may-be). A string literal in an executor crate's production code holds no Orbit word in any case or spelling, such as `orbit:`, `orbit-`, `/etc/orbit` or `ORBIT_`, no Instance or Node name such as `instance-{id}`, `app-instance-` or `node-{id}`, and no Gateway API path under `/api/v1/`. The check reads both the literal's source text and its decoded value, so `"\nORBIT_NODE="` counts.
 
-The literal check follows ownership. The `orbit-executor*` crates implement host primitives and take resource names from signed orders. The shared transport crate, `orbit-relay`, defines the NATS subjects, streams, buckets and event names that peers must agree on. Its wire names, including `orbit.*`, fall outside the executor scan.
+The literal check follows ownership. The `orbit-executor*` crates implement host primitives and take resource names from signed orders. The shared transport crate, `orbit-nats`, defines the NATS subjects, streams, buckets and event names that peers must agree on. Its wire names, including `orbit.*`, fall outside the executor scan.
 
 It reads every Rust file of every `orbit-executor` crate, `build.rs` and modules that `#[path]` loads from elsewhere included, except the `instance` crate of the predating actions and the crate's `tests/`, `benches/` and `examples/`. It skips comments, doc comments, and test items with their children only. A test item is an item under `#[test]`, `#[tokio::test(...)]`, or a cfg that holds only in a test build, such as `cfg(test)` or `cfg(all(test, unix))`. A module whose inner attribute is `#![cfg(test)]` is one too, and so are the files of a test module, by name or `#[path]`, with their child modules. A test may name Orbit's paths; its production siblings may not.
 
@@ -264,7 +264,7 @@ A legitimate word, such as the `orbit-agent` binary in the usage text, has one l
 
 ## The machine bus
 
-The executor uses `orbit-relay` for validated identifiers, signed payloads, pinned keys, sealed output, receipts and bus names. The executor owns action admission and journal recovery. [ADR 0275](/decisions/0275-share-nats-relay-types-and-events-in-orbit-relay) describes how Conn will consume the shared contracts.
+The executor uses `orbit-nats` for validated identifiers, signed payloads, pinned keys, sealed output, receipts and bus names. The executor owns action admission and journal recovery. [ADR 0275](/decisions/0275-share-nats-types-and-events-in-orbit-nats) describes how Conn will consume the shared contracts.
 
 When `/etc/orbit/executor/nats.json` is present, `orbit-executor serve` also connects to the [Gateway engine](/reference/gateway-engine) NATS JetStream bus without credentials (admitted by WireGuard IP and guarded by `orbit_bus_guard` nftables so only `root` can connect).
 
@@ -403,12 +403,12 @@ A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before 
 
 The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole. The rule's own record matches it in traffic, action, log and comment.
 
-ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. A delete by specification removes it whatever its comment. So another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
+ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. The next executor pin adds the ownership comment to the delete. The pinned 0.56.0 executor checks the comment at inventory time and deletes by traffic specification. Another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
 
 | Ensure | Families | Change |
 | --- | --- | --- |
 | `present` | The address's or the CIDR's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record, or places that one record at `position`: `ufw [insert <n>] [route] <spec> comment <comment>`. Refuses an inactive ufw. |
-| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec> comment <comment>`, on an active or an inactive ufw. A lone half goes alone. |
 
 ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
 

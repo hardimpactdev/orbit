@@ -1,0 +1,18 @@
+{
+  "navigation": [
+    {
+      "tab": "Decisions",
+      "group": "Records",
+      "order": 275,
+      "pages": [
+        "decisions/0275-share-nats-types-and-events-in-orbit-nats"
+      ]
+    }
+  ],
+  "redirects": [
+    {
+      "source": "/decisions/0275-share-nats-relay-types-and-events-in-orbit-relay",
+      "destination": "/decisions/0275-share-nats-types-and-events-in-orbit-nats"
+    }
+  ]
+}

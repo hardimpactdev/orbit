@@ -5,7 +5,7 @@
 //! acknowledgements, so a short wait never redelivers a step that still runs. The order signature stays the boundary: a
 //! NATS server cannot forge an order.
 
-use orbit_relay::{ids::NodeId, machine::{NodeCapabilities, Receipt}, subjects};
+use orbit_nats::{ids::NodeId, machine::{NodeCapabilities, Receipt}, subjects};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

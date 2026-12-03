@@ -17,6 +17,8 @@ Updating task...
 │
 ├  Status              backlog
 │
+├  Task mode           automatic
+│
 ├  Preview             no
 │
 ├  Last activity       —

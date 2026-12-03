@@ -16,6 +16,7 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 final readonly class StartInstanceEnvironmentSyncAction
@@ -53,7 +54,9 @@ final readonly class StartInstanceEnvironmentSyncAction
             }
             // For a release container the locked guest checks the real file and its tracked status.
             $testingSkip = $target === null ? $this->observed->admit($instance, $context, $force) : null;
-            $input = ['instance_id' => $instance->id, 'direct_environment' => $this->sync->plan($context, includeRuntime: $target === null, testingSkip: $testingSkip)];
+            // The serving release keeps the Valkey routes it was selected with; a changed route needs a deploy.
+            $input = ['instance_id' => $instance->id, 'direct_environment' => $this->sync->plan($context, includeRuntime: $target === null, testingSkip: $testingSkip,
+                releaseMembers: $target === null ? null : ProductionContainerRelease::members($instance, ValidatedData::string($target['release'])))];
             if ($target !== null) {
                 $input['production_control'] = $target;
                 $input['force'] = $force;

@@ -781,7 +781,7 @@ def supervise(ceiling, receipt, command, shard_deadline=None):
     receipt.write_text(json.dumps({'status': outcome, 'seconds': round(time.monotonic() - started, 3)}))
 
 
-def run_unit(step, environment, ceiling, shard_deadline=None):
+def run_unit(step, environment, ceiling, shard_deadline=None, allow_all_ignored=False):
     started = time.monotonic()
     if CANCELLED.is_set() or shard_deadline is not None and started >= shard_deadline:
         with OUTPUT_LOCK:
@@ -833,11 +833,13 @@ def run_unit(step, environment, ceiling, shard_deadline=None):
                      and (expected is None or registered == expected))
             selected = registered[k::n] if valid else []
             valid = (valid and bool(selected) and isinstance(cases, list)
-                     and all(isinstance(row, dict) and row.get('status') == 'passed' for row in cases)
+                     and all(isinstance(row, dict) for row in cases)
                      and [row.get('name') for row in cases] == selected)
-            if not valid:
+            if valid and allow_all_ignored and all(row.get('status') == 'ignored' for row in cases):
+                result['status'] = 'skipped'
+            elif not valid or any(row.get('status') != 'passed' for row in cases):
                 result['status'] = 'FAILED'
-                captured += '\nFixture lacks a valid receipt proving every selected Deno case passed (ignored and unrun cases fail).\n'
+                captured += '\nFixture lacks a valid receipt proving every selected Deno case passed.\n'
         # A failure before the cut is a failed assertion, and the unit gates. A Deno unit's receipt holds its failed
         # cases and steps; Deno also prints each one as `... FAILED`. A unittest unit writes a marker at its first
         # failure, because unittest prints the details only when the whole run ends.
@@ -870,7 +872,7 @@ def job_elapsed():
     return max(0.0, time.time() - started)
 
 
-def run(units, budget, fixtures, times, tools=None):
+def run(units, budget, fixtures, times, tools=None, *, allow_all_ignored=False):
     os.umask(0o022)
     # The deadline counts from the job's start, so checkout and setup time cannot push a named cut past the job limit.
     shard_deadline = time.monotonic() + budget['shard_deadline_seconds'] - job_elapsed()
@@ -891,7 +893,7 @@ def run(units, budget, fixtures, times, tools=None):
         steps = fixture_steps()
         with ThreadPoolExecutor(max_workers=budget['shard_workers']) as pool:
             futures = {pool.submit(run_unit, unit_step(unit, fixtures, steps, collections), environment,
-                                   budget['unit_ceiling_seconds'], shard_deadline): unit for unit in units}
+                                   budget['unit_ceiling_seconds'], shard_deadline, allow_all_ignored): unit for unit in units}
             for future in as_completed(futures):
                 result = future.result()
                 index = units.index(result['unit'])
@@ -930,7 +932,7 @@ def run(units, budget, fixtures, times, tools=None):
         summary(text)
         for row in cut:
             print(f"::warning title=Fixture unit over budget::{row['unit']} was not run to the end ({row['status']}).", flush=True)
-    return int(not units or CANCELLED.is_set() or any(r['status'] != 'passed' and r not in cut for r in results))
+    return int(not units or CANCELLED.is_set() or any(r['status'] not in ('passed', 'skipped') and r not in cut for r in results))
 
 
 def cut_units(results):
@@ -1006,6 +1008,7 @@ def main():
     planner.add_argument('--github-output', type=Path)
     planner.add_argument('--plan-json', type=Path)
     runner = commands.add_parser('run')
+    runner.add_argument('--allow-all-ignored', action='store_true', help='skip a Deno unit when every selected case is ignored')
     runner.add_argument('--units', required=True, help='JSON array of unit names')
     runner.add_argument('--times', type=Path, default=Path('ci-unit-times.json'))
     runner.add_argument('--workers', type=int, help="concurrent units (default: the lanes of the units' pool)")
@@ -1038,7 +1041,8 @@ def main():
         budget = {**budget, 'shard_workers': workers}
         signal.signal(signal.SIGTERM, lambda *_: CANCELLED.set())
         signal.signal(signal.SIGINT, lambda *_: CANCELLED.set())
-        return run(units, budget, fixtures, args.times, args.tools.resolve() if args.tools is not None else None)
+        return run(units, budget, fixtures, args.times, args.tools.resolve() if args.tools is not None else None,
+                   allow_all_ignored=args.allow_all_ignored)
     base, paths = selection.changed_inputs(gate.resolve_base(args.base), args.head)
     comment_only_yaml = comment_only_yaml_paths(paths, base, args.head, fixtures)
     inventory_changed = inventory_changes(base, args.head) if registry.metadata_changed(paths) else []

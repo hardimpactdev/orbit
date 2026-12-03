@@ -1069,6 +1069,10 @@
             "environment": {
                 "vault": "orbit-control-inputs",
                 "key": "task-publish-environment-2"
+            },
+            "read_authorization": {
+                "vault": "orbit-control-inputs",
+                "key": "task-publish-read-2"
             }
         },
         "operation_id": 2,

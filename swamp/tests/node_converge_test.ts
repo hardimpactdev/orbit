@@ -556,7 +556,7 @@ Deno.test("the roles phase takes the intent's roles_seconds, 900 to 1800, as its
             return { code: output.code, first: argv[0] ?? "" };
         } finally { await Deno.remove(folder, { recursive: true }); }
     };
-    // An Instance fleet Node's app-dev converge (NodeDesiredConvergeInput::FleetHostRolesSeconds) and every other converge.
+    // A converge that runs the Instance host branch (NodeDesiredConvergeInput::InstanceHostRolesSeconds) and every other converge.
     assertEquals([bound({ roles_seconds: 1800 }), bound({})], ["1800", "900"]);
     assertEquals(await run(bound({ roles_seconds: 1800 })), { code: 0, first: "1800" });
     assertEquals(await run(bound({})), { code: 0, first: "900" });

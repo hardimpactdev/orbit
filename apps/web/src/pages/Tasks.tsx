@@ -147,6 +147,9 @@ function taskProperties(
             title: `${taskColumn(detail.status)} · ${taskStatusLabels[detail.status]}`,
             warn: taskColumn(detail.status) === "In progress",
         },
+        ...(detail === group && group.mode !== undefined
+            ? [{ name: "Mode", value: group.mode }]
+            : []),
         // A task with no subtask does its own work. Its review state comes from Orbit's review records, not the work's status.
         ...(detail === group && group.work !== null
             ? [{ name: "Work", value: taskStatusLabels[group.work.status] }]
@@ -293,9 +296,19 @@ function KanbanCardBody({
     return (
         <>
             <div
-                className={`mb-[6px] flex justify-between gap-[1ch] text-dim ${cardMetaClassName}`}
+                className={`mb-[6px] flex min-w-0 flex-wrap items-center justify-between gap-x-[1ch] gap-y-[2px] text-dim ${cardMetaClassName}`}
             >
-                <span className="break-words">{identity}</span>
+                <span className="flex min-w-0 flex-wrap items-center gap-x-[1ch] break-words">
+                    <span>{identity}</span>
+                    {"mode" in task && task.mode !== undefined && (
+                        <span
+                            data-testid="task-mode-badge"
+                            className={task.mode === "automatic" ? "text-cyan" : "text-dim"}
+                        >
+                            {task.mode}
+                        </span>
+                    )}
+                </span>
                 <CardDiff task={task} />
             </div>
             <h2 className="break-words font-bold">{task.title}</h2>
