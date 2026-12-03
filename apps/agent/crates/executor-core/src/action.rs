@@ -223,6 +223,8 @@ actions! {
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Merge one private render into one verified running guest dotenv file.
+    DotenvGuestMerge = "dotenv.guest.merge", Host, Node, fenced;
     /// Publish one file at a vacant name. Its target is the Node.
     FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
     /// Delete one plain file matching a digest. Its target is the Node.

@@ -71,9 +71,19 @@ struct FileRevision {
 enum InInput {
     /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
     /// `source_sha256` when it is set.
-    File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
+    File {
+        at: At,
+        path: String,
+        content: InContent,
+        source_sha256: Option<String>,
+        owner: Ids,
+        #[serde(default)]
+        private: bool,
+    },
     /// Atomically publish one staged file under a sibling name as a numeric guest account.
     Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
+    /// A link to the exact target.
+    Link { at: At, path: String, target: String },
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
@@ -290,14 +300,15 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
     };
     match input {
-        InInput::File { at, path, content, source_sha256, owner } => {
+        InInput::File { at, path, content, source_sha256, owner, private } => {
             let digest = source_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest));
             let (true, true, false, Some(mode)) = (at.valid(), absolute(&path), digest, owner.bits()) else {
                 return Err(invalid("file"));
             };
             let bytes = match content {
-                InContent::Blob(blob) if source_sha256.is_none() => blob.bytes(system)?,
-                InContent::Node(NodeFile { node_file }) if absolute(&node_file) => {
+                InContent::Blob(blob) if private && source_sha256.is_none() && mode == 0o600 => blob.private_bytes(system)?,
+                InContent::Blob(blob) if !private && source_sha256.is_none() => blob.bytes(system)?,
+                InContent::Node(NodeFile { node_file }) if !private && absolute(&node_file) => {
                     let (bytes, _) = source(&system.path(&node_file), &node_file)?;
                     if source_sha256.as_ref().is_some_and(|expected| sha256(&bytes) != *expected) {
                         return Err(Failure::new("file.source_mismatch", format!("{node_file} does not hash to source_sha256")));
@@ -324,6 +335,26 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
         InInput::Move { at, path, staged, sha256, uid, gid } => {
             crate::guest_file_move::publish(system, &at, &path, &staged, &sha256, uid, gid)
+        }
+        InInput::Link { at, path, target } => {
+            if !at.valid() || !crate::bounded(&path) || !stored_link_target(&target) {
+                return Err(invalid("link"));
+            }
+            let replace = match at.kind(system, &path).map_err(failed)? {
+                Some(Kind::Link) => true,
+                None => false,
+                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a link"))),
+            };
+            let wanted = Some(target.as_str());
+            if replace && at.link(system, &path).map_err(failed)?.as_deref() == wanted {
+                return Ok(0);
+            }
+            parent(&at, &path)?;
+            at.make_link(system, &path, &target, replace).map_err(failed)?;
+            if at.link(system, &path).map_err(failed)?.as_deref() != wanted {
+                return Err(failed(format!("{path} read-back")));
+            }
+            Ok(1)
         }
         InInput::Directory { at, path, owner } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
@@ -356,6 +387,26 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
     }
+}
+
+/// Incus normalizes link targets. Accept paths that retain their spelling when written.
+fn stored_link_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > 4096 || target.contains(['\0', '\n']) {
+        return false;
+    }
+    if target == "/" || target == "." {
+        return true;
+    }
+    let absolute = target.starts_with('/');
+    let mut named = false;
+    target.strip_prefix('/').unwrap_or(target).split('/').all(|part| match part {
+        "" | "." => false,
+        ".." => !absolute && !named,
+        _ => {
+            named = true;
+            true
+        }
+    })
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

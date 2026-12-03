@@ -150,7 +150,10 @@ impl System for Box {
         })
     }
 
-    fn exec(&self, _seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<Exit, String> {
+    fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        if argv.last().map(String::as_str) == Some("http://127.0.0.1:8080/api/auth/session") {
+            assert_eq!(stdin, Some(b"Authorization: Bearer disposable-session-token\n".as_slice()));
+        }
         let command = self.command.ok_or_else(|| format!("no incus exec call may run: {argv:?}"))?;
         self.calls.borrow_mut().push(argv.to_vec());
         command(self, argv)
@@ -618,10 +621,23 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
 
     const TOKEN: &str = "disposable-session-token";
     fn conn(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        if argv.iter().any(|arg| arg == "/usr/bin/curl") {
+            assert!(argv.iter().any(|arg| arg == "@-"));
+            assert!(argv.iter().all(|arg| !arg.contains(TOKEN) && arg != "--disable-stdin"));
+            assert_eq!(argv.last().map(String::as_str), Some("http://127.0.0.1:8080/api/auth/session"));
+            let body = json!({"authenticated": guest.invocation.get() != 4,
+                "expiresAt": "2026-12-02T15:12:05.038Z", "scopes": ["access:read"]});
+            return Ok(Exit { code: Some(0), stdout: body.to_string().into_bytes(), stderr: Vec::new() });
+        }
         if argv.get(4..10) != Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice()) ||
             argv.get(11).map(String::as_str) != Some("local:copy-1") ||
             !argv.ends_with(&strings(&["--base-dir", "/home/test"])) {
             return Err("wrong execution account or state home".to_owned());
+        }
+        if argv.windows(2).any(|pair| pair == ["project", "add"]) {
+            guest.write("/proc/4242/root/home/test/userdata/projects.json",
+                br#"[{"workspaceRoot":"/srv","title":"Create fixture"}]"#);
+            return Ok(Exit { code: Some(0), stdout: b"Added project project:fixture (Create fixture) at /srv\n".to_vec(), stderr: Vec::new() });
         }
         let stdout = if argv.iter().any(|arg| arg == "list") {
             if guest.invocation.get() == 2 { json!([{"subject": "request-1"}]) } else { json!([]) }
@@ -644,11 +660,11 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("trusted permissions");
     }
     let meta = binary.metadata().expect("metadata");
-    guest.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
-    guest.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    guest.write("/proc/4242/uid_map", format!("0 {} 1\n1000 {} 1\n", meta.uid(), meta.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("0 {} 1\n1001 {} 1\n", meta.gid(), meta.gid()).as_bytes());
     guest.write("/proc/4242/root/home/test/userdata/environment-id", b"fixture-env\n");
     let key = SecretKey::from([9; 32]);
-    let input = json!({"at": at(), "binary": "/opt/conn-server", "home": "/home/test", "uid": 1000, "gid": 1001, "environment_id": "fixture-env",
+    let input = json!({"at": at(), "binary": "/opt/conn-server", "home": "/home/test", "uid": 1000, "gid": 1001, "environment_id": "fixture-env", "verify_port": 8080,
         "session": {"label": "test", "subject": "request-1", "scopes": ["access:read"], "ttl": "30d",
             "seal_to": STANDARD.encode(key.public_key().as_bytes())}});
     let session = crate::guest_session_issue(&guest, &input).expect("issue");
@@ -656,6 +672,12 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     assert!(!serde_json::to_string(&session).expect("receipt").contains(TOKEN));
     let opening = key.unseal(&STANDARD.decode(session.sealed).expect("base64")).expect("decrypt");
     assert_eq!(serde_json::from_slice::<Value>(&opening).expect("JSON"), json!({"token": TOKEN, "expires_at": "2026-12-02T15:12:05.038Z"}));
+    let project = json!({"at": at(), "workspace":"/srv", "title":"Create fixture", "marker":"/home/test/userdata/t3-project",
+        "server":{"binary":"/opt/conn-server", "home":"/home/test", "uid":1000, "gid":1001, "environment_id":"fixture-env"}});
+    assert_eq!(crate::project_ensure(&guest, &project), Ok(1));
+    assert_eq!(crate::project_ensure(&guest, &project), Ok(0));
+    assert_eq!(std::fs::read(guest.guest("/home/test/userdata/t3-project")).expect("marker"),
+        b"Added project project:fixture (Create fixture) at /srv\n");
     let second = crate::guest_session_issue(&guest, &input);
     assert_eq!(second.err().map(|error| error.code), Some("conn.session_issued"));
 
@@ -673,4 +695,79 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
     assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
     assert!(!wrong_subject.detail.contains(TOKEN));
+}
+
+#[test]
+fn stopped_guest_links_and_inventory_use_only_file_api() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        let success = |stdout: Vec<u8>| Ok(Exit { code: Some(0), stdout, stderr: Vec::new() });
+        let error = |detail: String| Ok(Exit { code: Some(1), stdout: Vec::new(), stderr: detail.into_bytes() });
+        let argv = if argv.first().is_some_and(|arg| arg == "/usr/bin/prlimit") {
+            &argv[3..]
+        } else {
+            argv
+        };
+        let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
+        let guest_path = |target: &str| guest.guest(target.strip_prefix("copy-1").expect("target"));
+        match argv.as_slice() {
+            ["/usr/bin/incus", "query", "local:/1.0/instances/copy-1/files?project=copies&path=%2Fsrv"] => {
+                success(serde_json::to_vec(&["zeta", "link", "alpha"]).expect("names"))
+            }
+            ["/usr/bin/incus", "--project", "copies", "file", "pull", "--archive", target, dest] => {
+                let source = guest_path(target);
+                let metadata = match std::fs::symlink_metadata(&source) {
+                    Ok(metadata) => metadata,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return error("Error: file does not exist".into()),
+                    Err(err) => return Err(err.to_string()),
+                };
+                if metadata.is_dir() {
+                    return error(format!("Error: mkdir {dest}: no such file"));
+                }
+                if metadata.is_symlink() {
+                    if dest.contains("/none/held") {
+                        return error(format!("Error: symlink local {dest}: no such file"));
+                    }
+                    std::os::unix::fs::symlink(std::fs::read_link(source).expect("source target"), dest)
+                        .map_err(|err| err.to_string())?;
+                    return success(Vec::new());
+                }
+                error(format!("Error: open {dest}: no such file"))
+            }
+            ["/usr/bin/incus", "--project", "copies", "file", "create", "--type=symlink", rest @ ..] => {
+                let [target, link] = match rest {
+                    ["--", target, link] => [target, link],
+                    ["--force", "--", target, link] => {
+                        std::fs::remove_file(guest_path(target)).map_err(|err| err.to_string())?;
+                        [target, link]
+                    }
+                    _ => return Err("unexpected link operands".into()),
+                };
+                std::os::unix::fs::symlink(link, guest_path(target)).map_err(|err| err.to_string())?;
+                success(Vec::new())
+            }
+            _ => Err("unexpected file API call".into()),
+        }
+    }
+
+    let mut guest = Box::new();
+    guest.status = "Stopped";
+    guest.command = Some(command);
+    std::fs::create_dir(&guest.path("/tmp")).expect("scratch directory");
+    let mut input = json!({"at":at(),"state":"link","path":"/srv/link","target":"../not-followed"});
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(0));
+    input["target"] = json!("next");
+    assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
+
+    let read = |path, entries: Value| {
+        let input = json!({"at":at(),"path":path,"entries":entries});
+        serde_json::to_value(crate::file_read(&guest, &input).expect("inventory")).expect("json")
+    };
+    assert_eq!(read("/srv/link", json!({"limit":1})), json!({"state":"present","type":"symlink",
+        "listing":{"state":"target","target":"next"}}));
+    assert_eq!(read("/srv", json!({"limit":1,"after":"alpha"})), json!({"state":"present","type":"directory",
+        "listing":{"state":"names","names":["link"],"truncated":true}}));
+    assert_eq!(read("/srv", json!({"limit":1,"after":"link"})), json!({"state":"present","type":"directory",
+        "listing":{"state":"names","names":["zeta"],"truncated":false}}));
+    assert_eq!(guest.states.get(), 0, "inventory and links need no running guest");
 }

@@ -157,6 +157,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `dotenv.guest.merge` | Merge one private render into an observed guest dotenv file | Built | Preserve unrelated lines and report key names only |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
 | `file.download.ensure` | One absent file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
@@ -800,6 +801,7 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 `archive.checkout.read` takes the absolute checkout `source` and an optional admitted `common_dir` for a linked worktree. It reads the Git layout controls without invoking Git or following a symlink ancestor. It verifies both sides of a linked worktree's registration, then reports its `source`, `git_dir`, `common_dir` and checkout `identity`.
 
 `archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
+
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
@@ -1631,6 +1633,8 @@ A request's members have one shape each. Only an omitted `at` selects the Node. 
 
 `at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
 
+With `at` and `account: {uid, gid}` (feature `http.probe.guest_account`), a credential-free GET to `http://127.0.0.1:<port>/<path>` runs the guest's curl as that numeric account. This lets a guest's loopback policy admit the read without changing its firewall. The same budget and identity checks apply.
+
 The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 
 `method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 1 KiB of raw bytes, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses. An order with a 1 KiB body fits the 4096 bytes that `ExecutorOrderSigner` signs, which a Rust test checks; the `instance.fleet` flow sends `{}`.
@@ -1675,6 +1679,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
+| `http.probe.guest_account` | `http.probe` | `account: {uid, gid}` runs a loopback GET as the guest account |
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
@@ -1696,6 +1701,14 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
+| `file.read_entries_at` | `file.read` | Bounded directory names or the stored symlink target through Incus file access, including on stopped instances |
+| `file.ensure.link_at` | `file.ensure` | One symlink created through Incus file access, with its exact target read back |
+| `file.ensure.private_at` | `file.ensure` | A `0600` guest file with `private: true`, supplied to the Node without writing the content to the executor cache |
+| `ca.trust.ensure_guest_bundle` | `ca.trust.ensure` | A certificate appended to one existing guest bundle under a digest guard, with numeric ownership preserved |
+| `ca.trust.ensure_guest_nss` | `ca.trust.ensure` | One NSS module block in a stopped guest with the admitted package version |
+| `json.ensure_stopped` | `json.ensure` | One stopped guest JSON file merged through Incus file access, optionally carrying its intended keys in private content |
+| `conn.project.guest` | `conn.project.ensure` | One workspace registered in the verified guest environment under its admitted numeric account |
+| `conn.guest_session.verify` | `conn.guest_session.issue` | `verify_port` verifies the issued session against the guest’s loopback endpoint with its bearer on stdin |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
@@ -2180,7 +2193,7 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` or `inherit_snapshot_settings` and optional `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
@@ -2230,6 +2243,8 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 It holds the id-map shift of a copy's root behind its own option: see [The id-map shift](#the-id-map-shift). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 #### Instance configuration
+
+With `inherit_snapshot_settings: true` (feature `incus.instance.inherit_snapshot_settings`), the copy uses the ordered profile list read from the exact source snapshot and keeps its isolated ID map policy when set. It refuses a simultaneous explicit profile list or a snapshot without an admitted profile list.
 
 `incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values from the Gateway. The keys form a closed list, each with its value grammar:
 

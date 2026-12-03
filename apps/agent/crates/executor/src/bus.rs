@@ -510,6 +510,13 @@ fn private_blob_field(action: orbit_executor_core::action::Action, input: &serde
     use orbit_executor_core::action::Action;
     match action {
         Action::FileEnsure if input["state"] == "account_file" => Some("/content/blob/sha256"),
+        Action::DotenvGuestMerge => Some("/content/blob/sha256"),
+        Action::JsonEnsure if input["stopped"] == true && input.get("private_keys").is_some() => {
+            Some("/private_keys/blob/sha256")
+        }
+        Action::FileEnsure if input["state"] == "file" && input["at"].is_object() && input["private"] == true => {
+            Some("/content/blob/sha256")
+        }
         Action::GitFetch if input.pointer("/source/url/private_credential").is_some() => {
             Some("/source/url/private_credential/blob/sha256")
         }
@@ -774,6 +781,7 @@ mod tests {
             "file.read_content",
             "file.read_root",
             "http.probe.at",
+            "http.probe.guest_account",
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
@@ -791,6 +799,7 @@ mod tests {
             "file.line.ensure_existing",
             "file.line.ensure_first_key",
             "json.ensure_at",
+            "json.ensure_stopped",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_reset_failed",
             "systemd.unit.ensure_try_restart",
@@ -799,6 +808,13 @@ mod tests {
             "file.read_sealed",
             "file.read_sealed_guard",
             "file.read_entries",
+            "file.read_entries_at",
+            "file.ensure.link_at",
+            "file.ensure.private_at",
+            "ca.trust.ensure_guest_bundle",
+            "ca.trust.ensure_guest_nss",
+            "conn.project.guest",
+            "conn.guest_session.verify",
             "file.stat.guest_revision",
             "apt.index_refresh_require_packages",
             "package.ensure_verify_only",
@@ -862,6 +878,7 @@ mod tests {
             "incus.socket_root",
             "incus.instance.unshift",
             "incus.instance.ensure_config",
+            "incus.instance.inherit_snapshot_settings",
             "incus.instance.read_devices",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",

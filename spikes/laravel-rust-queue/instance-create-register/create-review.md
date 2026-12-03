@@ -39,6 +39,12 @@ The ordinary path here is a **non-default development container on its default�
 
 **One proposed native case.** Submit an ordinary non-default create to each PHP front door on equivalent ready non-web, non-nested default seeds at an unchanged commit, with converted app account, known env overlap, no Route, database, CI hold, branch selection or Process definitions. Use stock PHP engine and the future Rust worker once all required capabilities are present. Verify 202 and its own target. Poll succeeded with the expected commit, running ID-based copy, correct branch, private merged .env and baseline. Independently reach that clone’s T3/Conn environment, verify registered project and distinct valid scoped sessions without recording tokens, and match environment ID to the projected server. Follow completion_operation_id and check the child’s own active outcome; exclude it from create’s ledger. Swamp may arrange and inspect both legs, collect actual order/receipt IDs, matching owners and times in native history, then clean owned fixtures.
 
+## Create capability audit at the slice branch
+
+The branch already includes `conn.guest_session.issue`, which verifies the running guest and admitted environment, issues one exact subject and seals its token and expiry. Create must bind a distinct subject for each session, verify both against the live environment, and project the Gateway session through the stock completion handoff.
+
+Stopped-guest Inventory and exact symlinks use Incus file access. A guarded certificate addition updates one existing trust bundle. System and NSS trust still need their own signed resource orders wherever the captured boot contract selects them. The worktree preparation still needs the source mark, the mirror fetch or permitted seed-only source, guest object delivery, checked-out branch verification, and the admitted environment merge. Setup and power belong to the stock Operation's existing failure branch.
+
 ## Existing raw sources and review history
 
 R1 commit `19f72c743f2a0e5a34f926c42dcd07c4db9cf528`, chart `67d20131f562e80311493b7bb84efe63c2a657c8`, brief `21b72c8cfc7fbd0f14e72542ddb858a281f638bf`.

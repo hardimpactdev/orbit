@@ -47,6 +47,7 @@ final readonly class ExecutorOrderSigner
         'docker.image.ensure',
         'docker.volume.ensure',
         'dotenv.ensure',
+        'dotenv.guest.merge',
         'file.create_if_absent',
         'file.delete_if_digest',
         'file.download.ensure',

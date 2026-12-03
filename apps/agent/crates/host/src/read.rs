@@ -143,6 +143,15 @@ pub enum Read {
         /// The file system's type.
         filesystem: String,
     },
+    /// A guest directory or link inventoried through Incus without starting it.
+    #[serde(rename = "present")]
+    InsideListing {
+        /// Entry type from the Incus file API.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// One directory page or the stored target of a link.
+        listing: Listing,
+    },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
     #[serde(rename = "present")]
@@ -240,7 +249,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     }
     let entries = match entries {
         None => None,
-        Some(_) if at.is_some() || range.is_some() || seal_to.is_some() => return Err(invalid("entries: alone, on the Node")),
+        Some(_) if range.is_some() || seal_to.is_some() => return Err(invalid("entries: without content or seal_to")),
         Some(value @ serde_json::Value::Object(_)) => {
             if value.get("after").is_some_and(serde_json::Value::is_null) {
                 return Err(invalid("entries after: one directory name"));
@@ -269,7 +278,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
             (None, Some(entries)) => read_listed(system, &input.path, &entries),
             (None, None) => read_node(system, &input.path, range.as_ref(), None, false),
-            (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
+            (Some(at), Some(entries)) => read_in_listed(system, &at, &input.path, &entries),
         };
     };
     // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
@@ -489,6 +498,50 @@ fn one_name(name: &str) -> bool {
 /// The answer's JSON string, escapes included, fits the relay's output bound.
 fn listing_fits(read: &Read) -> bool {
     orbit_executor_core::relay::output_fits(&serde_json::json!(read).to_string())
+}
+
+fn read_in_listed(system: &impl System, at: &At, path: &str, entries: &Entries) -> Result<Read, Failure> {
+    let failed = |detail: String| Failure::new("file.read_failed", format!("{path}: {detail}"));
+    match at.kind_within(system, path, Some(STAGED)).map_err(failed)? {
+        None => Ok(Read::Absent),
+        Some(Kind::Link) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            let Some(target) = at.link(system, path).map_err(failed)? else {
+                return Ok(Read::Absent);
+            };
+            let listing = if target.len() > TARGET_BOUND { Listing::Truncated } else { Listing::Target { target } };
+            Ok(Read::InsideListing { kind: "symlink", listing })
+        }
+        Some(Kind::File) => {
+            if entries.after.is_some() {
+                return Err(invalid("entries after: a directory"));
+            }
+            Ok(Read::InsideListing { kind: "file", listing: Listing::Absent })
+        }
+        Some(Kind::Folder) => {
+            let mut names = at.names(system, path).map_err(failed)?;
+            if names.iter().any(|name| !one_name(name)) {
+                return Err(failed("invalid name in the directory listing".into()));
+            }
+            names.sort_unstable();
+            names.retain(|name| entries.after.as_ref().is_none_or(|after| name > after));
+            let limit = entries.limit as usize;
+            let mut truncated = names.len() > limit;
+            names.truncate(limit);
+            loop {
+                let read = Read::InsideListing { kind: "directory", listing: Listing::Names { names: names.clone(), truncated } };
+                if listing_fits(&read) {
+                    return Ok(read);
+                }
+                if names.pop().is_none() {
+                    return Err(failed("the directory listing does not fit the reply".into()));
+                }
+                truncated = true;
+            }
+        }
+    }
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or

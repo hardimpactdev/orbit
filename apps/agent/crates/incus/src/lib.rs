@@ -217,7 +217,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // before its start, on a btrfs pool.
         (9, "incus.instance.ensure", &["incus.instance.unshift"]),
         // `incus.instance.ensure` takes `config` with `source`: keys set in the copy's create, converged on an existing copy.
-        (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
+        (9, "incus.instance.ensure", &["incus.instance.ensure_config", "incus.instance.inherit_snapshot_settings"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
         (9, "incus.instance.read", &["incus.instance.read_devices"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.

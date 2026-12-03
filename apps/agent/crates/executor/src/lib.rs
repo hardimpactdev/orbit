@@ -103,6 +103,7 @@ impl Run for Families {
             Action::DockerImageEnsure => docker_image(order),
             Action::DockerVolumeEnsure => docker_volume(order),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::DotenvGuestMerge => host(order, orbit_executor_host::guest_dotenv_merge, json),
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
             Action::FileDownloadEnsure => host(order, orbit_executor_host::download_ensure, json),

@@ -54,6 +54,7 @@ mod directory;
 mod at;
 mod guest;
 mod guest_conn;
+mod guest_dotenv_merge;
 mod guest_file_move;
 mod guest_task;
 mod busy;
@@ -158,6 +159,7 @@ pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
+pub use guest_dotenv_merge::guest_dotenv_merge;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
 pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
@@ -827,7 +829,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
-        (5, "http.probe", &["http.probe.at"]),
+        (5, "http.probe", &["http.probe.at", "http.probe.guest_account"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
@@ -854,7 +856,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
         (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing", "file.line.ensure_first_key"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
-        (5, "json.ensure", &["json.ensure_at"]),
+        (5, "json.ensure", &["json.ensure_at", "json.ensure_stopped"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
@@ -870,7 +872,11 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed"]),
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
-        (5, "file.read", &["file.read_entries"]),
+        (5, "conn.project.ensure", &["conn.project.guest"]),
+        (5, "conn.guest_session.issue", &["conn.guest_session.verify"]),
+        (5, "ca.trust.ensure", &["ca.trust.ensure_guest_bundle", "ca.trust.ensure_guest_nss"]),
+        (5, "file.ensure", &["file.ensure.link_at", "file.ensure.private_at"]),
+        (5, "file.read", &["file.read_entries", "file.read_entries_at"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
