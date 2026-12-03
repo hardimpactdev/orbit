@@ -206,7 +206,7 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
     })
 }
 
-fn valid_user(name: &str) -> bool {
+pub(super) fn valid_user(name: &str) -> bool {
     name.as_bytes()
         .first()
         .is_some_and(|byte| byte.is_ascii_lowercase() || *byte == b'_')
