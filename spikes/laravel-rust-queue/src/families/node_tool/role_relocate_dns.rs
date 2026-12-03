@@ -206,7 +206,7 @@ impl Publisher {
             }
             "records" => json!({"path": RECORDS}),
             "catalog" => json!({"path": CATALOG}),
-            "active" => json!({"unit": SOCKET, "budget_ms":10_000,"runtime":true}),
+            "active" => json!({"unit": SOCKET, "budget_ms":10_000}),
             _ => return Err(invalid_manifest()),
         })
     }
@@ -426,6 +426,14 @@ mod tests {
         let order = publisher.input(&steps[1], &outputs).unwrap();
         assert_eq!(order["files"][1]["from_sha256"], sha(&live.catalog));
         assert_eq!(order["lock"], "/run/lock/orbit-dnsmasq.lock");
+        let socket_read = steps
+            .iter()
+            .find(|step| step.name == publisher.name("active"))
+            .unwrap();
+        assert_eq!(
+            publisher.input(socket_read, &outputs).unwrap(),
+            json!({"unit": SOCKET, "budget_ms": 10_000})
+        );
         for phase in ["records", "catalog"] {
             outputs.insert(publisher.name(phase), StepOutput{ output:Some(json!({
                 "state":"present","type":"file","uid":0,"gid":0,"mode":"0644","sha256":sha(result[phase].as_str().unwrap())
