@@ -2,7 +2,10 @@
 
 use std::{net::SocketAddr, path::Path};
 
-use laravel::axum::http::{HeaderMap, StatusCode};
+use laravel::{
+    axum::http::{HeaderMap, StatusCode},
+    db::AnyTransaction,
+};
 use serde_json::{Value, json};
 
 use super::{registration_checkout, registration_request::RegistrationRequest};
@@ -14,7 +17,7 @@ use crate::{
 
 const KIND: &str = "instance.register";
 
-#[derive(laravel::db::FromRow)]
+#[derive(laravel::db::FromRow, PartialEq)]
 #[allow(
     dead_code,
     reason = "The registration writer reloads these qualified placement facts"
@@ -174,7 +177,10 @@ pub(super) async fn preflight(
         Ok(request) => request,
         Err(answer) => return Ok(Err(answer)),
     };
-    let placement = match resolve(caller.id, &request).await? {
+    let mut observer = db.begin().await?;
+    let placement = resolve(&mut observer, caller.id, &request).await?;
+    observer.commit().await?;
+    let placement = match placement {
         Ok(placement) => placement,
         Err(answer) => return Ok(Err(answer)),
     };
@@ -258,11 +264,11 @@ pub(super) async fn preflight(
 }
 
 async fn resolve(
+    tx: &mut AnyTransaction<'_>,
     node_id: i64,
     request: &RegistrationRequest,
 ) -> laravel::Result<Result<Placement, Answer>> {
-    let db = gateway_db()?;
-    let node = db.query("select n.user, json_extract(n.settings,'$.apps.path') as apps,n.tld
+    let node = tx.query("select n.user, json_extract(n.settings,'$.apps.path') as apps,n.tld
         from nodes n where n.id=? and n.status='active' and n.platform='linux'
         and exists(select 1 from node_roles r where r.node_id=n.id and r.role='app-dev' and r.status='active')")
         .bind(node_id).select_one_as::<Node>().await?;
@@ -279,7 +285,7 @@ async fn resolve(
             "Registration requires a named Project and one in-place checkout under its configured apps path.",
         )));
     };
-    let project = db
+    let project = tx
         .query(
             "select slug,default_branch,root,type as project_type,repository_url,
         repository_identity,nested_fleet from projects where id=?",
@@ -300,7 +306,7 @@ async fn resolve(
             "Only instance:create makes Instances of a nested-fleet Project, as containers.",
         )));
     }
-    let reservation = db
+    let reservation = tx
         .query(
             "select id,project_id,name,root,registration_request_id,status
         from instances where node_id=? and checkout_path=? order by id limit 1",
@@ -411,6 +417,99 @@ async fn resolve(
     }))
 }
 
+/// Revalidate the checked placement and its exclusive checkout before recording effects.
+#[allow(
+    dead_code,
+    reason = "The public registration writer revalidates the observer's placement"
+)]
+pub(super) async fn check_writer(
+    tx: &mut AnyTransaction<'_>,
+    placement: &Placement,
+    request: &RegistrationRequest,
+) -> laravel::Result<Result<(), Answer>> {
+    match resolve(tx, placement.node, request).await? {
+        Ok(current) if &current == placement => {}
+        Err(answer) => return Ok(Err(answer)),
+        Ok(_) => {
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "instance.registration_conflict",
+                "The checkout already belongs to another Instance intent.",
+                json!({}),
+            )));
+        }
+    }
+
+    if let Some(domain) = &request.domain {
+        let domain = domain
+            .trim_matches([' ', '\n', '\r', '\t', '\0', '\u{b}'])
+            .to_lowercase();
+        let taken = tx.query("select id from routes r where r.domain=? and
+            (r.project_id<>? or (select count(*) from route_targets t where t.route_id=r.id)<>1
+             or not exists(select 1 from route_targets t where t.route_id=r.id and t.instance_id=?))")
+            .bind(domain)
+            .bind(placement.project)
+            .bind(placement.instance)
+            .scalar::<i64>()
+            .await?;
+        if taken.is_some() {
+            return Ok(Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "route.domain_conflict",
+                "The Route domain is already owned.",
+                json!({}),
+            )));
+        }
+    }
+    let different = tx
+        .query(
+            "select r.id from routes r join route_targets t on t.route_id=r.id
+        where t.instance_id=? and r.domain<>? limit 1",
+        )
+        .bind(placement.instance)
+        .bind(request.domain.as_deref().unwrap_or_default())
+        .scalar::<i64>()
+        .await?;
+    if different.is_some() {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "instance.registration_conflict",
+            "Retry registration with its reserved Route domain.",
+            json!({}),
+        )));
+    }
+
+    #[derive(laravel::db::FromRow)]
+    struct Checkout {
+        checkout_path: Option<String>,
+    }
+    let managed = tx
+        .query("select checkout_path from instances where node_id=? and id<>?")
+        .bind(placement.node)
+        .bind(placement.instance)
+        .select_as::<Checkout>()
+        .await?;
+    let path = Path::new(&placement.checkout);
+    if managed
+        .iter()
+        .filter_map(|row| row.checkout_path.as_deref())
+        .filter(|candidate| registration_checkout::storage_path(candidate))
+        .map(Path::new)
+        .any(|candidate| candidate.starts_with(path) || path.starts_with(candidate))
+    {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "instance.source_conflict",
+            &format!(
+                "Checkout path [{}] overlaps another managed checkout on this node.",
+                placement.checkout
+            ),
+            json!({}),
+        )));
+    }
+    Ok(Ok(()))
+}
+
 fn valid_owner(user: &str) -> bool {
     user != "root"
         && user.len() <= 32
@@ -456,6 +555,8 @@ mod tests {
                 "create table node_roles(node_id integer,role text,status text)",
                 "create table projects(id integer,slug text,default_branch text,root text,type text,
                     repository_url text,repository_identity text,nested_fleet integer)",
+                "create table routes(id integer, project_id integer, domain text)",
+                "create table route_targets(route_id integer, instance_id integer)",
                 "create table instances(id integer,node_id integer,project_id integer,name text,root text,
                     registration_request_id text,status text,checkout_path text)",
                 r#"insert into nodes values(2,'orbit','{"apps":{"path":"/home/orbit/apps"}}','dev.test','active','linux')"#,
@@ -470,12 +571,19 @@ mod tests {
                 source_path: "/home/orbit/apps/app/main".into(), project: Some(3), name: None,
                 root: None, domain: None, setup: false,
             };
-            let placement = resolve(2, &request).await?.ok().unwrap();
+            let mut tx = db.begin().await?;
+            let placement = resolve(&mut tx, 2, &request).await?.ok().unwrap();
             assert_eq!(placement.application, "/home/orbit/apps/app/main/web");
             assert_eq!(placement.registration, "registration");
             assert_eq!(placement.instance, 4);
-            db.query("update instances set root='different/public'").statement().await?;
-            assert_eq!(resolve(2, &request).await?.err().unwrap().2, Some("instance.registration_conflict"));
+            assert!(check_writer(&mut tx, &placement, &request).await?.is_ok());
+            tx.query("insert into instances values (5,2,3,'other',null,null,'active','/home/orbit/apps/app/main/nested')")
+                .statement().await?;
+            assert_eq!(check_writer(&mut tx, &placement, &request).await?.unwrap_err().2,
+                Some("instance.source_conflict"));
+            tx.query("update instances set root='different/public' where id=4").statement().await?;
+            assert_eq!(check_writer(&mut tx, &placement, &request).await?.unwrap_err().2,
+                Some("instance.registration_conflict"));
             Ok(())
         }).await
     }

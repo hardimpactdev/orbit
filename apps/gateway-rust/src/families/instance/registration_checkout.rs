@@ -361,6 +361,43 @@ pub(super) struct Facts<'a> {
     pub(super) laravel: bool,
 }
 
+/// Record observed source facts before capturing registration effects. An active
+/// checkout can be registered again with the same reservation, as in PHP.
+#[allow(
+    dead_code,
+    reason = "The registration writer captures effects from the reserved checkout"
+)]
+pub(super) async fn reserve(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    node: i64,
+    checkout: &str,
+    registration: &str,
+    facts: &Facts<'_>,
+    setup: bool,
+) -> laravel::Result<()> {
+    let layout = if facts.common == format!("{checkout}/.git") {
+        "checkout"
+    } else {
+        "worktree"
+    };
+    let updated = tx.query("update instances set source_layout=?, branch=?, branch_override=?, starting_commit=?,
+        selected_php_version=?, source_is_laravel=?, registration_source_digest=?, registration_detached=?,
+        registration_common_repository_path=?, status='reserved', first_setup_pending=?, updated_at=?
+        where id=? and node_id=? and checkout_path=? and registration_request_id=? and status in ('reserved','active')
+        returning id")
+        .bind(layout)
+        .bind(facts.branch).bind(facts.branch).bind(facts.commit)
+        .bind(facts.php_version).bind(facts.laravel).bind(facts.digest).bind(facts.detached)
+        .bind(facts.common).bind(setup).bind(engine::now())
+        .bind(instance).bind(node).bind(checkout).bind(registration)
+        .scalar::<i64>().await?;
+    if updated != Some(instance) {
+        return Err(laravel::abort_with(409, "instance.registration_conflict"));
+    }
+    Ok(())
+}
+
 /// Settle the verified checkout on the same writer that applies its registration result.
 #[allow(
     dead_code,
@@ -374,27 +411,17 @@ pub(super) async fn activate(
     registration: &str,
     facts: &Facts<'_>,
 ) -> laravel::Result<()> {
-    let layout = if facts.common == format!("{checkout}/.git") {
-        "checkout"
-    } else {
-        "worktree"
-    };
+    reserve(tx, instance, node, checkout, registration, facts, false).await?;
     let now = engine::now();
-    let updated = tx.query("update instances set source_layout=?, branch=?, branch_override=?, starting_commit=?,
-        selected_php_version=?, source_is_laravel=?, registration_source_digest=?, registration_detached=?,
-        registration_common_repository_path=?, status='active', provisioning_step='active',
-        registration_completed_at=?, first_setup_pending=0, failed_step=null, error_code=null, updated_at=?
-        where id=? and node_id=? and checkout_path=? and registration_request_id=? and status='reserved'
-        returning id")
-        .bind(layout)
-        .bind(facts.branch).bind(facts.branch).bind(facts.commit)
-        .bind(facts.php_version).bind(facts.laravel).bind(facts.digest).bind(facts.detached)
-        .bind(facts.common).bind(&now).bind(&now)
-        .bind(instance).bind(node).bind(checkout).bind(registration)
-        .scalar::<i64>().await?;
-    if updated != Some(instance) {
-        return Err(laravel::abort_with(409, "instance.registration_conflict"));
-    }
+    tx.query(
+        "update instances set status='active', provisioning_step='active',
+        registration_completed_at=?, failed_step=null, error_code=null, updated_at=? where id=?",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(instance)
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -496,6 +523,13 @@ mod tests {
                 and starting_commit='abc' and registration_completed_at is not null")
                 .scalar::<i64>().await?;
             assert_eq!(applied, Some(1));
+            reserve(&mut tx, 2, 3, "/checkout", "reservation", &facts, true).await?;
+            let retry = tx.query("select count(*) from instances where id=2 and status='reserved'
+                and first_setup_pending=1 and selected_php_version='8.5'
+                and registration_completed_at is not null")
+                .scalar::<i64>().await?;
+            assert_eq!(retry, Some(1));
+
             tx.rollback().await?;
             assert_eq!(db.query("select status from instances where id=2").scalar::<String>().await?.as_deref(), Some("reserved"));
             Ok(())
