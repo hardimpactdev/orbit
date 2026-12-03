@@ -296,20 +296,17 @@ final readonly class RustInstanceCompleteServices
         if ($store === null || ! in_array('node', $store, true) || $versions === null) {
             return false;
         }
-        $runtime = self::Runtime;
-        if (($observed['runtime']['type'] ?? null) === 'symlink') {
-            $target = data_get($observed['runtime'], 'listing.target');
-            if (! is_string($target)) {
-                return false;
-            }
-            $runtime = str_starts_with($target, '/') ? $target : dirname($runtime).'/'.$target;
-        } elseif (($observed['runtime']['type'] ?? null) !== 'directory') {
+        $runtime = $this->runtimeDirectory(self::Runtime, $observed['runtime']);
+        if ($runtime === null) {
             return false;
         }
-        if (! self::path($runtime) || ! str_starts_with($runtime, '/opt/orbit-runtime/')) {
+        $sharedHome = $runtime.'/vite-plus-home';
+        $recipe = $read(['recipe' => $this->entries($at, $sharedHome)]);
+        $sharedHome = $recipe === null ? null : $this->runtimeDirectory($sharedHome, $recipe['recipe']);
+        if ($sharedHome === null) {
             return false;
         }
-        $shared = $runtime.'/vite-plus-home/js_runtime/node';
+        $shared = $sharedHome.'/js_runtime/node';
         $inventory = $read(['versions' => $this->entries($at, $shared)]);
         $sharedVersions = $inventory === null ? null : $this->names($inventory['versions']);
         if ($sharedVersions === null) {
@@ -346,6 +343,22 @@ final readonly class RustInstanceCompleteServices
         $locals = $read($requests);
 
         return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
+    }
+
+    /** @param Fields $reply */
+    private function runtimeDirectory(string $path, array $reply): ?string
+    {
+        if (($reply['type'] ?? null) === 'symlink') {
+            $target = data_get($reply, 'listing.target');
+            if (! is_string($target)) {
+                return null;
+            }
+            $path = str_starts_with($target, '/') ? $target : dirname($path).'/'.$target;
+        } elseif (($reply['type'] ?? null) !== 'directory') {
+            return null;
+        }
+
+        return self::path($path) && str_starts_with($path, '/opt/orbit-runtime/') ? $path : null;
     }
 
     /** @param Read $read

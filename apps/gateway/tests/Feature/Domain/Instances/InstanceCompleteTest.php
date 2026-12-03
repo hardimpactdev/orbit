@@ -198,6 +198,32 @@ it('keeps the Process workspace environment directive without admitting private 
         ->and($check([...$process, 'content' => str_replace('workspace/.env', 'workspace/.other', $process['content'])]))->toBeFalse();
 });
 
+it('qualifies the prepared store through both confined runtime recipe aliases', function (): void {
+    $directory = static fn (array $names): array => ['type' => 'directory', 'listing' => ['names' => $names, 'truncated' => false]];
+    $link = static fn (string $target): array => ['type' => 'symlink', 'listing' => ['target' => $target]];
+    $read = static function (array $requests) use ($directory, $link): array {
+        $answers = [];
+        foreach ($requests as $key => [$action, $input]) {
+            $answers[$key] = match ($input['path']) {
+                '/opt/orbit-runtime/release/vite-plus-home' => $link('/opt/orbit-runtime/vite-plus/recipe'),
+                '/opt/orbit-runtime/vite-plus/recipe/js_runtime/node' => $directory(['24.22.1']),
+                '/opt/orbit-runtime/vite-plus/recipe/js_runtime/node/24.22.1/bin/node' => ['kind' => 'file'],
+                '/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1' => $directory(['bin']),
+                default => throw new RuntimeException('Unexpected qualification read.'),
+            };
+        }
+
+        return $answers;
+    };
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'preparedStore');
+    $services = app(RustInstanceCompleteServices::class);
+    $prepared = ['store' => $directory(['node']), 'node' => $directory(['24.22.1']), 'runtime' => $link('release')];
+
+    expect($scope->invoke($services, $read, [], $prepared))->toBeTrue()
+        ->and($scope->invoke($services, $read, [], [...$prepared, 'store' => $link('/not-private')]))->toBeFalse()
+        ->and($scope->invoke($services, $read, [], [...$prepared, 'runtime' => $link('/unrelated')]))->toBeFalse();
+});
+
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation
 {
