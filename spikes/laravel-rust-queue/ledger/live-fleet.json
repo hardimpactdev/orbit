@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:53:14Z",
+  "updated_at": "2026-12-03T07:01:27Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -11,7 +11,7 @@
     "active_instances": 4,
     "running_subagents": 0,
     "in_progress_families_count": 2,
-    "in_progress_operations_count": 1,
+    "in_progress_operations_count": 3,
     "reviewed_families_approved": 26
   },
   "instances": [
@@ -26,7 +26,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "21%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
         "route",
@@ -42,7 +42,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 12,
-      "summary": "I\u2019ll trace the Metrics exporter and rule-rendering paths first. I\u2019ll use the Gateway migration skill to check what the PHP and Rust paths share and how to verify the change in the paired fixture."
+      "summary": "y shares its exporter file and unit definitions between the PHP workflow and Rust receipt plan. I\u2019ll add the ZFS collector there and render the alert rules through the shared Prometheus configuration. I\u2019ll use the documentation skill for the Metrics reference."
     },
     {
       "name": "mig-tasks-sabre",
@@ -102,7 +102,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "64%",
       "owned_families": [
         "instance"
       ],
@@ -112,13 +112,13 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 4,
-      "summary": "ed and its teardown assertions have passed on failed attempts. The current failure is earlier than Wake: Swamp refuses to mint the disposable run credentials because it cannot reach `swamp-club.com` to verify its identity. I\u2019ll check the fixture\u2019s egress path."
+      "summary": "e PHP leg reached the signed stopped receipt, and the fixture observed the original Wake row still holding its lock with recovery queued. The existing power fixture didn\u2019t consume the `operation-starts` queue. I\u2019ll add that queue to the stopped case and rerun."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "e07526c478",
+      "head_sha": "3523e6145b",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
@@ -135,7 +135,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 3,
-      "summary": "I\u2019ll trace the shutdown and checkout paths from the incident and use the migrate-gateway-operation skill to verify the fixes on disposable guests."
+      "summary": "The live signed-executor proof passed. The SIGTERM-ignoring unit stayed active until the bounded stop, and checkout waited through the delayed restart before verifying the new branch. I\u2019ll now check the aligned legacy Ansible path."
     },
     {
       "name": "mig-instance-provision",
@@ -148,17 +148,20 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "instance"
       ],
       "active_families": [
         "instance"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "instance.clone",
+        "instance.create"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "I\u2019ll trace where the image and cached-image paths prepare guests before boot. I\u2019m using the ansible-phase and verifying-commands skills for the provisioning change and nested-fleet check."
+      "summary": "Both image definitions now carry the mask, and the cached-image paths install it before boot. Rust `instance.clone` handles a host checkout. Guest seed cloning uses the stopped preparation path shared with Create."
     },
     {
       "name": "mig-conn-shark",
@@ -236,7 +239,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T06:53:14Z"
+      "updated_at": "2026-12-03T07:01:27Z"
     },
     "metrics": {
       "instance": "mig-core-ops-sabre",
@@ -244,10 +247,28 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-03T06:53:14Z"
+      "updated_at": "2026-12-03T07:01:27Z"
     }
   },
   "in_progress_operations": {
+    "instance.clone": {
+      "instance": "mig-instance-provision",
+      "family": "instance",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Coordinator active on migration/instance-provision",
+      "status": "running",
+      "updated_at": "2026-12-03T07:01:27Z"
+    },
+    "instance.create": {
+      "instance": "mig-instance-provision",
+      "family": "instance",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Coordinator active on migration/instance-provision",
+      "status": "running",
+      "updated_at": "2026-12-03T07:01:27Z"
+    },
     "instance.wake": {
       "instance": "mig-instance-shark",
       "family": "instance",
