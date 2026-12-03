@@ -12,7 +12,8 @@ mac_x86=$(realpath -- "${5:?Supply the fixture macOS x86_64 asset}")
 executor=$(realpath -- "${6:?Supply the fixture executor}")
 [[ -d $fixture && $fixture != "$repo" && $fixture != "$repo/"* ]]
 [[ $(stat -c %a "$fixture") == 700 ]]
-revision=$(git -C "$repo" rev-parse HEAD)
+revision=$(unzip -p "$archive" version.json | jq -er '.build | select(test("^[a-f0-9]{40}$"))')
+git -C "$repo" merge-base --is-ancestor "$revision" HEAD
 root=apps/gateway/resources/sigstore/trusted_root.json
 pin=apps/gateway/resources/agent/frozen-manifest.json
 repository=hardimpactdev/orbit
