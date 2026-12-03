@@ -169,6 +169,8 @@ class RustPinsTest(unittest.TestCase):
             'no exact-version test': PIN_STEP.replace('=~ ^[0-9]', '== ^[0-9]'),
             'no fallback for an old release commit': PIN_STEP.replace('rust="$ORBIT_RUST_FALLBACK"', 'rust=""'),
             'no read of the recipe pin': PIN_STEP.replace('$(bin/rust-pin rust)', '$(echo 1.100.1)'),
+            'emits a different version': PIN_STEP.replace('echo "rust=$rust"', 'echo "rust=stable"'),
+            'validates another variable': PIN_STEP.replace('"$rust" =~', '"$other" =~'),
             'no output': PIN_STEP.replace('echo "rust=$rust" >> "$GITHUB_OUTPUT"', 'echo "$rust"'),
         }
         for reason, step in weaker.items():

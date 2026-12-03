@@ -22,8 +22,6 @@ from pathlib import Path
 import re
 import sys
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = 'apps/gateway/resources/machine-software/core.yaml'
 # The CI files that choose a Rust toolchain.
@@ -77,12 +75,12 @@ def pin_step_flaws(step, output, env):
     lines = [line for line in str(step.get('run', '')).splitlines() if not line.lstrip().startswith('#')]
     run = '\n'.join(lines)
     # The `echo "<key>=..."` must start with the whole key, so a producer of `pinned_rust` does not write `rust`.
-    writes = re.compile(rf'^\s*echo\s+"{re.escape(output)}=[^"]*"\s*>>\s*"?\$GITHUB_OUTPUT"?\s*$')
+    writes = re.compile(rf'^\s*echo\s+"{re.escape(output)}=\$(?:rust|\{{rust\}})"\s*>>\s*"?\$GITHUB_OUTPUT"?\s*$')
     checks = (
         (any(writes.match(line) for line in lines), f'writes no output `{output}` with `>> "$GITHUB_OUTPUT"`'),
-        (re.search(r'\$\(\s*bin/rust-pin rust\s*\)', run), 'does not read `bin/rust-pin rust`'),
+        (re.search(r'^\s*rust=\$\(\s*bin/rust-pin rust\s*\)\s*$', run, re.M), 'does not read `bin/rust-pin rust`'),
         (re.search(r'^\s*set -euo pipefail\s*$', run, re.M), 'lacks `set -euo pipefail`, so a failed read would not fail the step'),
-        (re.search(r'=~ \^\[0-9\]', run), 'has no exact-version test, so an empty read would pass'),
+        (re.search(r'\[\[\s+"\$rust"\s+=~ \^\[0-9\]', run), 'has no exact-version test, so an empty read would pass'),
         (re.search(rf'\$\{{?{FALLBACK}\}}?', run), 'has no fallback for a release commit without bin/rust-pin'),
         (FALLBACK in env['workflow'], f'has no workflow-level `env` {FALLBACK}'),
         (FALLBACK not in env['job'] and FALLBACK not in env['step'], f'runs where a job or step `env` overrides {FALLBACK}'),
@@ -97,6 +95,8 @@ def release_selections(text):
     `ORBIT_RUST_FALLBACK` gives ('exact', version) or ('other', value). A step output is read from earlier steps of the same job only:
     `steps.<id>` is job-scoped, and the order of `steps` is the order they run in.
     """
+    import yaml
+
     try:
         workflow = yaml.safe_load(text)
     except yaml.YAMLError as error:
