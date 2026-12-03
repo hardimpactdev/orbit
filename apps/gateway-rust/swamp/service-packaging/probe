@@ -34,6 +34,7 @@ chmod 0700 "$proof"
 
 cleanup() {
     if declare -F task_sync_cleanup >/dev/null; then task_sync_cleanup || echo 'Tasks cleanup failed' >&2; fi
+    if declare -F task_cancel_cleanup >/dev/null; then task_cancel_cleanup || echo 'Tasks cancel cleanup failed' >&2; fi
     if declare -F cleanup_conn_session >/dev/null; then cleanup_conn_session; fi
     if declare -F cleanup_project >/dev/null; then cleanup_project; fi
     if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
@@ -98,7 +99,7 @@ chown orbit:orbit "$proof/credentials"
 chmod 0600 "$proof/credentials"
 bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
-if [[ $mode == broadcast-* || $mode == database-query-import || $mode == tasks-sync-admission ]]; then direct_broadcast=true; fi
+if [[ $mode == broadcast-* || $mode == database-query-import || $mode == tasks-sync-admission || $mode == tasks-cancel-live ]]; then direct_broadcast=true; fi
 cache_config ''
 if [[ $mode == broadcast-project-merge ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/project-merge-forge"
@@ -138,7 +139,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == tasks-sync-admission || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == tasks-sync-admission || $mode == tasks-cancel-live || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
     if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
@@ -205,6 +206,11 @@ fi
 
 if [[ $mode == tasks-sync-admission ]]; then
     source "$root/apps/gateway-rust/swamp/tasks/sync/admission/pair"
+    exit
+fi
+
+if [[ $mode == tasks-cancel-live ]]; then
+    source "$root/apps/gateway-rust/swamp/tasks/cancel/live/pair"
     exit
 fi
 

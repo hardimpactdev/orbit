@@ -59,6 +59,7 @@ final readonly class RouteRustFamily
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
             'task:sync' => ['tasks', 'tasks.sync'],
+            'task:cancel' => ['tasks', 'tasks.cancel'],
             'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],

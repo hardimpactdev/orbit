@@ -1,0 +1,46 @@
+# Sourced by the managed-service probe on the disposable nested Gateway.
+cancel_proof="$root/apps/gateway-rust/swamp/tasks/cancel/live"
+task_cancel_cleanup() {
+    python3 "$cancel_proof/exercise.py" "$proof" "$address" cleanup || true
+}
+
+python3 "$cancel_proof/exercise.py" "$proof" "$address" setup
+
+capture_cancel_leg() {
+    local leg=$1
+    local capture="$proof/$leg"
+    local subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    as_gateway "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -e "$capture/subscribed-private-orbit" ]]; then break; fi
+        kill -0 "$subscriber_pid"
+        sleep 0.05
+    done
+    test -e "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    python3 "$cancel_proof/exercise.py" "$proof" "$address" "$leg"
+    sleep 1
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+capture_cancel_leg php
+cache_config tasks
+systemctl restart "$web"
+wait_web
+capture_cancel_leg rust
+journalctl --sync
+journalctl -u "$worker" --since "$proof_started" -o cat --no-pager |
+    sed -n 's/^record-broadcast rust //p' >"$proof/rust-publishers"
+python3 "$cancel_proof/exercise.py" "$proof" "$address" compare
+systemctl stop "$api"
+python3 "$cancel_proof/exercise.py" "$proof" "$address" outage
+cache_config ''
+systemctl restart "$web"
+wait_web
+python3 "$cancel_proof/exercise.py" "$proof" "$address" switchback
+printf 'cancel-live=matched outage=503 switchback=php\n'

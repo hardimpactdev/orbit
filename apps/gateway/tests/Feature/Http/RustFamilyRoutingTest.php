@@ -553,6 +553,30 @@ it('forwards Tasks sync as raw input to the public Rust route', function (): voi
     Http::assertSentCount(1);
 });
 
+it('forwards Tasks cancel whole for both groups and subtasks and records outage once', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/tasks/61/cancel' => Http::response(['data' => ['id' => 138, 'kind' => 'tasks.cancel']], 202),
+        'http://127.0.0.1/api/v1/tasks/62/cancel' => Http::response(['data' => ['id' => 62, 'status' => 'cancelled']], 200),
+    ]);
+
+    $this->call('POST', '/api/v1/tasks/61/cancel', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'cancel:61',
+    ], content: '{"discard":true}')->assertAccepted()->assertJsonPath('data.kind', 'tasks.cancel');
+    $this->call('POST', '/api/v1/tasks/62/cancel', server: ['CONTENT_TYPE' => 'application/json'], content: '{}')
+        ->assertOk()->assertJsonPath('data.status', 'cancelled');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/61/cancel'
+        && $request->body() === '{"discard":true}'
+        && $request->hasHeader('Idempotency-Key', 'cancel:61')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/62/cancel'
+        && $request->body() === '{}'
+        && ! $request->hasHeader('Idempotency-Key'));
+    expect(Activity::query()->where('command', 'task:cancel')->count())->toBe(0);
+});
+
 it('forwards database server creation input unchanged', function (string $driver): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
