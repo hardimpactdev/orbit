@@ -22,6 +22,20 @@ export PATH=/opt/orbit/ansible/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 as_orbit() { runuser -u orbit -- "$@"; }
 launch() { local name=$1; shift; "$@" </dev/null >"$state/$name.log" 2>&1 & }
+registration_replay() {
+    local mcp_body mcp_status
+    mcp_body=$(php -r '
+        $arguments = json_decode($argv[1], true, flags: JSON_THROW_ON_ERROR);
+        $arguments["Idempotency-Key"] = $argv[2];
+        echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+            "params" => ["name" => "instance-register", "arguments" => $arguments]], JSON_THROW_ON_ERROR);
+    ' "$2" "${base##*/}")
+    mcp_status=$(as_orbit curl --interface "$1" --max-time 30 --silent --show-error \
+        -o "$state/data/mcp-replay.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+        -H 'Accept: application/json' -d "$mcp_body" http://127.0.0.1:8080/mcp)
+    progress "mcp_status=$mcp_status"
+    [[ $mcp_status == 200 ]]
+}
 progress namespace
 mount --make-rprivate /
 mount -t tmpfs -o mode=1777 tmpfs /tmp
@@ -312,6 +326,7 @@ elif [[ $case_name == unregister ]]; then
     test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.cold"
     test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.log"
 else
+    registration_replay "$caller" "$body"
     env_file=$guest$checkout/.env
     [[ $(stat -c '%i %u' "$env_file") == "$(cat "$state/data/env-stat")" ]]
     [[ "$env_file" -ef "$guest$checkout/.env-link" ]]
