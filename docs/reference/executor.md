@@ -240,6 +240,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
+| `vite.node.select` | Resolve the Vite+ Node version and provenance for one guest account and working directory. | Built | Resolve a captured Process's Node demand during composed Instance completion |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
@@ -759,6 +760,8 @@ With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: tru
 With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
 
 `php.version.read` takes `at`, an absolute `php` path with that basename, an absolute `home`, and non-root numeric `uid` and `gid`. It initializes supplementary groups and returns only `{"version": "8.5.0"}` from the PHP CLI banner. A failed command, stale guest, or malformed banner returns `php.version_unavailable`.
+
+`vite.node.select` takes `at`, non-root numeric `uid` and `gid`, absolute `home`, `store`, `cache`, `directory`, and `vite` paths, and an optional `version_hint`. The executor runs the nominated `vp env current node --json` in the guest account. It returns the numeric version, private store binary path, and the source of the selection. Invalid selections and unavailable executables return `vite.node_unavailable`.
 
 #### The machine boot id
 
