@@ -167,5 +167,7 @@ echo json_encode([
     'successful_reads' => $steps->whereNull('first_order_expires_ms')->where('status', 'done')->count(),
     'last_successful_step' => 'remove-asleep-marker',
     'unavailable_step' => 'inner-state-gateway', 'milestones' => $milestones,
+    'php_restart_changes' => (int) $steps->get('php-unit-0')->output,
+    't3_restart_changes' => (int) $steps->get('restart-proxy-t3')->output,
     'production_start_gated' => true, 'fence_released' => true,
 ], JSON_THROW_ON_ERROR), "\n";

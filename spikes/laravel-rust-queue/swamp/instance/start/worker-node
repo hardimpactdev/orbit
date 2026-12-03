@@ -88,6 +88,7 @@ observe)
     inc exec "$guest" -- id -nG www-data | tr ' ' '\n' | grep -Fxq work
     inc exec "$guest" -- grep -Fxq 'extension=/usr/lib/os-release' /etc/orbit/php/php-cli.ini
     inc exec "$guest" -- systemctl show-environment | grep -Fxq 'NO_PROXY=localhost,127.0.0.1,start-private.orbit'
+    inc exec "$guest" -- test ! -S /var/lib/incus/unix.socket
     printf 'worker-guest-effects=verified\n'
     ;;
 *) exit 2 ;;
