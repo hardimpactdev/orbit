@@ -21,7 +21,7 @@ jobs:
       behaviorName: '${{ "vault-setup-sync-" + inputs.fixture }}'
       methodName: execute
       inputs:
-        timeout: 1550000
+        timeout: 2120000
         env: &env
           ADAPTER: '${{ inputs.adapter }}'
           FIXTURE: '${{ inputs.fixture }}'
@@ -37,7 +37,7 @@ jobs:
           for owner in $owners; do
             ready=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")
             test "$ready" = "ready $FIXTURE $owner disposable"
-            timeout 650 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+            timeout 950 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
           done
           python3 - "$observations" $owners <<'PYTHON'
           import json

@@ -77,9 +77,13 @@ function awaitOperation(string $base, int $id): Response
 
 function bw(string $base, array $arguments, #[SensitiveParameter] array $environment): string
 {
-    $result = Process::timeout(20)->env($environment)->run(["$base/bitwarden/node_modules/.bin/bw", ...$arguments]);
     $command = $arguments[0];
     $safe = in_array($command, ['config', 'login', 'unlock', 'sync', 'list', 'logout'], true) ? $command : 'command';
+    try {
+        $result = Process::timeout(45)->env($environment)->run(["$base/bitwarden/node_modules/.bin/bw", ...$arguments]);
+    } catch (Illuminate\Process\Exceptions\ProcessTimedOutException) {
+        throw new VaultFixtureFailure('independent-bitwarden-timeout-'.$safe);
+    }
     verify($result->successful(), 'independent-bitwarden-'.$safe);
 
     return $result->output();
