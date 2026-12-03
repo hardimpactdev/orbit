@@ -279,6 +279,13 @@ async fn record_retry(
     let now = laravel::time::Timestamp::now();
     let at = now.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string();
     let retry = json!({"id": uuid::Uuid::new_v4().to_string(), "node_id": caller, "request_id": request_id, "requested_at": at});
+    // PHP stores the empty map as [] after forgetting the failed retry.
+    if state["launch_retry_requests"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+    {
+        state["launch_retry_requests"] = json!({});
+    }
     state["launch_retry_requests"][target] = retry.clone();
     state["launch_last_retry"][target] = retry;
 

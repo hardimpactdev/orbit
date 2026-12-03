@@ -17,6 +17,8 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 
 Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
 
+For [Conn launch admission](/reference/conn#durable-launches-v1), Rust checks automatic Node converge Operations in the same SQLite transaction that records the launch. The private worker reads automatic converge waits from the Gateway's existing Laravel cache. If that read fails, the Gateway returns HTTP `503 operation.node_admission_unavailable` before recording the launch.
+
 ## Preference-only Metrics exporter Operations in the development spike
 
 For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement.

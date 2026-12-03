@@ -21,13 +21,20 @@ use crate::activity_http::{
     Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond,
 };
 use crate::credential_admission::{self, conn};
+use crate::node_work_admission::{self, Work};
 use input::{Input, Target};
 
 const KIND: &str = "conn.launch";
 const CHILDREN: &str = r#"{"conn.launch_inspect":1,"conn.launch_dispatch":1,"instance.create":1,"instance.wake":1,"instance.start":1,"instance.complete":1,"instance.sleep":1,"instance.destroy":1}"#;
 
-/// The Instance family owns the checks for admitting a new clone from a Project default.
+/// Shared Instance and Node checks used by launch admission and retry.
 trait InstanceAdmission {
+    fn check_node_work(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        work: Work<'_>,
+    ) -> impl Future<Output = laravel::Result<Option<Answer>>> + Send;
+
     fn ready_default(
         &self,
         tx: &mut AnyTransaction<'_>,
@@ -48,6 +55,14 @@ trait InstanceAdmission {
 struct SharedInstanceAdmission;
 
 impl InstanceAdmission for SharedInstanceAdmission {
+    async fn check_node_work(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        work: Work<'_>,
+    ) -> laravel::Result<Option<Answer>> {
+        node_work_admission::check(tx, work).await
+    }
+
     async fn ready_default(
         &self,
         tx: &mut AnyTransaction<'_>,
@@ -396,6 +411,18 @@ async fn record(
         }
     };
 
+    let work = Work {
+        kind: KIND,
+        node: instance.node_id,
+        input: &operation_input,
+        parent: None,
+        caller: caller.id,
+        request_id,
+    };
+    if let Some(refusal) = readiness.check_node_work(&mut tx, work).await? {
+        return Ok(refusal);
+    }
+
     let now = crate::engine::now();
     let inserted = tx.query("insert into operations (operation_version, child_versions, kind, target_type, target_id, node_id,
         input, state, status, sequence, attempts, triggered_by, request_id, idempotency_key,
@@ -462,9 +489,27 @@ mod tests {
 
     struct ReadyDefault {
         calls: AtomicUsize,
+        node: i64,
     }
 
     impl InstanceAdmission for ReadyDefault {
+        async fn check_node_work(
+            &self,
+            tx: &mut AnyTransaction<'_>,
+            work: Work<'_>,
+        ) -> laravel::Result<Option<Answer>> {
+            node_work_admission::check_with_wait(tx, work, async |nodes| {
+                Ok(nodes
+                    .iter()
+                    .map(|&node_id| node_work_admission::Wait {
+                        node_id,
+                        holders: None,
+                    })
+                    .collect())
+            })
+            .await
+        }
+
         async fn ready_default(
             &self,
             _: &mut AnyTransaction<'_>,
@@ -474,7 +519,10 @@ mod tests {
             assert_eq!(caller.id, 17);
             assert_eq!(project, 2);
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(Ok(Instance { id: 3, node_id: 17 }))
+            Ok(Ok(Instance {
+                id: 3,
+                node_id: self.node,
+            }))
         }
 
         async fn development_retry_unit(
@@ -490,12 +538,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn new_launch_uses_instance_readiness_and_replays_without_activity() -> laravel::Result<()>
-    {
-        let file = tempfile::NamedTempFile::new()?;
+    fn application(file: &tempfile::NamedTempFile) -> laravel::Application {
         let url = format!("sqlite://{}", file.path().display());
-        let application = laravel::Application::configure()
+        laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .with_config(move |config, _| {
                 config.database.add_connection(
@@ -503,44 +548,61 @@ mod tests {
                     laravel::config::database::ConnectionConfig::new(url),
                 );
             })
-            .create();
-        application.scope(async || {
+            .create()
+    }
+
+    async fn seed_database() -> laravel::Result<()> {
+        let db = gateway_db()?;
+        for sql in [
+            "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+            "insert into nodes values (17,'device','10.44.0.17','active')",
+            "create table node_roles (node_id integer, role text, status text)",
+            "insert into node_roles values (17,'gateway','active')",
+            "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+            "insert into settings values ('gateway', 0, 'extension.conn.enabled', '1', 0)",
+            "create table projects (id integer primary key, default_branch text)",
+            "insert into projects values (2, 'main')",
+            "create table instances (id integer primary key, project_id integer, name text, node_id integer, status text)",
+            "insert into instances values (4,2,'owned-clone',17,'source_resolved')",
+            "create table conn_environments (id integer primary key, instance_id integer, node_id integer, environment_id text)",
+            "insert into conn_environments values (3,4,17,'owned-environment')",
+            "create table processes (id integer primary key, owner_type text, owner_id integer, status text, source_definition_id text)",
+            "insert into processes values (8,'instance',4,'failed','875bda62-dc3d-4706-89f2-4a855d35bd43')",
+            "create table process_definitions (id text primary key, project_id integer, environments text)",
+            "insert into process_definitions values ('875bda62-dc3d-4706-89f2-4a855d35bd43',2,'[\"development\"]')",
+            "create table conn_profile_bindings (node_id integer, conn_profile_id integer)",
+            "insert into conn_profile_bindings values (17,6)",
+            "create table operations (id integer primary key, operation_version integer, child_versions text, kind text,
+                target_type text, target_id integer, node_id integer, input text, state text, status text, sequence integer,
+                attempts integer, triggered_by text, request_id text, idempotency_key text, idempotency_fingerprint text,
+                created_at text, updated_at text, started_at text, finished_at text, current_step text, failed_step text,
+                error_code text, result text, cancel_requested_at text, lock_key text, parent_operation_id integer)",
+            "create index operations_kind_node_id_status_created_at_index
+                on operations(kind, node_id, status, created_at)",
+            "create unique index operations_lock_key_unique on operations(lock_key)",
+            "create index operations_error_code_index on operations(error_code)",
+            "create table conn_launch_intents (operation_id integer primary key, request text)",
+            "create table activity_log (id integer primary key)",
+        ] {
+            db.query(sql).statement().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_launch_uses_instance_readiness_and_replays_without_activity() -> laravel::Result<()>
+    {
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
+            seed_database().await?;
             let db = gateway_db()?;
-            for sql in [
-                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
-                "insert into nodes values (17,'device','10.44.0.17','active')",
-                "create table node_roles (node_id integer, role text, status text)",
-                "insert into node_roles values (17,'gateway','active')",
-                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
-                "create table projects (id integer primary key, default_branch text)",
-                "insert into projects values (2, 'main')",
-                "create table instances (id integer primary key, project_id integer, name text, node_id integer, status text)",
-                "insert into instances values (4,2,'owned-clone',17,'source_resolved')",
-                "create table conn_environments (id integer primary key, instance_id integer, node_id integer, environment_id text)",
-                "insert into conn_environments values (3,4,17,'owned-environment')",
-                "create table processes (id integer primary key, owner_type text, owner_id integer, status text, source_definition_id text)",
-                "insert into processes values (8,'instance',4,'failed','875bda62-dc3d-4706-89f2-4a855d35bd43')",
-                "create table process_definitions (id text primary key, project_id integer, environments text)",
-                "insert into process_definitions values ('875bda62-dc3d-4706-89f2-4a855d35bd43',2,'[\"development\"]')",
-                "create table conn_profile_bindings (node_id integer, conn_profile_id integer)",
-                "insert into conn_profile_bindings values (17,6)",
-                "create table operations (id integer primary key, operation_version integer, child_versions text, kind text,
-                    target_type text, target_id integer, node_id integer, input text, state text, status text, sequence integer,
-                    attempts integer, triggered_by text, request_id text, idempotency_key text, idempotency_fingerprint text,
-                    created_at text, updated_at text, started_at text, finished_at text, current_step text, failed_step text,
-                    error_code text, result text, cancel_requested_at text)",
-                "create table conn_launch_intents (operation_id integer primary key, request text)",
-                "create table activity_log (id integer primary key)",
-            ] {
-                db.query(sql).statement().await?;
-            }
             let mut headers = HeaderMap::new();
             headers.insert("idempotency-key", "1afb1368-dd62-4824-9408-c60df1216451".parse().unwrap());
             let bytes = br#"{"expected_profile_id":6,"expected_node_id":17,"project_id":2,"prompt":"first message",
                 "target":{"kind":"new","name":"new-thread"},"source":"mobile",
                 "command_id":"1afb1368-dd62-4824-9408-c60df1216452","thread_id":"1afb1368-dd62-4824-9408-c60df1216453",
                 "message_id":"1afb1368-dd62-4824-9408-c60df1216454"}"#;
-            let readiness = ReadyDefault {calls: AtomicUsize::new(0)};
+            let readiness = ReadyDefault {calls: AtomicUsize::new(0), node: 17};
             let caller = NodeRow {id: 17, name: "device".into()};
             let peer = "10.44.0.17:0".parse().unwrap();
             let admit = |fingerprint: &str| {
@@ -606,6 +668,117 @@ mod tests {
             db.query("update processes set status = 'removing' where id = 8").statement().await?;
             let ((_, removed, _), _) = admit("fingerprint").await?;
             assert_eq!(removed["data"]["actions"]["retry_application"]["available"], true);
+
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn new_launch_refuses_automatic_convergence_before_recording() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
+            seed_database().await?;
+            let db = gateway_db()?;
+            db.query("insert into nodes values (24, 'serving', '10.44.0.24', 'active')")
+                .statement().await?;
+            db.query(r#"insert into operations (id, kind, target_type, target_id, node_id, input, status, sequence, attempts)
+                values (11, 'node.converge', 'node', 24, 24, '{"_converge":{"intent":{"automatic":true}}}', 'running', 1, 0),
+                    (12, 'node.converge', 'node', 24, 24, '{"_converge":{"intent":{"automatic":false}}}', 'running', 1, 0)"#)
+                .statement().await?;
+            let readiness = ReadyDefault {calls: AtomicUsize::new(0), node: 24};
+            let caller = NodeRow {id: 17, name: "device".into()};
+            let admit = async || {
+                let mut created = None;
+                let answer = record(
+                    "10.44.0.17:0".parse().unwrap(),
+                    &caller,
+                    Input {
+                        launch: "1afb1368-dd62-4824-9408-c60df1216451".into(),
+                        caller: 17,
+                        profile: 6,
+                        project: 2,
+                        workspace: None,
+                        target: Target::New("new-thread".into()),
+                        source: "mobile".into(),
+                        private_request: String::new(),
+                        model_selection_bytes: 0,
+                    },
+                    Sealed {request: "test ciphertext".into(), fingerprint: "test fingerprint".into()},
+                    "11111111-2222-4333-8444-555555555555",
+                    &readiness,
+                    &mut created,
+                ).await?;
+                Ok::<_, laravel::Error>((answer, created))
+            };
+
+            let ((status, body, _), created) = admit().await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], "operation.target_busy");
+            assert_eq!(body["error"]["details"]["operation_ids"], json!([11]));
+            assert_eq!(created, None);
+            assert_eq!(db.query("select count(*) from operations where kind = 'conn.launch'").scalar::<i64>().await?, Some(0));
+            assert_eq!(db.query("select count(*) from conn_launch_intents").scalar::<i64>().await?, Some(0));
+
+            db.query("update operations set status = 'succeeded' where id = 11").statement().await?;
+            let ((status, admitted, _), created) = admit().await?;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(created, admitted["data"]["id"].as_i64());
+            assert_eq!(admitted["data"]["target_node_id"], 24);
+
+            db.query(r#"insert into operations (id, kind, target_type, target_id, node_id, input, status, sequence, attempts)
+                values (20, 'node.converge', 'node', 24, 24, '{"_converge":{"intent":{"automatic":true}}}', 'running', 1, 0)"#)
+                .statement().await?;
+            let ((status, replay, _), created) = admit().await?;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(created, None);
+            assert_eq!(replay, admitted);
+
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn launch_can_retry_again_after_php_clears_the_failed_request() -> laravel::Result<()> {
+        use laravel::axum::{body::to_bytes, extract::Path};
+
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
+            seed_database().await?;
+            let db = gateway_db()?;
+            db.query(r#"insert into operations (id, kind, target_type, target_id, node_id, input,
+                state, status, sequence, attempts, error_code)
+                values (1, 'conn.launch', 'conn_profile', 6, 17, '{}',
+                    '{"launch_phase":"needs_retry"}', 'waiting', 2, 1, 'operation.target_busy')"#)
+                .statement().await?;
+
+            let retry = || control::retry(
+                ConnectInfo("10.44.0.17:0".parse().unwrap()),
+                Path("1".into()),
+                HeaderMap::new(),
+                Bytes::from_static(br#"{"target":"launch"}"#),
+            );
+            let first = retry().await;
+            assert_eq!(first.status(), StatusCode::ACCEPTED);
+            let first_id = db.query("select json_extract(state, '$.launch_last_retry.launch.id') from operations where id = 1")
+                .scalar::<String>().await?.unwrap();
+
+            // ConnLaunchState forgets the failed request. PHP encodes the remaining empty map as [].
+            db.query("update operations set error_code = 'operation.target_busy', state = json_set(state,
+                '$.launch_phase', 'needs_retry', '$.launch_retry_requests', json('[]')) where id = 1")
+                .statement().await?;
+
+            let second = retry().await;
+            assert_eq!(second.status(), StatusCode::ACCEPTED);
+            let body = to_bytes(second.into_body(), 64 * 1024).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(reply["data"]["phase"], "preparing");
+            assert!(reply["data"]["error_code"].is_null());
+            let state: String = db.query("select state from operations where id = 1").scalar().await?.unwrap();
+            let state: serde_json::Value = serde_json::from_str(&state)?;
+            let second_request = &state["launch_retry_requests"]["launch"];
+            assert_ne!(second_request["id"], first_id);
+            assert!(second_request["id"].is_string());
+            assert_eq!(state["launch_last_retry"]["launch"], *second_request);
 
             Ok(())
         }).await

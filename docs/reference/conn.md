@@ -237,6 +237,8 @@ If a user deletes a clone while `instance.complete` is running, Conn admits `ins
 
 Durable launches (`POST /api/v1/conn/launches`, `GET /api/v1/conn/launches`, `GET /api/v1/conn/launches/{launch}`, `cancel`, `retry`) coordinate waking or creating a container Instance, preparing its T3 server, and delivering the first user message (with `model_selection` capped at 16,384 bytes) under one durable Gateway record.
 
+A new launch returns HTTP `409 operation.target_busy` before recording the launch if automatic convergence is holding or waiting for the target Node. Replaying a launch that was already recorded returns its current snapshot.
+
 Launches pin child Operation versions at admission, never lock the parent synchronously from inside a child's terminal transaction, and recover missed settlements inside `ReconcileSwampOperations`. Conflicting scope edits return `409 conn.launch_scope_changed`; retrying or cancelling after handoff commits returns `409 conn.launch_handoff_committed`.
 
 ## Push notifications
