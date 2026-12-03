@@ -179,6 +179,8 @@ actions! {
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
+    /// Read one Linux bridge qualified by its local IPv4 and optional interface index.
+    BridgeLinkRead = "bridge.link.read", Host, Node, read_only;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
     /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.

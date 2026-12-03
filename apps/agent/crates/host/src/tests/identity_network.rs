@@ -3,6 +3,52 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crypto_box::{aead::OsRng, SecretKey};
 
 #[test]
+fn bridge_link_read_qualifies_the_exact_local_identity() {
+    let system = Fake::new();
+    system.answers.replace(vec![("/usr/sbin/ip", r#"[{
+        "ifname":"br0","ifindex":42,"linkinfo":{"info_kind":"bridge"},
+        "addr_info":[{"family":"inet","local":"10.0.0.2"},{"family":"inet","local":"10.0.0.3"}]
+    }]"#.to_owned())]);
+    let input = json!({"interface":"br0","address":"10.0.0.3","ifindex":42});
+    let result = bridge_link_read(&system, &input).expect("matching bridge");
+    assert_eq!(serde_json::to_value(result).expect("answer"), input);
+    assert_eq!(system.ran.borrow().as_slice(), &[
+        ["/usr/sbin/ip", "-json", "-details", "-4", "address", "show", "dev", "br0"].map(str::to_owned)
+    ]);
+
+    for different in [
+        json!({"interface":"br0","address":"10.0.0.4"}),
+        json!({"interface":"br0","address":"10.0.0.3","ifindex":41}),
+        json!({"interface":"br1","address":"10.0.0.3"}),
+    ] {
+        assert_eq!(bridge_link_read(&system, &different).expect_err("identity mismatch").code, "bridge.link_mismatch");
+    }
+
+    system.answers.replace(vec![("/usr/sbin/ip", r#"[{
+        "ifname":"br0","ifindex":42,"linkinfo":{"info_kind":"veth"},
+        "addr_info":[{"family":"inet","local":"10.0.0.3"}]
+    }]"#.to_owned())]);
+    assert_eq!(bridge_link_read(&system, &input).expect_err("wrong link kind").code, "bridge.link_mismatch");
+
+    system.answers.replace(vec![("/usr/sbin/ip", "[]".to_owned())]);
+    assert_eq!(bridge_link_read(&system, &input).expect_err("missing link").code, "bridge.link_read_failed");
+}
+
+#[test]
+fn bridge_link_read_refuses_invalid_orders_before_ip() {
+    let system = Fake::new();
+    for invalid in [
+        json!({"interface":"--help","address":"10.0.0.3"}),
+        json!({"interface":"br0","address":"0.0.0.0"}),
+        json!({"interface":"br0","address":"10.0.0.3","ifindex":0}),
+        json!({"interface":"br0","address":"10.0.0.3","extra":true}),
+    ] {
+        assert!(bridge_link_read(&system, &invalid).is_err());
+    }
+    assert!(system.ran.borrow().is_empty());
+}
+
+#[test]
 fn authorized_key_preserves_options_comments_unmanaged_bytes_and_mode() {
     let system = Fake::new();
     let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();

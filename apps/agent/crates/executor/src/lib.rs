@@ -84,6 +84,7 @@ impl Run for Families {
             Action::AptPlan => host(order, orbit_executor_host::apt_plan, apt_plan_output),
             Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
+            Action::BridgeLinkRead => host(order, orbit_executor_host::bridge_link_read, json),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),

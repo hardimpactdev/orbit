@@ -27,6 +27,7 @@ final readonly class ExecutorOrderSigner
         'apt.plan',
         'archive.pack',
         'archive.unpack',
+        'bridge.link.read',
         'ca.trust.ensure',
         'cgroup.busy.read',
         'config.apply',
