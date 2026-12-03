@@ -241,7 +241,13 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
-    if !public_write && !public_websocket {
+    let public_database_user = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == axum::http::Method::POST
+        && path
+            .strip_prefix("/api/v1/database-connections/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(connection, action)| !connection.is_empty() && action == "users");
+    if !public_write && !public_websocket && !public_database_user {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

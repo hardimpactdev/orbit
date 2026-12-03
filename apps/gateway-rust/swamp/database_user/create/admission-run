@@ -1,0 +1,67 @@
+#!/bin/bash
+# Runs against the ordinary PHP front controller on a throwaway SQLite database.
+set -euo pipefail
+umask 077
+proof=$(cd -- "$(dirname -- "$0")" && pwd)
+gateway=$HOME/orbit/apps/gateway
+dir=$(mktemp -d "$proof/run.XXXXXX")
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -rf -- "$dir"
+}
+trap cleanup EXIT
+export DB_CONNECTION=sqlite DB_DATABASE="$dir/gateway.sqlite"
+export APP_ENV=testing APP_DEBUG=false APP_CONFIG_CACHE="$dir/config.php" CACHE_STORE=array
+export APP_PACKAGES_CACHE="$dir/packages.php" APP_SERVICES_CACHE="$dir/services.php"
+export APP_ROUTES_CACHE="$dir/routes.php" APP_EVENTS_CACHE="$dir/events.php"
+export LARAVEL_STORAGE_PATH="$dir/storage" ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export APP_KEY="base64:$(openssl rand -base64 32)"
+mkdir -p "$dir/storage"/{logs,framework/{cache,views,sessions}}
+touch "$DB_DATABASE"
+php "$gateway/artisan" migrate --force --no-interaction >"$dir/migrate.log" 2>&1 || { echo "Disposable schema could not migrate" >&2; exit 1; }
+php "$proof/admission-seed.php" "$gateway" >"$dir/seed.log" 2>&1
+grep -qx "Database user seed ready" "$dir/seed.log" || { echo "Disposable seed failed" >&2; exit 1; }
+read -r nats_port php_port < <(python3 - <<'PY'
+import socket
+with socket.socket() as a, socket.socket() as b:
+    for s in (a, b):
+        s.bind(("127.0.0.1", 0))
+    print(a.getsockname()[1], b.getsockname()[1])
+PY
+)
+export SPIKE_NATS_URL="nats://127.0.0.1:$nats_port" SPIKE_NATIVE_DB="$dir/native.sqlite"
+export ORBIT_RUST_ENGINE_SOCKET="$dir/worker.sock" ORBIT_RUST_SOCKET="$dir/listener.sock"
+export ORBIT_RUST_FAMILIES=database_user
+export SPIKE_NATS_SEED_FILE="$dir/nats.seed"
+php -r '
+require $argv[1]."/vendor/autoload.php";
+$class = \App\Infrastructure\Engine\NatsCredentials::class;
+$seed = $class::userSeed($class::newSeed(), "proof");
+file_put_contents($argv[2]."/nats.seed", $seed);
+file_put_contents($argv[2]."/nats.conf", "authorization { users: [ { nkey: ".$class::publicKey($seed)." } ] }\n");
+' "$gateway" "$dir"
+"$proof/nats-server" -c "$dir/nats.conf" -a 127.0.0.1 -p "$nats_port" -js -sd "$dir/jetstream" >"$dir/nats.log" 2>&1 &
+pids+=("$!")
+"$proof/orbit-gateway" engine:worker >"$dir/worker.log" 2>&1 &
+pids+=("$!")
+env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+    "$proof/orbit-gateway" serve >"$dir/listener.log" 2>&1 &
+pids+=("$!")
+for _ in {1..100}; do test -S "$ORBIT_RUST_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" && break; sleep .1; done
+test -S "$ORBIT_RUST_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" || { echo "Rust fixture did not start" >&2; exit 1; }
+export PROOF_GATEWAY="$gateway" PROOF_ROUTE_MIDDLEWARE="$proof/RouteRustFamily.php"
+cat >"$dir/router.php" <<'PHP'
+<?php
+$gateway = getenv('PROOF_GATEWAY');
+require $gateway.'/vendor/autoload.php';
+require getenv('PROOF_ROUTE_MIDDLEWARE');
+require $gateway.'/public/index.php';
+PHP
+cd "$gateway"
+php -S "127.0.0.1:$php_port" -t public "$dir/router.php" >"$dir/php.log" 2>&1 &
+pids+=("$!")
+for _ in {1..100}; do curl --noproxy '*' -fsS "http://127.0.0.1:$php_port/up" >/dev/null 2>&1 && break; sleep .1; done
+curl --noproxy '*' -fsS "http://127.0.0.1:$php_port/up" >/dev/null
+python3 "$proof/admission-probe.py" "http://127.0.0.1:$php_port" "$DB_DATABASE"

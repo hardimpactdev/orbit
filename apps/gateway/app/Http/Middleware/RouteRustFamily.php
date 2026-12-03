@@ -60,6 +60,7 @@ final readonly class RouteRustFamily
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
+            'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
         ],
     ];

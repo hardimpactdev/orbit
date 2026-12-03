@@ -1,0 +1,34 @@
+id: 927b90df-3b73-4736-9f7c-6035af6d6ef3
+name: database-user-admission-pass-through
+version: 1
+description: Exercise credential admission through the ordinary Gateway and its MCP dispatcher.
+inputs:
+  type: object
+  properties:
+    stage:
+      type: string
+      pattern: '^/home/orbit/fam-data-proof-[a-f0-9]{12}$'
+  required: [stage]
+jobs:
+  - name: admission
+    steps:
+      - name: observe
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: database-user-admission-proof
+          methodName: execute
+          inputs:
+            env:
+              STAGE: '${{ inputs.stage }}'
+            run: 'bash "$STAGE/admission-run"'
+      - name: check
+        dependsOn:
+          - step: observe
+            condition: {type: succeeded}
+        task:
+          type: assert
+          expr: >-
+            steps.observe.outputs.stdout.contains('"verified": true')
+          message: The PHP entry point admitted and replayed the two Rust Operations with redacted Activity.
+          severity: high
