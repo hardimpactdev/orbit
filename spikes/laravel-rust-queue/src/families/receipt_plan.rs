@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
 use super::core_ops::schedule_run;
+use super::fleet::{cli_converge, conn_server_rollout, rollout};
+use super::gateway::release;
 
 use crate::{
     activity_http::gateway_db,
@@ -34,7 +36,7 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
     };
-    let exact = spec["expect"].as_object().is_some_and(|fields| {
+    let exact = (spec["expect"] == true && value.is_object()) || spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
             if matches!(key.as_str(), "execute" | "execute_owner") {
                 let mask = if key == "execute_owner" { 0o100 } else { 0o111 };
@@ -130,6 +132,11 @@ fn cleanup_only(spec: &Value) -> bool {
     spec["cleanup_only"] == true || spec["only_before"].is_string()
 }
 
+fn skip_failed_conn_server_node(step: &StepRow, steps: &[StepRow], cleanup: bool) -> bool {
+    step.status == "pending" && !cleanup
+        && steps.iter().any(|other| other.node_id == step.node_id && other.status == "failed")
+}
+
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     loop {
         let work = {
@@ -170,13 +177,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let timed_out = state["engine"]["deadline_ms"]
                 .as_i64()
                 .is_some_and(|at| now >= at);
+            let conn_rollout = row.kind == conn_server_rollout::KIND;
             let stop = timed_out
                 || row.cancel_requested_at.is_some()
-                || steps
-                    .iter()
-                    .any(|step| step.status == "failed" && step.optional == 0);
+                || (!conn_rollout && steps.iter().any(|step| step.status == "failed" && step.optional == 0));
             let conn_restart = row.kind == restart::KIND;
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
+            let fleet_rollout = row.kind == rollout::KIND;
+            let fleet_cli = row.kind == cli_converge::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 if let Some(switch) = spec(step)["rollback_from"].as_str() {
@@ -186,10 +194,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         });
                 }
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
-                    steps
-                        .iter()
-                        .any(|other| other.name == parent && (other.status == "done"
-                            || (spec(step)["cleanup_published"] == true && other.first_order_expires_ms.is_some())))
+                    steps.iter().any(|other| {
+                        other.name == parent
+                            && (other.status == "done"
+                                || (spec(step)["cleanup_published"] == true && other.first_order_expires_ms.is_some())
+                                || (spec(step)["cleanup_after_failed_write"] == true
+                                    && other.status == "failed"
+                                    && other.first_order_expires_ms.is_some()))
+                    })
                 }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
                     steps
                         .iter()
@@ -219,13 +231,41 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         }
                 }),
             };
+            if fleet_rollout || fleet_cli {
+                let ending = waiting.is_none() && stop;
+                let by = if ending && timed_out {
+                    Some("operation.timed_out")
+                } else if ending && row.cancel_requested_at.is_some() {
+                    Some("operation.cancelled")
+                } else {
+                    None
+                };
+                if fleet_rollout {
+                    rollout::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+                } else {
+                    cli_converge::checkpoint(&mut tx, &row, &mut state, &steps, by).await?;
+                }
+            }
             let work = if let Some(step) = next {
+                if conn_rollout && skip_failed_conn_server_node(step, &steps, cleanup(step)) {
+                    engine::step_update(&mut tx, step.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    tx.commit().await?;
+                    continue;
+                }
+                if fleet_rollout && !rollout::admit_node(&mut tx, &row, step).await? {
+                    tx.commit().await?;
+                    continue;
+                }
                 let spec = spec(step);
                 let power = super::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state)
                     && step.name == "power-transition"
                     && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
                     && row.lock_key.as_deref() == Some(format!("instance:{}", step.target).as_str())
                     && spec["target"] == step.target;
+                if fleet_cli && !cli_converge::admit_node(&mut tx, &row, step, spec).await? {
+                    tx.commit().await?;
+                    continue;
+                }
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
                     || (!power && step.target != step.node_id.to_string())
@@ -287,6 +327,41 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     };
                     spec["input"] = input;
                 }
+                if row.kind == conn_server_rollout::KIND && step.action == "http.probe" {
+                    spec["conn_server_health"] = json!(true);
+                }
+                if fleet_rollout || fleet_cli {
+                    let prepared = if fleet_rollout {
+                        rollout::prepare(&mut spec, step, &steps)
+                    } else {
+                        cli_converge::prepare(&mut spec, step, &steps)
+                    };
+                    match prepared {
+                        Some(true) => {}
+                        Some(false) => {
+                            engine::step_update(
+                                &mut tx,
+                                step.id,
+                                "status='skipped', done_ms=?",
+                                vec![json!(now)],
+                            )
+                            .await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                        None => {
+                            engine::step_update(
+                                &mut tx,
+                                step.id,
+                                "status='failed', done_ms=?, error_code='engine.evidence_mismatch'",
+                                vec![json!(now)],
+                            )
+                            .await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                    }
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -326,6 +401,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         spec,
                         conn_restart,
                         schedule_probe,
+                        row.kind == release::KIND,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
@@ -336,7 +412,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         || spec(step)["rollback_from"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed" && spec(step)["ignore_failure"] != true);
+                    let failed = steps.iter().find(|step| {
+                        step.status == "failed" && spec(step)["ignore_failure"] != true && (!fleet_rollout || step.optional == 0)
+                    });
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
@@ -353,9 +431,12 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                             .await?;
                         }
                     }
+                    let retained_refusal = row.kind == release::KIND
+                        && !stop && completed && release::refusal(&row, &steps);
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" }
-                            else if row.cancel_requested_at.is_some() { "cancelled" } else if failed.is_some() && settled.is_none() { "failed" } else { "succeeded" },
+                            else if row.cancel_requested_at.is_some() { "cancelled" } else if row.kind == release::KIND || (failed.is_some() && settled.is_none()) { "failed" } else { "succeeded" },
+                        "retained_refusal": retained_refusal,
                         "timed_out": timed_out,
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
@@ -374,7 +455,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, schedule_probe, fence)) = work else {
+        let Some((step, spec, conn_restart, schedule_probe, retained_release, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -390,14 +471,14 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart, schedule_probe).await? {
+            if !read(id, &step, &spec, conn_restart, schedule_probe, retained_release).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedule_probe: Option<(bool, bool)>) -> laravel::Result<bool> {
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedule_probe: Option<(bool, bool)>, retained_release: bool) -> laravel::Result<bool> {
     let schedule = if conn_restart && step.name == "label" {
         "label-watchdog"
     } else {
@@ -426,9 +507,22 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
                 let (closing, expired) = schedule_probe.unwrap_or_default();
                 schedule_run::observation(line, spec, closing, expired)
             }
+            Ok(Some(line)) if spec["conn_server_health"] == true && line["status"] == "output" => {
+                let version = line["stdout"].as_str().and_then(conn_server_rollout::observed_version);
+                Some(match version {
+                    Some(version) => receipt_bound::Receipt::Done(version),
+                    None => receipt_bound::Receipt::Failed { code: "conn_server.health_unreachable".into() },
+                })
+            }
             Ok(Some(line))
                 if line["status"] == "output"
-                    && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
+                    && line["stdout"].as_str().is_some_and(|s| {
+                        if retained_release && spec["expect"].as_array().is_some_and(Vec::is_empty) {
+                            release::evidence(spec, s)
+                        } else {
+                            evidence(spec, s)
+                        }
+                    }) =>
             {
                 let output = if spec["capture"] == true {
                     line["stdout"].as_str().unwrap_or_default().to_owned()
@@ -437,8 +531,12 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
                 };
                 Some(receipt_bound::Receipt::Done(output))
             }
-            Ok(Some(_)) => Some(receipt_bound::Receipt::Failed {
-                code: "engine.evidence_mismatch".into(),
+            Ok(Some(line)) => Some(receipt_bound::Receipt::Failed {
+                code: if step.action == "archive.member.read" && line["code"] == "archive.hash_mismatch" {
+                    "conn_server.hash_mismatch"
+                } else {
+                    "engine.evidence_mismatch"
+                }.into(),
             }),
             _ => None,
         }
@@ -527,7 +625,11 @@ fn mutation_result(
         identity,
         if output { "output" } else { "applied" },
         |stdout| {
-            if spec["receipt_expect"]["restart_receipt"] == true {
+            if spec["fleet_rollout"] == true {
+                (step.action == "systemd.unit.restart"
+                    || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
+                    && rollout::mutation_evidence(step, steps, stdout)
+            } else if spec["receipt_expect"]["restart_receipt"] == true {
                 restart::guard(steps).is_ok_and(|guard| {
                     restart::restart_evidence(stdout, &guard["expect_invocation"])
                 })
@@ -539,6 +641,8 @@ fn mutation_result(
                 schedule_run::stop_evidence(stdout, &spec["input"], invocation.as_ref().and_then(|value| value["invocation_id"].as_str()))
             } else {
                 evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
+                    && (spec["download_changes"] != true || serde_json::from_str::<Value>(stdout)
+                        .is_ok_and(|data| matches!(data["changes"].as_u64(), Some(0 | 1))))
             }
         },
     );
@@ -665,6 +769,18 @@ mod tests {
         let prepared = prepare(&spec, &next, &[first]).unwrap().unwrap();
         assert!(evidence(&prepared, r#"{"active_state":"active","n_restarts":2}"#));
         assert!(!evidence(&prepared, r#"{"active_state":"active","n_restarts":3}"#));
+    }
+
+    #[test]
+    fn conn_server_dry_run_keeps_cleanup_and_later_nodes_after_failure() {
+        let mut failed = step(1, "1-download", None);
+        failed.status = "failed".into();
+        let same = step(2, "1-unit", None);
+        let mut later = step(3, "2-current", None);
+        later.node_id = 2;
+        assert!(skip_failed_conn_server_node(&same, &[failed.clone()], false));
+        assert!(!skip_failed_conn_server_node(&same, &[failed.clone()], true));
+        assert!(!skip_failed_conn_server_node(&later, &[failed], false));
     }
 
     #[test]

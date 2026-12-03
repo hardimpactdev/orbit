@@ -301,11 +301,11 @@ struct DnsHook {
     domains: Vec<String>,
 }
 
-/// Replaces the managed split-DNS hook of the existing Orbit peer, under the native peer writer lock.
+/// Ensures the managed split-DNS hook of the existing Orbit peer, under the native peer writer lock.
 ///
 /// # Errors
 ///
-/// Refuses invalid policy, an unrelated live key, pending recovery, a stale digest or a missing or ambiguous hook.
+/// Refuses invalid policy, an unrelated live key, pending recovery, a stale digest or a missing Interface section or ambiguous hook.
 pub fn wireguard_dns_hook_ensure(
     system: &impl System,
     input: &serde_json::Value,
@@ -346,7 +346,7 @@ pub fn wireguard_dns_hook_ensure(
         "path": configuration,
         "state": "present",
         "line": hook,
-        "existing": {"section": "Interface", "prefix": DNS_HOOK_PREFIX},
+        "existing": {"section": "Interface", "prefix": DNS_HOOK_PREFIX, "insert_if_missing": true},
         "from_sha256": from_sha256,
     }))
 }

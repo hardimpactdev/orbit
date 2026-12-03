@@ -141,6 +141,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `apt.index_refresh` | Refresh the configured APT sources or one system source list. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
@@ -167,6 +168,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
 | `docker.volume.read` | Observe one named Docker volume and verify its ownership labels | Built; [its contract](#the-docker-family) | Read-only volume verification |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
+| `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
 | `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
@@ -257,6 +259,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
 | `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
 | `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
@@ -528,6 +531,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `metadata`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
+| `archive.member.read` | `archive`, `sha256`, and exact relative `member` | Verifies the pinned gzip tar archive and returns `{"member", "sha256"}` for one regular member. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
@@ -639,7 +643,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
 | `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Returns `rcode` as `NOERROR` or `NXDOMAIN` and `authoritative` from the DNS AA flag. The `matches` field is true for a single direct A or AAAA answer with the requested name and address. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
-| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and replaces the single managed hook in the interface section. Preserves other bytes and file metadata. |
+| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and updates the managed hook or inserts it after the Interface header (feature `wireguard.dns_hook.insert`). Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
@@ -840,6 +844,8 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 #### An archive
+
+`archive.member.read` checks the digest before scanning. It bounds the compressed input to 128 MiB, expanded data to 256 MiB and the scan to 4096 entries. It accepts GNU long names up to 4096 bytes and refuses duplicate matches or other extended tar metadata.
 
 `archive.unpack` makes one directory from one local archive. The required inputs are `archive`, `sha256`, `destination` and `format`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Invalid inputs fail with `host.input_invalid` before any write.
 
@@ -1319,9 +1325,13 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 #### Download an immutable file
 
-`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits.
+`executable.inspect` takes an absolute `path`, a non-root `user` and an alphanumeric `banner` label. It runs only `--version` and `self-update --help` without privilege elevation. Each probe has a one-second timeout and a 16 KiB output limit. The receipt contains a bounded version token or null, whether the version line was the entire trimmed version output, and whether help succeeded.
 
-The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+For `file.ensure` with `state: link`, the optional `expected` guard accepts `{"state":"absent"}` or `{"state":"symlink","sha256":"…"}` (feature `file.ensure_expected_link`). Read the stored target digest with `file.read` and `link_revision: true`. The caller holds its publication lease across these orders. The executor verifies the revision, atomically renames a sibling link with the requested ownership, and checks the published link. An already matching link reports zero changes.
+
+`file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename.
+
+The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits. The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
 `file.executable.version` takes absolute `path` and `working_directory`, a SHA-256 digest, positive numeric `uid` and `gid`, a typed `probe`, a `version` string and `seconds` from 1 to 10. The probe is one of `long_version` (`--version`), `short_version` (`-V`), `version_subcommand` (`version`) or `help` (`--help`). Nodes advertise `file.executable.version_typed_probe` for this input contract.
 
@@ -1343,10 +1353,12 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
-| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. | Refused |
+| `line` and `existing` | Uses the guarded section edit described below. | Refused |
 | `line` and `first_key` | Requires `from_sha256` and UTF-8. Replaces the first line whose first whitespace-delimited field is `first_key`, or prepends `line` if there is no match. A changed file uses LF endings and a final newline. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
+
+A guarded section edit matches one literal `existing.prefix` inside the single named `existing.section`. It requires `from_sha256` and a line with the same prefix. A Node reporting `file.line.ensure_section_insert` can accept `existing.insert_if_missing` to insert the line immediately after the section header.
 
 A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
 
@@ -1387,7 +1399,7 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 `resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
 
-`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to replace the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions.
+`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to persist the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions and `wireguard.dns_hook.insert`.
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 
@@ -1626,6 +1638,8 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 #### systemd.unit.read and restart parity
 
+`systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property over the system bus and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
+
 `systemd.unit.executable.read` reads an active service on the Node. It hashes the executable through a held procfs process directory, then checks the unit invocation, MainPID and executable identity again. The optional expected invocation must be 32 lowercase hexadecimal characters with at least one nonzero digit. The reply contains the digest and identity fields. Invalid input fails with `host.input_invalid`. An inactive, unreadable, changing or oversized executable, or an expired read, fails with `unit.executable_unreadable`.
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
@@ -1783,6 +1797,8 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
 | `file.line.ensure_first_key` | `file.line.ensure` | `first_key` replaces the first match or prepends a missing line |
 | `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
+| `file.line.ensure_section_insert` | `file.line.ensure` | `existing.insert_if_missing` inserts after the section header |
+| `wireguard.dns_hook.insert` | `wireguard.dns_hook.ensure` | Inserts a missing DNS hook after the Interface header |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |

@@ -104,7 +104,10 @@ final readonly class RustReceiptPlan
         }
         $after = [];
         foreach ($steps as $name => $spec) {
-            $node = isset($spec['node']) ? ValidatedData::integer($spec['node']) : $operation->node_id;
+            $node = $spec['node'] ?? $operation->node_id;
+            if (! is_int($node)) {
+                throw new RuntimeException('engine.plan_mismatch');
+            }
             $steps[$name]['node'] = $node;
             OperationEngineStep::query()->create([
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $node,

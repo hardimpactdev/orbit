@@ -70,6 +70,7 @@ mod private_file;
 mod wireguard;
 mod download;
 mod file_version;
+mod executable;
 mod file;
 mod file_stat;
 mod fs;
@@ -157,7 +158,7 @@ pub use account::{account_read, Account};
 pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
-pub use archive::{archive_pack, archive_unpack, Packed};
+pub use archive::{archive_member_read, archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use config::config_apply;
@@ -181,13 +182,14 @@ pub use json::json_ensure;
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
+pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
-pub use unit_executable::unit_executable_read;
+pub use unit_executable::{unit_exec_start_read, unit_executable_read};
 pub use unit_parity::{unit_read, Attempt};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
 pub use unit_transient_launch::{transient_exec_identity, transient_exec_start};
@@ -822,6 +824,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
         (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing", "file.line.ensure_first_key"]),
+        (5, "file.line.ensure", &["file.line.ensure_section_insert"]),
+        (5, "wireguard.dns_hook.ensure", &["wireguard.dns_hook.insert"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
         (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
@@ -843,6 +847,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_resolve"]),
         (5, "file.executable.version", &["file.executable.version_typed_probe"]),
         (5, "archive.unpack", &["archive.unpack_owner"]),
+        (5, "file.ensure", &["file.ensure_expected_link"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages", "apt.index_refresh_all_sources"]),
         (5, "apt.apply", &["apt.apply_local_archive"]),

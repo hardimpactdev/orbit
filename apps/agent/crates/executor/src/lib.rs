@@ -84,6 +84,7 @@ impl Run for Families {
             Action::AptIndexRefresh => host(order, orbit_executor_host::apt_index_refresh, applied),
             Action::AptManagerVersion => host(order, orbit_executor_host::apt_manager_version, json),
             Action::AptPlan => host(order, orbit_executor_host::apt_plan, apt_plan_output),
+            Action::ArchiveMemberRead => host(order, orbit_executor_host::archive_member_read, output),
             Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
@@ -112,6 +113,7 @@ impl Run for Families {
             Action::DockerVolumeRead => orbit_executor_docker::volume_read(order.input())
                 .map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::ExecutableInspect => host(order, orbit_executor_host::executable_inspect, json),
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
             Action::FileDownloadEnsure => host(order, orbit_executor_host::download_ensure, json),
@@ -218,6 +220,7 @@ impl Run for Families {
             Action::SystemdTransientExecStart => transient_start(order, &|_| Err("no journal".to_owned())),
             Action::SystemdTransientExecStop => host(order, orbit_executor_host::transient_exec_stop, json),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
+            Action::SystemdUnitExecStartRead => host(order, orbit_executor_host::unit_exec_start_read, output),
             Action::SystemdUnitExecutableRead => host(order, orbit_executor_host::unit_executable_read, output),
             Action::SystemdUnitFailedList => host(order, orbit_executor_host::unit_failed_list, json),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),

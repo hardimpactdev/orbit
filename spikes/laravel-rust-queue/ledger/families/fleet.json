@@ -3,9 +3,7 @@
   "family": "fleet",
   "operations": {
     "fleet.cli_converge": {
-      "blockers": [
-        "Needs disposable eligible CI fixtures, pinned artifact and fixture driver."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -18,36 +16,32 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Fixed unprivileged CLI version and self-update-help inspection",
-          "Guarded atomic symlink publication",
-          "Cross-writer CLI publication lease"
+        "commit": "b05e601bf13cd9235538429aabd809fac5df8399",
+        "missing_primitives": [],
+        "rust_modules": [
+          "src/families/fleet/cli_converge.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "fleet.cli_converge",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "cli-converge-versioned-profile",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/evidence/paired-versioned-profile.json",
+          "notes": "Both persistent Swamp legs used public admission on fresh disposable CI Nodes, verified ordered unchanged/converged outcomes and matching CLI/profile state, and left zero fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "e7e0e7e7-5f2d-4c73-90ca-b2e5b4b06b34",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:28:37Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/cli_converge/proof.yaml"
         }
       ]
     },
     "fleet.conn_server_rollout": {
-      "blockers": [
-        "Needs an enrolled disposable Conn Server fixture and fixture driver."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -60,28 +54,26 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Bounded archive member listing",
-          "Typed loaded ExecStart/address evidence",
-          "Qualified bounded direct health JSON identity/version evidence"
+        "commit": "8a1a50f132",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/fleet/conn_server_rollout.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "fleet.conn_server_rollout",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-linux-explicit-dry-run",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/paired-linux-dry-run.json",
+          "notes": "Both public admissions verified the pinned Linux archive, checked and observed Conn Server 0.6.3, and preserved the current release and service invocation. Signed Rust receipts and zero leftovers were verified.",
+          "php_vs_rust_parity": true,
+          "run_id": "c740a802-8ff7-464e-9940-328648561285",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:35:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/proof.yaml"
         }
       ]
@@ -131,6 +123,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T19:24:59Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof-rust.yaml"
+        },
+        {
+          "case_id": "fleet-peer-dns-missing-hook-pair",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/evidence/paired-missing-hook.json",
+          "notes": "Both owners inserted the missing hook, preserved unrelated bytes, matched live DNS, and verified zero leftovers. Stock rejected overlap and Rust settled five first-send steps.",
+          "php_vs_rust_parity": true,
+          "run_id": "988cc8f6-84fc-4bc6-9b0d-72b66952fbed",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:30:00Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/peer_dns/proof-rust.yaml"
         }
       ]
     },
@@ -169,14 +171,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T21:34:18Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/proof.yaml"
+        },
+        {
+          "case_id": "held-boot-assessment-recheck",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/held-boot-assessment-recheck.json",
+          "notes": "Both live owners preserved ordered held/not-due results, UTC due time, and boot and service identities. Observed zero mutation orders and zero fixture leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "bf5d218f-75aa-400a-810e-9eba0c2cbf65",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:46:14Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/proof.yaml"
         }
       ]
     },
     "fleet.rollout": {
-      "blockers": [
-        "Needs a verified serving release, two eligible observer-only Nodes and fixture driver.",
-        "Running executable digest and digest-checked artifact replacement landed in a528afbab4. PHP admission and settlement, Rust worker and live paired proof remain outstanding."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -189,26 +198,26 @@
       },
       "family": "fleet",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Cross-writer publication lease"
+        "commit": "9442004aa2e02e460b04ddd388b9e5fc520c331f",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/fleet/rollout.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "fleet.rollout",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "observer-delivery-in-order",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/validation.json",
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/evidence/observer-delivery-in-order.json",
+          "notes": "Rust source dc08612b6e matched stock proof 099828c3-f344-4135-b224-98db7efc1de7. Both verified ordered results, one and zero restarts, unchanged CLI/profile/converge state and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "538b7161-881b-4467-9ade-6feb0791a9a2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:53:30Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/rollout/proof.yaml"
         }
       ]
@@ -216,5 +225,5 @@
   },
   "owner_instance": "mig-instance-fleet",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:49:27Z"
+  "updated_at": "2026-12-02T22:53:30Z"
 }

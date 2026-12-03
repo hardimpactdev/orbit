@@ -51,18 +51,20 @@ export ORBIT_GATEWAY_RELEASE_LOCK_HELD=1
 # Keep the host generation fenced across separate reads and Gateway settlement,
 # including after a process exit.
 refusal=$journal/retained-refusal
+publication=$journal/publication
 case "$phase" in
   retained-refusal-acquire|retained-refusal-release)
     [[ $# == 2 ]] || exit 64
     record=$1 live=$2
     [[ $record =~ ^[1-9][0-9]*$ && $live =~ ^[a-f0-9]{40}$ && $live != "$sha" ]] || exit 64
+    if [[ $phase == retained-refusal-release && ! -e $refusal && ! -L $refusal ]]; then exit 0; fi
     # Match the entire retained generation and the journal markers that stock
     # recovery would act on. Stale or partially staged handovers are unqualified.
-    for marker in operation operation.next rollback rollback.next prep-owed reconcile; do
+    for marker in operation operation.next rollback rollback.next prep-owed reconcile publication; do
       [[ ! -e $journal/$marker && ! -L $journal/$marker ]] || exit 1
     done
     jq -e --arg live "$live" --arg old "$sha" \
-      '.live == $live and .old == $old and (.earlier // "") == ""' "$inventory" >/dev/null
+      '.live == $live and .old == $old and .earlier == null and .pending == null' "$inventory" >/dev/null
     digest=$(sha256sum < "$inventory")
     identity="r2 $operation $record $live $sha ${digest%% *}"
     if [[ -e $refusal || -L $refusal ]]; then
@@ -73,7 +75,20 @@ case "$phase" in
       fi
       exit 0
     fi
-    if [[ $phase == retained-refusal-release ]]; then exit 0; fi
+    # The stock cleanup would park an owned preparer or remove built-<operation>.
+    # A failed Incus read supplies no evidence that either is absent.
+    incus_cli=(incus --force-local --project orbit-releases)
+    preparation=$("${incus_cli[@]}" list prepare-gateway --format json)
+    jq -e --arg op "$operation" '
+      type == "array" and all(.[];
+        (.name | type) == "string" and
+        (.name != "prepare-gateway" or ((.config | type) == "object" and
+          .config["user.orbit.release.operation"] != $op)))' <<< "$preparation" >/dev/null
+    if jq -e 'any(.[]; .name == "prepare-gateway")' <<< "$preparation" >/dev/null; then
+      snapshots=$("${incus_cli[@]}" snapshot list prepare-gateway --format json)
+      jq -e --arg name "built-$operation" '
+        type == "array" and all(.[]; (.name | type) == "string" and .name != $name)' <<< "$snapshots" >/dev/null
+    fi
     install -d -m 0700 "$journal"
     tmp=$(mktemp "$journal/.retained-refusal.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
@@ -84,6 +99,35 @@ case "$phase" in
     exit 0
     ;;
 esac
+# The old check did not keep a lease. Reject old workflow definitions on
+# an adopted host once this dispatcher is installed.
+if [[ $phase == check-load ]]; then
+  echo 'Install the Gateway load workflow that holds a publication lease' >&2
+  exit 1
+fi
+
+# Hold publication across the remote checkout, grants and reload. The
+# workflow run ID prevents a second run of the same Operation releasing it.
+if [[ $phase == begin-load || $phase == end-load ]]; then
+  [[ $# == 2 && $1 =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ &&
+    ( $2 == true || $2 == false ) ]] || exit 64
+  load_identity="$operation $sha $1 $2"
+  if [[ -e $publication || -L $publication ]]; then
+    [[ ! -L $publication && -f $publication && $(cat "$publication") == "$load_identity" ]] || {
+      echo 'Another run owns Gateway workflow publication' >&2; exit 1;
+    }
+    if [[ $phase == end-load ]]; then
+      rm -- "$publication"
+      sync -f "$journal"
+    fi
+    exit 0
+  fi
+  if [[ $phase == end-load ]]; then exit 0; fi
+elif [[ -e $publication || -L $publication ]]; then
+  echo 'A Swamp run owns Gateway workflow publication' >&2
+  exit 1
+fi
+
 if [[ -e $refusal || -L $refusal ]]; then
   echo 'A retained Gateway refusal owns this release generation' >&2
   exit 1
@@ -104,7 +148,7 @@ if [[ -f $lease ]]; then
   case "$phase" in
     reconcile-idle|reconcile-begin|reconcile-verify|swamp-credentials)
       [[ $(cat "$lease") == "$operation $sha" ]] || { echo 'Another reconciliation owns the lease' >&2; exit 1; } ;;
-    switch|recover|build|build-checked|check-load)
+    switch|recover|build|build-checked)
       echo 'The serving workflows are being reconciled. See gateway-recovery for interrupted runs.' >&2; exit 1 ;;
   esac
 fi
@@ -115,9 +159,9 @@ case "$phase" in
     echo 'gateway.release_phase_retired: roll back to the stopped old release through the journaled switch, or finish it with --recover' >&2
     exit 1
     ;;
-  reconcile-begin|reconcile-idle|reconcile-verify|build|build-checked|check-recovery|check-load)
+  reconcile-begin|reconcile-idle|reconcile-verify|build|build-checked|check-recovery|begin-load)
     [[ ! -e $journal/operation ]] || { echo 'Finish the interrupted Gateway handover with --recover first' >&2; exit 1; }
-    if [[ $phase != check-load || -f $inventory ]]; then check_recovery; fi
+    check_recovery
     ;;
   switch|recover|start-horizon|quiesce|retire)
     check_recovery
@@ -134,7 +178,24 @@ case "$phase" in
 esac
 # The native workflow uses the checked entry points so an older installed
 # dispatcher refuses before Build or Load can change the target.
-if [[ $phase == check-recovery || $phase == check-load || $phase == prune || $phase == prune-pending ]]; then exit 0; fi
+if [[ $phase == begin-load ]]; then
+  if [[ $2 == true ]]; then
+    [[ -f $lease && $(cat "$lease") == "$operation $sha" &&
+      $(jq -er '.live' "$inventory") == "$sha" ]] || exit 1
+    bash <(git -c safe.directory="$repo" -C "$repo" show "$sha:$script") public-ready "$sha" "$operation"
+  else
+    [[ ! -e $lease && ! -L $lease ]] || exit 1
+  fi
+  install -d -m 0700 "$journal"
+  tmp=$(mktemp "$journal/.publication.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n' "$load_identity" > "$tmp"
+  sync -f "$tmp"
+  mv -fT -- "$tmp" "$publication"
+  sync -f "$journal"
+  exit 0
+fi
+if [[ $phase == check-recovery || $phase == prune || $phase == prune-pending ]]; then exit 0; fi
 # Reconcile the exact serving container through its existing read-only checks.
 # Never resume, build or hand over a release when the caller asks to recover definitions.
 if [[ $phase == reconcile-idle || $phase == reconcile-begin || $phase == reconcile-verify ]]; then

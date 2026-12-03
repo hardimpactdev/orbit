@@ -4,10 +4,10 @@ description: "How the Gateway runs an Operation kind as an event-driven state ma
 covers:
   - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation,RustInstanceAdmission,RustInstanceSettlement}.php,Domain/Tasks/TaskSyncEngineFlow.php}
   - apps/gateway/app/Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php}
-  - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
+  - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes,2027_04_03_000003_create_fleet_publication_leases}.php
   - apps/gateway/database/migrations/{2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts},2027_04_03_000100_create_rust_cluster_router_unset_notices}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
+  - spikes/laravel-rust-queue/{src/families/{fleet/{rollout,cli_converge}.rs,core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -19,6 +19,8 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
 
 ## Preference-only Metrics exporter Operations in the development spike
+
+For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement.
 
 Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
 
@@ -48,7 +50,9 @@ Before selecting the Rust owner for an APT mutation, the Gateway requires a sign
 
 The `conn.environment_renew` plan binds the Instance's recorded server program, guest account and environment ID to one signed session issue. The worker recovers a lost reply using the same step identity and executor journal. The Gateway verifies the sealed credential against the admitted server, replaces the stored session for the admitted revision, and then admits cleanup of the older Gateway sessions.
 
-Set `ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns` to opt in to signed peer DNS reconciliation. PHP admits the same public request, checks the live key, configuration digest, and public resolution, and binds the plan under the peer fence. Rust applies the hook, marker, and live policy in order, then checks uncached private and public resolution. PHP projects the same server and domains as stock.
+Set `ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns` to opt in to signed peer DNS reconciliation. PHP admits the same public request, checks the live key, configuration digest, and public resolution, and binds the plan under the peer fence. A per-peer process lock covers remote qualification and synchronous repair. The database records ownership through terminal settlement for admitted Operations. Rust applies the hook, marker, and live policy in order, then checks uncached private and public resolution. PHP projects the same server and domains as stock.
+
+Set `ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge` and list the qualified Linux CI Node IDs in `ORBIT_RUST_FLEET_CLI_NODES` to opt in to manual Fleet CLI convergence. PHP selects the worker for the whole admitted fleet plan. Every installing Node must advertise executable inspection, guarded link publication, and pinned file download. The worker takes the same per-Node publication lease as Fleet Rollout and Node converge. It verifies the active CLI and the root profile before committing each Node result and releasing its lease. PHP projects the ordered rows from the bound worker.
 
 The scoped Node plans bind the `node:<id>` lock during PHP admission. Rekey sends the private file write and agent restart, then checks the agent and credential independently. Converge binds five reads after every saved mutation-phase digest matches. Both use the stock terminal projection. [Node agent and Converge](/reference/node-agent#agent-secret)
 

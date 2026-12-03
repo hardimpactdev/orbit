@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "Gateway Release launch failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+export PATH="$base/bin:$PATH"
+export HOME=/home/orbit SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config"
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 DENO_DIR="$SWAMP_HOME/deno-cache"
+mkdir "$SWAMP_CONFIG_DIR" "$base/repo" "$base/keys" "$base/orbit" "$base/driver-repo" "$SWAMP_HOME"
+cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+cd "$base/driver-repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/driver-init.log" 2>&1
+cp "$base/proof.yaml" workflows/workflow-stock-gateway-release.yaml
+swamp workflow validate stock-gateway-release --json >"$base/validate.log" 2>&1
+if [[ $(<"$base/owner") == stock-php ]]; then
+    cd "$base/repo"
+    swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+    cp -a "$base/source/swamp/"{ansible,extensions,manifest.yaml,proof,scripts} .
+    for workflow in production-release production-release-activate operation-gateway-swamp-load; do
+        cp "$base/source/swamp/workflows/workflow-$workflow.yaml" workflows/
+    done
+    cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
+    sed -i '/^trustedCollectives:/d' .swamp.yaml
+    printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+    mkdir -p grants
+    php -r '
+        require $argv[1]."/apps/gateway/vendor/autoload.php";
+        foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[1]."/swamp") as $path => $data) {
+            file_put_contents($path, $data);
+        }
+    ' "$base/source"
+    swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+    for name in serve-driver user-run user-read worker-access; do
+        case "$name" in
+            serve-driver) principal=user:nckrtl ;;
+            user-run) principal=user:orbit-gateway ;;
+            user-read) principal=user:orbit-gateway-read ;;
+            worker-access) principal=worker:gateway-release ;;
+        esac
+        swamp access token mint "$name" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
+        swamp access token reveal "$name" --json | jq -er .token >"$base/$name.token"
+    done
+    swamp worker token create gateway-release-worker --duration 1d --json | jq -er .token >"$base/enrollment.token"
+else
+    cd "$base/source/apps/gateway"
+    php "$base/bus.php" keys "$base"
+fi
+exec sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" <<'INNER'
+set -eu
+base=$1
+mount --make-rprivate /
+mount -t tmpfs -o mode=1777 release-tmp /tmp
+mount -t tmpfs -o mode=0755 release-run /run
+mount -t tmpfs -o mode=0755 release-etc /etc/orbit
+install -d -m 0755 /etc/orbit/swamp-role-worker
+install -m 0600 -o orbit -g orbit "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
+install -d -m 0755 -o orbit -g orbit /run/orbit
+mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" release-ssh /home/orbit/.ssh
+install -m 0600 -o orbit -g orbit "$base/known_hosts" /home/orbit/.ssh/known_hosts
+printf '127.0.0.1 localhost swamp.orbit\n192.0.2.1 gateway.orbit\n' >"$base/hosts"
+mount --bind "$base/hosts" /etc/hosts
+ip l set lo up
+ip addr add 192.0.2.1/32 dev lo
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+readlink /proc/self/ns/net | runuser -u orbit -- tee "$base/net-namespace" >/dev/null
+exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" \
+    SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+    DENO_DIR="$base/swamp-home/deno-cache" PATH="/opt/orbit/ansible/venv/bin:$PATH" bash "$base/runtime" "$base"
+INNER

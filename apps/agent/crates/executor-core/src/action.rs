@@ -177,6 +177,8 @@ actions! {
     AptManagerVersion = "apt.manager_version", Host, Node, read_only;
     /// Read the APT candidate and simulated transaction for one Debian package. Its target is the Node.
     AptPlan = "apt.plan", Host, Node, read_only;
+    /// Read one exact regular member of a digest-pinned gzip tar archive.
+    ArchiveMemberRead = "archive.member.read", Host, Node, read_only;
     /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
@@ -233,6 +235,8 @@ actions! {
     DockerVolumeRead = "docker.volume.read", Docker, Node, read_only;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Inspect a named executable using fixed version and self-update help probes.
+    ExecutableInspect = "executable.inspect", Host, Node, read_only;
     /// Publish one file at a vacant name. Its target is the Node.
     FileCreateIfAbsent = "file.create_if_absent", Host, Node, fenced;
     /// Delete one plain file matching a digest. Its target is the Node.
@@ -460,6 +464,8 @@ actions! {
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// Read the loaded service program and one numeric address argument.
+    SystemdUnitExecStartRead = "systemd.unit.exec_start.read", Host, Node, read_only;
     /// Read the digest of one active service's MainPID executable, bound to its invocation.
     SystemdUnitExecutableRead = "systemd.unit.executable.read", Host, Node, read_only;
     /// List failed units from the local system manager within a time and size budget.

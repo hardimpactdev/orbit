@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "gateway",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T02:02:19Z",
+  "commit": "de1e2041da9dff8a5a371ab2dfa281e929f01b5a",
+  "blocking_findings": [],
+  "notes": "Reviewed retained rollback refusal parity, fencing, secret custody, and genuine paired Swamp evidence. Follow-up approved the added refusal and lease lifecycle tests."
+}

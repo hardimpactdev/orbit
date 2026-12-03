@@ -213,7 +213,7 @@ pub fn transient_exec_start(
     }
 }
 
-fn manager(
+pub(super) fn manager(
     budget: Duration,
     invoke: impl AsyncFnOnce(zbus::Connection) -> Result<(), zbus::Error>,
 ) -> Result<(), Failure> {
@@ -233,6 +233,16 @@ fn manager(
         .map_err(|_| unconfirmed())?
         .map_err(|_| unconfirmed())
     })
+}
+
+pub(super) async fn manager_proxy(connection: &zbus::Connection) -> Result<zbus::Proxy<'_>, zbus::Error> {
+    zbus::Proxy::new(
+        connection,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    )
+    .await
 }
 
 fn valid_identifier(value: &str) -> bool {

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Qualify the stock guard against real Incus releases in a private host layout.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+fixture=mf-$(openssl rand -hex 12)
+project=orbit-releases
+incus() { sudo -n /usr/bin/incus --force-local "$@"; }
+disk() { df -P "$@" | awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) bad=1 } END { exit bad }'; }
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 420 9
+disk /home/agent/cargo-target /srv/inner-pool
+incus exec nested-gateway -- df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+base=$(mktemp -d "/home/agent/$fixture.XXXXXXXX")
+owns_project=0
+owned=()
+cleanup() {
+    local status=$? failed=0 listing name
+    trap - EXIT INT TERM
+    set +e
+    for name in "${owned[@]}"; do
+        listing=$(incus --project "$project" list "$name" -c n --format csv) || { failed=1; continue; }
+        if [[ $listing == "$name" ]]; then incus --project "$project" delete "$name" --force >/dev/null || failed=1; fi
+        listing=$(incus --project "$project" list "$name" -c n --format csv) || failed=1
+        [[ -z $listing ]] || failed=1
+        listing=$(incus --project "$project" storage volume list inner -c n --format csv) || failed=1
+        if grep -Fxq "$name" <<<"$listing"; then failed=1; fi
+    done
+    if (( owns_project )); then
+        incus project delete "$project" >/dev/null || failed=1
+        listing=$(incus project list --format json) || failed=1
+        jq -e --arg project "$project" 'all(.[]; .name != $project)' <<<"$listing" >/dev/null || failed=1
+    fi
+    sudo -n rm -rf -- "$base" || failed=1
+    [[ ! -e $base ]] || failed=1
+    if (( failed )); then
+        printf 'Fixture cleanup unconfirmed for %s\n' "$fixture" >&2
+        exit 1
+    fi
+    printf 'leftovers=0\n'
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+source "$here/stopped-old-layout"
+provision_layout
+disk /home/agent/cargo-target /srv/inner-pool
+observe() {
+    incus --project "$project" list --format json | jq -ce --arg old "gateway-${old:0:12}" --arg live "$live_name" '
+        sort_by(.name) | select(length == 2 and any(.[]; .name == $live and .status == "Running")
+           and any(.[]; .name == $old and .status == "Stopped" and .config["boot.autostart"] == "false"))
+        | map({name,status,config})'
+}
+observe >"$base/before"
+sudo -n unshare --mount --propagation private bash -s "$base" "$repo" "$old" "$live" <<'HOST'
+set -euo pipefail
+base=$1 repo=$2 old=$3 live=$4
+mount --bind "$base/home" /home/orbit
+mount --bind "$base/journal" /var/lib/orbit
+phase=$repo/bin/gateway-release-phase
+git -c safe.directory=/home/orbit/shared/orbit.git -C /home/orbit/shared/orbit.git \
+    cat-file -e "$old:swamp/workflows/workflow-production-release-activate.yaml"
+expected="gateway.release_recovery_incompatible: $old lacks container rollback protocol 4 or later in swamp/workflows/workflow-production-release-activate.yaml"
+status=0
+output=$("$phase" check-recovery "$old" 1 2>&1) || status=$?
+[[ $status == 1 && $output == "$expected" ]]
+status=0
+output=$("$phase" build-checked "$old" 1 true '{}' true 2>&1) || status=$?
+[[ $status == 1 && $output == "$expected" ]]
+"$phase" park-preparation "$old" 1
+"$phase" release-unused "$old" 1
+[[ ! -e /var/lib/orbit/gateway-release-switch ]]
+"$phase" retained-refusal-acquire "$old" 2 1 "$live"
+[[ -f /var/lib/orbit/gateway-release-switch/retained-refusal ]]
+"$phase" retained-refusal-release "$old" 2 1 "$live"
+[[ -z $(find /var/lib/orbit/gateway-release-switch -mindepth 1 -print -quit) ]]
+HOST
+observe >"$base/after"
+cmp -s "$base/before" "$base/after"
+printf 'retained_incompatible_and_stopped\n'

@@ -1,14 +1,22 @@
-# Stock PHP proof for gateway.release
+# Gateway Release stopped-old refusal proof
 
-This Swamp scaffold requires a fixture driver at `/home/orbit/mig-instance-fleet-proof/bin/gateway-release` in the disposable nested Gateway. The driver and live fixture are pending.
+`run-pair` runs the same Swamp assertions for two fresh fixtures. The stock leg archives PHP, Swamp and the release dispatcher at `f9f06d2cb1917ed750371897a5805e0af5b797fe`. The candidate leg archives the current commit and enables the `gateway.release` receipt plan for the fixture's old SHA. Each fixture starts a private Gateway with a new SQLite database and an authorized peer. The stock leg starts a separate Swamp service and enrolled release worker. The candidate runs the Rust worker and signed executor with Host, Incus and Git enabled.
 
-Qualify a disposable isolated adopted container release layout with stable live, stopped old, pinned old mirror missing protocol 4 and empty handover/preparation journals. Use a fresh fixture name with the prefix `mf-` and 24 random hex characters. The driver takes that name and a stage. Validate the name before using it. Create a private run directory, separate Gateway database and only run-owned resources. Record ownership before each creation so cleanup can run after partial setup. Verify the pinned PHP build and stock worker before admission.
+The qualifier and paired runner share the two-release provisioning. The live Incus candidate runs a distro sentinel with a revision marker and the old candidate stays stopped. The serving PHP process uses the same inventory bytes in the private nested Gateway network namespace. A second mount namespace holds the dispatcher, mirror, journal and executor's CA path. The executor checks the private Gateway HTTPS endpoint from that namespace. The old commit contains the compatible controller and an activation workflow marked protocol 3.
 
-- `create` provisions the fixture. `before` checks the preconditions independently of the Gateway.
-- `request` sends one ordinary authorized `POST /api/v1/gateway/releases/<id>/rollback` to the disposable Gateway, with a fresh idempotency key where supported. Save the returned identity privately. `terminal` polls only that identity under a deadline shorter than Swamp's step timeout.
-- `observe` checks the actual host and Gateway effects. Emit one exact assertion token per line only after its corresponding check succeeds. Keep raw HTTP, SSH, workflow output and all credentials out of Swamp stdout and stderr.
-- `cleanup` is idempotent and removes only run-owned resources, including the private database and temporary credentials. Verify absence independently and emit exactly `leftovers=0`. Use an outer exit trap to invoke cleanup after an interrupted Swamp run.
+From a checkout containing the paired runner, with the nested fleet provisioned:
 
-Coordinate with the parent before shared fleet mutation. Hold `/run/lock/mig-instance-fleet-proof.lock` on the outer container across setup, run and cleanup. Keep disk use below 80% in both containers. Set `CARGO_TARGET_DIR=/home/agent/cargo-target` for builds. Persist only sanitized scenario, run, step, observations, timings and cleanup evidence.
+```bash
+export PATH=/home/agent/.cargo/bin:$PATH
+export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+df -P . "$CARGO_TARGET_DIR" /srv/inner-pool
+(cd apps/agent && cargo build --locked -p orbit-executor --bin orbit-executor)
+(cd spikes/laravel-rust-queue && cargo build --locked --bin orbit-gateway-laravel-rust-queue)
+spikes/laravel-rust-queue/swamp/gateway/release/run-pair "$nats_archive"
+```
 
-The stock nested Gateway checkout has no adopted container release layout. Qualify an isolated release fixture before enabling this case. Verify that native failure detail preserves the specific refusal and that PHP publishes it on the release record.
+Set `nats_archive` to the absolute path of the original NATS Server 2.15.2 Linux amd64 release archive. The runner checks its hash. It uses the installed nested Swamp and Caddy, the Club API key, the pulled extensions and matching PHP vendor trees from `nested-gateway`. The `inner` Incus pool must contain `nested-app-dev` and the `orbit-releases` project name must be vacant. The runner holds `/run/lock/mig-instance-fleet-proof.lock` across both legs and checks both filesystems against the 75% limit.
+
+Each leg checks the exact stock dispatcher refusal before admission. It submits one rollback through the ordinary PHP HTTP endpoint, checks the linked release record and polls the admitted Operation. It verifies the terminal `Build the release` failure and release record's prepare code, then checks the inventory, running unit, old container, journal and database. The native leg checks Swamp history and the Rust leg checks the completed signed reads. Swamp runs unconditional cleanup and the outer runner verifies teardown independently before printing each sanitized summary.
+
+To rerun only the host guard qualification, use `spikes/laravel-rust-queue/swamp/gateway/release/check-stopped-old` while the nested fleet proof lock is free.

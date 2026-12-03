@@ -190,3 +190,133 @@ mod tests {
         assert!(hash(&b"abc"[..], 3, Instant::now()).is_err());
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecStartInput {
+    unit: String,
+    address_option: String,
+    budget_ms: u64,
+}
+
+/// Read the loaded single command's program path and its named numeric address argument.
+///
+/// # Errors
+///
+/// Refuses invalid input, unreadable units and commands outside the simple single-command format.
+pub fn unit_exec_start_read(_system: &impl System, input: &Value) -> Result<String, Failure> {
+    let input: ExecStartInput = crate::parse(input)?;
+    if !crate::unit_once::plain(&input.unit)
+        || !input.unit.ends_with(".service")
+        || !(1..=20_000).contains(&input.budget_ms)
+        || !input.address_option.strip_prefix("--").is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(invalid("unit exec start read"));
+    }
+    let failure = |detail| Failure::new("unit.exec_start_unreadable", detail);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| failure("system bus runtime unavailable"))?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_millis(input.budget_ms), async {
+                use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Proxy};
+
+                let connection =
+                    zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
+                        .map_err(|_| failure("invalid system bus address"))?
+                        .build()
+                        .await
+                        .map_err(|_| failure("system bus connection failed"))?;
+                let manager = crate::unit_transient_launch::manager_proxy(&connection)
+                    .await
+                    .map_err(|_| failure("systemd manager unavailable"))?;
+                let path: OwnedObjectPath = manager
+                    .call("GetUnit", &(input.unit.as_str(),))
+                    .await
+                    .map_err(|_| failure("loaded unit lookup failed"))?;
+                let service = zbus::proxy::Builder::<Proxy<'_>>::new(&connection)
+                    .destination("org.freedesktop.systemd1")
+                    .and_then(|builder| builder.path(path.as_str()))
+                    .and_then(|builder| builder.interface("org.freedesktop.systemd1.Service"))
+                    .map_err(|_| failure("invalid loaded service path"))?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .map_err(|_| failure("loaded service unavailable"))?;
+
+                // systemd's ExecStart property has signature a(sasbttttuii).
+                type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+                let commands: Vec<Command> = service
+                    .get_property("ExecStart")
+                    .await
+                    .map_err(|_| failure("loaded ExecStart property unreadable"))?;
+                let [(program, args, ..)] = commands.as_slice() else {
+                    return Err(failure("expected one loaded command"));
+                };
+                let address = exec_start_address(program, args, &input.address_option)
+                    .ok_or_else(|| failure("expected one numeric address in the loaded command"))?;
+                Ok(json!({"program": program, "address": address}).to_string())
+            })
+            .await
+        })
+        .map_err(|_| failure("system bus read expired"))?
+}
+
+fn exec_start_address(program: &str, args: &[String], option: &str) -> Option<std::net::IpAddr> {
+    let mut args = args.iter().map(String::as_str);
+    if !crate::absolute(program) || program.len() > 4096 || args.next()? != program {
+        return None;
+    }
+
+    let mut address = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let value = if arg == option {
+            Some(args.next()?)
+        } else {
+            arg.split_once('=')
+                .filter(|(name, _)| *name == option)
+                .map(|(_, value)| value)
+        };
+        if let Some(value) = value {
+            if address.is_some() {
+                return None;
+            }
+            address = Some(value.parse().ok()?);
+        }
+    }
+    address
+}
+
+#[cfg(test)]
+mod exec_start_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_one_explicit_numeric_address_and_rejects_ambiguous_commands() {
+        let read = |args: &[&str]| {
+            let args = std::iter::once("/bin/server")
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            exec_start_address("/bin/server", &args, "--host").map(|address| address.to_string())
+        };
+        assert_eq!(
+            read(&["--host", "127.0.0.1", "--token=secret"]).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(read(&["--host=::1"]).as_deref(), Some("::1"));
+        assert_eq!(read(&["--host", "localhost"]), None);
+        assert_eq!(read(&["--host=::1", "--host=127.0.0.1"]), None);
+        assert_eq!(read(&["--token=secret --host=127.0.0.1"]), None);
+    }
+}

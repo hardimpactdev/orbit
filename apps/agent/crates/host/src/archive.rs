@@ -3040,3 +3040,94 @@ impl Drop for SwapArchive {
 #[cfg(test)]
 #[path = "archive_tests.rs"]
 mod archive_tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberRead {
+    archive: String,
+    sha256: String,
+    member: String,
+}
+
+/// List one exact regular member in a bounded, digest-pinned gzip tar archive.
+///
+/// # Errors
+///
+/// Refuses invalid input, digest mismatch, unsupported archive metadata and missing or ambiguous members.
+pub fn archive_member_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<String, Failure> {
+    const COMPRESSED_LIMIT: u64 = 128 << 20;
+    const EXPANDED_LIMIT: u64 = 256 << 20;
+    let input: MemberRead = parse(input)?;
+    if !absolute(&input.archive)
+        || !DIGEST.is_match(&input.sha256)
+        || input.member.len() > 255
+        || input.member.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(invalid("archive member read"));
+    }
+    let failure = || Failure::new("archive.member_unreadable", "archive member could not be verified");
+    let (parent, name, _) = open_parent(&system.path(&input.archive)).map_err(|_| failure())?;
+    let file = open_archive_at(&parent, &name).map_err(|_| failure())?;
+    let mut bytes = Vec::new();
+    file.take(COMPRESSED_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| failure())?;
+    if bytes.len() as u64 > COMPRESSED_LIMIT {
+        return Err(failure());
+    }
+    if crate::sha256(&bytes) != input.sha256 {
+        return Err(Failure::new("archive.hash_mismatch", "archive digest differs"));
+    }
+
+    let mut expanded = flate2::read::MultiGzDecoder::new(bytes.as_slice()).take(EXPANDED_LIMIT + 1);
+    let mut archive = tar::Archive::new(&mut expanded);
+    let mut found = false;
+    let mut long_name = None;
+    for (index, entry) in archive
+        .entries()
+        .map_err(|_| failure())?
+        .raw(true)
+        .enumerate()
+    {
+        let mut entry = entry.map_err(|_| failure())?;
+        let kind = entry.header().entry_type();
+        if index >= 4096 {
+            return Err(failure());
+        }
+        if kind.is_gnu_longname() {
+            if long_name.is_some()
+                || entry.path_bytes().as_ref() != b"././@LongLink"
+                || !(2..=4097).contains(&entry.size())
+            {
+                return Err(failure());
+            }
+            let mut path = Vec::new();
+            entry.read_to_end(&mut path).map_err(|_| failure())?;
+            if path.pop() != Some(0) || path.contains(&0) {
+                return Err(failure());
+            }
+            long_name = Some(path);
+            continue;
+        }
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+            return Err(failure());
+        }
+        let path = long_name
+            .take()
+            .map_or_else(|| entry.path_bytes(), std::borrow::Cow::Owned);
+        if path == input.member.as_bytes() {
+            if found || !kind.is_file() {
+                return Err(failure());
+            }
+            found = true;
+        }
+    }
+
+    // Consume the remainder to validate gzip trailers and enforce the total expansion limit.
+    io::copy(&mut expanded, &mut io::sink()).map_err(|_| failure())?;
+    if !found || long_name.is_some() || expanded.limit() == 0 {
+        return Err(failure());
+    }
+    Ok(serde_json::json!({"member": input.member, "sha256": input.sha256}).to_string())
+}

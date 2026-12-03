@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "Gateway Release runtime failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+export PATH="$base/bin:$PATH"
+owner=$(<"$base/owner")
+export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy=
+runtime_pids=()
+cat >"$base/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://gateway.orbit {
+    bind 192.0.2.1
+    tls $base/gateway.pem $base/gateway.key
+    reverse_proxy 192.0.2.1:18431
+}
+CADDY
+if [[ $owner == stock-php ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
+        -addext subjectAltName=DNS:swamp.orbit -out "$base/swamp.pem" -keyout "$base/swamp.key" >"$base/tls.log" 2>&1
+    cat >>"$base/Caddyfile" <<CADDY
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/swamp.pem $base/swamp.key
+    reverse_proxy 127.0.0.1:9418
+}
+CADDY
+    export SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token"
+    cd "$base/repo"
+    swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
+        --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 25 bash -c 'until curl -sf -o /dev/null http://127.0.0.1:9418/ready; do sleep .2; done'
+    swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" \
+        --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 30 bash -c '
+        until swamp worker list --server ws://127.0.0.1:9418 --token-file "$SWAMP_SERVER_TOKEN_FILE" --json |
+            jq -e "tostring | contains(\"swamp\")" >/dev/null; do sleep 1; done
+    ' >"$base/enrollment.log" 2>&1
+    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/swamp.pem"
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/user-run.token")" ORBIT_SWAMP_READ_TOKEN="$(cat "$base/user-read.token")"
+fi
+XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
+runtime_pids+=("$!")
+cd "$base/source/apps/gateway"
+mkdir "$base/orbit/ssh"
+cp "$base/id" "$base/orbit/ssh/id_ed25519"
+cp "$base/id.pub" "$base/orbit/ssh/id_ed25519.pub"
+cp "$base/known_hosts" "$base/orbit/ssh/known_hosts"
+export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export ORBIT_GATEWAY_CHECKOUT="$PWD" APP_VERSION="$(cat "$base/live")"
+export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
+export APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+php "$base/audit.php" seed "$base" >"$base/seed.log" 2>&1
+if [[ $owner == rust ]]; then
+    export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
+    export SPIKE_NATS_URL=nats://192.0.2.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
+    export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing.key")"
+    export ORBIT_EXECUTOR_PUBLIC_KEYS="$(cat "$base/keys/gateway.pub")"
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=gateway.release
+    export ORBIT_RUST_RETAINED_RELEASE_SHA="$(cat "$base/old")"
+    php "$base/audit.php" bus "$base" >"$base/bus.log" 2>&1
+    "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
+    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+    php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    runtime_pids+=("$!")
+    export CONSUMER_LOG="$base/consumer.log"
+    timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+    touch "$base/bus-ready"
+    php "$base/audit.php" ready "$base" >"$base/receipt-ready.log" 2>&1
+fi
+php -S 192.0.2.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+http_pid=$!
+php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+queue_pid=$!
+printf '%s\n' "$queue_pid" "$http_pid" "${runtime_pids[@]}" >"$base/runtime-pids"
+printf '%s\n' "$http_pid" "$queue_pid" >"$base/service-pids"
+timeout 20 bash -c 'until curl --noproxy "*" -fsS -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'
+timeout 20 curl --noproxy '*' --resolve gateway.orbit:443:192.0.2.1 --retry 15 --retry-connrefused --retry-delay 1 \
+    -fsS --cacert "$base/gateway.pem" https://gateway.orbit/up >/dev/null
+# Shell steps re-enter the private database and transport environment.
+env -0 | while IFS= read -r -d '' entry; do
+    case "${entry%%=*}" in
+        APP_*|DB_*|ORBIT_*|SPIKE_*|QUEUE_CONNECTION|BROADCAST_CONNECTION|CACHE_STORE|SESSION_DRIVER|LOG_CHANNEL)
+            printf 'export %s=%q\n' "${entry%%=*}" "${entry#*=}" ;;
+    esac
+done >"$base/driver.env"
+cd "$base/driver-repo"
+status=0
+swamp workflow run stock-gateway-release --input "fixture=${base##*release-}" --skip-reports --timeout 11m --json \
+    >"$base/proof.json" 2>"$base/proof.log" || status=$?
+run=$(jq -er '(.id // .runId) | strings | select(test("^[a-f0-9-]{36}$"))' "$base/proof.json")
+jq -ce --arg run "$run" --arg owner "$owner" --arg fixture "${base##*release-}" '
+    select((.id // .runId) == $run) |
+    {run_id:$run,owner:$owner,fixture:$fixture,scenario_id:"retained-recovery-protocol-refusal",status,
+     jobs:[.jobs[] | {name,status,steps:[.steps[] | {name,status,duration_ms:.duration}]}]}
+' "$base/proof.json" >"$base/history.json"
+test -s "$base/history.json"
+((status == 0))
+jq -e '.status == "succeeded"' "$base/history.json" >/dev/null
