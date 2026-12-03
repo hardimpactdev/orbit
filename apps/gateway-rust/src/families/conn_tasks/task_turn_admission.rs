@@ -123,7 +123,10 @@ async fn turn(
                 return response;
             }
         };
-        let input = PublicInput::from_http(&headers, &uri, body);
+        let mut input = PublicInput::from_http(&headers, &uri, body);
+        if let Some(fields) = input.fields.as_object_mut() {
+            fields.remove("prompt");
+        }
         audit.record_input(&input.fields);
         let (status, body, _) = prepare_turn(peer, &task, &headers, &input.bytes, &id)
             .await
@@ -365,19 +368,22 @@ async fn prepare_turn(
         Err(answer) => return Ok(answer),
     };
 
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay,
-        operation: Operation::TaskTurn {
-            group,
-            subtask,
-            role: parsed.role,
-            prompt: parsed.prompt,
-            thread: parsed.thread,
-            check: parsed.check,
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay,
+            operation: Operation::TaskTurn {
+                group,
+                subtask,
+                role: parsed.role,
+                prompt: parsed.prompt,
+                thread: parsed.thread,
+                check: parsed.check,
+            },
         },
-    })
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -2995,7 +3001,7 @@ pub(crate) async fn commit_turn(
     }
     firewall_notices::operation(&mut tx, op_id, true, true).await?;
     let data = firewall::operation_data(&mut tx, op_id, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),

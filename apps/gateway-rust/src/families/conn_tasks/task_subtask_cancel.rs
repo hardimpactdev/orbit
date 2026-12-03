@@ -140,7 +140,7 @@ pub(crate) async fn admit(
         data,
         meta: Meta { request_id: id },
     })?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::OK,
         [

@@ -261,6 +261,37 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
     });
 });
 
+it('refuses multipart consumed by PHP before admitting a Task or Proof command', function (string $path): void {
+    config(['orbit.rust_families' => 'tasks,proof', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', '/api/v1/'.$path, parameters: ['discard' => 'true'], server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+        'CONTENT_LENGTH' => '96',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'multipart',
+    ], content: '')->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
+    Http::assertNothingSent();
+    expect(Operation::query()->count())->toBe(0)
+        ->and(Activity::query()->where('status', 'failed')->where('error_code', 'validation.failed')->count())->toBe(1);
+})->with([
+    'tasks/7/cancel', 'tasks/7/complete', 'tasks/7/sync', 'tasks/7/check', 'tasks/7/turn', 'tasks/7/publish',
+    'tasks/7/pr-ready', 'tasks/7/pr-merge', 'tasks/7/dependency-merge', 'proof/pool/drain', 'proof/verify',
+]);
+
+it('sets a trusted Tasks and Proof cutoff from the remaining relay budget', function (string $family, string $path): void {
+    config(['orbit.rust_families' => $family, 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 200));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->postJson($path, [], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertOk());
+    Http::assertSent(function (Request $request) use ($before): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
+    });
+})->with([['tasks', '/api/v1/tasks/61/pr-merge'], ['proof', '/api/v1/proof/pool/drain']]);
+
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => ['pairing_id' => 77]], 200, ['Cache-Control' => 'no-store']));

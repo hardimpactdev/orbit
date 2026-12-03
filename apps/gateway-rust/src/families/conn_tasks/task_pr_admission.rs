@@ -146,7 +146,7 @@ async fn handle_public(
         };
         let input = PublicInput::from_http(&headers, &uri, body);
         audit.record_input(&input.fields);
-        let (status, body, _) = prepare(route, peer, &task, &headers, &input.bytes, &id)
+        let (status, body, _) = prepare(route, peer, &task, &headers, &input, &id)
             .await
             .unwrap_or_else(|_| internal());
         if audit.finish(None, status.as_u16(), &body).await.is_err() {
@@ -166,7 +166,7 @@ async fn prepare(
     peer: SocketAddr,
     task: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    input: &PublicInput,
     id: &str,
 ) -> laravel::Result<Answer> {
     let caller = match activity_http::active_peer(peer).await? {
@@ -190,7 +190,7 @@ async fn prepare(
     let fingerprint = operation_fingerprint_preserving_fractions(
         Some((caller.id, route.fingerprint_command())),
         &format!(r#"{{"group":{group}}}"#),
-        body,
+        &input.bytes,
     );
     if let Some(answer) =
         replay_operation_answer(&mut tx, route.operation_kind(), key, &fingerprint, id).await?
@@ -199,6 +199,14 @@ async fn prepare(
     }
     tx.commit().await?;
 
+    // The Form Requests inspect raw JSON. The controllers then use Laravel's
+    // input bag (JSON or form fields first, then the query) for the action.
+    let head_sha = || {
+        input.fields["head_sha"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
     let operation = match route {
         RouteKind::DependencyMerge => {
             if !is_services_peer(caller.id) {
@@ -208,45 +216,54 @@ async fn prepare(
                     "Services peer required.",
                 ));
             }
-            let (publish_operation_id, head_sha) = match parse_dependency_merge(body) {
-                Ok(parsed) => parsed,
-                Err(answer) => return Ok(answer),
-            };
+            if let Err(answer) = parse_dependency_merge(&input.bytes) {
+                return Ok(answer);
+            }
+            let publish = &input.fields["publish_operation_id"];
+            let publish_operation_id = publish
+                .as_i64()
+                .or_else(|| publish.as_str().and_then(|id| id.parse().ok()))
+                .unwrap_or_default();
             Operation::TaskDependencyMerge {
                 group,
                 publish_operation_id,
-                head_sha,
+                head_sha: head_sha(),
             }
         }
         RouteKind::PrReady => {
-            let (head_sha, mode) = match parse_pr_ready(body) {
-                Ok(parsed) => parsed,
-                Err(answer) => return Ok(answer),
-            };
+            if let Err(answer) = parse_pr_ready(&input.bytes) {
+                return Ok(answer);
+            }
+            let mode = input.fields["mode"].as_str().unwrap_or_default().to_owned();
             Operation::TaskPrReady {
                 group,
-                head_sha,
+                head_sha: head_sha(),
                 mode,
             }
         }
         RouteKind::PrMerge => {
-            let head_sha = match parse_pr_merge(body) {
-                Ok(parsed) => parsed,
-                Err(answer) => return Ok(answer),
-            };
-            Operation::TaskPrMerge { group, head_sha }
+            if let Err(answer) = parse_pr_merge(&input.bytes) {
+                return Ok(answer);
+            }
+            Operation::TaskPrMerge {
+                group,
+                head_sha: head_sha(),
+            }
         }
     };
 
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay: Some(Replay {
-            key: key.to_owned(),
-            fingerprint,
-        }),
-        operation,
-    })
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay: Some(Replay {
+                key: key.to_owned(),
+                fingerprint,
+            }),
+            operation,
+        },
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -430,7 +447,7 @@ async fn qualify(
     group: i64,
 ) -> laravel::Result<Option<Answer>> {
     let Some(parent) = tx
-        .query("select parent_id from tasks where id = ?")
+        .query("select parent_id from tasks where id = ? and type is not 'work'")
         .bind(group)
         .scalar::<Option<i64>>()
         .await?
@@ -1055,7 +1072,7 @@ pub(crate) async fn commit_dependency_merge(
                 "read_token": {"vault": "orbit-control-inputs", "key": format!("dependency-merge-read-{}", uuid::Uuid::new_v4())},
             },
         });
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         (intent, swamp_node, actor.name)
     };
 
@@ -1138,7 +1155,7 @@ pub(crate) async fn commit_dependency_merge(
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),
@@ -1904,7 +1921,7 @@ async fn commit_pr_step(
         if !is_ready && let Some(refusal) = refuse_copy_group(&mut tx, &group).await? {
             return Ok(refusal);
         }
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         (group, actor.name)
     };
 
@@ -1950,7 +1967,7 @@ async fn commit_pr_step(
             {
                 return Ok(refusal);
             }
-            tx.commit().await?;
+            crate::credential_admission::task_deadline::commit(tx).await?;
         }
         if evidence.draft {
             return Ok(error(
@@ -1973,7 +1990,7 @@ async fn commit_pr_step(
             let _writer = engine::WRITER.lock().await;
             let mut tx = gateway_db()?.begin().await?;
             let carried = carried_approval_commits(&mut tx, &group, &head_sha).await?;
-            tx.commit().await?;
+            crate::credential_admission::task_deadline::commit(tx).await?;
             for commit in carried {
                 if manual_gate(&reviews, &commit, &reviewer_login) == "approved" {
                     gate = "approved";
@@ -2095,7 +2112,7 @@ async fn commit_pr_step(
             .await?;
         firewall_notices::operation(&mut tx, operation, true, true).await?;
         let data = firewall::operation_data(&mut tx, operation, false).await?;
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         if let Err(err) = engine::publish_start(operation).await {
             tracing::warn!(operation, ?err, "Failed to publish local forge start event");
         }
@@ -2115,7 +2132,7 @@ async fn commit_pr_step(
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),

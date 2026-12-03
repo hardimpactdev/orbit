@@ -109,15 +109,18 @@ async fn prepare(
         Err(answer) => return Ok(answer),
     };
 
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay: Some(Replay {
-            key: key.to_owned(),
-            fingerprint,
-        }),
-        operation: Operation::ProofVerify { command, group },
-    })
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay: Some(Replay {
+                key: key.to_owned(),
+                fingerprint,
+            }),
+            operation: Operation::ProofVerify { command, group },
+        },
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -348,7 +351,7 @@ pub(crate) async fn commit(
                 &format!("Task group [{group_id}] does not exist."),
             ));
         }
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
     }
 
     let Some(_execution) = super::task_execution_lock::acquire(group_id, true).await? else {
@@ -456,7 +459,7 @@ pub(crate) async fn commit(
                 "The task copy has no valid recorded container.",
             ));
         }
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         copy
     };
 
@@ -570,7 +573,7 @@ pub(crate) async fn commit(
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),

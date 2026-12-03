@@ -148,7 +148,7 @@ pub(crate) async fn admit(caller: i64, group: i64, id: &str) -> laravel::Result<
             Ok(commit) => commit,
             Err(refusal) => return Ok(reply(refusal)),
         };
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         match ended_pull_request(&row, Some(&commit)).await? {
             Ok(pull) => {
                 published_commit = Some(commit);
@@ -194,7 +194,7 @@ pub(crate) async fn admit(caller: i64, group: i64, id: &str) -> laravel::Result<
         {
             return Ok(reply(refusal));
         }
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
     }
 
     if published_commit.is_none()
@@ -266,7 +266,7 @@ pub(crate) async fn admit(caller: i64, group: i64, id: &str) -> laravel::Result<
         data,
         meta: Meta { request_id: id },
     })?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
 
     Ok((
         StatusCode::OK,
@@ -653,7 +653,7 @@ async fn complete_open_subtasks(group: i64, carried: bool) -> laravel::Result<Op
         return Ok(Some(missing()));
     };
     if status == "completed" {
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         return Ok(None);
     }
     if !matches!(status.as_str(), "running" | "reviewing")
@@ -691,7 +691,7 @@ async fn complete_open_subtasks(group: i64, carried: bool) -> laravel::Result<Op
     .bind(group)
     .statement()
     .await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok(None)
 }
 
@@ -804,7 +804,7 @@ async fn remove_or_finish(
         .await
     {
         Ok(Ok(_operation)) => {
-            tx.commit().await?;
+            crate::credential_admission::task_deadline::commit(tx).await?;
             // Waiting for the admitted destroy (`TaskWorkspaceWaiting`): no failure recorded.
             Ok(false)
         }
@@ -864,7 +864,7 @@ async fn finish_removal(row: &GroupRow, request_id: &str) -> laravel::Result<()>
         )
         .await?;
     }
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok(())
 }
 
@@ -935,7 +935,7 @@ async fn record_removal_failure(
         let now = engine::now();
         apply_assistance(&mut tx, group, group, &previous, &next, request_id, &now).await?;
     }
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok(())
 }
 

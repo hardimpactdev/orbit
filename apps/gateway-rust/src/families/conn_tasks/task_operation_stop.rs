@@ -89,7 +89,7 @@ async fn stop(operation: i64, group: i64, subtask: Option<i64>) -> laravel::Resu
         if updated.rows_affected() != 0 {
             crate::firewall_notices::operation(&mut tx, operation, false, true).await?;
         }
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         engine::advance(operation, false).await?;
         store
             .query("select status from operations where id=?")

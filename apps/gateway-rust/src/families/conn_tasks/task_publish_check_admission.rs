@@ -126,7 +126,7 @@ async fn check(
         };
         let input = PublicInput::from_http(&headers, &uri, body);
         audit.record_input(&input.fields);
-        let (status, body, _) = prepare_check(peer, &task, &headers, &input.bytes, &id)
+        let (status, body, _) = prepare_check(peer, &task, &headers, &input, &id)
             .await
             .unwrap_or_else(|_| internal());
         if audit.finish(None, status.as_u16(), &body).await.is_err() {
@@ -179,7 +179,7 @@ fn inject_subtask(body: &[u8], subtask: i64) -> Option<Vec<u8>> {
     // Reject duplicate top-level keys just like PHP's TopLevelJsonObjectInspector.
     let mut map = super::super::database::create::object(body, &keys).ok()?;
     map.insert("subtask".to_owned(), json!(subtask));
-    Some(crate::php_json::encode(&Value::Object(map)).into_bytes())
+    Some(crate::php_json::encode_preserving_fractions(&Value::Object(map)).into_bytes())
 }
 
 /// Resolves `RequireTaskLevel:work`: takes a child task directly, or a top-level task's
@@ -190,7 +190,7 @@ pub(super) async fn qualify_work_task(
     task_id: i64,
 ) -> laravel::Result<Result<(i64, i64), Answer>> {
     let Some(parent) = tx
-        .query("select parent_id from tasks where id = ?")
+        .query("select parent_id from tasks where id = ? and type is not 'work'")
         .bind(task_id)
         .scalar::<Option<i64>>()
         .await?
@@ -250,7 +250,7 @@ async fn qualify_parent(
     group: i64,
 ) -> laravel::Result<Option<Answer>> {
     let Some(parent) = tx
-        .query("select parent_id from tasks where id = ?")
+        .query("select parent_id from tasks where id = ? and type is not 'work'")
         .bind(group)
         .scalar::<Option<i64>>()
         .await?
@@ -318,16 +318,19 @@ async fn prepare_publish(
         Err(answer) => return Ok(answer),
     };
 
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay,
-        operation: Operation::TaskPublish {
-            group,
-            check,
-            pull_request,
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay,
+            operation: Operation::TaskPublish {
+                group,
+                check,
+                pull_request,
+            },
         },
-    })
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -342,7 +345,7 @@ async fn prepare_check(
     peer: SocketAddr,
     task: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    input: &PublicInput,
     id: &str,
 ) -> laravel::Result<Answer> {
     let caller = match activity_http::active_peer(peer).await? {
@@ -364,7 +367,7 @@ async fn prepare_check(
         headers,
         KIND_CHECK,
         &mut tx,
-        || work_fingerprint(group, subtask, body),
+        || work_fingerprint(group, subtask, &input.bytes),
         id,
     )
     .await?
@@ -374,21 +377,27 @@ async fn prepare_check(
     };
     tx.commit().await?;
 
-    let phase = match parse_check_body(body) {
-        Ok(phase) => phase,
-        Err(answer) => return Ok(answer),
+    if let Err(answer) = parse_check_body(&input.bytes) {
+        return Ok(answer);
+    }
+    // StartTaskCheckRequest validates getContent(), then reads phase with Request::string.
+    let Some(phase @ ("baseline" | "handoff")) = input.fields["phase"].as_str() else {
+        return Ok(internal());
     };
 
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay,
-        operation: Operation::TaskCheck {
-            group,
-            subtask,
-            phase,
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay,
+            operation: Operation::TaskCheck {
+                group,
+                subtask,
+                phase: phase.to_owned(),
+            },
         },
-    })
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -1466,7 +1475,7 @@ pub(crate) async fn commit_publish(
     .await?;
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),
@@ -1962,7 +1971,7 @@ pub(crate) async fn commit_check(
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": id}}),

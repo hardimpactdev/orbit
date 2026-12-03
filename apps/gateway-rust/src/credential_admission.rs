@@ -2,6 +2,7 @@
 //! The private worker listener checks the Unix peer UID before this route is reached.
 pub(crate) mod conn;
 pub(crate) mod project_merge;
+pub(crate) mod task_deadline;
 pub(crate) mod task_final_review;
 
 use std::time::Duration;
@@ -214,6 +215,15 @@ pub(crate) async fn post(
     body: &impl Serialize,
     timeout: Duration,
 ) -> Option<reqwest::Response> {
+    post_with_deadline(path, body, timeout, None).await
+}
+
+async fn post_with_deadline(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+    deadline: Option<(&'static str, i64)>,
+) -> Option<reqwest::Response> {
     let Some(socket) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
     else {
         eprintln!("Credential admission socket is unconfigured");
@@ -229,12 +239,11 @@ pub(crate) async fn post(
         eprintln!("Could not configure the credential admission client");
         return None;
     };
-    let Ok(response) = client
-        .post(format!("http://127.0.0.1{path}"))
-        .json(body)
-        .send()
-        .await
-    else {
+    let mut call = client.post(format!("http://127.0.0.1{path}"));
+    if let Some((header, ms)) = deadline {
+        call = call.header(header, ms);
+    }
+    let Ok(response) = call.json(body).send().await else {
         eprintln!("Credential admission worker did not answer");
         return None;
     };
@@ -317,12 +326,19 @@ pub(crate) async fn send(request: &Request) -> Option<Answer> {
     }
 }
 
-pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Response {
+pub(crate) async fn admit(
+    headers: HeaderMap,
+    request: Result<Json<Request>, JsonRejection>,
+) -> Response {
     let Ok(Json(request)) = request else {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (status, body, _) = invalid();
         return activity_http::respond(status, &request_id, body);
     };
+    task_deadline::dispatch(&headers, request).await
+}
+
+async fn dispatch(request: Request) -> Response {
     let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
         && request.caller > 0
         && request.replay.as_ref().is_none_or(|value| {

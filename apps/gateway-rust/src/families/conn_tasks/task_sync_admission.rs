@@ -101,7 +101,11 @@ async fn prepare(
         return Ok(answer);
     }
     let replay = match Replay::from_headers(headers, true, || {
-        credential_admission::fingerprint("group", group, body, None)
+        crate::public_http::operation_fingerprint_preserving_fractions(
+            None,
+            &format!(r#"{{"group":{group}}}"#),
+            body,
+        )
     }) {
         Ok(Some(replay)) => replay,
         Ok(None) => return Ok(internal()),
@@ -123,12 +127,15 @@ async fn prepare(
             json!({"body":[message]}),
         ));
     }
-    Ok(credential_admission::send(&Request {
-        request_id: id.to_owned(),
-        caller: caller.id,
-        replay: Some(replay),
-        operation: Operation::TaskSync { group },
-    })
+    Ok(credential_admission::task_deadline::send(
+        headers,
+        &Request {
+            request_id: id.to_owned(),
+            caller: caller.id,
+            replay: Some(replay),
+            operation: Operation::TaskSync { group },
+        },
+    )
     .await
     .unwrap_or_else(|| {
         error(
@@ -145,7 +152,7 @@ async fn qualify(
     group: i64,
 ) -> laravel::Result<Option<Answer>> {
     let Some(parent) = tx
-        .query("select parent_id from tasks where id = ?")
+        .query("select parent_id from tasks where id = ? and type is not 'work'")
         .bind(group)
         .scalar::<Option<i64>>()
         .await?
@@ -272,7 +279,7 @@ pub(crate) async fn commit(
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data":data, "meta":{"request_id":id}}),

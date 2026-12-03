@@ -185,7 +185,7 @@ pub(super) async fn admit_for_caller(
             Ok(Cancellation::Busy { operation }) => busy(operation),
             Err(refusal) => refusal,
         };
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         return Ok(answer);
     }
     let node = tx.query("select node_id from node_roles where role='swamp' and status in ('active','provisioning') limit 1")
@@ -201,7 +201,7 @@ pub(super) async fn admit_for_caller(
         op_request_id,
     )
     .await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok(answer)
 }
 

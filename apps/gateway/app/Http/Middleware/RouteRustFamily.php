@@ -12,6 +12,7 @@ use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Schedules\RustScheduleCron;
+use App\Domain\Shared\ResourceOperationException;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
@@ -151,6 +152,15 @@ final readonly class RouteRustFamily
 
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        $taskAdmission = in_array($family, ['tasks', 'proof'], true);
+        $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
+        if ($taskAdmission && strcasecmp($mediaType, 'multipart/form-data') === 0) {
+            // PHP-FPM can consume the bytes before the public relay sees them.
+            throw new ResourceOperationException('validation.failed', 'The request data is invalid.', details: [
+                'body' => ['The request body must be a valid JSON object.'],
+            ]);
+        }
+
         RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
         $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
@@ -167,6 +177,9 @@ final readonly class RouteRustFamily
             if ($request->routeIs('project:pr-merge')) {
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
+            if ($taskAdmission) {
+                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))

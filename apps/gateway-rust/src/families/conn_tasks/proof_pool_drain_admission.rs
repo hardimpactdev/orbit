@@ -1,6 +1,6 @@
 //! Public admission and worker execution for `POST /api/v1/proof/pool/drain`.
 
-use std::{net::SocketAddr, time::Duration};
+use std::net::SocketAddr;
 
 use laravel::{
     axum::{
@@ -48,7 +48,7 @@ async fn drain(ConnectInfo(peer): ConnectInfo<SocketAddr>, request: HttpRequest)
             Ok(body) => {
                 let input = PublicInput::from_http(&headers, &uri, body);
                 audit.record_input(&input.fields);
-                match admit(peer, &id).await {
+                match admit(peer, &headers, &id).await {
                     Ok(reply) => reply,
                     Err(_) => serialize(internal(), &id),
                 }
@@ -72,7 +72,11 @@ async fn drain(ConnectInfo(peer): ConnectInfo<SocketAddr>, request: HttpRequest)
     .unwrap_or_else(|_| serialize(internal(), &request_id).0)
 }
 
-async fn admit(peer: SocketAddr, id: &str) -> laravel::Result<(Response, Value)> {
+async fn admit(
+    peer: SocketAddr,
+    headers: &laravel::axum::http::HeaderMap,
+    id: &str,
+) -> laravel::Result<(Response, Value)> {
     let caller = match activity_http::active_peer(peer).await? {
         Ok(caller) => caller,
         Err(mut answer) => {
@@ -92,13 +96,7 @@ async fn admit(peer: SocketAddr, id: &str) -> laravel::Result<(Response, Value)>
         replay: None,
         operation: Operation::ProofPoolDrain {},
     };
-    let Some(response) = credential_admission::post(
-        credential_admission::PATH,
-        &request,
-        Duration::from_secs(90),
-    )
-    .await
-    else {
+    let Some(response) = credential_admission::task_deadline::post(headers, &request).await else {
         return Ok(serialize(unavailable(), id));
     };
     let status = response.status();
@@ -138,7 +136,7 @@ pub(crate) async fn commit(caller: i64, id: &str) -> laravel::Result<Answer> {
         .to_string();
     let mut tx = store.begin().await?;
     let warm_ids = proof_warm_pool::begin_drain(&mut tx, &at).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
 
     for warm_id in warm_ids {
         let mut tx = store.begin().await?;
@@ -152,7 +150,7 @@ pub(crate) async fn commit(caller: i64, id: &str) -> laravel::Result<Answer> {
             }
             None => None,
         };
-        tx.commit().await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
         let Some(group) = task_id else {
             continue;
         };
@@ -194,7 +192,7 @@ pub(crate) async fn commit(caller: i64, id: &str) -> laravel::Result<Answer> {
 
     let mut tx = store.begin().await?;
     let state = proof_warm_pool::state(&mut tx).await?;
-    tx.commit().await?;
+    crate::credential_admission::task_deadline::commit(tx).await?;
     Ok((StatusCode::OK, json!({"data": state}), None))
 }
 
