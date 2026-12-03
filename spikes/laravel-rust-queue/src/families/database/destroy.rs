@@ -501,10 +501,10 @@ pub(super) static CREATE_RECOVERY: worker::Definition = worker::Definition {
                 input["create_binding"] = intent["create_binding"].clone();
                 Ok(input)
             },
-            evidence: |intent, previous, outcome| {
+            evidence: |intent, _, outcome| {
                 let result = output(outcome)?;
                 (result["absent"] == true && result["create_binding"] == intent["create_binding"])
-                    .then_some(previous?).cloned()
+                    .then_some(result)
             },
             ..DROP_ROLE_STEP
         },
