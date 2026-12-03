@@ -22,6 +22,8 @@ Standalone `node.converge`, `node.ssh_access_converge`, `node.agent_rekey`, `nod
 
 Workflows for enrolling or rotating per-Node Swamp workers have been removed. All migrated Node and fleet operations run on the Swamp Node's workers over pinned SSH using `labels: {role: swamp}`.
 
+An `app-dev` Node hosting a task copy transfers the [bounded publish bundle and check inputs](/reference/task-instance-workspace#contract) to the Swamp worker. The worker fetches prerequisite commits from the Project repository with its read credential.
+
 ## Add a Node
 
 Enrolling a new Node requires a public SSH host and an approved host key fingerprint (`--host-key-fingerprint`); omitting it returns `node.ssh_host_fingerprint_required`. An `app-dev` Node requires a TLD or an active Cluster TLD.

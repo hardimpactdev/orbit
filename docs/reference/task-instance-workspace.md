@@ -35,7 +35,7 @@ Callers supply the recorded Incus project, container name, expected branch and h
 
 Snapshots use a temporary Git index (capturing unignored untracked files, staged files, spaces, and symlinks without modifying the real index) with Git hooks, `fsmonitor`, and global/system Git config disabled.
 
-During [`task:publish`](/reference/tasks#publish-an-external-group), `export` fetches the bundle directly into `worker_bundle`, pulls the regular `.env` file at `environment_path` for secret checks, optionally pulls `.git/orbit/proposed-pr-bodies/task-<id>.md` (up to 64 KiB) for [docs-impact waivers](/reference/tasks#docs-impact-waivers-in-a-copy), and runs `scan`.
+During [`task:publish`](/reference/tasks#publish-an-external-group), `export` sends the commits after the recorded start to the worker in `worker_bundle`. An empty range returns the checked head and tree without a bundle. In either case, the worker receives the regular `.env` file at `environment_path` for the content check. It also receives the [proposed PR body](/reference/tasks#docs-impact-waivers-in-a-copy) at `.git/orbit/proposed-pr-bodies/task-<id>.md` if it is a regular file of at most 64 KiB. The publish workflow then runs `scan` in the copy.
 
 `task-copy-base` (`base` and `base-cleanup`) is called by both `operation-task-sync-copy` ([`task:sync`](/reference/tasks#bring-main-into-a-copy)) and `task-instance-check` (for handoff checks). `base` is the only phase that receives a Git credential (`ORBIT_GIT_AUTHORIZATION`), passed in memory over pipelined stdin to `git fetch` on the Node so no secret ever touches argv, disk, or the guest.
 

@@ -113,6 +113,8 @@ const Evidence = z.union([
         bundle: z.string().startsWith("/var/tmp/orbit-task-export-"),
         changed: z.literal(false),
     }),
+    // An empty publication uses the fetched start on the worker.
+    z.object({ head: Hash, tree: Hash, changed: z.literal(false) }).strict(),
     // A publication's export: the bundle sits in the publication scratch on the worker, none on the Node.
     z.object({
         head: Hash,

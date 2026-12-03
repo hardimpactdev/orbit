@@ -399,6 +399,8 @@ In a gated group, the completion of the subtask and the publish of C1 accept the
 
 `POST /api/v1/tasks/{task}/publish` (`tasks.publish`) exports the verified candidate bundle from the task copy, scans for secrets, pushes `task-{id}` to GitHub via a short-lived App token, and opens or updates the pull request.
 
+The worker fetches the recorded start and every prerequisite named in the bundle from the Project repository. For an empty range, it uses the start as the candidate and still checks the admitted tree, the environment and the pull request text. A prerequisite fetch failure returns `tasks.publish_prerequisite_missing` with Git's diagnostic. An unreadable or corrupt bundle returns `tasks.publish_bundle_invalid`. Both failures stop the publish before the push.
+
 The done check is the newest handoff check of the last completed subtask. The reviewer approved it, or [a carried approval](#a-carried-approval) reached it. Publish takes either as approved, with the check's pull request text.
 
 ### Publication state

@@ -49,8 +49,10 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
             return $input;
         }
         $instance = Instance::query()->with('runtime')->findOrFail(ValidatedData::integer($operation->input['instance_id']));
+        $group = Task::topLevel()->with('project')->findOrFail($operation->target_id);
         $secrets = [...ValidatedData::object($input['execution_secrets']), 'environment' => app(SwampCommandStep::class)->executionCopy('orbit-control-inputs',
-            'task-publish-environment-'.$operation->id, app(DevelopmentCreateEnvironment::class)->content($instance))];
+            'task-publish-environment-'.$operation->id, app(DevelopmentCreateEnvironment::class)->content($instance)),
+            'read_authorization' => app(TaskGitHubTokens::class)->writeClone($group, ['vault' => 'orbit-control-inputs', 'key' => 'task-publish-read-'.$operation->id])];
         // A nested-fleet copy also holds the Club key in its /run: the check refuses it like a value of the .env.
         $club = $instance->runtime?->incus_project === InstancePlacement::NestedProject ? NestedFleetClubKey::reference() : null;
         if ($club === null) {
@@ -151,8 +153,20 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
                 // (docs/reference/tasks.md#the-base-of-a-copy-publish). Each names its items.
                 $refusal = in_array($step, ['Check the copy', 'Read the copy check'], true) && ! $locked ? self::copyCheck($detail)
                     : ($step === 'Check the base' && ! $locked ? self::refused($detail, 'tasks.publish_workflow_change') : null);
-                $code = $refusal !== null ? $refusal['error_code'] : ($locked ? TaskDonePublication::LockTimeoutCode : ($step === 'Check the base' && is_string($detail) && preg_match('/^tasks\.publish_conflict: /m', $detail) === 1 ? 'tasks.publish_conflict' : (in_array($detail, ['tasks.head_moved', 'tasks.not_fast_forward', 'tasks.workflows_permission', 'tasks.push_failed', 'tasks.publish_failed', 'tasks.repository_execution_unknown'], true)
-                    ? $detail : ($step === 'Check the environment file' ? 'tasks.publish_secret_path' : (in_array($step, ['Check the .env content', 'Read the .env check'], true) ? self::contentCode($detail) : ($step === 'Push the branch' ? 'tasks.push_failed' : (in_array($step, ['Init the bare repo', 'Import the bundle', 'Read bundle contents'], true) ? 'tasks.repository_execution_unknown' : 'tasks.publish_failed')))))));
+                $code = $refusal['error_code'] ?? match (true) {
+                    $locked => TaskDonePublication::LockTimeoutCode,
+                    $step === 'Check the base' && is_string($detail) && preg_match('/^tasks\.publish_conflict: /m', $detail) === 1 => 'tasks.publish_conflict',
+                    in_array($detail, ['tasks.head_moved', 'tasks.not_fast_forward', 'tasks.workflows_permission', 'tasks.push_failed', 'tasks.publish_failed', 'tasks.repository_execution_unknown'], true) => $detail,
+                    default => match ($step) {
+                        'Check the fetch', 'Fetch the start commit' => 'tasks.publish_prerequisite_missing',
+                        'Read bundle prerequisites', 'Import the bundle' => 'tasks.publish_bundle_invalid',
+                        'Check the environment file' => 'tasks.publish_secret_path',
+                        'Check the .env content', 'Read the .env check' => self::contentCode($detail),
+                        'Push the branch' => 'tasks.push_failed',
+                        'Init the bare repo', 'Read bundle contents' => 'tasks.repository_execution_unknown',
+                        default => 'tasks.publish_failed',
+                    },
+                };
                 $data['error_code'] = $code;
                 // A conflict names its paths, as the check's one line lists them.
                 $result = ['error_code' => $code, ...($code === 'tasks.publish_conflict' ? self::conflict(ValidatedData::string($detail)) : []), ...array_diff_key($refusal ?? [], ['error_code' => true])];
