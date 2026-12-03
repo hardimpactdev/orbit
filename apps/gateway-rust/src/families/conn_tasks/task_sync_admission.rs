@@ -337,7 +337,7 @@ async fn load_copy(tx: &mut AnyTransaction<'_>, group: i64) -> laravel::Result<O
             (coalesce(t.pr_branch,'') != '' or
                 (p.review_and_merge and trim(coalesce(p.merge_check,'')) != ''
                  and p.source_access = 'github_app')) as review
-         from tasks t join instances i on t.taskable_type = 'App\Models\Instance'
+         from tasks t join instances i on t.taskable_type in ('instance','App\Models\Instance')
             and i.id = t.taskable_id and i.task_workspace_owner_id = t.id and i.project_id = t.project_id
          join instance_runtimes r on r.instance_id = i.id and r.node_id = i.node_id
          join projects p on p.id = i.project_id where t.id = ?",

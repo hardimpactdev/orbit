@@ -107,7 +107,8 @@ elif leg in {"php", "rust"}:
     request = first["meta"]["request_id"]
     _, replay = sync(group, "{}", 202, mcp=True, key=f"sync-{group}")
     operation = first["data"]["id"]
-    assert replay["data"]["id"] == operation
+    assert replay["operation"]["id"] == operation
+    assert replay["poll"]["tool"] == "operation-show"
     assert first["data"]["kind"] == "tasks.sync"
     assert first["data"]["status"] == "queued"
     assert db.execute("select count(*) from operations where kind='tasks.sync' and target_id=?", (group,)).fetchone() == (1,)

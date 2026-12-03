@@ -24,8 +24,12 @@ Build the main Gateway test executable with `cargo test --locked --no-run` from 
 
 The workflow runs the stock PHP fixture suite and the Rust transition fixtures, including cancellation after publication and receipt correlation. Both legs use disposable databases. A signed Sync parity run still needs independently reserved disposable copies with a trusted HTTPS origin and real executor receipts. [Sync comparison scope](../../conn-project-tasks-design/tasks/sync-r1-comparison.md)
 
-## Provision and Cancel routing controls
+## Provision routing control
 
 Run `apps/gateway-rust/swamp/tasks/provision/run-native-routing-control GATEWAY_COMMIT` from the repository root. This stages the pinned PHP Gateway and its matching dependencies on nested-gateway as `orbit`. Swamp runs the same authenticated start request with the Tasks socket unset and configured to an absent endpoint. Each leg starts Caddy and PHP-FPM on the nested WireGuard address on port 18469 with a fresh SQLite database.
 
-The configured leg also submits Cancel through `RouteRustFamily` and expects HTTP 503. Both legs check that no Operation or queued job exists and the group stays in Todo with no workspace. Provision admission stays in PHP and returns the same 422 placement error on both legs. [Run evidence](provision/evidence/routing-control.json)
+Both legs check that no Operation or queued job exists and the group stays in Todo with no workspace. Provision admission stays in PHP and returns the same 422 placement error on both legs. [Run evidence](provision/evidence/routing-control.json)
+
+## Public Sync admission
+
+Stage the candidate and NATS executable according to the [managed service proof](../service-packaging/README.md). Run `gateway-task-sync-admission` with `sync/admission/proof.yaml` in the nested Swamp repository. The paired run uses fixture copy records with the start queue paused. It compares HTTP admission and MCP replay, validation and access refusals, one Activity per request, and the authorized Reverb admission frames with Rust publisher attribution. It also checks the HTTP outage and PHP switchback. This fixture covers admission and its outbox. Execution and terminal progress still require a live task copy and repository origin.

@@ -62,7 +62,7 @@ pub async fn reserve_copy<A: InstanceAdmission>(
     let child = admission.create(tx, owner, prepared).await?;
     let result = tx
         .query(
-            r"update tasks set taskable_type = 'App\Models\Instance', taskable_id = ?,
+            r"update tasks set taskable_type = 'instance', taskable_id = ?,
                 status = 'reserved', reserved_at = datetime('now'), capacity_wait_reason = null,
                 updated_at = datetime('now')
              where id = ? and project_id = ? and parent_id is null and taskable_id is null
@@ -115,7 +115,7 @@ pub async fn destroy_copy(
               join instance_runtimes r on r.instance_id = i.id and r.node_id = i.node_id
               where t.id = ? and t.parent_id is null and t.project_id = ?
                 and i.id = ? and i.project_id = t.project_id
-                and t.taskable_type = 'App\Models\Instance' and t.taskable_id = i.id",
+                and t.taskable_type in ('instance','App\Models\Instance') and t.taskable_id = i.id",
         )
         .bind(owner.task)
         .bind(owner.project)
@@ -254,7 +254,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             group,
-            ("reserved".into(), 41, r"App\Models\Instance".into(), 42)
+            ("reserved".into(), 41, "instance".into(), 42)
         );
     }
 

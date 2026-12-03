@@ -24,7 +24,9 @@ if ($argv[1] === 'cleanup') {
         DB::table('rust_firewall_starts')->whereIn('operation_id', $operations)->delete();
         DB::table('operations')->whereIn('id', $operations)->delete();
         DB::table('tasks')->where('project_id', $fixture['project'])->update(['taskable_type' => null, 'taskable_id' => null]);
-        DB::table('instances')->where('project_id', $fixture['project'])->delete();
+        $copies = DB::table('instances')->where('project_id', $fixture['project'])->pluck('id');
+        DB::table('instance_runtimes')->whereIn('instance_id', $copies)->delete();
+        DB::table('instances')->whereIn('id', $copies)->delete();
         DB::table('tasks')->where('project_id', $fixture['project'])->delete();
         DB::table('projects')->where('id', $fixture['project'])->delete();
     });
@@ -35,34 +37,37 @@ if ($argv[1] === 'cleanup') {
     return;
 }
 
-$node = Node::query()->findOrFail(3);
-$extension = app(TaskExtensionState::class);
-$previous = $extension->enabled();
-$extension->enable();
-$project = Project::withoutEvents(fn () => Project::query()->create([
-    'name' => $argv[1], 'slug' => $argv[1], 'repository_url' => 'https://github.com/hardimpactdev/orbit.git',
-    'default_branch' => 'main', 'root' => 'public',
-]));
-$groups = [];
-foreach (['php', 'rust', 'empty'] as $leg) {
-    $group = Task::withoutEvents(fn () => Task::query()->create([
-        'project_id' => $project->id, 'title' => 'Sync admission '.$leg, 'brief' => 'Disposable fixture.',
-        'status' => TaskGroupStatus::Running, 'orchestration' => 'external',
-    ]));
-    $groups[$leg] = $group->id;
-    if ($leg === 'empty') {
-        continue;
+$fixture = DB::transaction(static function () use ($argv): array {
+    $node = Node::query()->findOrFail(3);
+    $extension = app(TaskExtensionState::class);
+    $previous = $extension->enabled();
+    $extension->enable();
+    $project = Project::query()->create([
+        'name' => $argv[1], 'slug' => $argv[1], 'repository_url' => 'https://github.com/hardimpactdev/orbit.git',
+        'default_branch' => 'main', 'root' => 'public',
+    ]);
+    $groups = [];
+    foreach (['php', 'rust', 'empty'] as $leg) {
+        $group = Task::withoutEvents(fn () => Task::query()->create([
+            'project_id' => $project->id, 'title' => 'Sync admission '.$leg, 'brief' => 'Disposable fixture.',
+            'status' => TaskGroupStatus::Running, 'orchestration' => 'external',
+        ]));
+        $groups[$leg] = $group->id;
+        if ($leg === 'empty') {
+            continue;
+        }
+        $copy = Instance::withoutEvents(fn () => Instance::query()->create([
+            'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'task-'.$group->id,
+            'checkout_path' => '/var/lib/incus/rootfs/sync-proof-'.$group->id.'/srv/workspace', 'status' => InstanceState::Active,
+            'branch' => 'task-'.$group->id, 'task_workspace_owner_id' => $group->id, 'starting_commit' => str_repeat('a', 40),
+        ]));
+        InstanceRuntime::withoutEvents(fn () => InstanceRuntime::query()->create([
+            'instance_id' => $copy->id, 'node_id' => $node->id, 'power_state' => 'running',
+            'runtime_version' => 'proof', 'agent_version' => 'proof', 'incus_project' => 'orbit-instances',
+            'container_name' => 'sync-proof-'.$copy->id, 'bridge_address' => '10.253.240.'.($leg === 'php' ? '4' : '5'),
+        ]));
+        $group->updateQuietly(['taskable_type' => $copy->getMorphClass(), 'taskable_id' => $copy->id]);
     }
-    $copy = Instance::withoutEvents(fn () => Instance::query()->create([
-        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'task-'.$group->id,
-        'checkout_path' => '/srv/workspace', 'status' => InstanceState::Active,
-        'branch' => 'task-'.$group->id, 'task_workspace_owner_id' => $group->id, 'starting_commit' => str_repeat('a', 40),
-    ]));
-    InstanceRuntime::withoutEvents(fn () => InstanceRuntime::query()->create([
-        'instance_id' => $copy->id, 'node_id' => $node->id, 'power_state' => 'running',
-        'runtime_version' => 'proof', 'agent_version' => 'proof', 'incus_project' => 'orbit-instances',
-        'container_name' => 'sync-proof-'.$copy->id, 'bridge_address' => '10.253.240.'.($leg === 'php' ? '4' : '5'),
-    ]));
-    $group->updateQuietly(['taskable_type' => $copy->getMorphClass(), 'taskable_id' => $copy->id]);
-}
-echo json_encode(['groups' => $groups, 'project' => $project->id, 'extension' => $previous], JSON_THROW_ON_ERROR);
+    return ['groups' => $groups, 'project' => $project->id, 'extension' => $previous];
+});
+echo json_encode($fixture, JSON_THROW_ON_ERROR);
