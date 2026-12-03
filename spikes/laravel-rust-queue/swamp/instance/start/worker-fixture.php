@@ -172,5 +172,5 @@ echo json_encode([
     'php_restart_changes' => (int) $steps->get('php-unit-0')->output,
     't3_restart_changes' => (int) $steps->get('restart-proxy-t3')->output,
     'production_start_gated' => true, 'fence_released' => true,
-    'boundary_code' => $operation->error_code,
+    'terminal_reason' => $operation->error_code,
 ], JSON_THROW_ON_ERROR), "\n";

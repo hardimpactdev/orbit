@@ -39,7 +39,7 @@
   "t3_restart_changes": 1,
   "production_start_gated": true,
   "fence_released": true,
-  "boundary_code": "instance.container_fleet_resume_failed",
+  "terminal_reason": "instance.container_fleet_resume_failed",
   "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
   "source": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
   "executor_sha256": "dfc06346fb41f4d3560f6c580b28bae83718f103fb32035bf046820b1738320f",
