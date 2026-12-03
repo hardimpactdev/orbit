@@ -6,6 +6,7 @@ inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^schedule-create-[a-zA-Z0-9]{8}$'}
+    scenario: {type: string, enum: [all, race, calendar, rotation], default: all}
   required: [fixture]
 jobs:
 - name: paired
@@ -15,8 +16,8 @@ jobs:
       <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
       behaviorName: compare-gateways
       inputs:
-        env: &env {FIXTURE: '${{ inputs.fixture }}'}
-        run: '/home/orbit/"$FIXTURE"/run-pair'
+        env: &env {FIXTURE: '${{ inputs.fixture }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: '/home/orbit/"$FIXTURE"/run-pair "$SCENARIO"'
         timeout: 140000
   - name: parity
     dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]

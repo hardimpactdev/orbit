@@ -10,6 +10,7 @@ use laravel::axum::{
 };
 use serde_json::{Value, json};
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -58,7 +59,20 @@ pub(super) async fn public_create(
                 return respond(status, &request, internal().1);
             }
         };
-    let (status, body, _) = match public_admit(peer, &headers, &input, &request).await {
+    let mut subject =
+        ActivityTarget::ProcessInput(&input.fields["target_type"], &input.fields["target_id"])
+            .subject()
+            .await;
+    let (status, body, _) = match public_admit(
+        peer,
+        &headers,
+        &input,
+        uri.query().unwrap_or_default(),
+        &request,
+        &mut subject,
+    )
+    .await
+    {
         Ok(answer) => answer,
         Err(failure) => {
             public_http::report_failure(
@@ -71,7 +85,11 @@ pub(super) async fn public_create(
             internal()
         }
     };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Process create Activity completion failed");
     }
     respond(status, &request, body)
@@ -81,7 +99,9 @@ async fn public_admit(
     peer: SocketAddr,
     headers: &HeaderMap,
     input: &PublicInput,
+    query_string: &str,
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
@@ -90,23 +110,31 @@ async fn public_admit(
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
-    let identity = match public_http::operation_identity(headers, &input.bytes, &json!({})) {
+    let identity = match public_http::operation_identity(headers, &input.bytes, &json!([])) {
         Ok(identity) => identity,
         Err(answer) => return Ok(answer),
     };
 
     let mut tx = gateway_db()?.begin().await?;
-    let resolved_target_id = match owner::serving_node_for_create(&mut tx, &input.fields).await? {
-        Ok(Some((serving, resolved_id))) => {
-            if let Err(answer) = owner::require_access(&caller, &serving).await? {
-                return Ok(answer);
+    let (authorized_node, resolved_target_id) =
+        match owner::serving_node_for_create(&mut tx, &input.fields).await? {
+            Ok(Some((serving, resolved_id))) => {
+                if let Some(id) = resolved_id {
+                    *subject =
+                        ActivityTarget::ProcessInput(&input.fields["target_type"], &json!(id))
+                            .subject()
+                            .await;
+                }
+                if let Err(answer) = owner::require_access(&caller, &serving).await? {
+                    return Ok(answer);
+                }
+                (Some(serving.id), resolved_id)
             }
-            resolved_id
-        }
-        Ok(None) => None,
-        Err(answer) => return Ok(answer),
-    };
-    if let Some(identity) = &identity
+            Ok(None) => (None, None),
+            Err(answer) => return Ok(answer),
+        };
+    if authorized_node.is_some()
+        && let Some(identity) = &identity
         && let Some(answer) =
             public_http::operation_replay_receipt(&mut tx, KIND, identity, request).await?
     {
@@ -119,11 +147,32 @@ async fn public_admit(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/json");
-    let target =
-        match create_target::fetch(raw_body, content_type, caller.id, resolved_target_id).await {
-            Ok(target) => target,
-            Err(answer) => return Ok(answer),
+    let target = match create_target::fetch(
+        raw_body,
+        content_type,
+        query_string,
+        caller.id,
+        resolved_target_id,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err(answer) => return Ok(answer),
+    };
+
+    if authorized_node != Some(target.node_id) {
+        let Some(serving) = gateway_db()?
+            .query("select id, name from nodes where id=?")
+            .bind(target.node_id)
+            .select_one_as::<crate::activity_http::NodeRow>()
+            .await?
+        else {
+            return Ok(owner::not_found());
         };
+        if let Err(answer) = owner::require_access(&caller, &serving).await? {
+            return Ok(answer);
+        }
+    }
 
     let key = identity
         .as_ref()

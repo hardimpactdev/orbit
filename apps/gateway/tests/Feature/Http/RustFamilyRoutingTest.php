@@ -126,16 +126,20 @@ it('forwards public Process upgrade unchanged with zero PHP Activities', functio
     config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(['http://127.0.0.1/api/v1/processes/7/upgrade' => Http::response(['data' => ['id' => 98]], 202)]);
 
+    $started = (int) (microtime(true) * 1000);
     $body = json_encode(['version' => 'v1.2.3'], JSON_THROW_ON_ERROR);
     $this->call('POST', '/api/v1/processes/7/upgrade', server: [
         'REMOTE_ADDR' => $this->caller->wireguard_ip,
         'HTTP_ACCEPT' => 'application/json',
         'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_ORBIT_UPGRADE_DEADLINE_MS' => '1',
         'HTTP_IDEMPOTENCY_KEY' => 'process-upgrade-1',
     ], content: $body)->assertAccepted()->assertJsonPath('data.id', 98);
 
     Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
         && $request->url() === 'http://127.0.0.1/api/v1/processes/7/upgrade'
+        && (int) ($request->header('X-Orbit-Upgrade-Deadline-Ms')[0] ?? 0) >= $started + 45000
+        && (int) ($request->header('X-Orbit-Upgrade-Deadline-Ms')[0] ?? 0) < (int) (microtime(true) * 1000) + 46000
         && $request->body() === $body
         && $request->hasHeader('Idempotency-Key', 'process-upgrade-1')
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')

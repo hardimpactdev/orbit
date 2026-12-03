@@ -68,6 +68,27 @@ fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     json!({"type": "redacted"})
 }
 
+// PHP supplies its absolute cutoff, including time spent waiting on the socket.
+pub(crate) fn admission_deadline(
+    headers: &HeaderMap,
+    header: &str,
+    limit: std::time::Duration,
+) -> tokio::time::Instant {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let now = tokio::time::Instant::now();
+    let Some(header) = headers.get(header) else {
+        return now + limit;
+    };
+    let remaining = header
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+        .and_then(|end| end.duration_since(SystemTime::now()).ok())
+        .unwrap_or_default();
+    now + remaining.min(limit)
+}
+
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
@@ -393,7 +414,11 @@ pub fn operation_identity(
     Ok(
         idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
             key: key.to_owned(),
-            fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
+            fingerprint: operation_fingerprint_preserving_fractions(
+                None,
+                &crate::php_json::encode(target),
+                bytes,
+            ),
         }),
     )
 }

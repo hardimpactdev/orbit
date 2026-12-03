@@ -11,6 +11,7 @@ use laravel::axum::{
 };
 use serde_json::{Value, json};
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -66,20 +67,31 @@ pub(super) async fn public_destroy(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &raw_id, &headers, &input, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "process:destroy",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    let mut subject = ActivityTarget::ProcessInput(
+        &crate::read_audit::query_values(uri.query()).unwrap_or_default()["target_type"],
+        &input.fields["target_id"],
+    )
+    .subject()
+    .await;
+    let (status, body, _) =
+        match public_admit(peer, &raw_id, &headers, &input, &request, &mut subject).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "process:destroy",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Process destroy Activity completion failed");
     }
     respond(status, &request, body)
@@ -91,6 +103,7 @@ async fn public_admit(
     headers: &HeaderMap,
     input: &PublicInput,
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
@@ -133,6 +146,9 @@ async fn public_admit(
         Err(answer) => return Ok(answer),
     };
 
+    if let Some(bound) = ActivityTarget::Process(raw_id).subject().await {
+        *subject = Some(bound);
+    }
     if let Err(answer) = removal_guard::check_via_worker(process_id).await {
         return Ok(answer);
     }

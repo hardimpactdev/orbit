@@ -17,6 +17,11 @@ chdir($checkout);
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
+// These scripts run outside Artisan. An assertion must fail the Swamp step.
+set_exception_handler(static function (Throwable $error): never {
+    fwrite(STDERR, $error::class.' at '.basename($error->getFile()).':'.$error->getLine().PHP_EOL);
+    exit(1);
+});
 
 if ($mode === 'worker') {
     $directory = dirname(getenv('DB_DATABASE'));
@@ -100,6 +105,17 @@ $dockerJson = json_encode([
     'environment' => ['DB_SECRET' => $secret],
 ], JSON_THROW_ON_ERROR);
 
+if ($mode === 'cross-replay') {
+    $saved = Operation::query()->where('idempotency_key', 'process-update-systemd')->sole();
+    $count = Operation::query()->count();
+    [$status, $receipt] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}", 'process-update-systemd', $updateJson);
+    if ($status !== 202 || ($receipt['data']['id'] ?? null) !== $saved->id || Operation::query()->count() !== $count) {
+        throw new RuntimeException('Cross-owner update replay failed with HTTP '.$status);
+    }
+    echo "cross-replay=passed\n";
+    exit;
+}
+
 if (in_array($mode, ['down', 'rollback'], true)) {
     $body = json_encode(['command' => ['/usr/bin/sleep', $mode === 'down' ? '150' : '180']], JSON_THROW_ON_ERROR);
     [$status, $response, $requestId] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}", 'process-update-'.$mode, $body);
@@ -111,6 +127,11 @@ if (in_array($mode, ['down', 'rollback'], true)) {
         throw new RuntimeException('Expected exactly one Process update Activity for '.$mode);
     }
     exit;
+}
+
+[$queryStatus, $queryError] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}?name=query-rename", content: '{}');
+if ($queryStatus !== 422 || ! isset($queryError['error']['details']['name'])) {
+    throw new RuntimeException('Process update ignored the immutable name in the query.');
 }
 
 // 1. Peer refusal (403) and validation refusal (422 immutable name) — each with 1 Activity.
@@ -128,9 +149,13 @@ foreach ([
 }
 
 // 2. Admit systemd Process update, verify HTTP replay & MCP replay.
-[$admission, $body] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}", 'process-update-systemd', $updateJson);
+[$admission, $body, $admitRequest] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}", 'process-update-systemd', $updateJson);
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected systemd update '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+if ($activity->subject_type !== Node::class || (int) $activity->subject_id !== $systemdProc->owner_id || (int) $activity->target_node_id !== $systemdProc->owner_id) {
+    throw new RuntimeException('Process update Activity recorded the wrong target.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'PATCH', "/api/v1/processes/{$systemdProc->id}", 'process-update-systemd', $updateJson);

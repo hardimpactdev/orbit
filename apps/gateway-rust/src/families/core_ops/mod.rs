@@ -1,3 +1,4 @@
+mod activity_target;
 pub(crate) mod analytics_http;
 pub(crate) mod analytics_update;
 pub(crate) mod metrics_credential_admission;

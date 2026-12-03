@@ -5,3 +5,5 @@ Set `ORBIT_RUST_FAMILIES=schedule` and `ORBIT_RUST_SOCKET` on PHP to select the 
 ## Paired proof
 
 Stage `run-pair`, `gateway.php`, `tls-proxy.py`, `proof.yaml`, `gateway-rust` and `nats-server` in a fresh `/home/orbit/schedule-create-XXXXXXXX` directory inside `nested-gateway`, alongside migrated PHP and candidate checkouts, then run `schedule-create-paired` with ambient `CAP_NET_BIND_SERVICE` for the isolated loopback TLS proxy.
+
+The default `scenario=all` covers calendar rejection and destroy, live rotation of the Swamp run token, and create contending with disable. Pass `--input scenario=race` to run the contention case separately. The proxy holds the removal acknowledgement until both handlers have the Schedule lock file open. The PHP race uses the candidate checkout with Rust routing disabled because that checkout supplies the shared lock. Both legs check the committed desired state, workflow ID and Swamp trigger after create returns.

@@ -36,11 +36,15 @@ if ($mode === 'seed') {
         'public_ssh_host' => '127.0.0.1', 'public_ssh_port' => 22, 'wireguard_ip' => '127.0.0.1', 'user' => 'orbit',
     ]));
     NodeRole::withoutEvents(fn () => NodeRole::query()->create(['node_id' => $node->id, 'role' => 'gateway', 'status' => 'active']));
-    Schedule::query()->create([
+    $schedule = Schedule::query()->create([
         'id' => $id, 'target_type' => Node::class, 'target_id' => $node->id, 'host_node_id' => $node->id,
         'name' => 'disable proof', 'calendar' => '0 0 1 1 *', 'command' => 'printf fixture',
         'desired_timer_state' => 'enabled', 'trigger' => 'swamp', 'status' => 'active',
     ]);
+    $publication = $schedule->replicate();
+    $publication->id = '30a30356-fd49-47a2-97fb-f13bf3fb8d67';
+    $publication->name = 'private-publication';
+    $publication->save();
 
     exit;
 }

@@ -64,17 +64,14 @@ final class EngineProcessUpdateTargetCommand extends Command
             $envelope = ValidatedData::object(json_decode($raw, true, flags: JSON_THROW_ON_ERROR));
             $processId = ValidatedData::integer($envelope['process_id'] ?? null);
             $bodyRaw = ValidatedData::string($envelope['raw_body'] ?? '');
+            $queryString = ValidatedData::string($envelope['query_string'] ?? '');
             $contentType = ValidatedData::nullableString($envelope['content_type'] ?? null) ?? 'application/json';
             $callerId = is_int($envelope['caller_node_id'] ?? null) ? $envelope['caller_node_id'] : null;
         } catch (JsonException|\UnexpectedValueException) {
             return self::INVALID;
         }
 
-        $request = UpdateProcessRequest::create("/api/v1/processes/{$processId}", 'PATCH', server: [
-            'CONTENT_TYPE' => $contentType,
-            'HTTP_ACCEPT' => 'application/json',
-        ], content: $bodyRaw);
-        $request->setContainer(app());
+        $request = UpdateProcessRequest::forQualification("/api/v1/processes/{$processId}", 'PATCH', $queryString, $contentType, $bodyRaw);
         $request->setRedirector(app(Redirector::class));
 
         $process = Process::query()->find($processId);

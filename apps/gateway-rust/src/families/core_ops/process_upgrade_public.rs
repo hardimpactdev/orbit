@@ -10,6 +10,7 @@ use laravel::axum::{
 };
 use serde_json::{Value, json};
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -75,20 +76,29 @@ pub(super) async fn public_upgrade(
                 return respond(status, &request, internal().1);
             }
         };
-    let (status, body, _) = match public_admit(peer, &raw_id, &headers, &input, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "process:upgrade",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    let mut subject =
+        ActivityTarget::ProcessInput(&input.fields["target_type"], &input.fields["target_id"])
+            .subject()
+            .await;
+    let (status, body, _) =
+        match public_admit(peer, &raw_id, &headers, &input, &request, &mut subject).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "process:upgrade",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Process upgrade Activity completion failed");
     }
     respond(status, &request, body)
@@ -100,22 +110,34 @@ async fn public_admit(
     headers: &HeaderMap,
     input: &PublicInput,
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
+    let deadline = public_http::admission_deadline(
+        headers,
+        "x-orbit-upgrade-deadline-ms",
+        std::time::Duration::from_secs(44),
+    );
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Some(bound) = ActivityTarget::Process(raw_id).subject().await {
+        *subject = Some(bound);
+    }
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
     let Some(process_id) = parse_positive_id(raw_id) else {
         return Ok(not_found());
     };
-    let identity =
-        match public_http::operation_identity(headers, &input.bytes, &json!({"process": raw_id})) {
-            Ok(identity) => identity,
-            Err(answer) => return Ok(answer),
-        };
+    let identity = match public_http::operation_identity(
+        headers,
+        &input.bytes,
+        &json!({"process": process_id}),
+    ) {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(answer),
+    };
 
     let mut tx = gateway_db()?.begin().await?;
     let serving = match owner::serving_node(&mut tx, process_id, None).await? {
@@ -138,14 +160,20 @@ async fn public_admit(
         Err(answer) => return Ok(answer),
     };
 
-    let target = match upgrade_target::fetch(process_id, version, caller.id).await {
-        Ok(target) => target,
-        Err(answer) => return Ok(answer),
+    let target = match tokio::time::timeout_at(
+        deadline,
+        upgrade_target::fetch(process_id, version, caller.id),
+    )
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(answer)) => return Ok(answer),
+        Err(_) => return Ok(upgrade_target::unavailable()),
     };
     let key = identity
         .as_ref()
         .map(|value| (value.key.as_str(), value.fingerprint.as_str()));
-    commit_upgrade(process_id, target, caller.id, key, request).await
+    commit_upgrade(process_id, target, caller.id, key, request, deadline).await
 }
 
 async fn commit_upgrade(
@@ -154,6 +182,7 @@ async fn commit_upgrade(
     caller_id: i64,
     key: Option<(&str, &str)>,
     request: &str,
+    deadline: tokio::time::Instant,
 ) -> laravel::Result<Answer> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -322,9 +351,13 @@ async fn commit_upgrade(
     };
 
     let data = operation_data(&mut tx, op, false).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(upgrade_target::unavailable());
+    }
     tx.commit().await?;
     if publish_engine {
-        crate::engine_worker::request_start(op).await;
+        // The start is durable. A slow worker acknowledgement cannot extend the relay deadline.
+        let _ = tokio::time::timeout_at(deadline, crate::engine_worker::request_start(op)).await;
     }
     Ok(accepted(data, request))
 }

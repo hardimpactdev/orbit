@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::activity_target::Target as ActivityTarget;
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     credential_admission::{self, Operation, Replay, Request},
@@ -91,6 +92,11 @@ pub(super) async fn public_create(
             return respond(status, &request, internal().1);
         }
     };
+    let subject = ActivityTarget::ScheduleCreate(
+        &public_http::PublicInput::from_http(&headers, &uri, bytes.clone()).fields,
+    )
+    .subject()
+    .await;
     let (status, body, _) = match public_admit(peer, &headers, &bytes, &request).await {
         Ok(answer) => answer,
         Err(failure) => {
@@ -104,7 +110,11 @@ pub(super) async fn public_create(
             internal()
         }
     };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Schedule create Activity completion failed");
     }
     respond(status, &request, body)
@@ -621,25 +631,11 @@ async fn admit_swamp(
     }
 
     let existing = find_existing(&mut tx, create.target, create.target_id, &create.name).await?;
-    let (uuid, created, desired, existing_workflow) = if let Some(existing) = existing {
-        if existing.trigger != "swamp" || existing.runtime_owner.is_some() {
-            return Ok(unavailable_runtime());
-        }
-        if let Some(answer) = check_existing(&mut tx, &existing, create, node_id).await? {
-            return Ok(answer);
-        }
-        tx.query(
-            "update schedules set status='provisioning',failed_step=null,error_code=null,updated_at=datetime('now') where id=?",
+    let (uuid, created) = if let Some(existing) = existing {
+        (
+            Uuid::parse_str(&existing.id).map_err(std::io::Error::other)?,
+            false,
         )
-        .bind(&existing.id)
-        .statement()
-        .await?;
-        let uuid = Uuid::parse_str(&existing.id).map_err(std::io::Error::other)?;
-        let wf = existing
-            .swamp_workflow_id
-            .as_deref()
-            .and_then(|value| Uuid::parse_str(value).ok());
-        (uuid, false, existing.desired_timer_state, wf)
     } else {
         let uuid = Uuid::new_v4();
         let desired = if create.start { "enabled" } else { "disabled" }.to_owned();
@@ -659,7 +655,7 @@ async fn admit_swamp(
         .bind(&desired)
         .statement()
         .await?;
-        (uuid, true, desired, None)
+        (uuid, true)
     };
     tx.commit().await?;
 
@@ -668,18 +664,45 @@ async fn admit_swamp(
         Err(_) => return Ok(busy()),
     };
 
-    if let Some(identity) = identity {
-        let mut tx = db.begin().await?;
-        if let Some(answer) =
+    let mut tx = db.begin().await?;
+    tx.query("update schedules set id=id where 0")
+        .statement()
+        .await?;
+    if let Some(identity) = identity
+        && let Some(answer) =
             public_http::operation_replay_receipt(&mut tx, KIND, identity, request).await?
-        {
-            tx.commit().await?;
-            return Ok(answer);
-        }
-        tx.commit().await?;
+    {
+        return Ok(answer);
     }
-
     let id_str = uuid.to_string();
+    let Some(current) = find_existing(&mut tx, create.target, create.target_id, &create.name)
+        .await?
+        .filter(|schedule| schedule.id == id_str)
+    else {
+        return Ok(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        ));
+    };
+    if current.trigger != "swamp" || current.runtime_owner.is_some() {
+        return Ok(unavailable_runtime());
+    }
+    if let Some(answer) = check_existing(&mut tx, &current, create, node_id).await? {
+        return Ok(answer);
+    }
+    let existing_workflow = current
+        .swamp_workflow_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let desired = current.desired_timer_state;
+    tx.query("update schedules set status='provisioning',failed_step=null,error_code=null,updated_at=datetime('now') where id=?")
+        .bind(&id_str).statement().await?;
+    tx.commit().await?;
+
     let owner = if target_type == r"App\Models\Node" {
         "node_schedules"
     } else {
@@ -709,40 +732,19 @@ async fn admit_swamp(
         command: create.command.clone(),
         calendar: (desired == "enabled").then(|| create.calendar.clone()),
     };
-    let response = credential_admission::post(
-        swamp_schedule::CONTROL,
-        &control,
-        swamp_schedule::CONTROL_TIMEOUT,
-    )
-    .await;
-    let published = match response {
-        Some(reply) if reply.status().is_success() => reply
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|value| value["workflow"].as_str().map(str::to_owned))
-            .ok_or_else(|| publish_unavailable()),
-        Some(reply) if reply.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            Err(calendar_invalid())
-        }
-        _ => Err(publish_unavailable()),
-    };
-    let workflow_id = match published {
-        Ok(workflow_id) => workflow_id,
-        Err(answer) => {
-            let error_code = answer.2.unwrap_or("swamp.schedule_publish_unavailable");
-            let mut tx = db.begin().await?;
-            tx.query(
+    if let Err(answer) = swamp_schedule::publish(&control).await {
+        let error_code = answer.2.unwrap_or("swamp.schedule_publish_unavailable");
+        let mut tx = db.begin().await?;
+        tx.query(
                 "update schedules set status='failed',failed_step='publish',error_code=?,updated_at=datetime('now') where id=?",
             )
             .bind(error_code)
             .bind(&id_str)
             .statement()
             .await?;
-            tx.commit().await?;
-            return Ok(answer);
-        }
-    };
+        tx.commit().await?;
+        return Ok(answer);
+    }
 
     let mut tx = db.begin().await?;
     tx.query("update schedules set id=id where 0")
@@ -781,9 +783,8 @@ async fn admit_swamp(
     )
     .await?;
     tx.query(
-        "update schedules set swamp_workflow_id=?,status='active',failed_step=null,error_code=null,updated_at=datetime('now') where id=?",
+        "update schedules set status='active',failed_step=null,error_code=null,updated_at=datetime('now') where id=?",
     )
-    .bind(&workflow_id)
     .bind(&id_str)
     .statement()
     .await?;
@@ -1071,24 +1072,6 @@ fn unavailable_runtime() -> Answer {
         StatusCode::SERVICE_UNAVAILABLE,
         "swamp.schedule_publish_unavailable",
         "The Schedule runtime is unavailable.",
-        json!({}),
-    )
-}
-
-fn publish_unavailable() -> Answer {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "swamp.schedule_publish_unavailable",
-        "Swamp did not confirm the Schedule workflow change.",
-        json!({}),
-    )
-}
-
-fn calendar_invalid() -> Answer {
-    error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "schedule.calendar_invalid",
-        "Swamp refused the Schedule calendar.",
         json!({}),
     )
 }

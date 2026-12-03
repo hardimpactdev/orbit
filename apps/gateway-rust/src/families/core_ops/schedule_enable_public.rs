@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -72,20 +73,26 @@ pub(super) async fn public_enable(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &id, &headers, &bytes, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "schedule:enable",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    let mut subject = None;
+    let (status, body, _) =
+        match public_admit(peer, &id, &headers, &bytes, &request, &mut subject).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "schedule:enable",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Schedule activate Activity completion failed");
     }
     respond(status, &request, body)
@@ -97,11 +104,15 @@ async fn public_admit(
     headers: &HeaderMap,
     bytes: &[u8],
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Some(bound) = ActivityTarget::Schedule(route_id).subject().await {
+        *subject = Some(bound);
+    }
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
@@ -392,9 +403,9 @@ async fn admit_swamp_trigger(
     match response {
         Some(response) if response.status().is_success() => {}
         Some(response) if response.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            return Ok(calendar_invalid());
+            return Ok(swamp_schedule::calendar_invalid());
         }
-        _ => return Ok(publish_unavailable()),
+        _ => return Ok(swamp_schedule::publish_unavailable()),
     }
 
     let mut tx = db.begin().await?;
@@ -503,32 +514,16 @@ async fn admit_swamp_publish(
         production_control,
         ssh_execution,
     );
-    let response = crate::credential_admission::post(
-        swamp_schedule::CONTROL,
-        &swamp_schedule::Control::Publish {
-            schedule: id,
-            workflow: None,
-            content,
-            command: row.command.clone(),
-            calendar: Some(row.calendar.clone()),
-        },
-        swamp_schedule::CONTROL_TIMEOUT,
-    )
-    .await;
-    let workflow_id = match response {
-        Some(response) if response.status().is_success() => response
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|value| value["workflow"].as_str().map(str::to_owned)),
-        Some(response) if response.status() == StatusCode::UNPROCESSABLE_ENTITY => {
-            return Ok(calendar_invalid());
-        }
-        _ => None,
+    let control = swamp_schedule::Control::Publish {
+        schedule: id,
+        workflow: None,
+        content,
+        command: row.command.clone(),
+        calendar: Some(row.calendar.clone()),
     };
-    let Some(workflow_id) = workflow_id else {
-        return Ok(publish_unavailable());
-    };
+    if let Err(answer) = swamp_schedule::publish(&control).await {
+        return Ok(answer);
+    }
 
     let mut tx = db.begin().await?;
     tx.query("update schedules set id=id where 0")
@@ -569,9 +564,8 @@ async fn admit_swamp_publish(
     )
     .await?;
     tx.query(
-        "update schedules set swamp_workflow_id=?, desired_timer_state='enabled', updated_at=datetime('now') where id=?",
+        "update schedules set desired_timer_state='enabled', updated_at=datetime('now') where id=?",
     )
-    .bind(&workflow_id)
     .bind(&id_str)
     .statement()
     .await?;
@@ -845,24 +839,6 @@ fn unavailable_runtime() -> Answer {
         StatusCode::SERVICE_UNAVAILABLE,
         "swamp.schedule_publish_unavailable",
         "The Schedule runtime is unavailable.",
-        json!({}),
-    )
-}
-
-fn publish_unavailable() -> Answer {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "swamp.schedule_publish_unavailable",
-        "Swamp did not confirm the Schedule workflow change.",
-        json!({}),
-    )
-}
-
-fn calendar_invalid() -> Answer {
-    error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "schedule.calendar_invalid",
-        "The Schedule calendar expression was rejected by Swamp.",
         json!({}),
     )
 }

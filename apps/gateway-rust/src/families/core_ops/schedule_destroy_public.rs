@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -85,20 +86,26 @@ pub(super) async fn public_destroy(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &id, &headers, &bytes, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "schedule:destroy",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    let mut subject = None;
+    let (status, body, _) =
+        match public_admit(peer, &id, &headers, &bytes, &request, &mut subject).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "schedule:destroy",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Schedule destroy Activity completion failed");
     }
     respond(status, &request, body)
@@ -110,6 +117,7 @@ async fn public_admit(
     headers: &HeaderMap,
     bytes: &[u8],
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
@@ -154,6 +162,9 @@ async fn public_admit(
     }
     tx.commit().await?;
 
+    if let Some(bound) = ActivityTarget::Schedule(route_id).subject().await {
+        *subject = Some(bound);
+    }
     let target = match destroy_target::fetch(id, caller.id).await {
         Ok(target) => target,
         Err(answer) => return Ok(answer),

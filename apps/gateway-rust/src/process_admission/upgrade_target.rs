@@ -112,7 +112,7 @@ fn failed() -> (StatusCode, Json<Value>) {
     (status, Json(body))
 }
 
-fn unavailable() -> Answer {
+pub(crate) fn unavailable() -> Answer {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "process.target_unavailable",

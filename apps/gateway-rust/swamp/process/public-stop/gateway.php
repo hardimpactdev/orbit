@@ -20,6 +20,11 @@ chdir($checkout);
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
+// These scripts run outside Artisan. An assertion must fail the Swamp step.
+set_exception_handler(static function (Throwable $error): never {
+    fwrite(STDERR, $error::class.' at '.basename($error->getFile()).':'.$error->getLine().PHP_EOL);
+    exit(1);
+});
 
 if ($mode === 'worker') {
     $directory = dirname(getenv('DB_DATABASE'));
@@ -117,6 +122,17 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
 $freeProc = Process::query()->where('name', 'stop-free')->sole();
 $guardedProc = Process::query()->where('name', 'stop-guarded')->sole();
 
+if ($mode === 'cross-replay') {
+    $saved = Operation::query()->where('idempotency_key', 'process-stop-proof')->sole();
+    $count = Operation::query()->count();
+    [$status, $receipt] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-proof');
+    if ($status !== 202 || ($receipt['data']['id'] ?? null) !== $saved->id || Operation::query()->count() !== $count) {
+        throw new RuntimeException('Cross-owner stop replay failed with HTTP '.$status);
+    }
+    echo "cross-replay=passed\n";
+    exit;
+}
+
 if (in_array($mode, ['down', 'rollback'], true)) {
     [$status, $response, $requestId] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-'.$mode);
     $expected = $mode === 'down' ? 503 : 202;
@@ -156,9 +172,13 @@ if (Activity::query()->where('request_id', $depReq)->where('command', 'process:s
 }
 
 // 3. Admit stop on free Process, verify HTTP replay & MCP replay.
-[$admission, $body] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-proof');
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected stop admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+if ($activity->subject_type !== Node::class || (int) $activity->subject_id !== $freeProc->owner_id || (int) $activity->target_node_id !== $freeProc->owner_id) {
+    throw new RuntimeException('Process stop Activity recorded the wrong target.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-proof');

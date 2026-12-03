@@ -12,6 +12,9 @@ use App\Domain\Processes\RequiredMountPaths;
 use App\Domain\Processes\VpDevPreset;
 use App\Support\ValidatedData;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Foundation\Http\Middleware\ConvertEmptyStringsToNull;
+use Illuminate\Foundation\Http\Middleware\TrimStrings;
+use Illuminate\Pipeline\Pipeline;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Validator;
 use InvalidArgumentException;
@@ -20,6 +23,23 @@ use SensitiveParameter;
 
 class StoreProcessRequest extends FormRequest
 {
+    /** Rebuild the same input bags that reach validation on the public route. */
+    public static function forQualification(string $path, string $method, string $query, string $contentType, #[SensitiveParameter] string $body): static
+    {
+        $parameters = [];
+        if (strtolower(trim(explode(';', $contentType, 2)[0])) === 'application/x-www-form-urlencoded') {
+            parse_str($body, $parameters);
+        }
+        $request = static::create($path.'?'.$query, $method, $parameters, server: [
+            'CONTENT_TYPE' => $contentType,
+            'HTTP_ACCEPT' => 'application/json',
+        ], content: $body);
+        app(Pipeline::class)->send($request)->through([TrimStrings::class, ConvertEmptyStringsToNull::class])->thenReturn();
+        $request->setContainer(app());
+
+        return $request;
+    }
+
     /** @return array<string, list<mixed>> */
     public function rules(): array
     {

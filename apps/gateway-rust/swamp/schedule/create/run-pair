@@ -27,6 +27,8 @@ if [[ ${1:-} == cleanup ]]; then
   echo leftovers=0
   exit
 fi
+scenario=${1:-all}
+[[ $scenario =~ ^(all|calendar|race|rotation)$ ]]
 trap cleanup EXIT
 trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
 set -E
@@ -81,6 +83,9 @@ for owner in php rust; do
     php "$base/gateway.php" "$checkout" seed
 
     if [[ $owner == rust ]]; then
+      export ORBIT_RUST_SWAMP_ENVIRONMENT="$PWD/gateway.env"
+      { printf 'ORBIT_SWAMP_RUN_TOKEN='; cat "$SWAMP_SERVER_TOKEN_FILE"; } >"$ORBIT_RUST_SWAMP_ENVIRONMENT"
+      chmod 600 "$ORBIT_RUST_SWAMP_ENVIRONMENT"
       export ORBIT_RUST_FAMILIES=schedule ORBIT_RUST_SOCKET="$PWD/gateway.sock"
       export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
       export NATS_FIXTURE_PORT
@@ -97,7 +102,8 @@ exec php "$@"
 SH
       chmod 700 provider-php
       export ORBIT_RUST_PROVIDER_PHP="$PWD/provider-php"
-      SPIKE_NATS_URL="nats://127.0.0.1:$NATS_FIXTURE_PORT" SPIKE_NATS_SEED_FILE="$PWD/worker.seed" \
+      cp "$SWAMP_SERVER_TOKEN_FILE" worker-start.token
+      SWAMP_SERVER_TOKEN_FILE="$PWD/worker-start.token" SPIKE_NATS_URL="nats://127.0.0.1:$NATS_FIXTURE_PORT" SPIKE_NATS_SEED_FILE="$PWD/worker.seed" \
         SPIKE_NATIVE_DB="$PWD/worker.sqlite" "$base/gateway-rust" engine:worker >worker.log 2>&1 &
       echo $! >worker.pid
       timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
@@ -122,6 +128,35 @@ SH
     python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["effective"]["schedule"] == "0 0 1 1 *"' <after.json
     swamp workflow get "schedule-$schedule_id" --repo-dir serve --no-telemetry >workflow.log 2>&1
     test -f "serve/.swamp/secrets/local_encryption/orbit-control-inputs/schedule-command-$schedule_id.enc"
+    if [[ $scenario == rotation || $scenario == all ]]; then
+      env -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE swamp access token rotate fixture --repo-dir serve --no-telemetry >rotate.log 2>&1
+      env -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE swamp access token reveal fixture --repo-dir serve --json --no-telemetry |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$SWAMP_SERVER_TOKEN_FILE"
+      { printf 'ORBIT_SWAMP_RUN_TOKEN='; cat "$SWAMP_SERVER_TOKEN_FILE"; } >gateway.env.next
+      if [[ $owner == rust ]]; then mv gateway.env.next "$ORBIT_RUST_SWAMP_ENVIRONMENT"; fi
+      php "$base/gateway.php" "$checkout" rotated | grep -Fx 'rotated=passed'
+    fi
+    if [[ $scenario == calendar || $scenario == all ]]; then
+      rejected=$(php "$base/gateway.php" "$checkout" calendar-rejection)
+      python3 -c 'import sys,uuid; uuid.UUID(sys.argv[1])' "$rejected"
+      test ! -f "serve/.swamp/secrets/local_encryption/orbit-control-inputs/schedule-command-$rejected.enc"
+      swamp workflow list --repo-dir serve --json --no-telemetry >remaining.json
+      python3 -c 'import sys; s=open("remaining.json").read(); assert "schedule-"+sys.argv[1] not in s and "schedule-"+sys.argv[2] in s' "$rejected" "$schedule_id"
+
+    fi
+    if [[ $scenario == race || $scenario == all ]]; then
+      printf '%s' "$ORBIT_HOME/locks/schedule-changes/$schedule_id.lock" >hold-disable
+      php "$base/gateway.php" "$base/rust/apps/gateway" disable >disable.result &
+      disable_pid=$!
+      timeout 15 bash -c 'until test -f disable-awaiting-reply; do sleep .05; done'
+      php "$base/gateway.php" "$base/rust/apps/gateway" recreate | grep -Fx 'recreate=passed'
+      wait "$disable_pid"
+      grep -Fx 'disable=passed' disable.result
+      test -f create-contended
+      swamp workflow trigger get "schedule-$schedule_id" --server "$SWAMP_SERVE_URL" --json --no-telemetry >race.json
+      python3 -c 'import json; d=json.load(open("race.json")); assert d["override"] is None and d["effective"]["schedule"] is None'
+      echo race=passed
+    fi
     if [[ $owner == rust ]]; then
       kill "$(cat rust.pid)"
       wait "$(cat rust.pid)" || true

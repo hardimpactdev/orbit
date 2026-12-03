@@ -81,6 +81,9 @@ for owner in php rust; do
     php "$base/gateway.php" "$checkout" seed
 
     if [[ $owner == rust ]]; then
+      export ORBIT_RUST_SWAMP_ENVIRONMENT="$PWD/gateway.env"
+      { printf 'ORBIT_SWAMP_RUN_TOKEN='; cat "$SWAMP_SERVER_TOKEN_FILE"; } >"$ORBIT_RUST_SWAMP_ENVIRONMENT"
+      chmod 600 "$ORBIT_RUST_SWAMP_ENVIRONMENT"
       export ORBIT_RUST_FAMILIES=schedule ORBIT_RUST_SOCKET="$PWD/gateway.sock"
       export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
       export NATS_FIXTURE_PORT
@@ -104,7 +107,7 @@ for owner in php rust; do
       echo $! >worker.pid
       for _ in {1..50}; do [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] && break; sleep 0.1; done
       [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] || { tail -20 worker.log >&2; exit 1; }
-      env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP \
+      env -u ORBIT_RUST_SWAMP_ENVIRONMENT -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP \
         ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
         SPIKE_TRACE_FAMILY_INGRESS=1 \
         "$base/orbit-gateway" serve >gateway.log 2>&1 &

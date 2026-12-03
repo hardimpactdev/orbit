@@ -154,6 +154,7 @@ final readonly class RouteRustFamily
         return $this->deadline->cap(match ($request->route()?->getName()) {
             'schedule:create', 'schedule:enable', 'schedule:run' => 230,
             'schedule:destroy' => 185,
+            'process:upgrade' => 46,
             'schedule:disable' => 100,
             default => 15,
         });
@@ -174,9 +175,10 @@ final readonly class RouteRustFamily
         $target = $request->getRequestUri();
         try {
             $timeout = $this->forwardTimeout($request);
-            if ($request->routeIs('project:pr-merge')) {
+            if ($request->routeIs('project:pr-merge', 'process:upgrade')) {
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
-                $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+                $header = $request->routeIs('process:upgrade') ? 'X-Orbit-Upgrade-Deadline-Ms' : 'X-Orbit-Merge-Deadline-Ms';
+                $headers[$header] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))

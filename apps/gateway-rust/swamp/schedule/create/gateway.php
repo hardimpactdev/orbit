@@ -17,6 +17,11 @@ chdir($checkout);
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
+// These scripts run outside Artisan. An assertion must fail the Swamp step.
+set_exception_handler(static function (Throwable $error): never {
+    fwrite(STDERR, $error::class.' at '.basename($error->getFile()).':'.$error->getLine().PHP_EOL);
+    exit(1);
+});
 config([
     'swamp.run_token' => trim(file_get_contents(getenv('SWAMP_SERVER_TOKEN_FILE'))),
     'swamp.ssh_public_key' => trim((string) getenv('SCHEDULE_PROOF_SSH_PUBKEY')),
@@ -80,7 +85,41 @@ $payload = [
 ];
 $json = json_encode($payload, JSON_THROW_ON_ERROR);
 
-if (in_array($mode, ['down', 'rollback'], true)) {
+if ($mode === 'calendar-rejection') {
+    $invalid = json_encode([...$payload, 'name' => 'rejected-calendar', 'calendar' => 'invalid cron expression'], JSON_THROW_ON_ERROR);
+    [$status, $response] = callApi($kernel, 'POST', '/api/v1/schedules', content: $invalid);
+    $failed = Schedule::query()->where('name', 'rejected-calendar')->sole();
+    if ($status !== 422 || $response['error']['code'] !== 'schedule.calendar_invalid'
+        || $failed->status->value !== 'failed' || ! $failed->swamp_workflow_id) {
+        throw new RuntimeException('Calendar rejection lost the published workflow.');
+    }
+    [$status] = callApi($kernel, 'DELETE', "/api/v1/schedules/{$failed->id}", 'destroy-failed');
+    if ($status !== 202 || Schedule::query()->find($failed->id) !== null) {
+        throw new RuntimeException('Destroy did not remove the failed Schedule.');
+    }
+    echo $failed->id;
+    exit;
+}
+
+if ($mode === 'disable' || $mode === 'recreate') {
+    $schedule = Schedule::query()->where('name', 'create-proof')->sole();
+    [$status, $body] = $mode === 'disable'
+        ? callApi($kernel, 'POST', "/api/v1/schedules/{$schedule->id}/disable", 'race-disable')
+        : callApi($kernel, 'POST', '/api/v1/schedules', 'race-create', $json);
+    if ($status !== 202 || $schedule->fresh()->desired_timer_state->value !== 'disabled') {
+        throw new RuntimeException("Concurrent $mode failed with HTTP $status");
+    }
+    if ($mode === 'recreate') {
+        $op = Operation::query()->findOrFail($body['data']['id']);
+        if ($op->input['desired'] !== 'disabled' || $schedule->fresh()->swamp_workflow_id !== $schedule->swamp_workflow_id) {
+            throw new RuntimeException('Create republished stale Schedule state.');
+        }
+    }
+    echo "$mode=passed\n";
+    exit;
+}
+
+if (in_array($mode, ['down', 'rollback', 'rotated'], true)) {
     $rollbackPayload = json_encode([...$payload, 'name' => 'create-'.$mode], JSON_THROW_ON_ERROR);
     [$status, $response, $requestId] = callApi($kernel, 'POST', '/api/v1/schedules', 'schedule-create-'.$mode, $rollbackPayload);
     $expected = $mode === 'down' ? 503 : 202;
@@ -90,6 +129,7 @@ if (in_array($mode, ['down', 'rollback'], true)) {
     if (Activity::query()->where('request_id', $requestId)->where('command', 'schedule:create')->count() !== 1) {
         throw new RuntimeException('Expected exactly one Schedule create Activity for '.$mode);
     }
+    echo "$mode=passed\n";
     exit;
 }
 
@@ -110,6 +150,7 @@ foreach ([
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
 }
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', '/api/v1/schedules', 'schedule-create-proof', $json);
 $mcp = Request::create('/mcp', 'POST', server: [
@@ -162,6 +203,7 @@ $opInput = $row->input;
 unset($opInput['id']);
 echo json_encode([
     'schedule_id' => $schedule->id,
+    'activity_target' => [$activity->subject_type, $activity->subject_id, $activity->target_node_id],
     'post' => $admission, 'replay' => $replay, 'mcp_replay' => true, 'conflict' => $conflict, 'read' => $read,
     'operation' => $opOut, 'input' => $opInput, 'state' => $row->state, 'version' => $row->operation_version,
     'schedule_status' => $schedule->status->value, 'desired' => $schedule->desired_timer_state->value,

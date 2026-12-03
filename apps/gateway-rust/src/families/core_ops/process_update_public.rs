@@ -10,6 +10,7 @@ use laravel::axum::{
 };
 use serde_json::{Value, json};
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -64,7 +65,23 @@ pub(super) async fn public_update(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &raw_id, &headers, &input, &request).await {
+    let mut subject = ActivityTarget::ProcessInput(
+        &crate::read_audit::query_values(uri.query()).unwrap_or_default()["target_type"],
+        &input.fields["target_id"],
+    )
+    .subject()
+    .await;
+    let (status, body, _) = match public_admit(
+        peer,
+        &raw_id,
+        &headers,
+        &input,
+        uri.query().unwrap_or_default(),
+        &request,
+        &mut subject,
+    )
+    .await
+    {
         Ok(answer) => answer,
         Err(failure) => {
             public_http::report_failure(
@@ -77,7 +94,11 @@ pub(super) async fn public_update(
             internal()
         }
     };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Process update Activity completion failed");
     }
     respond(status, &request, body)
@@ -88,23 +109,31 @@ async fn public_admit(
     raw_id: &str,
     headers: &HeaderMap,
     input: &PublicInput,
+    query_string: &str,
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Some(bound) = ActivityTarget::Process(raw_id).subject().await {
+        *subject = Some(bound);
+    }
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
     let Some(process_id) = parse_positive_id(raw_id) else {
         return Ok(not_found());
     };
-    let identity =
-        match public_http::operation_identity(headers, &input.bytes, &json!({"process": raw_id})) {
-            Ok(identity) => identity,
-            Err(answer) => return Ok(answer),
-        };
+    let identity = match public_http::operation_identity(
+        headers,
+        &input.bytes,
+        &json!({"process": process_id}),
+    ) {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(answer),
+    };
 
     let mut tx = gateway_db()?.begin().await?;
     let serving = match owner::serving_node(&mut tx, process_id, None).await? {
@@ -127,10 +156,13 @@ async fn public_admit(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/json");
-    let target = match update_target::fetch(process_id, raw_body, content_type, caller.id).await {
-        Ok(target) => target,
-        Err(answer) => return Ok(answer),
-    };
+    let target =
+        match update_target::fetch(process_id, raw_body, content_type, query_string, caller.id)
+            .await
+        {
+            Ok(target) => target,
+            Err(answer) => return Ok(answer),
+        };
     let key = identity
         .as_ref()
         .map(|value| (value.key.as_str(), value.fingerprint.as_str()));

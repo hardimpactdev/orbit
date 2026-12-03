@@ -204,7 +204,7 @@ fn is_domain_selector(value: &str) -> bool {
         && tld.bytes().all(|b| alnum(b) || b == b'-')
 }
 
-fn not_found() -> Answer {
+pub(crate) fn not_found() -> Answer {
     error(
         StatusCode::NOT_FOUND,
         "http.404",

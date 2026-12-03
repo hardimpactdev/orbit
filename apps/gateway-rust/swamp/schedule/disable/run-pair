@@ -86,6 +86,9 @@ for owner in php rust; do
     php "$base/gateway.php" "$checkout" seed
 
     if [[ $owner == rust ]]; then
+      export ORBIT_RUST_SWAMP_ENVIRONMENT="$PWD/gateway.env"
+      { printf 'ORBIT_SWAMP_RUN_TOKEN='; cat "$SWAMP_SERVER_TOKEN_FILE"; } >"$ORBIT_RUST_SWAMP_ENVIRONMENT"
+      chmod 600 "$ORBIT_RUST_SWAMP_ENVIRONMENT"
       export ORBIT_RUST_FAMILIES=schedule ORBIT_RUST_SOCKET="$PWD/gateway.sock"
       export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
       export NATS_FIXTURE_PORT
@@ -106,7 +109,7 @@ SH
         SPIKE_NATIVE_DB="$PWD/worker.sqlite" "$base/gateway-rust" engine:worker >worker.log 2>&1 &
       echo $! >worker.pid
       timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
-      listener_env=(-u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_URL)
+      listener_env=(-u ORBIT_RUST_SWAMP_ENVIRONMENT -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_URL)
       while IFS= read -r name; do
         if [[ $name == *SWAMP*TOKEN* || $name == *TOKEN*SWAMP* ]]; then
           listener_env+=(-u "$name")

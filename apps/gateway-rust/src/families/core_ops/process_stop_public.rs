@@ -10,6 +10,7 @@ use laravel::axum::{
 };
 use serde_json::{Value, json};
 
+use super::activity_target::{Subject, Target as ActivityTarget};
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     engine,
@@ -65,20 +66,29 @@ pub(super) async fn public_stop(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &raw_id, &headers, &input, &request).await {
-        Ok(answer) => answer,
-        Err(failure) => {
-            public_http::report_failure(
-                &request,
-                "process:stop",
-                status,
-                Some("gateway.unhandled"),
-                Some(&failure),
-            );
-            internal()
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+    let mut subject =
+        ActivityTarget::ProcessInput(&input.fields["target_type"], &input.fields["target_id"])
+            .subject()
+            .await;
+    let (status, body, _) =
+        match public_admit(peer, &raw_id, &headers, &input, &request, &mut subject).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "process:stop",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                internal()
+            }
+        };
+    if audit
+        .finish_subject(subject, status.as_u16(), &body)
+        .await
+        .is_err()
+    {
         tracing::error!("Process stop Activity completion failed");
     }
     respond(status, &request, body)
@@ -90,22 +100,29 @@ async fn public_admit(
     headers: &HeaderMap,
     input: &PublicInput,
     request: &str,
+    subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Some(bound) = ActivityTarget::Process(raw_id).subject().await {
+        *subject = Some(bound);
+    }
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
     let Some(process_id) = parse_positive_id(raw_id) else {
         return Ok(not_found());
     };
-    let identity =
-        match public_http::operation_identity(headers, &input.bytes, &json!({"process": raw_id})) {
-            Ok(identity) => identity,
-            Err(answer) => return Ok(answer),
-        };
+    let identity = match public_http::operation_identity(
+        headers,
+        &input.bytes,
+        &json!({"process": process_id}),
+    ) {
+        Ok(identity) => identity,
+        Err(answer) => return Ok(answer),
+    };
 
     let mut tx = gateway_db()?.begin().await?;
     let serving = match owner::serving_node(&mut tx, process_id, None).await? {

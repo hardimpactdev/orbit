@@ -16,6 +16,7 @@ pub(crate) const PATH: &str = "/engine/process/create-target";
 pub(crate) struct Query {
     pub(crate) raw_body: String,
     pub(crate) content_type: String,
+    pub(crate) query_string: String,
     pub(crate) caller_node_id: i64,
     pub(crate) resolved_target_id: Option<i64>,
 }
@@ -57,12 +58,14 @@ pub(crate) struct Target {
 pub(crate) async fn fetch(
     raw_body: &str,
     content_type: &str,
+    query_string: &str,
     caller_node_id: i64,
     resolved_target_id: Option<i64>,
 ) -> Result<Target, Answer> {
     let query = Query {
         raw_body: raw_body.to_owned(),
         content_type: content_type.to_owned(),
+        query_string: query_string.to_owned(),
         caller_node_id,
         resolved_target_id,
     };

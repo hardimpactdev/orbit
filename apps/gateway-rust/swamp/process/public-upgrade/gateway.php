@@ -18,6 +18,11 @@ chdir($checkout);
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
+// These scripts run outside Artisan. An assertion must fail the Swamp step.
+set_exception_handler(static function (Throwable $error): never {
+    fwrite(STDERR, $error::class.' at '.basename($error->getFile()).':'.$error->getLine().PHP_EOL);
+    exit(1);
+});
 
 if ($mode === 'worker') {
     $directory = dirname(getenv('DB_DATABASE'));
@@ -101,6 +106,17 @@ $noArtifact = Process::query()->where('name', 'upgrade-no-artifact')->sole();
 $payload = ['version' => 'v1.2.3'];
 $json = json_encode($payload, JSON_THROW_ON_ERROR);
 
+if ($mode === 'cross-replay') {
+    $saved = Operation::query()->where('idempotency_key', 'process-upgrade-proof')->sole();
+    $count = Operation::query()->count();
+    [$status, $receipt] = callApi($kernel, 'POST', "/api/v1/processes/{$proc->id}/upgrade", 'process-upgrade-proof', $json);
+    if ($status !== 202 || ($receipt['data']['id'] ?? null) !== $saved->id || Operation::query()->count() !== $count) {
+        throw new RuntimeException('Cross-owner upgrade replay failed with HTTP '.$status);
+    }
+    echo "cross-replay=passed\n";
+    exit;
+}
+
 if (in_array($mode, ['down', 'rollback'], true)) {
     [$status, $response, $requestId] = callApi($kernel, 'POST', "/api/v1/processes/{$proc->id}/upgrade", 'process-upgrade-'.$mode, $json);
     $expected = $mode === 'down' ? 503 : 202;
@@ -130,9 +146,13 @@ foreach ([
 }
 
 // 2. Admit R1 unchanged upgrade (v1.2.3 -> 1.2.3), verify HTTP replay & MCP replay.
-[$admission, $body] = callApi($kernel, 'POST', "/api/v1/processes/{$proc->id}/upgrade", 'process-upgrade-proof', $json);
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', "/api/v1/processes/{$proc->id}/upgrade", 'process-upgrade-proof', $json);
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected upgrade admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+if ($activity->subject_type !== Node::class || (int) $activity->subject_id !== $proc->owner_id || (int) $activity->target_node_id !== $proc->owner_id) {
+    throw new RuntimeException('Process upgrade Activity recorded the wrong target.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', "/api/v1/processes/{$proc->id}/upgrade", 'process-upgrade-proof', $json);

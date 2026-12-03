@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use crate::activity_http::{Answer, error};
+use laravel::axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -55,10 +57,47 @@ impl Failure {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct Published {
+    workflow: Uuid,
+}
+
+pub(crate) async fn publish(control: &Control) -> Result<(), Answer> {
+    let reply = crate::credential_admission::post(CONTROL, control, CONTROL_TIMEOUT)
+        .await
+        .ok_or_else(publish_unavailable)?;
+    match reply.status() {
+        StatusCode::OK => reply
+            .json::<Published>()
+            .await
+            .map(|_| ())
+            .map_err(|_| publish_unavailable()),
+        StatusCode::UNPROCESSABLE_ENTITY => Err(calendar_invalid()),
+        _ => Err(publish_unavailable()),
+    }
+}
+
+pub(crate) fn publish_unavailable() -> Answer {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "swamp.schedule_publish_unavailable",
+        "Swamp did not confirm the Schedule workflow change.",
+        json!({}),
+    )
+}
+
+pub(crate) fn calendar_invalid() -> Answer {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "schedule.calendar_invalid",
+        "Swamp refused the Schedule calendar.",
+        json!({}),
+    )
+}
+
 pub(crate) async fn control(
     laravel::axum::Json(control): laravel::axum::Json<Control>,
 ) -> Result<laravel::axum::Json<Value>, laravel::axum::http::StatusCode> {
-    use laravel::axum::http::StatusCode;
     let worker = laravel::resolve::<Worker>()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -72,7 +111,7 @@ pub(crate) async fn control(
         } => worker
             .publish(schedule, workflow, content, &command, calendar.as_deref())
             .await
-            .map(|workflow| json!({"workflow": workflow})),
+            .map(|workflow| json!(Published { workflow })),
         Control::SetTrigger { schedule, calendar } => worker
             .set_trigger(schedule, &calendar)
             .await
@@ -172,12 +211,13 @@ impl Worker {
     ) -> Result<Uuid, Failure> {
         let name = format!("schedule-{id}");
         let key = format!("schedule-command-{id}");
-        run_checked(
-            &["vault", "put", "orbit-control-inputs", &key, "--force"],
-            Some(command.as_bytes()),
-            None,
-        )
-        .await?;
+        let vault = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        vault
+            .put("orbit-control-inputs", &key, command)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
         let workflow = match workflow {
             Some(id) => id,
             None => {
@@ -202,6 +242,18 @@ impl Worker {
             None,
         )
         .await?;
+        // A rejected trigger still leaves a published workflow that destroy must remove.
+        let saved = crate::activity_http::gateway_db()
+            .map_err(|_| Failure::Unavailable)?
+            .query("update schedules set swamp_workflow_id=?,updated_at=datetime('now') where id=?")
+            .bind(workflow.to_string())
+            .bind(id.to_string())
+            .statement()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        if saved.rows_affected() != 1 {
+            return Err(Failure::Unavailable);
+        }
         match calendar {
             Some(calendar) => self.set_trigger(id, calendar).await?,
             None => {
@@ -228,9 +280,10 @@ async fn run_checked(
     let server = std::env::var_os("SWAMP_SERVE_URL")
         .filter(|value| !value.is_empty())
         .ok_or(Failure::Unavailable)?;
-    let token = std::env::var_os("SWAMP_SERVER_TOKEN_FILE")
-        .filter(|value| !value.is_empty())
-        .ok_or(Failure::Unavailable)?;
+    let vault = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+    let token = vault.cli_token_file().map_err(|_| Failure::Unavailable)?;
     let stdin = match input {
         Some(content) => {
             let mut file = tempfile::tempfile().map_err(|_| Failure::Unavailable)?;
@@ -246,7 +299,8 @@ async fn run_checked(
         .args(["--json", "--quiet", "--no-telemetry", "--server"])
         .arg(server)
         .arg("--token-file")
-        .arg(token)
+        .arg(token.path())
+        .env_remove("SWAMP_SERVER_TOKEN_FILE")
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

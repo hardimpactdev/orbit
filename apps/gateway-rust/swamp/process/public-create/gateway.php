@@ -17,6 +17,11 @@ chdir($checkout);
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
+// These scripts run outside Artisan. An assertion must fail the Swamp step.
+set_exception_handler(static function (Throwable $error): never {
+    fwrite(STDERR, $error::class.' at '.basename($error->getFile()).':'.$error->getLine().PHP_EOL);
+    exit(1);
+});
 
 if ($mode === 'worker') {
     $directory = dirname(getenv('DB_DATABASE'));
@@ -61,7 +66,7 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
     return [$response->getStatusCode(), $decoded, $response->headers->get('X-Orbit-Request-Id')];
 }
 
-$node = Node::query()->sole();
+$node = Node::query()->where('name', 'process-proof')->sole();
 $secret = 'process-env-secret-sentinel';
 $systemdPayload = [
     'target_type' => 'node',
@@ -85,6 +90,19 @@ $dockerPayload = [
     'start' => false,
 ];
 
+$systemdJson = json_encode($systemdPayload, JSON_THROW_ON_ERROR);
+
+if ($mode === 'cross-replay') {
+    $saved = Operation::query()->where('idempotency_key', 'process-create-systemd')->sole();
+    $count = Operation::query()->count();
+    [$status, $receipt] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-systemd', $systemdJson);
+    if ($status !== 202 || ($receipt['data']['id'] ?? null) !== $saved->id || Operation::query()->count() !== $count) {
+        throw new RuntimeException('Cross-owner create replay failed with HTTP '.$status);
+    }
+    echo "cross-replay=passed\n";
+    exit;
+}
+
 if (in_array($mode, ['down', 'rollback'], true)) {
     $rollbackPayload = json_encode([...$systemdPayload, 'name' => 'proof-'.$mode], JSON_THROW_ON_ERROR);
     [$status, $response, $requestId] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-'.$mode, $rollbackPayload);
@@ -98,8 +116,21 @@ if (in_array($mode, ['down', 'rollback'], true)) {
     exit;
 }
 
-$systemdJson = json_encode($systemdPayload, JSON_THROW_ON_ERROR);
+
 $dockerJson = json_encode($dockerPayload, JSON_THROW_ON_ERROR);
+
+// The private qualifier may accept an integer representation the public owner lookup did not resolve.
+if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
+    Node::withoutEvents(fn () => Node::query()->create([
+        'name' => 'ungranted', 'status' => 'active', 'platform' => 'linux', 'user' => 'orbit',
+        'public_ssh_host' => '127.0.0.3', 'wireguard_ip' => '127.0.0.3',
+    ]));
+    $denied = json_encode([...$systemdPayload, 'target_id' => '+'.$node->id], JSON_THROW_ON_ERROR);
+    [$status, $response] = callApi($kernel, 'POST', '/api/v1/processes', content: $denied, peer: '127.0.0.3');
+    if ($status !== 403 || $response['error']['code'] !== 'node_access.required' || Operation::query()->exists() || Process::query()->exists()) {
+        throw new RuntimeException('Qualified Process node was not protected by its access grant.');
+    }
+}
 
 // 1. Peer refusal (403) and validation refusal (422) — each with exactly 1 Activity.
 foreach ([
@@ -116,9 +147,13 @@ foreach ([
 }
 
 // 2. Admit systemd Process, verify HTTP replay & MCP replay.
-[$admission, $body] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-systemd', $systemdJson);
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-systemd', $systemdJson);
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected systemd admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+if ($activity->subject_type !== Node::class || (int) $activity->subject_id !== $node->id || (int) $activity->target_node_id !== $node->id) {
+    throw new RuntimeException('Process create Activity recorded the wrong target.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-systemd', $systemdJson);
@@ -159,8 +194,12 @@ if ($conflict !== 409 || ($conflictBody['error']['code'] ?? null) !== 'process.n
     throw new RuntimeException('Unexpected spec conflict '.$conflict.' '.($conflictBody['error']['code'] ?? ''));
 }
 
+// A query-only required field reaches validation; JSON takes precedence for duplicate names.
+$dockerQuery = $dockerPayload;
+unset($dockerQuery['runtime']);
+$dockerJson = json_encode($dockerQuery, JSON_THROW_ON_ERROR);
 // 4. Admit Docker Process with secret environment -> verify Activity redaction!
-[$dockerStatus, $dockerBody] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-docker', $dockerJson);
+[$dockerStatus, $dockerBody] = callApi($kernel, 'POST', '/api/v1/processes?runtime=docker&name=query-shadow', 'process-create-docker', $dockerJson);
 if ($dockerStatus !== 202) {
     throw new RuntimeException('Unexpected docker admission '.$dockerStatus.' '.($dockerBody['error']['code'] ?? '').' '.($dockerBody['error']['message'] ?? ''));
 }
