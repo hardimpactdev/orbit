@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:53:49Z",
+  "updated_at": "2026-12-03T04:01:19Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -9,9 +9,9 @@
     "proven_operations": 122,
     "passed_swamp_baselines": 125,
     "active_instances": 3,
-    "running_subagents": 2,
+    "running_subagents": 3,
     "in_progress_families_count": 1,
-    "in_progress_operations_count": 5,
+    "in_progress_operations_count": 6,
     "reviewed_families_approved": 23
   },
   "instances": [
@@ -19,7 +19,7 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "f9d1d2b9b9",
+      "head_sha": "d443a1be1e",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
@@ -108,14 +108,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "a981c732f3",
+      "head_sha": "eead7b77c9",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -157,8 +157,8 @@
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "24%",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "25%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
@@ -166,10 +166,30 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [],
-      "running_subagents": [],
+      "active_operations": [
+        "instance.complete",
+        "instance.finalize",
+        "instance.fleet",
+        "instance.start"
+      ],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:7c7c39bf-1fb3-45d5-b5bd-af63c84aa0f1:delegate-task:623c712a-68ea-4392-b124-b0867ace75b4",
+          "title": "Read-only review of Instance Provision migration slice",
+          "status": "running",
+          "families": [
+            "instance"
+          ],
+          "operations": [
+            "instance.complete",
+            "instance.finalize",
+            "instance.fleet",
+            "instance.start"
+          ]
+        }
+      ],
       "completed_subagents_count": 0,
-      "summary": "ed with matching observations, including the retained tree and host unit removal. Both fixtures cleaned up with zero leftovers. The six ledger entries are now proven, and I\u2019ll start the Claude review after the Migrate and Create follow-up commits are in place."
+      "summary": "overs host checkouts. The unused guest mountpoint primitive is preserved in stash `afc428a880`. Earlier Composer output exposed an injected GitHub credential. The exposure was confined to tool output, and subsequent Composer checks used a scrubbed environment."
     },
     {
       "name": "mig-conn-shark",
@@ -242,12 +262,12 @@
   ],
   "in_progress_families": {
     "instance": {
-      "instance": "mig-instance-shark",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
+      "instance": "mig-instance-provision",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Read-only review of Instance Provision migration slice",
       "status": "running",
-      "updated_at": "2026-12-03T03:53:49Z"
+      "updated_at": "2026-12-03T04:01:19Z"
     }
   },
   "in_progress_operations": {
@@ -266,25 +286,40 @@
       "status": "in_progress"
     },
     "instance.complete": {
-      "instance": "mig-instance-shark",
+      "instance": "mig-instance-provision",
       "family": "instance",
-      "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Read-only review of Instance Provision migration slice",
+      "status": "running",
+      "updated_at": "2026-12-03T04:01:19Z"
     },
     "instance.finalize": {
-      "instance": "mig-instance-shark",
+      "instance": "mig-instance-provision",
       "family": "instance",
-      "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Read-only review of Instance Provision migration slice",
+      "status": "running",
+      "updated_at": "2026-12-03T04:01:19Z"
     },
     "instance.fleet": {
-      "instance": "mig-instance-shark",
+      "instance": "mig-instance-provision",
       "family": "instance",
-      "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Read-only review of Instance Provision migration slice",
+      "status": "running",
+      "updated_at": "2026-12-03T04:01:19Z"
+    },
+    "instance.start": {
+      "instance": "mig-instance-provision",
+      "family": "instance",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Read-only review of Instance Provision migration slice",
+      "status": "running",
+      "updated_at": "2026-12-03T04:01:19Z"
     }
   },
   "family_reviews": {
