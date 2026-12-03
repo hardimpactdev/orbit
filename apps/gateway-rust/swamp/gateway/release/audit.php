@@ -108,6 +108,16 @@ switch ($action) {
         }
         $activities = DB::table('activity_log')->where('command', 'gateway:release:rollback')->orderBy('id')->get();
         fwrite(STDERR, 'Release fixture Activity count: '.$activities->count().PHP_EOL);
+        foreach ($activities as $activity) {
+            fwrite(STDERR, 'Release fixture Activity: '.json_encode([
+                'status' => $activity->status, 'error_code' => $activity->error_code,
+                'fixture_request' => match ($activity->request_id) {
+                    '2ff69ead-2376-4b46-bfc3-5ad3039acb01' => 'mcp',
+                    '2ff69ead-2376-4b46-bfc3-5ad3039acb02' => 'http',
+                    default => 'other',
+                },
+            ], JSON_THROW_ON_ERROR).PHP_EOL);
+        }
         $require($activities->count() === 2, 'one Activity per HTTP and MCP request');
         $audit = ['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native];
         $eventsFile = "$base/reverb-proof/reverb.jsonl";

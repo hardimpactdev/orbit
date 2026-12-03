@@ -72,10 +72,9 @@ case "$phase" in
         mcp=$(jq -nc --arg release "${live:0:12}" '{
             jsonrpc:"2.0",id:1,method:"tools/call",
             params:{name:"gateway-release-rollback",arguments:{release:$release}}}')
-        api /mcp -X POST -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json'             --data "$mcp" >"$base/mcp.json"
+        api /mcp -X POST -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json'             -H 'X-Orbit-Request-Id: 2ff69ead-2376-4b46-bfc3-5ad3039acb01' --data "$mcp" >"$base/mcp.json"
         jq -e '.result.content[0].text | fromjson | .error.code == "gateway.release_already_current"' "$base/mcp.json" >/dev/null
-        status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json' \
-            -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
+        status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json'             -H 'X-Orbit-Request-Id: 2ff69ead-2376-4b46-bfc3-5ad3039acb02'             -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
         [[ $status == 202 ]]
         jq -er --arg old "$old" '.data | select(.trigger == "rollback" and .sha == $old and .force == true) |
             .id | select(type == "number" and . > 0)' "$base/accepted.json" >"$base/record"
