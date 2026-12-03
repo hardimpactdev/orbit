@@ -43,8 +43,13 @@ fn bound_step(plan: &Value, step: &StepRow, local: bool) -> bool {
             && participants.contains(&json!(step.node_id))
             && spec["target"] == step.target
             && (step.target == node
-                || (matches!(step.action.as_str(), "nft.table.ensure" | "nft.counter.read")
-                    && step.target.split_once(':').is_some_and(|(owner, _)| owner == node)));
+                || (matches!(
+                    step.action.as_str(),
+                    "nft.table.ensure" | "nft.counter.read"
+                ) && step
+                    .target
+                    .split_once(':')
+                    .is_some_and(|(owner, _)| owner == node)));
     }
     plan["participants"].is_null() && step.target == node
 }
@@ -66,8 +71,16 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
             value.get(key) == Some(expected)
         })
     }) || (spec["expect"].as_array().is_some_and(Vec::is_empty)
-        && alternatives.is_some_and(|fields| !fields.is_empty()));
+        && (alternatives.is_some_and(|fields| !fields.is_empty())
+            || spec["counter_floor"].is_object()));
     exact
+        && spec["counter_floor"].as_object().is_none_or(|floor| {
+            let Some(minimum) = floor.get("packets").and_then(Value::as_u64) else {
+                return false;
+            };
+            counter(&value, &floor["chain"], &floor["rule"])
+                .is_some_and(|packets| packets > minimum)
+        })
         && alternatives.is_none_or(|fields| {
             fields.iter().all(|(key, options)| {
                 options.as_array().is_some_and(|options| {
@@ -79,12 +92,157 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
         })
 }
 
+fn counter(value: &Value, chain: &Value, rule: &Value) -> Option<u64> {
+    let chain = chain.as_str()?;
+    let rule = rule.as_u64()?;
+    let mut matching = value["counters"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["chain"] == chain && row["rule"].as_u64() == Some(rule));
+    let count = matching.next()?["packets"].as_u64()?;
+    matching.next().is_none().then_some(count)
+}
+
 fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::Result<&'a str> {
     steps
         .iter()
         .find(|other| other.id < step.id && name == &other.name && other.status == "done")
         .and_then(|other| other.output.as_deref())
         .ok_or_else(|| engine::fail("engine.evidence_missing"))
+}
+
+fn local_resource(
+    steps: &[StepRow],
+    step: &StepRow,
+    source: &Value,
+    action: &str,
+) -> laravel::Result<Value> {
+    let source = steps
+        .iter()
+        .find(|other| {
+            other.id < step.id
+                && source == &other.name
+                && other.status == "done"
+                && other.node_id == step.node_id
+                && other.action == action
+        })
+        .and_then(|other| other.output.as_deref())
+        .ok_or_else(|| engine::fail("engine.evidence_missing"))?;
+    serde_json::from_str(source).map_err(|_| engine::fail("engine.evidence_invalid"))
+}
+
+fn bind_network_resources(
+    spec: &mut Value,
+    step: &StepRow,
+    steps: &[StepRow],
+) -> laravel::Result<()> {
+    if !spec["namespace_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["namespace_from"], "netns.ensure")?;
+        let (Some(device), Some(inode)) = (observed["device"].as_u64(), observed["inode"].as_u64())
+        else {
+            return Err(engine::fail("engine.evidence_invalid"));
+        };
+        if observed["state"] != "present" || inode == 0 {
+            return Err(engine::fail("engine.evidence_invalid"));
+        }
+        let input = &mut spec["input"];
+        if step.action == "netns.ensure" && input["state"] == "absent" && input["from"].is_null() {
+            input["from"] = json!({"device": device, "inode": inode});
+        } else {
+            let pin = match step.action.as_str() {
+                "veth.pair.ensure" | "tcp.connect.read" | "http.probe" => &mut input["namespace"],
+                "ipv4.address.ensure" => &mut input["target"]["namespace"],
+                "ipv4.route.ensure" if input["target"]["kind"] == "namespace_veth" => {
+                    &mut input["target"]["namespace"]
+                }
+                _ => return Err(engine::fail("engine.order_invalid")),
+            };
+            let pin = pin
+                .as_object_mut()
+                .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+            if !pin.get("path").is_some_and(Value::is_string)
+                || !pin.get("owner").is_some_and(Value::is_string)
+                || pin.contains_key("device")
+                || pin.contains_key("inode")
+            {
+                return Err(engine::fail("engine.order_invalid"));
+            }
+            pin.insert("device".into(), json!(device));
+            pin.insert("inode".into(), json!(inode));
+        }
+    }
+    if !spec["bridge_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["bridge_from"], "bridge.link.read")?;
+        let input = &mut spec["input"];
+        let bridge = match step.action.as_str() {
+            "veth.pair.ensure" => &mut input["bridge"],
+            "ipv4.route.ensure" if input["target"]["kind"] == "bridge" => &mut input["target"],
+            _ => return Err(engine::fail("engine.order_invalid")),
+        };
+        if !bridge.is_object()
+            || !bridge["ifindex"].is_null()
+            || !bridge["interface"].is_string()
+            || !bridge["address"].is_string()
+            || bridge["interface"] != observed["interface"]
+            || bridge["address"] != observed["address"]
+        {
+            return Err(engine::fail("engine.order_invalid"));
+        }
+        let ifindex = observed["ifindex"]
+            .as_u64()
+            .filter(|value| (1..=u64::from(u32::MAX)).contains(value))
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        bridge["ifindex"] = json!(ifindex);
+    }
+    if !spec["pair_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["pair_from"], "veth.pair.ensure")?;
+        let (Some(host), Some(peer)) = (
+            observed["host_ifindex"].as_u64(),
+            observed["peer_ifindex"].as_u64(),
+        ) else {
+            return Err(engine::fail("engine.evidence_invalid"));
+        };
+        if observed["state"] != "present"
+            || !(1..=u64::from(u32::MAX)).contains(&host)
+            || !(1..=u64::from(u32::MAX)).contains(&peer)
+        {
+            return Err(engine::fail("engine.evidence_invalid"));
+        }
+        let input = &mut spec["input"];
+        match step.action.as_str() {
+            "veth.pair.ensure" if input["state"] == "absent" && input["from"].is_null() => {
+                input["from"] = json!({"host_ifindex":host,"peer_ifindex":peer});
+            }
+            "ipv4.address.ensure"
+                if input["target"].is_object() && input["target"]["ifindex"].is_null() =>
+            {
+                input["target"]["ifindex"] = json!(peer);
+            }
+            "ipv4.route.ensure"
+                if input["target"]["kind"] == "namespace_veth"
+                    && input["target"]["ifindex"].is_null() =>
+            {
+                input["target"]["ifindex"] = json!(peer);
+            }
+            _ => return Err(engine::fail("engine.order_invalid")),
+        }
+    }
+    if !spec["counter_from"].is_null() {
+        let request = &spec["counter_from"];
+        if step.action != "nft.counter.read"
+            || !steps
+                .iter()
+                .any(|other| other.name == request["step"] && other.target == step.target)
+        {
+            return Err(engine::fail("engine.order_invalid"));
+        }
+        let observed = local_resource(steps, step, &request["step"], "nft.counter.read")?;
+        let packets = counter(&observed, &request["chain"], &request["rule"])
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        spec["counter_floor"] =
+            json!({"chain":request["chain"],"rule":request["rule"],"packets":packets});
+    }
+    Ok(())
 }
 
 fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
@@ -121,6 +279,7 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
             .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["input"][target] = json!(value);
     }
+    bind_network_resources(&mut spec, step, steps)?;
     Ok(Some(spec))
 }
 
@@ -590,6 +749,52 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn namespace_identity_comes_from_a_settled_create_on_the_same_node() {
+        let mut namespace = step(
+            1,
+            "make-witness",
+            Some(r#"{"state":"present","device":4,"inode":81}"#),
+        );
+        namespace.action = "netns.ensure".into();
+        let mut witness = step(2, "witness-check", None);
+        witness.action = "tcp.connect.read".into();
+        let request = json!({"namespace_from":"make-witness","input":{"namespace":{"path":"/run/proof/witness/net","owner":"fixed"}}});
+        let bound = prepare(&request, &witness, std::slice::from_ref(&namespace))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound["input"]["namespace"],
+            json!({"path":"/run/proof/witness/net","owner":"fixed","device":4,"inode":81})
+        );
+        namespace.node_id = 2;
+        assert!(prepare(&request, &witness, &[namespace]).is_err());
+    }
+
+    #[test]
+    fn counter_evidence_requires_an_increase_in_the_exact_chain_and_rule() {
+        let mut before = step(
+            1,
+            "before",
+            Some(r#"{"counters":[{"chain":"forward","rule":0,"packets":8}]}"#),
+        );
+        before.action = "nft.counter.read".into();
+        before.target = "1:ai-router-forwarder".into();
+        let mut after = step(2, "after", None);
+        after.action = before.action.clone();
+        after.target = before.target.clone();
+        let spec = json!({"expect":[],"counter_from":{"step":"before","chain":"forward","rule":0}});
+        let bound = prepare(&spec, &after, &[before]).unwrap().unwrap();
+        assert!(evidence(
+            &bound,
+            r#"{"counters":[{"chain":"forward","rule":0,"packets":9}]}"#
+        ));
+        assert!(!evidence(
+            &bound,
+            r#"{"counters":[{"chain":"forward","rule":0,"packets":8},{"chain":"output","rule":0,"packets":99}]}"#
+        ));
     }
 
     #[test]
