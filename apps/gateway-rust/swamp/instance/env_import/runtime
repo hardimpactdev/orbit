@@ -299,7 +299,9 @@ act)
         if [[ $status == succeeded ]]; then
             date +%s%3N >terminal.ms
             if [[ $case_name == env_import && $owner == rust ]]; then
+                echo http-replay >stage
                 api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
+                echo mcp-replay >stage
                 rpc=$(php -r 'echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
                     "params" => ["name" => "env-import", "arguments" => ["instance" => "1", "replace" => false, "Idempotency-Key" => $argv[1]]]],
                     JSON_THROW_ON_ERROR);' "${base##*/}")
@@ -308,8 +310,10 @@ act)
                 probe() {
                     local expected=$1 name=$2
                     shift 2
+                    printf "public-probe-%s\n" "$name" >stage
                     local actual
                     actual=$(api -o "$name.json" -w '%{http_code}' -H 'Content-Type: application/json' "$@")
+                    printf "public-probe-%s-http-%s\n" "$name" "$actual" >stage
                     [[ $actual == "$expected" ]]
                 }
                 url=http://127.0.0.1:18431/api/v1/instances/1/environment/import
