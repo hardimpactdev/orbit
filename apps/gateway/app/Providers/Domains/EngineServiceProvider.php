@@ -8,6 +8,7 @@ use App\Console\Commands\EngineConsumeCommand;
 use App\Console\Commands\EngineKeysCommand;
 use App\Console\Commands\EngineProcessRemovalGuardCommand;
 use App\Console\Commands\EngineScheduleCreateTargetCommand;
+use App\Console\Commands\EngineScheduleDestroyTargetCommand;
 use App\Console\Commands\EngineScheduleDisableTargetCommand;
 use App\Console\Commands\EngineScheduleEnableTargetCommand;
 use App\Console\Commands\EngineScheduleRunTargetCommand;
@@ -31,7 +32,7 @@ final class EngineServiceProvider extends ServiceProvider
     public function boot(): void
     {
         if ($this->app->runningInConsole()) {
-            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineProcessRemovalGuardCommand::class, EngineScheduleCreateTargetCommand::class, EngineScheduleDisableTargetCommand::class, EngineScheduleEnableTargetCommand::class, EngineScheduleRunTargetCommand::class, EngineSetupCommand::class]);
+            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineProcessRemovalGuardCommand::class, EngineScheduleCreateTargetCommand::class, EngineScheduleDestroyTargetCommand::class, EngineScheduleDisableTargetCommand::class, EngineScheduleEnableTargetCommand::class, EngineScheduleRunTargetCommand::class, EngineSetupCommand::class]);
         }
     }
 }

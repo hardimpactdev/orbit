@@ -350,6 +350,26 @@ it('forwards public Schedule run unchanged and lets Rust own the Activity', func
     expect(Activity::query()->where('command', 'schedule:run')->count())->toBe(0);
 });
 
+it('forwards public Schedule destroy unchanged and lets Rust own the Activity', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/schedule.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 94, 'kind' => 'schedule.destroy']], 202));
+    $id = '11111111-1111-4111-8111-111111111111';
+
+    $this->call('DELETE', "/api/v1/schedules/{$id}", server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-destroy-1',
+    ])->assertAccepted()->assertJsonPath('data.id', 94);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+        && $request->url() === "http://127.0.0.1/api/v1/schedules/{$id}"
+        && $request->body() === ''
+        && $request->hasHeader('Idempotency-Key', 'schedule-destroy-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:destroy')->count())->toBe(0);
+});
+
 it('announces the cached desired CLI version on PHP firewall reads', function (): void {
     $peer = json_decode(file_get_contents(base_path('../../packages/php-sdk/fixtures/gateway/gateway-status/peer.json')), true, flags: JSON_THROW_ON_ERROR)['body']['data'];
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'app.version' => $peer['version']]);

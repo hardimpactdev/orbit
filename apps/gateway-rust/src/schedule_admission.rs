@@ -5,6 +5,7 @@ pub(crate) mod change_lock;
 pub mod container;
 pub mod container_operation;
 pub(crate) mod create_target;
+pub(crate) mod destroy_target;
 pub(crate) mod disable_target;
 pub(crate) mod enable_target;
 pub mod native_record;

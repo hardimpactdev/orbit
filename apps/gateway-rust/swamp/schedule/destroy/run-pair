@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export HOME=/home/orbit
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/schedule-destroy-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+cleanup() {
+  local pid file
+  shopt -s nullglob
+  for file in "$base"/legs/*/*.pid; do
+    read -r pid <"$file"
+    if [[ -d /proc/$pid && $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "${file%/*}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      for _ in {1..50}; do
+        [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "${file%/*}" ]] || break
+        sleep 0.1
+      done
+      [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) != "${file%/*}" ]] || return 1
+    fi
+  done
+  rm -rf -- "$base/legs"
+  test ! -e "$base/legs"
+}
+if [[ ${1:-} == cleanup ]]; then
+  cleanup
+  echo leftovers=0
+  exit
+fi
+trap cleanup EXIT
+trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
+set -E
+mkdir legs
+exec 9</home/orbit
+flock -w 20 9
+addr=127.0.0.1
+ssh-keygen -q -t ed25519 -N '' -f "$base/fixture-ssh"
+export SCHEDULE_PROOF_SSH_PUBKEY="$(cat "$base/fixture-ssh.pub")"
+rm -f "$base/fixture-ssh" "$base/fixture-ssh.pub"
+for owner in php rust; do
+  mkdir "$base/legs/$owner"
+  (
+    cd "$base/legs/$owner"
+    printf 'leg=%s\n' "$owner" >&2
+    export APP_ENV=testing APP_KEY="base64:$(openssl rand -base64 32)" DB_DATABASE="$PWD/gateway.sqlite"
+    export DB_CONNECTION=sqlite CACHE_STORE=array QUEUE_CONNECTION=sync SESSION_DRIVER=array LOG_CHANNEL=stderr
+    export ORBIT_HOME="$PWD/orbit-home" ORBIT_SWAMP_ADDRESS="$addr" ORBIT_SWAMP_CA_PATH="$PWD/ca.pem"
+    export SWAMP_CA_CERT="$PWD/ca.pem" SWAMP_SERVER_TOKEN_FILE="$PWD/token"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY="$SCHEDULE_PROOF_SSH_PUBKEY"
+    unset SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN ORBIT_RUST_SOCKET ORBIT_RUST_FAMILIES
+    mkdir "$ORBIT_HOME"
+    touch "$DB_DATABASE"
+    checkout="$base/$owner/apps/gateway"
+    (
+      cd "$checkout"
+      php artisan migrate --force --no-interaction
+    ) >migration.log 2>&1 || { tail -20 migration.log >&2; exit 1; }
+
+    swamp repo init serve --tool none --no-vault --no-telemetry >init.log 2>&1
+    swamp vault create local_encryption orbit-control-inputs --repo-dir serve --no-telemetry >vault.log 2>&1
+    swamp access token mint fixture --repo-dir serve --principal user:fixture --no-telemetry >mint.log 2>&1
+    swamp access token reveal fixture --repo-dir serve --json --no-telemetry |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$SWAMP_SERVER_TOKEN_FILE"
+    (
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -keyout ca.key -out ca.pem
+      openssl req -new -newkey rsa:2048 -nodes -subj /CN=swamp.orbit -keyout key.pem -out cert.csr
+      printf 'subjectAltName=DNS:swamp.orbit,IP:%s\nbasicConstraints=critical,CA:FALSE\n' "$addr" >cert.ext
+      openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
+    ) >tls.log 2>&1
+    /usr/local/lib/orbit-swamp/swamp-env swamp serve --repo-dir serve --host "$addr" --port 14443 --trusted-hosts swamp.orbit \
+      --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
+    echo $! >serve.pid
+    python3 "$base/tls-proxy.py" >proxy.log 2>&1 &
+    echo $! >proxy.pid
+    export SWAMP_SERVE_URL="wss://$addr"
+    for _ in {1..80}; do
+      curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null && break
+      sleep 0.25
+    done
+    curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null || { tail -15 serve.log >&2; exit 1; }
+    php "$base/gateway.php" "$checkout" seed
+
+    if [[ $owner == rust ]]; then
+      export ORBIT_RUST_FAMILIES=schedule ORBIT_RUST_SOCKET="$PWD/gateway.sock"
+      export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
+      export NATS_FIXTURE_PORT
+      NATS_FIXTURE_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+      php "$base/gateway.php" "$checkout" worker
+      "$base/nats-server" -c "$PWD/nats.conf" >nats.log 2>&1 &
+      echo $! >nats.pid
+      for _ in {1..40}; do
+        python3 -c 'import os,socket; socket.create_connection(("127.0.0.1",int(os.environ["NATS_FIXTURE_PORT"])),0.2).close()' 2>/dev/null && break
+        sleep 0.1
+      done
+      (
+        cd "$checkout"
+        exec env -u ORBIT_RUST_LISTEN_SOCKET \
+          ORBIT_RUST_PROVIDER_PHP="$(command -v php)" \
+          SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+          SPIKE_NATS_URL="nats://127.0.0.1:$NATS_FIXTURE_PORT" \
+          SPIKE_NATS_SEED_FILE="$base/legs/$owner/worker.seed" \
+          "$base/orbit-gateway" engine:worker
+      ) >worker.log 2>&1 &
+      echo $! >worker.pid
+      for _ in {1..50}; do [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] && break; sleep 0.1; done
+      [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] || { tail -20 worker.log >&2; exit 1; }
+      env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP \
+        ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        SPIKE_TRACE_FAMILY_INGRESS=1 \
+        "$base/orbit-gateway" serve >gateway.log 2>&1 &
+      echo $! >gateway.pid
+      for _ in {1..50}; do [[ -S $ORBIT_RUST_SOCKET ]] && break; sleep 0.1; done
+      [[ -S $ORBIT_RUST_SOCKET ]] || { tail -20 gateway.log >&2; exit 1; }
+      env_names=$(tr '\0' '\n' <"/proc/$(cat gateway.pid)/environ" | cut -d= -f1 | sort)
+      ! grep -Eq '^(APP_KEY|APP_PREVIOUS_KEYS|SWAMP_SERVE_URL|SWAMP_SERVER_TOKEN_FILE|ORBIT_SWAMP_RUN_TOKEN|ORBIT_RUST_PROVIDER_PHP)$' <<<"$env_names"
+    fi
+
+    php "$base/gateway.php" "$checkout" run >result.json
+    grep -q '"deleted": true' result.json
+    # Confirm workflow is gone from Swamp after destroy.
+    if /usr/local/lib/orbit-swamp/swamp-env swamp workflow get schedule-55555555-5555-4555-8555-555555555555 \
+      --json --quiet --no-telemetry --server "$SWAMP_SERVE_URL" --token-file "$SWAMP_SERVER_TOKEN_FILE" >/dev/null 2>&1; then
+      echo "Destroyed workflow still exists in Swamp" >&2
+      exit 1
+    fi
+
+    if [[ $owner == rust ]]; then
+      grep -q 'family-ingress \["DELETE","/api/v1/schedules/55555555-5555-4555-8555-555555555555","127.0.0.1",202\]' gateway.log
+      kill "$(cat gateway.pid)" && wait "$(cat gateway.pid)" || true
+      php "$base/gateway.php" "$checkout" down
+      unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET
+      php "$base/gateway.php" "$checkout" rollback
+      kill "$(cat worker.pid)" "$(cat nats.pid)" || true
+      wait "$(cat worker.pid)" "$(cat nats.pid)" || true
+    fi
+    for service in proxy serve; do
+      kill "$(cat "$service.pid")" || true
+      wait "$(cat "$service.pid")" || true
+    done
+  )
+done
+diff -u legs/php/result.json legs/rust/result.json
+echo "parity=ok"

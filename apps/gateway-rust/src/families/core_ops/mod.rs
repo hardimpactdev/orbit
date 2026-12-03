@@ -26,6 +26,7 @@ pub(crate) mod websocket_admission;
 
 #[cfg(test)]
 mod ai_router_result;
+mod schedule_destroy_public;
 mod schedule_disable;
 mod vault_result;
 mod vault_session;
@@ -60,6 +61,12 @@ pub(crate) fn register(routing: &mut Routing) {
                 schedule_run_public::public_run,
             )
             .middleware(Timeout::after(Duration::from_secs(229)));
+        route
+            .delete(
+                "/v1/schedules/{schedule}",
+                schedule_destroy_public::public_destroy,
+            )
+            .middleware(Timeout::after(Duration::from_secs(184)));
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
