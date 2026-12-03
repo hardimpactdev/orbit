@@ -318,41 +318,6 @@ fn fingerprint_input(content: &[u8], preserve_fractions: bool) -> String {
     }
 }
 
-pub fn validation_error(field: &str, message: &str) -> Answer {
-    error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "validation.failed",
-        "The request data is invalid.",
-        json!({field: [message]}),
-    )
-}
-
-pub fn operation_identity(
-    headers: &HeaderMap,
-    bytes: &[u8],
-    target: &Value,
-) -> Result<Option<crate::credential_admission::Replay>, Answer> {
-    Ok(
-        idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
-            key: key.to_owned(),
-            fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
-        }),
-    )
-}
-
-pub async fn operation_receipt(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-    id: i64,
-    request_id: &str,
-) -> laravel::Result<Answer> {
-    let data = crate::firewall::operation_data(tx, id, true).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        json!({"data":data,"meta":{"request_id":request_id}}),
-        None,
-    ))
-}
-
 pub async fn replay_operation_answer(
     tx: &mut laravel::db::AnyTransaction<'_>,
     kind: &str,
@@ -422,6 +387,54 @@ pub async fn stage_native_start(
         .statement()
         .await?;
     Ok(())
+}
+
+pub fn validation_error(field: &str, message: &str) -> Answer {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+        "The request data is invalid.",
+        json!({field: [message]}),
+    )
+}
+
+pub fn operation_identity(
+    headers: &HeaderMap,
+    bytes: &[u8],
+    target: &Value,
+) -> Result<Option<crate::credential_admission::Replay>, Answer> {
+    Ok(
+        idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
+            key: key.to_owned(),
+            fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
+        }),
+    )
+}
+
+pub async fn operation_receipt(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let data = crate::firewall::operation_data(tx, id, true).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({"data":data,"meta":{"request_id":request_id}}),
+        None,
+    ))
+}
+
+pub async fn operation_replay_receipt(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+    identity: &crate::credential_admission::Replay,
+    request_id: &str,
+) -> laravel::Result<Option<Answer>> {
+    match operation_replay(tx, kind, &identity.key, &identity.fingerprint).await? {
+        Ok(Some(id)) => operation_receipt(tx, id, request_id).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(answer) => Ok(Some(answer)),
+    }
 }
 
 pub struct CommandAudit {

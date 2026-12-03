@@ -423,31 +423,20 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
     expect(Engine::requiresReceipt($removal))->toBeFalse();
 })->with(['database.create', 'database.destroy', 'database.import', 'database_server.destroy', 'database_server.create', 'database_user.create']);
 
-it('routes standalone creation only on the selected PostgreSQL server', function (): void {
-    config([
-        'orbit.rust_families' => 'database_create', 'orbit.rust_socket' => '/test/database.sock',
-        'orbit.rust_database_create_server' => 'isolated',
-    ]);
-    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    DatabaseServer::query()->create([
-        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
-        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
-    ]);
+it('forwards managed creates and direct registrations through the same public route', function (array $body): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['kind' => 'database.create']], 202));
     $url = '/api/v1/database-connections';
-    $body = ['slug' => 'sample', 'server' => 'isolated'];
-    $this->postJson($url, $body, ['Idempotency-Key' => 'create-pg'])
+    $this->postJson($url, $body, ['Idempotency-Key' => 'create-connection'])
         ->assertAccepted()->assertJsonPath('data.kind', 'database.create');
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
-        && $request->data() === $body && $request->hasHeader('Idempotency-Key', 'create-pg'));
-
-    $this->postJson($url, [...$body, 'server' => 'other'])->assertNotFound();
-    $this->postJson($url, [...$body, 'locale' => []])->assertUnprocessable();
-    config(['orbit.rust_families' => '']);
-    $this->postJson($url, $body)->assertServiceUnavailable();
-    Http::assertSentCount(1);
-    Http::assertSentCount(1);
-});
+        && $request->data() === $body && $request->hasHeader('Idempotency-Key', 'create-connection')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+})->with([
+    [['slug' => 'sample', 'server' => 'postgres', 'locale' => 'C']],
+    [['slug' => 'cache', 'server' => 'valkey', 'patterns' => ['sample:*'], 'allow' => ['get']]],
+    [['slug' => 'local', 'driver' => 'sqlite', 'path' => '/tmp/local.sqlite']],
+]);
 
 it('preserves a database creation hold after an ambiguous terminal result', function (): void {
     $operation = Operation::query()->create([
@@ -493,6 +482,19 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
     $safety->assertOwnsConnection($sibling);
 });
 
+it('forwards whole database removal requests and preserves a Rust refusal', function (): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/database.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'database.connection_attached', 'message' => 'Attached.']], 409));
+    $path = '/api/v1/database-connections/sample';
+
+    $this->deleteJson($path, headers: ['Idempotency-Key' => 'remove-connection'])
+        ->assertConflict()->assertJsonPath('error.code', 'database.connection_attached');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$path
+        && $request->hasHeader('Idempotency-Key', 'remove-connection')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+});
+
 it('passes database query and import bodies through without narrowing the accepted inputs', function (string $family, string $action, string $body): void {
     config(['orbit.rust_families' => $family, 'orbit.rust_socket' => '/test/database.sock']);
     $url = '/api/v1/database-connections/sample/'.$action;
@@ -524,36 +526,18 @@ it('keeps excluded database writes in PHP while forwarding reads to Rust', funct
     Http::assertSentCount(1);
 });
 
-it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
-    config([
-        'orbit.rust_families' => 'database_server_create', 'orbit.rust_socket' => '/test/valkey.sock',
-        'orbit.rust_database_server_create_node' => (string) $this->target->id,
-    ]);
-    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+it('forwards database server creation input unchanged', function (string $driver): void {
+    config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
     $route = '/api/v1/database-servers';
-    $body = ['slug' => 'cache-new', 'node_id' => $this->target->id, 'driver' => 'redis'];
-    $this->postJson($route, $body, ['Idempotency-Key' => 'fresh-valkey'])
+    $body = ['slug' => 'server-new', 'node_id' => $this->target->id, 'driver' => $driver, 'tag' => 'custom'];
+    $this->postJson($route, $body, ['Idempotency-Key' => 'server-create'])
         ->assertAccepted()->assertJsonPath('data.id', 138);
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$route
         && $request->data() === $body
-        && $request->hasHeader('Idempotency-Key', 'fresh-valkey')
+        && $request->hasHeader('Idempotency-Key', 'server-create')
         && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
-
-    $this->postJson($route, [...$body, 'tag' => null])->assertUnprocessable();
-    $this->postJson($route, [...$body, 'driver' => 'unknown'])->assertUnprocessable();
-    $this->postJson($route, [...$body, 'driver' => 'pgsql'])->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-    $this->postJson($route, [...$body, 'tag' => '8.1.3'])->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-
-    DatabaseServer::query()->create([
-        ...$body, 'tag' => '8.1', 'status' => 'active', 'port' => 6379, 'root_password' => 'test-credential',
-    ]);
-    $this->postJson($route, $body)->assertServiceUnavailable()
-        ->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-    Http::assertSentCount(1);
-});
+})->with(['redis', 'pgsql', 'mysql']);
 
 it('serves database server reads in PHP with the Rust socket configured', function (): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/valkey.sock']);
@@ -569,11 +553,10 @@ it('serves database server reads in PHP with the Rust socket configured', functi
     Http::assertNothingSent();
 });
 
-it('returns database server mutations to PHP only for explicit pre-admission declines', function (string $code, int $status): void {
+it('preserves Rust errors for database server writes', function (string $code, int $status): void {
     config([
-        'orbit.rust_families' => 'database_server,database_server_create',
+        'orbit.rust_families' => 'database_server',
         'orbit.rust_socket' => '/test/valkey.sock',
-        'orbit.rust_database_server_create_node' => (string) $this->target->id,
     ]);
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     Http::fake(fn () => Http::response(['error' => ['code' => $code, 'message' => 'Test reply.']], $status));
@@ -585,14 +568,8 @@ it('returns database server mutations to PHP only for explicit pre-admission dec
         $this->deleteJson($path.'/missing'),
     ];
 
-    if ($status === 409 && $code !== 'operation.target_busy') {
-        $responses[0]->assertServiceUnavailable()->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-        $responses[1]->assertNotFound();
-        $responses[2]->assertNotFound();
-    } else {
-        foreach ($responses as $response) {
-            $response->assertStatus($status)->assertJsonPath('error.code', $code);
-        }
+    foreach ($responses as $response) {
+        $response->assertStatus($status)->assertJsonPath('error.code', $code);
     }
 
     Http::assertSentCount(3);

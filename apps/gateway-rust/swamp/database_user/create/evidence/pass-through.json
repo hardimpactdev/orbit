@@ -1,0 +1,69 @@
+{
+  "admission": {
+    "run": "05deb9d5-ead3-4581-8702-88d46778074c",
+    "observed": {
+      "verified": true,
+      "http": 202,
+      "mcp": 200,
+      "replay": true,
+      "denied_peers": 3,
+      "validation": 422,
+      "admitted": 2,
+      "sealed": true,
+      "rust_down": 503,
+      "php_switchback_replay": true,
+      "server_close_http": 202,
+      "server_destroy_http": 202
+    }
+  },
+  "terminal_reverb": {
+    "run": "fe8183c2-838e-411f-a197-b971eb2d4bff",
+    "observed": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": 7381,
+        "observed": {
+          "default_table_and_sequence_select": true,
+          "http": 202,
+          "insert_refused": true,
+          "read": true,
+          "reader_projected": true,
+          "result": {
+            "backend": "active"
+          },
+          "sequence_select_only": true,
+          "sibling_unchanged": true
+        },
+        "operation": 518
+      },
+      "reverb_frames": 6,
+      "rust": {
+        "elapsed_ms": 12119,
+        "observed": {
+          "default_table_and_sequence_select": true,
+          "http": 202,
+          "insert_refused": true,
+          "read": true,
+          "reader_projected": true,
+          "result": {
+            "backend": "active"
+          },
+          "sequence_select_only": true,
+          "sibling_unchanged": true
+        },
+        "operation": 522
+      },
+      "rust_credential_redaction": true
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "connection_update_admission": {
+    "run": "aa5865a2-66d1-4d8d-afcc-035288ff9eb3",
+    "http_status": 202,
+    "mcp_replay": true,
+    "password_sealed": true,
+    "managed_identity_change_refused": true
+  }
+}

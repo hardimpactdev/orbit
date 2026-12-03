@@ -65,6 +65,75 @@ struct FirewallDeleted {
 }
 
 #[derive(Deserialize, Serialize)]
+struct DatabaseConnection {
+    id: i64,
+    slug: String,
+    driver: String,
+    node_id: Option<i64>,
+    host: Option<String>,
+    port: Option<i64>,
+    database: Option<String>,
+    path: Option<String>,
+    username: Option<String>,
+    has_password: bool,
+    server: Option<String>,
+    owner_instance_id: Option<i64>,
+    test_database: Option<String>,
+    lan_host: Option<String>,
+    locale: Option<String>,
+    test_processes: Option<i64>,
+    #[serde(skip_serializing)]
+    server_port: Option<u16>,
+    #[serde(skip_serializing)]
+    published_ports: Option<serde_json::Value>,
+}
+
+impl DatabaseConnection {
+    fn has_lan_publication(&self) -> bool {
+        let (Some(address), Some(port)) = (&self.lan_host, self.server_port) else {
+            return false;
+        };
+        if address.parse::<std::net::Ipv4Addr>().is_err() {
+            return false;
+        }
+        let Some(ports) = self.published_ports.as_ref() else {
+            return false;
+        };
+        let matches = |value: &serde_json::Value| {
+            let Some(spec) = value.as_str() else {
+                return false;
+            };
+            let mapping = spec.split('/').next().unwrap_or_default();
+            let mut fields = mapping.rsplitn(3, ':');
+            let container = fields.next().and_then(port_number);
+            let published = fields.next().and_then(port_number);
+            container.is_some()
+                && published == Some(port)
+                && fields.next() == Some(address.as_str())
+        };
+        match ports {
+            serde_json::Value::Array(values) => values.iter().any(matches),
+            serde_json::Value::Object(values) => values.values().any(matches),
+            _ => false,
+        }
+    }
+}
+
+fn port_number(port: &str) -> Option<u16> {
+    let port = port.trim().strip_prefix('+').unwrap_or(port.trim());
+    if port.starts_with('0') {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|value| *value != 0)
+}
+
+#[derive(Deserialize, Serialize)]
+struct DatabaseDeleted {
+    id: i64,
+    slug: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct TaskGroupUpdated {
     id: i64,
     status: String,
@@ -198,6 +267,14 @@ impl Row {
                 let data: Schedule = serde_json::from_str(&self.snapshot)?;
                 encode(self, &data.id, &data).map(Some)
             }
+            "database.created" | "database.updated" => {
+                let mut data: DatabaseConnection = serde_json::from_str(&self.snapshot)?;
+                if !data.has_lan_publication() {
+                    data.lan_host = None;
+                }
+                encode(self, data.id, data).map(Some)
+            }
+            "database.deleted" => payload!(DatabaseDeleted),
             _ => Ok(None),
         }
     }
@@ -467,6 +544,35 @@ async fn deliver(rows: Vec<Row>, cooldown: &mut HashMap<Option<IpAddr>, Instant>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn database_connection_events_match_the_public_record() {
+        let mut row = super::Row {
+            id: 1,
+            event: "database.created".into(),
+            channel: "orbit".into(),
+            snapshot: r#"[7,"shop","pgsql",2,"10.45.0.2",5432,"shop",null,"shop_owner",true,"pg",null,null,"192.168.10.2",null,null,5432,["192.168.10.2:5432:5432/tcp"]]"#.into(),
+            at: "2026-01-01T12:00:00+00:00".into(),
+        };
+        let expected = r#"{"type":"database.created","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"slug":"shop","driver":"pgsql","node_id":2,"host":"10.45.0.2","port":5432,"database":"shop","path":null,"username":"shop_owner","has_password":true,"server":"pg","owner_instance_id":null,"test_database":null,"lan_host":"192.168.10.2","locale":null,"test_processes":null}}"#;
+        assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
+        row.event = "database.updated".into();
+        row.snapshot = row
+            .snapshot
+            .replace("192.168.10.2:5432:5432/tcp", "192.168.10.2:5433:5432");
+        let updated = expected
+            .replace("database.created", "database.updated")
+            .replace(r#""lan_host":"192.168.10.2""#, r#""lan_host":null"#);
+        assert_eq!(row.payload().unwrap().as_deref(), Some(updated.as_str()));
+        row.event = "database.deleted".into();
+        row.snapshot = r#"[7,"shop"]"#.into();
+        assert_eq!(
+            row.payload().unwrap().as_deref(),
+            Some(
+                r#"{"type":"database.deleted","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"slug":"shop"}}"#
+            )
+        );
+    }
+
     #[test]
     fn instance_envelope_preserves_the_ordered_php_snapshot() {
         let row = super::Row {

@@ -35,11 +35,11 @@ const REQUIRED: &[Action] = &[
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/database-connections", create);
+        route.post("/v1/database-connections", super::public_create::dispatch);
     });
 }
 
-async fn create(
+pub(super) async fn create(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(ingress): Extension<PhpIngress>,
     headers: HeaderMap,
@@ -359,7 +359,7 @@ pub(super) async fn admission(
     Ok(Ok(tx))
 }
 
-pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>, &'static str> {
+pub(crate) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>, &'static str> {
     const MALFORMED: &str = "The request body must be a valid JSON object.";
     const DUPLICATE: &str = "The request body contains duplicate top-level keys.";
     const UNKNOWN: &str = "The request body contains unsupported top-level keys.";
@@ -401,7 +401,7 @@ pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>
 }
 
 // Match PHP MysqlNames for the database and owner collision checks.
-fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
+pub(super) fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
     let extra = if escape_grant {
         name.bytes().filter(|&b| b == b'_').count()
     } else {

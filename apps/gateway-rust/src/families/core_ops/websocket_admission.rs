@@ -369,7 +369,16 @@ async fn public_admit(
         Ok(None) => (uuid::Uuid::new_v4().to_string(), None),
         Err(answer) => return Ok(answer),
     };
-    if matches!(action, PublicChange::Create)
+    let rotation = match action {
+        PublicChange::Rotate => {
+            let Some(name) = name.filter(|name| valid_slug(name)) else {
+                return Ok(public_error(NOT_FOUND.0, NOT_FOUND.1));
+            };
+            Some(Operation::WebsocketAppRotate { name: name.into() })
+        }
+        _ => None,
+    };
+    if (matches!(action, PublicChange::Create) || rotation.is_some())
         && let Some(fingerprint) = fingerprint.as_deref()
     {
         let mut tx = gateway_db()?.begin().await?;
@@ -392,18 +401,13 @@ async fn public_admit(
             Err(answer) => return Ok(answer),
         }
     }
-    let credentials = match action {
-        PublicChange::Create => match validated_create(content) {
+    let credentials = if matches!(action, PublicChange::Create) {
+        match validated_create(content) {
             Ok(name) => Some(Operation::WebsocketAppCreate { name }),
             Err(answer) => return Ok(answer),
-        },
-        PublicChange::Rotate => {
-            let Some(name) = name.filter(|name| valid_slug(name)) else {
-                return Ok(public_error(NOT_FOUND.0, NOT_FOUND.1));
-            };
-            Some(Operation::WebsocketAppRotate { name: name.into() })
         }
-        PublicChange::Sync | PublicChange::Destroy => None,
+    } else {
+        rotation
     };
     if let Some(operation) = credentials {
         let request = credential_admission::Request {

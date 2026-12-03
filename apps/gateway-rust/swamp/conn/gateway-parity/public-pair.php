@@ -283,12 +283,15 @@ try {
 
         $unmatchedEnvironment->forceFill(['admin_session' => $admin, 'url' => 'http://127.0.0.1:'.trim(file_get_contents($leg.'/drop-redeem-port'))])->save();
         $lostHold = $run('conn.session_hold', $unmatchedPath.'/session', 'GET', scenario: 'session_hold_reply_lost', failure: 'conn.session_outcome_unknown');
-        $withdrawn = ConnPairing::query()->findOrFail($lostHold->target_id);
-        check($withdrawn->session === null && $withdrawn->withdrawn_at !== null, 'uncertain redemption withdrew the hold');
-        $revokeOwed = Operation::query()->where('kind', 'conn.pairing_revoke')
+        $pairing = ConnPairing::query()->findOrFail($lostHold->target_id);
+        $revokes = Operation::query()->where('kind', 'conn.pairing_revoke')
             ->where('input->conn_environment_id', $unmatchedEnvironment->id)
-            ->whereJsonContains('input->pairing_ids', $withdrawn->id)->count();
-        check($revokeOwed === 1, 'uncertain redemption admitted exactly one owed revoke');
+            ->whereJsonContains('input->pairing_ids', $pairing->id)->get(['status']);
+        check($revokes->count() === 1, 'uncertain redemption admitted exactly one owed revoke');
+        // Settlement clears withdrawn_at when the worker finishes the owed revoke.
+        $revokeCompleted = $pairing->revoked_at !== null && $revokes->sole()->status === OperationStatus::Succeeded;
+        check($pairing->session === null && ($pairing->withdrawn_at !== null || $revokeCompleted),
+            'uncertain redemption withdrew the hold or completed its owed revoke');
         $redeemReplies = file($leg.'/dropped-redeem', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         check(is_array($redeemReplies) && count($redeemReplies) === 1 && preg_match('/^2[0-9]{2}$/D', $redeemReplies[0]) === 1, 'one successful Conn redemption despite reply loss');
 
