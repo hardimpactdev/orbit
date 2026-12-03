@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:52:58Z",
+  "updated_at": "2026-12-03T05:01:06Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "dd2bd604e4",
+      "head_sha": "a68347f1fd",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "23%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "67%",
       "owned_families": [
         "firewall",
         "route",
@@ -48,7 +48,7 @@
         }
       ],
       "completed_subagents_count": 9,
-      "summary": "uard updates, then failed creating the bridge probe. The kernel created both veth endpoints but dropped the requested aliases. Cleanup removed the namespace. The executor fix will give the pair an identity it can verify immediately after creation and on retry."
+      "summary": "The veth fix passed its ownership and retry tests. I also confirmed that the stock Swamp SSH path inherited an egress proxy for the private bridge address. The next pairing will exempt only the synthetic addresses inside the disposable fixture."
     },
     {
       "name": "mig-tasks-sabre",
@@ -101,14 +101,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "66b8e4cbf7",
+      "head_sha": "25f80764fa",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -238,7 +238,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T04:52:58Z"
+      "updated_at": "2026-12-03T05:01:06Z"
     }
   },
   "in_progress_operations": {
