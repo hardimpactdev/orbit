@@ -1732,6 +1732,10 @@ Without `layout`, or with `layout` `bare`, the new repository is bare (`init --q
 
 `git.checkout` puts `HEAD` on `branch`, which must exist as `refs/heads/<branch>`: a `HEAD` that names an unborn branch refuses `git.checkout_refused`. It reads the branch `HEAD` names itself, one level (`symbolic-ref --no-recurse`), so a `HEAD` on an alias refuses `git.ref_symbolic` and the alias's referent is never certified, reset or renamed. It renames `rename_from` when the work tree is on it and `branch` does not exist yet. Otherwise it switches to an existing `branch`, or makes it at `start`, an object id or a full ref.
 
+With `git.checkout.guarded_rename`, send `worktree`, destination `branch`, a guest `at` account, and `guarded_rename: {source, expected_commit, transaction, instance_uuid}`. The guest must hold a standalone repository using Git's files backend. The executor verifies a read-only mount of its running binary and invokes the rename helper as the guest account.
+
+The helper takes Git's native locks and checks the symbolic HEAD, expected commit and destination before publishing. It preserves branch configuration and reflogs. Replay uses the same transaction ID to recover an interrupted publication. A replay already at the expected destination and commit returns zero changes.
+
 `reset`, an object id, resets hard, and `clean` removes untracked files that are not ignored. Each runs only when the work tree differs, and both need `destructive: true`, else `git.destructive_not_allowed`. A clean is an order of its own, on the branch `HEAD` is already on: with `reset`, `start` or `rename_from`, or on another branch, it fails `git.input_invalid`. So the flow sends it after the switch or reset, and its candidates follow the tree's current ignore rules. A repeat answers 0 changes.
 
 `git.checkout` refuses every state it cannot prove safe with `git.checkout_refused`, before anything changes. A branch switch, rename, reset or clean passes no `--force` or `--discard-changes`.
