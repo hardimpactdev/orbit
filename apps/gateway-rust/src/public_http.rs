@@ -522,6 +522,45 @@ impl CommandAudit {
             .await
     }
 
+    pub async fn finish_tool(
+        mut self,
+        subject: Option<(&str, i64)>,
+        target_node: Option<i64>,
+        tool_projection: Option<Value>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
+        if let Some(projection) = tool_projection {
+            self.properties["tool"] = projection;
+        }
+        let code = if status >= 400 {
+            Some(
+                body["error"]["code"]
+                    .as_str()
+                    .map_or_else(|| format!("http.{status}"), str::to_owned),
+            )
+        } else {
+            None
+        };
+        gateway_db()?
+            .query(
+                "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
+                subject_type = ?,
+                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
+            )
+            .bind(if status >= 400 { "failed" } else { "succeeded" })
+            .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
+            .bind(code)
+            .bind(crate::php_json::encode(&self.properties))
+            .bind(subject.map(|(model, _)| model))
+            .bind(subject.map(|(_, id)| id))
+            .bind(target_node)
+            .bind(self.id)
+            .statement()
+            .await?;
+        Ok(())
+    }
+
     pub async fn finish_subject(
         self,
         subject: Option<(&str, i64, Option<i64>)>,

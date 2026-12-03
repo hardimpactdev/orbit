@@ -200,6 +200,26 @@ final readonly class StartToolOperationAction
     }
 
     /**
+     * @template T
+     *
+     * @param  Closure(array{node: Node, manager: ToolManager, record: ?ToolManagerRecord, tool: ?Tool, relinquish: bool, protected: list<string>, repository_record: ?AptRepository, repository_packages: list<string>, owned: bool, definition: ToolDefinition}): T  $then
+     * @return T
+     */
+    public function withAdmitted(string $verb, int $nodeId, string $managerName, string $package, ?string $constraint, ?Tool $selected, ?string $repository, ?string $version, Closure $then): mixed
+    {
+        return $this->admit($verb, $nodeId, $managerName, $package, $constraint, $selected, $repository, null, $version, $then);
+    }
+
+    /**
+     * @param  array{node: Node, manager: ToolManager, record: ?ToolManagerRecord, tool: ?Tool, relinquish: bool, protected: list<string>, repository_record: ?AptRepository, repository_packages: list<string>, owned: bool, definition: ToolDefinition}  $admitted
+     * @return array<string, mixed>
+     */
+    public function buildInput(string $verb, string $package, array $admitted): array
+    {
+        return $this->input($verb, $package, $admitted);
+    }
+
+    /**
      * Records ownership of an installed package from the Node agent's latest report, after the same admission checks
      * (R1: no task, no run). Refusals carry the agent's liveness.
      *

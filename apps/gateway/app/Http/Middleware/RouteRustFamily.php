@@ -72,6 +72,10 @@ final readonly class RouteRustFamily
             'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],
             'node:role:add' => ['node_roles', 'node.role_add'],
             'node:role:relocate' => ['node_roles', 'node.role_relocate'],
+            'tool:apt-repository-add' => ['tool', 'tool.apt_repository_add'],
+            'tool:install' => ['tool', 'tool.install'],
+            'tool:update' => ['tool', 'tool.update'],
+            'tool:converge' => ['tool', 'tool.converge'],
             'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],
@@ -95,6 +99,7 @@ final readonly class RouteRustFamily
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
             'node:role:remove' => ['node_roles', 'node.role_remove'],
+            'tool:remove' => ['tool', 'tool.remove'],
             'tool:apt-repository-remove' => ['tool', 'tool.apt_repository_remove'],
             'vault:destroy' => ['vault', 'vault.teardown'],
         ],

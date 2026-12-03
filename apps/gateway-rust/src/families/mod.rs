@@ -14,7 +14,7 @@ pub(crate) mod instance;
 pub(crate) mod instance_fleet;
 pub(crate) mod node_tool;
 mod receipt_plan;
-mod tool;
+pub(crate) mod tool;
 
 pub(crate) fn register(routing: &mut Routing) {
     cluster::register(routing);

@@ -202,12 +202,43 @@ it('keeps phase two Tool and Cluster requests on the public Gateway admission pa
     Http::fake();
 
     $this->getJson('/api/v1/tools?node_id='.$this->target->id)->assertOk();
+    $this->getJson('/api/v1/apt-repositories?node_id='.$this->target->id)->assertOk();
+    $this->postJson('/api/v1/tools/adopt', [])->assertUnprocessable();
     $this->getJson('/api/v1/clusters')->assertOk();
-    $this->postJson('/api/v1/tools', [])->assertUnprocessable();
     $cluster = Cluster::query()->create(['name' => 'dev']);
     $this->target->update(['cluster_id' => $cluster->id]);
     $this->getJson('/api/v1/clusters/'.$cluster->id)->assertOk();
     Http::assertNothingSent();
+});
+
+it('passes all Tool Operation routes untouched to the public Rust listener', function (): void {
+    config([
+        'orbit.rust_families' => 'tool',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $seen = [];
+    Http::fake(static function (Request $request) use (&$seen) {
+        $seen[] = [$request->method(), parse_url($request->url(), PHP_URL_PATH), $request->body()];
+
+        return Http::response(['data' => ['id' => 91], 'meta' => ['request_id' => 'req-tool']], 202);
+    });
+
+    $this->postJson('/api/v1/apt-repositories', ['node_id' => $this->target->id])->assertStatus(202);
+    $this->deleteJson('/api/v1/apt-repositories/7')->assertStatus(202);
+    $this->postJson('/api/v1/tools', ['node_id' => $this->target->id])->assertStatus(202);
+    $this->postJson('/api/v1/tools/9/update', ['desired_version' => '1.0'])->assertStatus(202);
+    $this->deleteJson('/api/v1/tools/9')->assertStatus(202);
+    $this->postJson('/api/v1/nodes/'.$this->target->id.'/tools/converge', ['tool_ids' => [9]])->assertStatus(202);
+
+    expect($seen)->toBe([
+        ['POST', '/api/v1/apt-repositories', json_encode(['node_id' => $this->target->id])],
+        ['DELETE', '/api/v1/apt-repositories/7', '[]'],
+        ['POST', '/api/v1/tools', json_encode(['node_id' => $this->target->id])],
+        ['POST', '/api/v1/tools/9/update', json_encode(['desired_version' => '1.0'])],
+        ['DELETE', '/api/v1/tools/9', '[]'],
+        ['POST', '/api/v1/nodes/'.$this->target->id.'/tools/converge', json_encode(['tool_ids' => [9]])],
+    ]);
+    expect(Activity::query()->count())->toBe(0);
 });
 
 it('serves Node and Gateway release phase two routes in PHP when their families are enabled', function (): void {

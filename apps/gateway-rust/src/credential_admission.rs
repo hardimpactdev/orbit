@@ -25,6 +25,7 @@ use crate::families::database::{
 use crate::families::fleet::worker as fleet_worker;
 use crate::families::gateway::release_facts::ReleaseFact;
 use crate::families::node_tool::role_worker;
+use crate::families::tool::worker as tool_worker;
 use crate::route_publication::contributions::{Contributions, MAX_BYTES};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
@@ -121,6 +122,9 @@ pub(crate) enum Operation {
     Fleet {
         input: fleet_worker::Request,
     },
+    Tool {
+        input: tool_worker::Request,
+    },
 }
 
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
@@ -137,6 +141,7 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
                 Operation::NodeRole { .. }
                     | Operation::ClusterRouter { .. }
                     | Operation::Fleet { .. }
+                    | Operation::Tool { .. }
             ) {
                 20
             } else {
@@ -371,6 +376,9 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             }
             Operation::Fleet { input } => {
                 fleet_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
+            Operation::Tool { input } => {
+                tool_worker::admit(&request.request_id, request.replay.as_ref(), input).await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

@@ -275,6 +275,78 @@ if ($action === 'seed' && $suite === 'fleet_peer_dns') {
     exit(0);
 }
 
+if ($action === 'seed' && $suite === 'tool') {
+    $make = static fn (string $name, string $ip, string $status = 'active'): Node => Node::withoutEvents(
+        static fn (): Node => Node::query()->create([
+            'name' => $name,
+            'wireguard_ip' => $ip,
+            'status' => $status,
+            'platform' => 'linux',
+            'architecture' => 'x86_64',
+            'public_ssh_host' => $ip,
+            'ssh_host_fingerprint' => 'SHA256:fixture-'.$name,
+            'ssh_host_key_type' => 'ssh-ed25519',
+            'ssh_host_key' => base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('T', 32)),
+            'user' => 'orbit',
+        ])
+    );
+
+    $caller = $make('caller', '127.0.0.1');
+    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    app(GatewayServingHost::class)->remember($caller);
+
+    $target = $make('target', '127.0.0.2');
+    $target2 = $make('target2', '127.0.0.7');
+    $neighbor = $make('neighbor', '127.0.0.3');
+    $inactive = $make('inactive', '127.0.0.5', 'provisioning');
+    $swamp = $make('swamp', '127.0.0.8');
+    $swamp->roles()->create(['role' => 'swamp', 'status' => 'active']);
+
+    $caller->accessibleNodes()->attach([$caller->id, $target->id, $target2->id, $swamp->id]);
+
+    $mgrTarget = ToolManagerRecord::query()->create([
+        'node_id' => $target->id,
+        'name' => 'apt',
+        'status' => 'active',
+        'installed_version' => '2.7.14',
+    ]);
+    ToolManagerRecord::query()->create([
+        'node_id' => $target2->id,
+        'name' => 'apt',
+        'status' => 'active',
+        'installed_version' => '2.7.14',
+    ]);
+    $toolUpdate = Tool::query()->create([
+        'node_id' => $target->id,
+        'tool_manager_id' => $mgrTarget->id,
+        'package' => 'bat',
+        'status' => 'installed',
+        'installed_version' => '0.24.0',
+        'desired_version' => '0.24.0',
+        'owned' => true,
+    ]);
+    $toolRelinquish = Tool::query()->create([
+        'node_id' => $target->id,
+        'tool_manager_id' => $mgrTarget->id,
+        'package' => 'tree',
+        'status' => 'installed',
+        'installed_version' => '2.1.1',
+        'owned' => false,
+    ]);
+
+    echo json_encode([
+        'caller_id' => $caller->id,
+        'target_id' => $target->id,
+        'target2_id' => $target2->id,
+        'neighbor_id' => $neighbor->id,
+        'inactive_id' => $inactive->id,
+        'swamp_id' => $swamp->id,
+        'tool_update_id' => $toolUpdate->id,
+        'tool_relinquish_id' => $toolRelinquish->id,
+    ], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
 if ($action === 'settle-op') {
     $opId = (int) $argv[3];
     DB::table('operations')->where('id', $opId)->update([

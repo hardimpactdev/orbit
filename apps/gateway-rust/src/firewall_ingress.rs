@@ -266,12 +266,12 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .is_some_and(|(_, action)| actions.contains(&action))
         });
 
-    let public_tool = request.method() == laravel::axum::http::Method::DELETE
-        && request
-            .uri()
-            .path()
+    let public_tool = (request.method() == laravel::axum::http::Method::DELETE
+        && path
             .strip_prefix("/api/v1/apt-repositories/")
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())))
+        || (std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+            && public_tool_route(request.method(), path));
     let public_release = request.method() == laravel::axum::http::Method::POST
         && (path == "/api/v1/gateway/releases"
             || path
@@ -508,6 +508,26 @@ fn public_cluster_router_route(method: &axum::http::Method, path: &str) -> bool 
             .strip_prefix("router/")
             .is_some_and(|node| !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit())),
         axum::http::Method::DELETE => tail == "router",
+        _ => false,
+    }
+}
+
+fn public_tool_route(method: &axum::http::Method, path: &str) -> bool {
+    match *method {
+        axum::http::Method::POST => {
+            matches!(path, "/api/v1/apt-repositories" | "/api/v1/tools")
+                || path
+                    .strip_prefix("/api/v1/tools/")
+                    .and_then(|rest| rest.strip_suffix("/update"))
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                || path
+                    .strip_prefix("/api/v1/nodes/")
+                    .and_then(|rest| rest.strip_suffix("/tools/converge"))
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        axum::http::Method::DELETE => path
+            .strip_prefix("/api/v1/tools/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         _ => false,
     }
 }

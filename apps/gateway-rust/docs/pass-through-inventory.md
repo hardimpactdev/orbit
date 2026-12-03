@@ -146,12 +146,12 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/nodes/{node}/tools/converge` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/tools` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/tools/{tool}/update` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `DELETE /api/v1/tools/{tool}` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/apt-repositories` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `DELETE /api/v1/apt-repositories/{repository}` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
+| `POST /api/v1/nodes/{node}/tools/converge` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/tools` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/tools/{tool}/update` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `DELETE /api/v1/tools/{tool}` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/apt-repositories` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `DELETE /api/v1/apt-repositories/{repository}` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb and live removal proof | L |
 
 ### Proof worker-backed endpoints
 

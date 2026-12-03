@@ -755,6 +755,238 @@ def run_fleet_peer_dns(bundle, fixture):
     print(json.dumps(results, sort_keys=True))
 
 
+def run_tool(bundle, fixture):
+    seed = json.loads((fixture / "seed.json").read_text())
+    target = seed["target_id"]
+    target2 = seed["target2_id"]
+    tool_update = seed["tool_update_id"]
+    tool_relinquish = seed["tool_relinquish_id"]
+    owner = os.environ["PROOF_OWNER"]
+    results = {"owner": owner, "probes": {}, "caddies": {}}
+    obs = lambda: observe(bundle, "tool", fixture)
+
+    def settle_op(op_id):
+        subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-op", "tool", str(op_id)])
+
+    valid_repo_def = {
+        "uris": ["https://apt.example.test/debian"],
+        "suites": ["noble"],
+        "components": ["main"],
+        "architectures": ["amd64"],
+        "signing_key": {
+            "url": "https://apt.example.test/key.asc",
+            "fingerprint": "A" * 40,
+        },
+    }
+
+    # 1. Peer refusals & 404
+    for name, method, path, body, src, cmd, status_exp, code_exp in [
+        ("unknown_peer", "POST", "tools", {"node_id": target, "manager": "apt", "package": "ripgrep"}, "127.0.0.6", "tool:install", 403, "peer.identity_unknown"),
+        ("inactive_peer", "POST", "tools", {"node_id": target, "manager": "apt", "package": "ripgrep"}, "127.0.0.5", "tool:install", 403, "peer.identity_unknown"),
+        ("no_access_install", "POST", "tools", {"node_id": target, "manager": "apt", "package": "ripgrep"}, "127.0.0.3", "tool:install", 403, "node_access.required"),
+        ("no_access_converge", "POST", f"nodes/{target}/tools/converge", {}, "127.0.0.3", "tool:converge", 403, "node_access.required"),
+        ("missing_tool_update", "POST", "tools/999999/update", {}, "127.0.0.1", "tool:update", 404, "http.404"),
+        ("missing_tool_remove", "DELETE", "tools/999999", None, "127.0.0.1", "tool:remove", 404, "http.404"),
+        ("missing_node_converge", "POST", "nodes/999999/tools/converge", {}, "127.0.0.1", "tool:converge", 404, "http.404"),
+    ]:
+        before = obs()
+        rid = str(uuid.uuid4())
+        st, resp = http_req(method, path, body, req_id=rid, source=src)
+        require((st, resp.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {resp}")
+        check_one_activity(before, obs(), cmd, code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 2. Validation & ToolOperationException domain refusal
+    bad_repo_def = {**valid_repo_def, "uris": ["http://insecure.example.test/debian"]}
+    for name, method, path, body, cmd, status_exp, code_exp in [
+        ("repo_bad_def", "POST", "apt-repositories", {"node_id": target, "name": "extra", "definition": bad_repo_def}, "tool:apt-repository-add", 422, "validation.failed"),
+        ("install_unknown_key", "POST", "tools", {"node_id": target, "manager": "apt", "package": "ripgrep", "bogus": 1}, "tool:install", 422, "validation.failed"),
+        ("install_bad_pkg", "POST", "tools", {"node_id": target, "manager": "apt", "package": "bad pkg!"}, "tool:install", 422, "tool.package_invalid"),
+        ("converge_empty_ids", "POST", f"nodes/{target}/tools/converge", {"tool_ids": []}, "tool:converge", 422, "validation.failed"),
+    ]:
+        before = obs()
+        rid = str(uuid.uuid4())
+        st, resp = http_req(method, path, body, req_id=rid)
+        require((st, resp.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {resp}")
+        check_one_activity(before, obs(), cmd, code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 3. POST /api/v1/apt-repositories (HTTP + HTTP replay + MCP replay + conflict)
+    repo_payload = {"node_id": target, "name": "orbit-extra", "definition": valid_repo_def}
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("POST", "apt-repositories", repo_payload, key="tool-repo-add-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.apt_repository_add", f"repo add failed: {st} {resp}")
+    op_repo = resp["data"]
+    check_one_activity(before, obs(), "tool:apt-repository-add", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("POST", "apt-repositories", repo_payload, key="tool-repo-add-1")
+    require(st == 202 and rep["data"]["id"] == op_repo["id"], f"repo add HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:apt-repository-add")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-apt-repository-add", {**repo_payload, "Idempotency-Key": "tool-repo-add-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_repo["id"], f"repo add MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:apt-repository-add")
+
+    before_conf = obs()
+    st, conf = http_req("POST", "apt-repositories", {**repo_payload, "name": "other-repo"}, key="tool-repo-add-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"repo add conflict expected: {st} {conf}")
+    check_one_activity(before_conf, obs(), "tool:apt-repository-add", "operation.idempotency_conflict")
+    settle_op(op_repo["id"])
+
+    # 4. POST /api/v1/tools (install ripgrep: HTTP + HTTP replay + MCP replay + conflict)
+    install_payload = {"node_id": target, "manager": "apt", "package": "ripgrep"}
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("POST", "tools", install_payload, key="tool-install-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.install", f"tool install failed: {st} {resp}")
+    op_install = resp["data"]
+    check_one_activity(before, obs(), "tool:install", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("POST", "tools", install_payload, key="tool-install-1")
+    require(st == 202 and rep["data"]["id"] == op_install["id"], f"tool install HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:install")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-install", {**install_payload, "Idempotency-Key": "tool-install-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_install["id"], f"tool install MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:install")
+
+    before_conf = obs()
+    st, conf = http_req("POST", "tools", {**install_payload, "package": "fd-find"}, key="tool-install-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"tool install conflict expected: {st} {conf}")
+    check_one_activity(before_conf, obs(), "tool:install", "operation.idempotency_conflict")
+    settle_op(op_install["id"])
+
+    # 5. POST /api/v1/tools/{tool}/update (HTTP + HTTP replay + MCP replay + conflict)
+    update_payload = {"desired_version": "1.7.1"}
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("POST", f"tools/{tool_update}/update", update_payload, key="tool-update-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.update", f"tool update failed: {st} {resp}")
+    op_update = resp["data"]
+    check_one_activity(before, obs(), "tool:update", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("POST", f"tools/{tool_update}/update", update_payload, key="tool-update-1")
+    require(st == 202 and rep["data"]["id"] == op_update["id"], f"tool update HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:update")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-update", {"tool": tool_update, **update_payload, "Idempotency-Key": "tool-update-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_update["id"], f"tool update MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:update")
+
+    before_conf = obs()
+    st, conf = http_req("POST", f"tools/{tool_update}/update", {"desired_version": "1.8.0"}, key="tool-update-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"tool update conflict expected: {st} {conf}")
+    check_one_activity(before_conf, obs(), "tool:update", "operation.idempotency_conflict")
+    settle_op(op_update["id"])
+
+    # 6. POST /api/v1/nodes/{node}/tools/converge (HTTP + HTTP replay + MCP replay + conflict)
+    converge_payload = {"tool_ids": [tool_update]}
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("POST", f"nodes/{target}/tools/converge", converge_payload, key="tool-converge-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.converge", f"tool converge failed: {st} {resp}")
+    op_converge = resp["data"]
+    check_one_activity(before, obs(), "tool:converge", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("POST", f"nodes/{target}/tools/converge", converge_payload, key="tool-converge-1")
+    require(st == 202 and rep["data"]["id"] == op_converge["id"], f"tool converge HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:converge")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-converge", {"node": target, **converge_payload, "Idempotency-Key": "tool-converge-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_converge["id"], f"tool converge MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:converge")
+
+    before_conf = obs()
+    st, conf = http_req("POST", f"nodes/{target}/tools/converge", {}, key="tool-converge-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"tool converge conflict expected: {st} {conf}")
+    check_one_activity(before_conf, obs(), "tool:converge", "operation.idempotency_conflict")
+    settle_op(op_converge["id"])
+
+    # 7. DELETE /api/v1/tools/{tool} — relinquish (unowned, immediate succeeded + deleted-tool replay)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("DELETE", f"tools/{tool_relinquish}", None, key="tool-relinquish-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.remove" and resp["data"]["status"] == "succeeded", f"tool relinquish failed: {st} {resp}")
+    op_rel = resp["data"]
+    check_one_activity(before, obs(), "tool:remove", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("DELETE", f"tools/{tool_relinquish}", None, key="tool-relinquish-1")
+    require(st == 202 and rep["data"]["id"] == op_rel["id"], f"tool relinquish HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:remove")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-remove", {"tool": tool_relinquish, "Idempotency-Key": "tool-relinquish-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_rel["id"], f"tool relinquish MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:remove")
+
+    # 8. DELETE /api/v1/tools/{tool} — physical remove (owned, queued + HTTP replay + MCP replay)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, resp = http_req("DELETE", f"tools/{tool_update}", None, key="tool-remove-1", req_id=rid)
+    require(st == 202 and resp["data"]["kind"] == "tool.remove" and resp["data"]["status"] == "queued", f"tool remove failed: {st} {resp}")
+    op_rem = resp["data"]
+    check_one_activity(before, obs(), "tool:remove", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("DELETE", f"tools/{tool_update}", None, key="tool-remove-1")
+    require(st == 202 and rep["data"]["id"] == op_rem["id"], f"tool remove HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "tool:remove")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("tool-remove", {"tool": tool_update, "Idempotency-Key": "tool-remove-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_rem["id"], f"tool remove MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "tool:remove")
+
+    wait_outbox_drained(fixture)
+    pre_outage_obs = obs()
+    results["pre_outage_operations"] = [
+        {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
+        for o in pre_outage_obs["operations"]
+    ]
+    results["pre_outage_activities"] = [
+        {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
+        for a in pre_outage_obs["activities"]
+    ]
+    results["reverb_frames"] = read_reverb(fixture)
+
+    # 9. Rust-down 503 + 1 Activity, and switchback to PHP
+    if owner == "rust":
+        stop_rust_listener(fixture)
+        before_down = obs()
+        rid_down = str(uuid.uuid4())
+        st, down = http_req("POST", f"nodes/{target2}/tools/converge", {}, req_id=rid_down)
+        require((st, down.get("error", {}).get("code")) == (503, "tool.gateway_unavailable"), f"Expected 503 when Rust down, got {st} {down}")
+        after_down = obs()
+        check_one_activity(before_down, after_down, "tool:converge", "tool.gateway_unavailable", rid_down)
+        require(len(after_down["operations"]) == len(before_down["operations"]), "503 created an Operation")
+        results["rust_down_503"] = True
+
+        switchback_php(fixture)
+        before_sb = obs()
+        st, sb_rep = http_req("POST", "tools", install_payload, key="tool-install-1")
+        require(st == 202 and sb_rep["data"]["id"] == op_install["id"], f"Switchback replay mismatch: {st} {sb_rep}")
+        check_one_activity(before_sb, obs(), "tool:install")
+
+        before_fresh = obs()
+        rid_fresh = str(uuid.uuid4())
+        st, fresh = http_req("POST", f"nodes/{target2}/tools/converge", {}, key="tool-converge-switchback", req_id=rid_fresh)
+        require(st == 202 and fresh["data"]["kind"] == "tool.converge", f"Switchback fresh write failed: {st} {fresh}")
+        check_one_activity(before_fresh, obs(), "tool:converge", None, rid_fresh)
+        results["switchback_to_php"] = True
+
+    print(json.dumps(results, sort_keys=True))
+
+
 def normalize_frames(frames):
     out = []
     for frame in frames:
@@ -839,6 +1071,8 @@ def main():
             run_fleet(bundle, fixture)
         elif suite == "fleet_peer_dns":
             run_fleet_peer_dns(bundle, fixture)
+        elif suite == "tool":
+            run_tool(bundle, fixture)
         else:
             raise SystemExit(f"Unknown suite: {suite}")
     elif cmd == "compare":

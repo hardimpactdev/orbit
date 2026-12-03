@@ -13,6 +13,7 @@ use App\Domain\Nodes\RustNodeRoleCapture;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Tools\RustToolCapture;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
@@ -20,6 +21,7 @@ use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Infrastructure\GatewayReleases\RustReleaseFacts;
 use App\Infrastructure\GitHub\GitHubActionsUnavailable;
+use App\Jobs\Fleet\AdmitFleetRollout;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -27,7 +29,7 @@ use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts', 'node-work-waits', 'node-role-capture', 'cluster-router-capture', 'fleet-capture', 'fleet-continue-release'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts', 'node-work-waits', 'node-role-capture', 'cluster-router-capture', 'fleet-capture', 'fleet-continue-release', 'tool-capture'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -79,12 +81,18 @@ try {
         exit(0);
     }
 
+    if ($command === 'tool-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustToolCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
     if ($command === 'fleet-continue-release') {
         $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         if (count($argv) !== 3 || $id === false) {
             throw new RuntimeException('A release ID is required.');
         }
-        App\Jobs\Fleet\AdmitFleetRollout::dispatch($id);
+        AdmitFleetRollout::dispatch($id);
         echo '{"dispatched":true}';
         exit(0);
     }
