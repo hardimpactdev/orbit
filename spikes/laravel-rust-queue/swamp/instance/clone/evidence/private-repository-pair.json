@@ -1,0 +1,60 @@
+{
+  "scenario_id": "production-clone-private-repository",
+  "paired": [
+    {
+      "scenario_id": "production-clone-private-repository",
+      "run_id": "db55f4d8-bf91-4460-a169-662e8306209c",
+      "elapsed_ms": 65553,
+      "job": "clone",
+      "assert_step": "check",
+      "cleanup_job": "cleanup",
+      "cleanup_assert_step": "check-cleanup",
+      "observed": {
+        "operation_id": 1,
+        "candidate_active": true,
+        "clone_active": true,
+        "preview_active": true,
+        "environment_copied": true,
+        "instance_lock_released": true,
+        "tls_site_served": true,
+        "undeployed_preview": true,
+        "initial_git_identity": true,
+        "source_unchanged": true,
+        "protected_environment": true,
+        "authenticated_repository": true
+      },
+      "owner": "php",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "leftovers": 0
+    },
+    {
+      "scenario_id": "production-clone-private-repository",
+      "run_id": "a8546530-2e49-4b86-8368-a83a4f700071",
+      "elapsed_ms": 16852,
+      "job": "clone",
+      "assert_step": "check",
+      "cleanup_job": "cleanup",
+      "cleanup_assert_step": "check-cleanup",
+      "observed": {
+        "operation_id": 1,
+        "candidate_active": true,
+        "clone_active": true,
+        "preview_active": true,
+        "environment_copied": true,
+        "instance_lock_released": true,
+        "tls_site_served": true,
+        "undeployed_preview": true,
+        "initial_git_identity": true,
+        "source_unchanged": true,
+        "protected_environment": true,
+        "authenticated_repository": true
+      },
+      "owner": "rust",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "leftovers": 0,
+      "rust_worker_sha256": "ae94e29f09071c3f74a76b1057c0b30c2cc68dcd43e79418e9ba9131289caf35",
+      "executor_sha256": "196afe924d69a30ff8b1342007ae3349d4d3e0ba995b00c56b2bc7167182dbf0",
+      "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+    }
+  ]
+}
