@@ -150,8 +150,8 @@ state = json.loads(run(["incus", "query", f"/1.0/instances/{copy}?project={pool}
 namespace["unshift_clone_rootfs"]({"name": copy, "project": pool, "root_disk_pool": pool, "clone": {"source": source}}, state, run)
 PY
     inc file pull "$copy/home/agent/.cache/orbit-php-index.pending.json" - >/dev/null
+    guest cat /etc/orbit/seed-manifest.json | cmp - <(inc file pull "$copy/etc/orbit/seed-manifest.json" -)
     inc start "$copy" >&2
-    guest cat /etc/orbit/seed-manifest.json | cmp - <(inc exec "$copy" -- cat /etc/orbit/seed-manifest.json)
     if ! lookup_symbol "$copy"; then
       printf '%s\n' 'Index query did not resolve the seed fixture symbol' >&2
       exit 1
