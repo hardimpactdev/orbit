@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
@@ -58,6 +59,36 @@ if ($action === 'state') {
     $operation = Operation::query()->findOrFail((int) $argv[3]);
     echo json_encode(['status' => $operation->status->value, 'error_code' => $operation->error_code,
         'run_id' => $operation->state['swamp_run_id'] ?? null, 'failed_step' => $operation->failed_step], JSON_THROW_ON_ERROR);
+    exit;
+}
+
+if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {
+    $admission = json_decode(file_get_contents($base.'/admitted.json'), true, flags: JSON_THROW_ON_ERROR);
+    $cloneId = (int) $admission['default_instance_id'] + 1;
+    $create = Operation::query()->findOrFail((int) $argv[3]);
+    $childId = $create->result['completion_operation_id'] ?? null;
+    $clone = Instance::query()->with('runtime')->findOrFail($cloneId);
+    $runtime = $clone->runtime;
+    if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
+        || $create->target_id !== $cloneId || ($create->result['services'] ?? null) !== 'seed'
+        || ! is_int($childId) || $clone->status->value !== 'source_resolved'
+        || $runtime === null || $runtime->clone_source_instance_id !== $admission['default_instance_id']
+        || $runtime->power_state->value !== 'running' || $runtime->incus_project !== 'orbit-instances'
+        || $runtime->t3_port === null || $runtime->fleet_start_pending) {
+        exit(3);
+    }
+
+    $child = Operation::query()->findOrFail($childId);
+    $queued = $action === 'queued-completion';
+    if ($child->kind !== 'instance.complete' || $child->target_id !== $cloneId
+        || $child->node_id !== $create->node_id || ($child->input['create_operation_id'] ?? null) !== $create->id
+        || $child->status->value !== ($queued ? 'queued' : 'cancelled')
+        || ($child->state['swamp_run_id'] ?? null) !== null
+        || $child->lock_key !== ($queued ? 'instance:'.$cloneId : null)
+        || DB::table('operation_engine_steps')->where('operation_id', $childId)->exists()) {
+        exit(3);
+    }
+    echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 't3_port' => $runtime->t3_port], JSON_THROW_ON_ERROR);
     exit;
 }
 

@@ -96,16 +96,27 @@ if [[ $phase == services ]]; then
     exit 1
 fi
 
-[[ $phase == create || $phase == deploy ]]
+[[ $phase =~ ^(create|deploy|clone|cancel-first-completion)$ ]]
 field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
+if [[ $phase == cancel-first-completion ]]; then
+    ao=$(field clone_operation_id <"$base/clone-admitted.json")
+    fixture_php queued-completion "$ao" >"$base/first-completion.json"
+    first=$(field completion_id <"$base/first-completion.json")
+    [[ $first =~ ^[1-9][0-9]*$ ]]
+    api -H 'Content-Type: application/json' -d '{}' \
+        "http://127.0.0.1:18431/api/v1/operations/$first/cancel" >/dev/null
+    fixture_php cancelled-completion "$ao"
+    exit
+fi
+
 if [[ $phase == create ]]; then
     "$base/admit-default" "$placement" 18431 2 >"$base/admitted.json"
     ao=$(field create_operation_id <"$base/admitted.json")
     iid=$(field default_instance_id <"$base/admitted.json")
     [[ $iid == "$(cat "$base/high-id")" ]]
-else
+elif [[ $phase == deploy ]]; then
     iid=$(field default_instance_id <"$base/admitted.json")
     commit=$(cat "$placement/origin/commit")
     [[ $commit =~ ^[a-f0-9]{40}$ ]]
@@ -113,6 +124,15 @@ else
         -d "{\"commit\":\"$commit\"}" \
         "http://127.0.0.1:18431/api/v1/instances/$iid/deploy" >"$base/deploy-admitted.json"
     ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.deploy"; print(d["id"])' <"$base/deploy-admitted.json")
+else
+    project=$(field project_id <"$base/admitted.json")
+    iid=$(( $(cat "$base/high-id") + 1 ))
+    [[ $project =~ ^[1-9][0-9]*$ ]]
+    api -H 'Content-Type: application/json' -H "Idempotency-Key: mig-$fixture-clone" \
+        -d "{\"project_id\":$project,\"node_id\":2,\"name\":\"r5-clone\",\"branch\":\"main\"}" \
+        'http://127.0.0.1:18431/api/v1/instances' >"$base/clone-response.json"
+    ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.create" and d["target_id"]==int(sys.argv[1]); print(d["id"])' "$iid" <"$base/clone-response.json")
+    printf '{"clone_operation_id":%s}\n' "$ao" >"$base/clone-admitted.json"
 fi
 [[ $ao =~ ^[1-9][0-9]*$ ]]
 echo "$phase-dispatch" >"$base/stage"
@@ -124,6 +144,10 @@ for _ in {1..240}; do
     status=$(field status <"$base/$phase-state.json")
     case $status in
         succeeded)
+            if [[ $phase == clone ]]; then
+                fixture_php queued-completion "$ao"
+                exit
+            fi
             python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert re.fullmatch(r"[a-f0-9-]{36}",d["run_id"]); print(json.dumps({**d,"instance_id":int(sys.argv[1]),"operation_id":int(sys.argv[2])}))' "$iid" "$ao" <"$base/$phase-state.json"
             exit 0 ;;
         queued|running|waiting) sleep 2 ;;
