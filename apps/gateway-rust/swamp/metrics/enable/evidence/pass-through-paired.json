@@ -67,5 +67,40 @@
     "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
     "terminal_ms": 32213
   },
-  "leftovers": 0
+  "leftovers": 0,
+  "post_merge": {
+    "run_id": "46d3437c-5478-4e65-b9d9-25d4cf69cdf8",
+    "status": "succeeded",
+    "stock_commit": "f367b3ac29bb3114b05a722350ca9551b5b825f0",
+    "candidate_commit": "a449f5931ce089a1cfc4c71d0ecb8c4c93d45dba",
+    "rust_binary_sha256": "a8c54a1b63581e4c484602b86487fdcc2a550d7d013d21d7ead5f16ac9b0341f",
+    "orbit_agent_sha256": "de6bb4dc0c8fc19c55a2cc7bd95c19eec7a6aba0a108d50ad3836e90a9fbd253",
+    "stock_php": {
+      "run_id": "e50318b6-d7b3-48ad-aa48-a16a530160c5",
+      "terminal_ms": 58460,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 32739,
+      "host_engine_steps": 64
+    },
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "host": {
+      "grafana_login": true,
+      "prometheus_ready": true,
+      "exporters_ready": true,
+      "https_verified": true,
+      "owned_containers": 2,
+      "owned_volumes": 2
+    },
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "dns_publishers": 0,
+    "leftovers": 0
+  }
 }
