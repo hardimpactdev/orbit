@@ -661,6 +661,100 @@ def run_fleet(bundle, fixture):
     print(json.dumps(results, sort_keys=True))
 
 
+def run_fleet_peer_dns(bundle, fixture):
+    seed = json.loads((fixture / "seed.json").read_text())
+    target = seed["target_id"]
+    target2 = seed["target2_id"]
+    unmanaged = seed["unmanaged_id"]
+    owner = os.environ["PROOF_OWNER"]
+    results = {"owner": owner, "probes": {}, "caddies": {}}
+    obs = lambda: observe(bundle, "fleet_peer_dns", fixture)
+
+    # 1. Peer refusals & 404
+    for name, src, path, status_exp, code_exp in [
+        ("unknown_peer", "127.0.0.6", f"fleet/nodes/{target}/peer-dns", 403, "peer.identity_unknown"),
+        ("inactive_peer", "127.0.0.5", f"fleet/nodes/{target}/peer-dns", 403, "peer.identity_unknown"),
+        ("no_access_peer", "127.0.0.3", f"fleet/nodes/{target}/peer-dns", 403, "node_access.required"),
+        ("missing_node", "127.0.0.1", "fleet/nodes/999999/peer-dns", 404, "http.404"),
+    ]:
+        before = obs()
+        rid = str(uuid.uuid4())
+        st, body = http_req("POST", path, {}, req_id=rid, source=src)
+        require((st, body.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {body}")
+        check_one_activity(before, obs(), "fleet:peer-dns:reconcile", code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 2. Unmanaged peer refusal (422)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", f"fleet/nodes/{unmanaged}/peer-dns", {}, req_id=rid)
+    require((st, body.get("error", {}).get("code")) == (422, "vpn.peer_dns_unmanaged"), f"unmanaged: got {st} {body}")
+    check_one_activity(before, obs(), "fleet:peer-dns:reconcile", "vpn.peer_dns_unmanaged", rid)
+    results["probes"]["unmanaged_peer"] = {"status": st, "code": "vpn.peer_dns_unmanaged"}
+
+    # 3. Valid fleet:peer-dns:reconcile (HTTP + HTTP replay + MCP replay + idempotency conflict)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", f"fleet/nodes/{target}/peer-dns", {}, key="peer-dns-1", req_id=rid)
+    require(st == 202 and body["data"]["kind"] == "fleet.peer_dns", f"peer-dns failed: {st} {body}")
+    op_dns = body["data"]
+    check_one_activity(before, obs(), "fleet:peer-dns:reconcile", None, rid)
+
+    before_rep = obs()
+    st, rep = http_req("POST", f"fleet/nodes/{target}/peer-dns", {}, key="peer-dns-1")
+    require(st == 202 and rep["data"]["id"] == op_dns["id"], f"peer-dns HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, obs(), "fleet:peer-dns:reconcile")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("fleet-peer-dns-reconcile", {"node": target, "Idempotency-Key": "peer-dns-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_dns["id"], f"peer-dns MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "fleet:peer-dns:reconcile")
+
+    before_conf = obs()
+    st, conf = http_req("POST", f"fleet/nodes/{target2}/peer-dns", {}, key="peer-dns-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"peer-dns conflict expected: {st} {conf}")
+    check_one_activity(before_conf, obs(), "fleet:peer-dns:reconcile", "operation.idempotency_conflict")
+
+    wait_outbox_drained(fixture)
+    pre_outage_obs = obs()
+    results["pre_outage_operations"] = [
+        {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
+        for o in pre_outage_obs["operations"]
+    ]
+    results["pre_outage_activities"] = [
+        {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
+        for a in pre_outage_obs["activities"]
+    ]
+    results["reverb_frames"] = read_reverb(fixture)
+
+    # 4. Rust-down 503 + 1 Activity, and switchback to PHP
+    if owner == "rust":
+        stop_rust_listener(fixture)
+        before_down = obs()
+        rid_down = str(uuid.uuid4())
+        st, down = http_req("POST", f"fleet/nodes/{target2}/peer-dns", {}, req_id=rid_down)
+        require((st, down.get("error", {}).get("code")) == (503, "fleet.gateway_unavailable"), f"Expected 503 when Rust down, got {st} {down}")
+        after_down = obs()
+        check_one_activity(before_down, after_down, "fleet:peer-dns:reconcile", "fleet.gateway_unavailable", rid_down)
+        require(len(after_down["operations"]) == len(before_down["operations"]), "503 created an Operation")
+        results["rust_down_503"] = True
+
+        switchback_php(fixture)
+        before_sb = obs()
+        st, sb_rep = http_req("POST", f"fleet/nodes/{target}/peer-dns", {}, key="peer-dns-1")
+        require(st == 202 and sb_rep["data"]["id"] == op_dns["id"], f"Switchback replay mismatch: {st} {sb_rep}")
+        check_one_activity(before_sb, obs(), "fleet:peer-dns:reconcile")
+
+        before_fresh = obs()
+        rid_fresh = str(uuid.uuid4())
+        st, fresh = http_req("POST", f"fleet/nodes/{target2}/peer-dns", {}, key="peer-dns-switchback", req_id=rid_fresh)
+        require(st == 202 and fresh["data"]["kind"] == "fleet.peer_dns", f"Switchback fresh write failed: {st} {fresh}")
+        check_one_activity(before_fresh, obs(), "fleet:peer-dns:reconcile", None, rid_fresh)
+        results["switchback_to_php"] = True
+
+    print(json.dumps(results, sort_keys=True))
+
+
 def normalize_frames(frames):
     out = []
     for frame in frames:
@@ -743,6 +837,8 @@ def main():
             run_cluster_router(bundle, fixture)
         elif suite == "fleet":
             run_fleet(bundle, fixture)
+        elif suite == "fleet_peer_dns":
+            run_fleet_peer_dns(bundle, fixture)
         else:
             raise SystemExit(f"Unknown suite: {suite}")
     elif cmd == "compare":

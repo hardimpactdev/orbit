@@ -223,6 +223,58 @@ if ($action === 'seed' && $suite === 'fleet') {
     exit(0);
 }
 
+if ($action === 'seed' && $suite === 'fleet_peer_dns') {
+    $make = static fn (string $name, string $ip, string $status = 'active', ?string $wgPub = null): Node => Node::withoutEvents(
+        static fn (): Node => Node::query()->create([
+            'name' => $name,
+            'wireguard_ip' => $ip,
+            'wireguard_public_key' => $wgPub,
+            'status' => $status,
+            'platform' => 'linux',
+            'architecture' => 'x86_64',
+            'public_ssh_host' => $ip,
+            'ssh_host_fingerprint' => 'SHA256:fixture-'.$name,
+            'ssh_host_key_type' => 'ssh-ed25519',
+            'ssh_host_key' => base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('D', 32)),
+            'user' => 'orbit',
+        ])
+    );
+
+    $caller = $make('caller', '127.0.0.1');
+    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    app(GatewayServingHost::class)->remember($caller);
+
+    $vpn = $make('vpn', '10.44.0.1');
+    $vpn->roles()->create(['role' => 'vpn', 'status' => 'active']);
+
+    $target = $make('target', '127.0.0.2', 'active', 'fixture-wg-pubkey-target');
+    $target->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+
+    $target2 = $make('target2', '127.0.0.7', 'active', 'fixture-wg-pubkey-target2');
+    $target2->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+
+    $unmanaged = $make('unmanaged', '127.0.0.9', 'active', 'fixture-wg-pubkey-unmanaged');
+    $unmanaged->roles()->create(['role' => 'agent', 'status' => 'active']);
+
+    $neighbor = $make('neighbor', '127.0.0.3');
+    $inactive = $make('inactive', '127.0.0.5', 'provisioning');
+    $swamp = $make('swamp', '127.0.0.8');
+    $swamp->roles()->create(['role' => 'swamp', 'status' => 'active']);
+
+    $caller->accessibleNodes()->attach([$caller->id, $vpn->id, $target->id, $target2->id, $unmanaged->id, $swamp->id]);
+
+    echo json_encode([
+        'caller_id' => $caller->id,
+        'target_id' => $target->id,
+        'target2_id' => $target2->id,
+        'unmanaged_id' => $unmanaged->id,
+        'neighbor_id' => $neighbor->id,
+        'inactive_id' => $inactive->id,
+        'swamp_id' => $swamp->id,
+    ], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
 if ($action === 'settle-op') {
     $opId = (int) $argv[3];
     DB::table('operations')->where('id', $opId)->update([

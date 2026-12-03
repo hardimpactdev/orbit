@@ -235,7 +235,7 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | `POST /api/v1/fleet/reboot` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
 | `POST /api/v1/fleet/conn-server/rollout` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
 | `POST /api/v1/fleet/cli/converge` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
-| `POST /api/v1/fleet/nodes/{node}/peer-dns` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
+| `POST /api/v1/fleet/nodes/{node}/peer-dns` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
 
 ### Cluster worker-backed endpoints
 
