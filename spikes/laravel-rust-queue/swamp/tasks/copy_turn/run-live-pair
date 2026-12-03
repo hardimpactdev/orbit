@@ -3,6 +3,9 @@ set -euo pipefail
 umask 077
 here=$(realpath "$(dirname "$0")")
 root=$(git -C "$here" rev-parse --show-toplevel)
+source=$(git -C "$root" rev-parse "${COPY_TURN_PROOF_SOURCE:-HEAD}^{commit}")
+git -C "$root" diff --quiet "$source" -- "$here" apps/agent/crates/instance/src/t3_thread.mjs
+printf 'source=%s\n' "$source"
 worker=$(realpath "${1:?Pass the Rust Gateway binary}")
 executor=$(realpath "${2:?Pass the Orbit executor binary}")
 nats=$(realpath "${3:?Pass the NATS binary}")
@@ -78,10 +81,10 @@ index = secrets.randbelow(4000)
 print(72000 + index * 2, 72001 + index * 2, 22000 + index, 54000 + index, 58000 + index)
 PY
 )
-git -C "$root" archive HEAD apps/gateway packages/php-sdk | managed tar -xf - -C "$bundle"
+git -C "$root" archive "$source" apps/gateway packages/php-sdk | managed tar -xf - -C "$bundle"
 if [[ " ${legs[*]} " == *' stock '* ]]; then
     managed mkdir "$bundle/stock-workflows"
-    git -C "$root" archive HEAD swamp | managed tar -xf - --strip-components=1 -C "$bundle/stock-workflows"
+    git -C "$root" archive "$source" swamp | managed tar -xf - --strip-components=1 -C "$bundle/stock-workflows"
 fi
 managed bash -euc '
     gw=$1/apps/gateway
@@ -210,6 +213,19 @@ for owner in "${legs[@]}"; do
     if [[ $mode == timeout ]]; then
         # The provider must still be able to finish the request after the Gateway settles the timeout.
         "${guest[@]}" timeout 45 bash -ec 'until test -f /home/agent/turn-fixture/provider-completed; do sleep .5; done'
+        for _ in {1..20}; do
+            if "${guest[@]}" timeout 3 /opt/orbit-agent/current/agent/bin/conn-server thread show --messages 4 --json "$thread" |
+                jq -e --arg thread "$thread" '
+                    .thread.threadId == $thread and
+                    any(.messages[]; .role == "assistant" and .text == "Paired continuation.")' >/dev/null; then
+                break
+            fi
+            sleep .5
+        done
+        "${guest[@]}" timeout 3 /opt/orbit-agent/current/agent/bin/conn-server thread show --messages 4 --json "$thread" |
+            jq -e --arg thread "$thread" '
+                .thread.threadId == $thread and
+                any(.messages[]; .role == "assistant" and .text == "Paired continuation.")' >/dev/null
         printf 'provider_continued_after_timeout=%s\n' "$owner"
     fi
     units=$("${target[@]}" incus exec "instance-$instance" --project orbit-instances -- systemctl list-units --all 'task-check-*.service' --no-legend)

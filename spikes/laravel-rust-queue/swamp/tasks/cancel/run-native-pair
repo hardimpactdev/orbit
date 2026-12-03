@@ -5,7 +5,6 @@ stock=$(git rev-parse "${1:?stock commit required}^{commit}")
 candidate=$(git rev-parse "${2:?candidate commit required}^{commit}")
 binary=$(realpath "${3:?candidate executable required}")
 test -x "$binary"
-repo=$(git rev-parse --show-toplevel)
 spike=spikes/laravel-rust-queue
 gateway=apps/gateway
 for path in app/Infrastructure/Tasks/RustTaskCancel.php resources/tasks/cancel-qualification.sql; do
@@ -38,8 +37,9 @@ trap 'exit 143' TERM
 remote mkdir "$fixture"/{stock,rust,tools,repo}
 git archive "$stock" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture/stock"
 git archive "$candidate" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture/rust"
-tar -C "$repo/$spike/conn-project-tasks-design/tasks/cancel-r2-native" \
-    -cf - pair compare.py observe.php snapshot.py | remote tar -xf - -C "$fixture/tools"
+tools="$spike/conn-project-tasks-design/tasks/cancel-r2-native"
+git archive "$candidate" "$tools"/{pair,compare.py,observe.php,snapshot.py} |
+    remote tar -xf - --strip-components=4 -C "$fixture/tools"
 remote tee "$fixture/rust-gateway" < "$binary" >/dev/null
 remote chmod 0500 "$fixture/rust-gateway"
 remote chmod 0500 "$fixture/tools/pair"
@@ -64,8 +64,8 @@ remote bash -euc '
     cd repo
     swamp repo init . --tool none --no-vault >/dev/null
 ' bash "$fixture" "${binary_sha%% *}" "$stock" "$candidate"
-remote tee "$fixture/repo/workflows/workflow-cancel-pair.yaml" \
-    < "$repo/$spike/swamp/tasks/cancel/pair.yaml" >/dev/null
+git show "$candidate:$spike/swamp/tasks/cancel/pair.yaml" |
+    remote tee "$fixture/repo/workflows/workflow-cancel-pair.yaml" >/dev/null
 printf 'stock=%s candidate=%s executable_sha256=%s\n' "$stock" "$candidate" "${binary_sha%% *}"
 remote bash -euc '
     cd "$1/repo"
