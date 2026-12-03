@@ -6,6 +6,11 @@ use laravel::db::AnyTransaction;
 use orbit_nats::machine::NodeCapabilities;
 use serde_json::{Map, Value, json};
 
+#[allow(
+    unused_imports,
+    reason = "Downstream family callers import these admission functions"
+)]
+pub(crate) use super::default_readiness::{ReadyDefault, default_for_conn, ready_default};
 use crate::engine::{ensure_node, node_report};
 use crate::public_http::strict_object;
 
