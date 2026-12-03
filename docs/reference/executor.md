@@ -517,7 +517,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
-| `netns.ensure` | Absolute pin `path`, 64 lowercase hex digit `owner`, `state` (`present` or `absent`), and optional `from` with `device` and `inode` | Claims the pin's containing directory under a protected root-owned parent. Returns `state` and, when present, the namespace's `device` and `inode`. Refuses a foreign owner or a changed pin with `netns.conflict`. Removal unmounts the pin and removes its private directory. |
+| `netns.ensure` | Absolute pin path, owner, state and optional prior identity | Claims or removes one owned namespace pin. See [Network observation](#network-observation). |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -534,7 +534,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
-| `http.local_bearer.read` | Local IPv4 `destination`, origin-relative `path`, protected `credential_path`, `budget_ms` up to 15 s | Sends one empty POST over loopback from the destination’s own address. Reads a 64-digit lowercase hexadecimal token from a root-owned mode-0600 file and reports only `{"status"}`. It follows no redirect and never passes the token in an order, command line or reply. |
+| `http.local_bearer.read` | Local IPv4 destination, path, credential path and budget | Sends one credential-backed loopback POST and returns its status. See [Network observation](#network-observation). |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
@@ -545,9 +545,9 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
 | `tcp.connect.read` | A literal source IP, destination socket address and budget of 1–15000 ms | Reports `connected`, `refused` or `timed_out`. The source must bind locally. No application bytes are sent. |
 | `bridge.link.read` | Interface name, local IPv4 `address` and optional positive `ifindex` | Returns `interface`, `address` and `ifindex` if the Linux bridge matches. An unreadable link fails with `bridge.link_read_failed`. A different link kind, address or index fails with `bridge.link_mismatch`. |
-| `veth.pair.ensure` | `host` and `peer` interface names, `bridge` with `interface`, IPv4 `address` and `ifindex`, `namespace` with `path`, `owner`, `device` and `inode`, `state` and optional `from` with `host_ifindex` and `peer_ifindex` | Returns `state` and both endpoint indexes when present. Requires reciprocal veth indexes and ownership aliases, then verifies host bridge membership and both endpoints' administrative state. Removes the pair by its host endpoint while the namespace pin is still held. |
+| `veth.pair.ensure` | Endpoint names, bridge identity, namespace identity, state and optional prior indexes | Attaches or removes one owned veth pair. See [Network observation](#network-observation). |
 | `ipv4.address.ensure` | IPv4 `address`, `state` (`present` or `absent`), and `target` with `interface`, `ifindex` and the namespace pin | Adds or removes one global-scope /32 address with prefix-route creation disabled. Verifies the pinned endpoint's kind, index and ownership and observes the exact address before removal. |
-| `ipv4.route.ensure` | `owner`, `state`, one IPv4 `destination` or `gateway`, and `target` with `kind: bridge` or `kind: namespace_veth` | Uses the main table. A destination selects a direct /32 route. A gateway selects an on-link default route and requires a pinned veth. Returns `state`, CIDR `destination` and route `metric`. |
+| `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
@@ -3051,6 +3051,34 @@ A read that saw run A answers A after B replaced the run, and a failed read neve
 The record stays small. An answer whose encoded outcome is over 4 KiB (`MAX_FIRST_ANSWER_BYTES`) is journaled and answered as `executor.answer_too_large`; the read of a run is a few short fields, and a failure keeps only its code. The signed-read path refuses a journaled read (`executor.not_a_read`): its `operation` `read:<target>` is the same for every read of the target, so the order takes the durable order stream as an Operation's step. Without `replay`, a read is unchanged: outside the journal and the target lock, and a resend is a fresh read.
 
 The option keeps the reads within the [five conditions](#what-a-primitive-may-be). Each still reads one unit or one container and holds no Orbit name. It takes one more typed value from the order and changes nothing. The answer is kept in the executor's own journal, which every order already uses.
+
+## Network observation
+
+Build a temporary network path with a namespace pin, a veth pair and a route. Each action verifies its own resource identity.
+
+### Namespace pin
+
+`netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
+
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+
+### Veth pair
+
+`veth.pair.ensure` takes `host` and `peer` interface names, `state` and an optional `from` with `host_ifindex` and `peer_ifindex`. The `bridge` has `interface`, IPv4 `address` and `ifindex`. The `namespace` has `path`, `owner`, `device` and `inode`.
+
+The action checks reciprocal indexes, ownership aliases, bridge membership and endpoint state. It returns `state` and both endpoint indexes when present. Remove the pair by its host endpoint while the namespace pin is still held.
+
+### IPv4 route
+
+`ipv4.route.ensure` takes `owner`, `state`, `target` and either `destination` or `gateway`. The target kind is `bridge` or `namespace_veth`. A destination selects a direct /32 route in the main table. A gateway selects an on-link default route and requires a pinned veth.
+
+The response contains `state`, the CIDR `destination` and the route `metric`.
+
+### Local HTTP observation
+
+`http.local_bearer.read` takes a local IPv4 `destination`, an origin-relative `path`, a `credential_path` and `budget_ms` up to 15 seconds. It sends one empty POST from the destination's own address over loopback and returns `{"status"}`.
+
+The token comes from a root-owned mode-0600 file and must be 64 lowercase hexadecimal digits. The action follows no redirects and keeps the token out of orders, command lines and replies.
 
 ## The observer pass-through
 
