@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +27,7 @@ class Run:
     """One run of the module in a folder of its own, with curl answering as the test says; the folder lives as long as the test."""
 
     def __init__(self, test, urls=None, existing=None, algorithm='sha256', **params):
+        self.pin_body = b'pinned'
         self.folder = Path(test.enterContext(tempfile.TemporaryDirectory()))
         self.dest = self.folder / 'package.deb'
         self.algorithm = algorithm
@@ -41,7 +43,7 @@ class Run:
             self.calls.append(argv)
             code, stderr = curl(argv, Path(argv[argv.index('--output') + 1]))
             return code, '', stderr
-        module = SimpleNamespace(params={'urls': self.urls, 'dest': str(self.dest), self.algorithm: hashlib.new(self.algorithm, b'pinned').hexdigest(),
+        module = SimpleNamespace(params={'urls': self.urls, 'dest': str(self.dest), self.algorithm: hashlib.new(self.algorithm, self.pin_body).hexdigest(),
                                          'transport_exit_codes': CODES, **self.params}, check_mode=check_mode, run_command=run)
         return artifact.fetch(module)
 
@@ -84,6 +86,11 @@ class ArtifactTest(unittest.TestCase):
     def setUp(self):
         # A cached file counts as published when it already has the mode that publication gives, 0644.
         self.addCleanup(os.umask, os.umask(0o022))
+        # The run's clock, which a curl that takes time moves on.
+        self.clock = [1000.0]
+        patcher = patch.object(artifact.time, 'monotonic', side_effect=lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_mirror_success_does_not_fetch_upstream(self):
         run = Run(self)
@@ -230,18 +237,108 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual(argv[argv.index('--max-time') + 1], '600')
         self.assertEqual(argv[argv.index('--speed-limit') + 1], '10240')
         self.assertEqual(argv[argv.index('--speed-time') + 1], '60')
-        run = Run(self, max_seconds=1800)
+        run = Run(self, max_seconds=400)
         run.fetch(serve())
-        self.assertEqual(run.calls[0][run.calls[0].index('--max-time') + 1], '1800')
+        self.assertEqual(run.calls[0][run.calls[0].index('--max-time') + 1], '400')
 
     def test_a_time_limit_out_of_range_is_refused(self):
-        for seconds in [5, 29, 7201, 100000]:
+        for seconds in [5, 29, 1601, 7201, 100000]:
             with self.subTest(seconds=seconds):
                 run = Run(self, max_seconds=seconds)
                 result = run.fetch(serve())
                 self.assertTrue(result['failed'])
                 self.assertEqual(result['msg'], 'Invalid artifact time limit')
                 self.assertEqual(run.calls, [])
+
+    def test_the_candidates_of_a_run_share_its_time(self):
+        run = Run(self, max_seconds=600)
+        def slow_mirror(argv, partial):
+            if argv[-1] == MIRROR:
+                self.clock[0] += 100
+                return 28, 'curl: (28) Operation timed out'
+            return serve()(argv, partial)
+        result = run.fetch(slow_mirror)
+        self.assertTrue(result['published'])
+        # The mirror had the 600 seconds, and the pin what it left.
+        self.assertEqual([argv[argv.index('--max-time') + 1] for argv in run.calls], ['600', '500'])
+
+    def test_a_candidate_that_the_runs_time_leaves_under_thirty_seconds_is_not_tried(self):
+        run = Run(self, max_seconds=600)
+        def uses_it_all(argv, partial):
+            self.clock[0] += 580
+            return 28, 'curl: (28) Operation timed out'
+        result = run.fetch(uses_it_all)
+        self.assertTrue(result['failed'])
+        self.assertTrue(result['retryable'])
+        self.assertEqual(run.urls_called, [MIRROR])
+        self.assertEqual(result['msg'], f'All artifact candidates failed in transport: {MIRROR}: curl exit 28: curl: (28) Operation timed out; '
+                                        f'{UPSTREAM}: not tried, the 600 seconds of this run were used')
+
+    def test_a_download_is_never_more_than_the_size_limit_however_many_runs_resume_it(self):
+        with patch.object(artifact, 'MAX_FILESIZE', 10):
+            # The partial is at the limit: no curl is asked, the bytes go, and no retry can pass.
+            run = Run(self, urls=[MIRROR])
+            run.fetch(fails(18, b'0123456789'))
+            self.assertEqual(len(run.partials), 1)
+            at_limit = run.fetch(serve())
+            self.assertTrue(at_limit['failed'])
+            self.assertFalse(at_limit['retryable'])
+            self.assertEqual(at_limit['msg'], f'Artifact download for {MIRROR} is over the 10-byte limit')
+            self.assertEqual(len(run.calls), 1)
+            self.assertEqual(run.partials, [])
+            # Under it, curl is allowed what is left.
+            run = Run(self, urls=[MIRROR])
+            run.fetch(fails(18, b'0123'))
+            run.fetch(fails(18, b'45'))
+            self.assertEqual([argv[argv.index('--max-filesize') + 1] for argv in run.calls], ['10', '6'])
+            # Whatever curl says, a file that grew past the limit is dropped.
+            over = run.fetch(fails(18, b'6789abc'))
+            self.assertTrue(over['failed'])
+            self.assertFalse(over['retryable'])
+            self.assertEqual(run.partials, [])
+
+    def test_the_size_limit_is_the_real_one_in_the_curl_options(self):
+        run = Run(self, urls=[MIRROR])
+        run.fetch(serve())
+        self.assertEqual(run.calls[0][run.calls[0].index('--max-filesize') + 1], str(536870912))
+
+    def test_a_failure_that_cannot_pass_removes_the_bytes_and_one_that_can_keeps_them(self):
+        for code, stderr, kept in [(22, NOT_FOUND, False), (22, 'curl: (22) The requested URL returned error: 403', False), (22, '', False),
+                                   (22, 'curl: (22) The requested URL returned error: 503', True), (18, '', True), (28, '', True), (92, '', True)]:
+            with self.subTest(code=code, stderr=stderr):
+                run = Run(self, urls=[MIRROR])
+                result = run.fetch(fails(code, b'half', stderr))
+                self.assertTrue(result['failed'])
+                self.assertEqual(len(run.partials), 1 if kept else 0)
+
+    def test_a_new_pin_never_resumes_onto_the_bytes_of_an_old_one_for_the_same_destination(self):
+        run = Run(self, urls=[MIRROR])
+        run.pin_body = b'old pin'
+        run.fetch(fails(18, b'old pin prefix'))
+        self.assertEqual(len(run.partials), 1)
+        old_partial = run.partials[0]
+        # The destination is named for the tool, not the pin (artifact-fetch.yml): the same URL, another digest.
+        run.pin_body = b'pinned'
+        seen = []
+        def resumes(argv, partial):
+            seen.append(partial.stat().st_size)
+            partial.write_bytes(partial.read_bytes() + b'pinned')
+            return 0, ''
+        result = run.fetch(resumes)
+        self.assertTrue(result['published'], result)
+        self.assertEqual(seen, [0])
+        self.assertEqual(run.content, b'pinned')
+        self.assertNotIn(old_partial, run.partials)
+
+    def test_the_partials_of_other_pins_and_other_candidates_go_before_a_fetch_starts(self):
+        run = Run(self, urls=[MIRROR])
+        run.pin_body = b'old pin'
+        run.fetch(fails(18, b'x'))
+        run.urls = [UPSTREAM]
+        run.pin_body = b'pinned'
+        run.fetch(fails(18, b'y'))
+        # Only the partial of the pin and URL now asked for is there.
+        self.assertEqual(len(run.partials), 1)
 
     def test_corrupt_mirror_never_fetches_upstream_or_publishes_and_drops_its_bytes(self):
         run = Run(self)
@@ -301,21 +398,58 @@ class ArtifactTest(unittest.TestCase):
 class FolderFetchTaskTest(unittest.TestCase):
     """The shared folder's fetch task retries through the tool's own keywords, for a failure that can pass, and no more."""
 
+    ROLES_PHASE_SECONDS = 1800
+
     def task(self):
         tasks = yaml.safe_load((ROOT / 'ansible/tasks/instance-folder.yml').read_text())
         return next(task for block in tasks if isinstance(block, dict) for task in block.get('block', []) if task.get('name') == 'Fetch the pinned artifacts')
 
     def test_the_task_retries_a_failure_that_can_pass_and_waits_between_attempts(self):
         task = self.task()
-        self.assertEqual(3, task['retries'])
-        self.assertEqual(5, task['delay'])
+        self.assertEqual('{{ folder_fetch_retries }}', task['retries'])
+        self.assertEqual('{{ folder_fetch_delay }}', task['delay'])
+        self.assertEqual({'folder_fetch_retries': 3, 'folder_fetch_delay': 5, 'folder_fetch_seconds': 600}, task['vars'])
         self.assertEqual('folder_fetched is not failed or not (folder_fetched.retryable | default(false))', task['until'])
         self.assertEqual('folder_fetched', task['register'])
 
-    def test_the_task_hands_the_module_the_mirrors_then_the_pin_and_the_parts_time_limit(self):
+    def test_the_task_hands_the_module_the_mirrors_then_the_pin_and_a_share_of_the_parts_budget(self):
         module = self.task()['orbit_artifact']
         self.assertEqual("{{ (item.mirrors | default([])) + [item.url] }}", module['urls'])
-        self.assertEqual("{{ item.max_seconds | default(omit) }}", module['max_seconds'])
+        self.assertEqual("{{ ((item.max_seconds | default(folder_fetch_seconds)) / (folder_fetch_retries + 1)) | int }}", module['max_seconds'])
+
+    def budgets(self):
+        recipe = json.loads((ROOT.parent / 'apps/gateway/resources/machine-software/core.yaml').read_text())
+        parts = {**recipe['instances']['runtime'], **recipe['instances']['agent']}
+        return {name: part['max_seconds'] for name, part in parts.items() if 'max_seconds' in part}
+
+    def test_the_worst_case_of_a_part_fits_the_roles_phase_of_an_instance_host(self):
+        vars = self.task()['vars']
+        runs = vars['folder_fetch_retries'] + 1
+        delays = vars['folder_fetch_retries'] * vars['folder_fetch_delay']
+        # The recipe's ceiling (RecipeLoader::MaxFetchSeconds), the phase's bound (NodeDesiredConvergeInput::InstanceHostRolesSeconds) and
+        # the default of a part without a budget all hold with the delays between the runs, and each run still has the time of a try.
+        loader = (ROOT.parent / 'apps/gateway/app/Infrastructure/MachineSoftware/RecipeLoader.php').read_text()
+        ceiling = int(re.search(r'const int MaxFetchSeconds = (\d+);', loader).group(1))
+        floor = int(re.search(r'const int MinFetchSeconds = (\d+);', loader).group(1))
+        phase = int(re.search(r'const int InstanceHostRolesSeconds = (\d+);', (ROOT.parent / 'apps/gateway/app/Domain/Nodes/NodeDesiredConvergeInput.php').read_text()).group(1))
+        self.assertEqual(self.ROLES_PHASE_SECONDS, phase)
+        self.assertLessEqual(ceiling + delays, phase)
+        self.assertLessEqual(vars['folder_fetch_seconds'] + delays, phase)
+        self.assertGreaterEqual(floor // runs, artifact.MIN_ATTEMPT_SECONDS)
+        self.assertGreaterEqual(vars['folder_fetch_seconds'] // runs, artifact.MIN_ATTEMPT_SECONDS)
+        self.assertLessEqual(ceiling // runs, 1600)
+        for name, seconds in self.budgets().items():
+            with self.subTest(part=name):
+                self.assertTrue(floor <= seconds <= ceiling)
+                self.assertLessEqual(runs * (seconds // runs) + delays, phase)
+
+    def test_the_rust_toolchain_has_a_budget_whose_runs_still_have_time_to_move_the_tarball(self):
+        budget = self.budgets()['rust']
+        per_run = budget // (self.task()['vars']['folder_fetch_retries'] + 1)
+        # 211 MB: the four runs together move it at about 140 KB/s, and a resumed run is not cut at the end of the first's time.
+        self.assertEqual(1600, budget)
+        self.assertEqual(400, per_run)
+        self.assertGreaterEqual(budget, 1500)
 
 
 if __name__ == '__main__':

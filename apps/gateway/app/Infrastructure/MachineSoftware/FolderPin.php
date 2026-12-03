@@ -22,8 +22,9 @@ final readonly class FolderPin
      * @param  array{path: string, library: string}|null  $trustModule  The module's path inside the unpacked package, and the
      *                                                                  container's package that the module needs at exactly this part's version.
      * @param  list<string>  $mirrors  HTTPS URLs for the same bytes, tried before the pin's URL; the pin's digest decides for each.
-     * @param  int|null  $maxSeconds  The longest one download attempt of the part may run, null for the host's 600 seconds. A large part, such as
-     *                                a 200 MB toolchain, sets it; an attempt that fails in transport resumes where it stopped.
+     * @param  int|null  $maxSeconds  The part's whole fetch budget (RecipeLoader::MinFetchSeconds to MaxFetchSeconds): every attempt of the
+     *                                fetch task shares it, and a part without one has 600 seconds. A large part, such as a 200 MB toolchain, sets it;
+     *                                an attempt that fails in transport resumes where it stopped.
      * @param  array{argv: list<string>, remove: list<string>}|null  $install  The installer's argument vector, run in the unpacked artifact, where `{part}`
      *                                                                         names the part's folder, and the records of the installer to delete afterwards.
      */

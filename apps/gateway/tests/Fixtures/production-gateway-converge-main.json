@@ -16,9 +16,9 @@
     "active/active": {
       "runtime_sha256": "6a3d1c427b43b9bc8120e26e879844aff6b449bdb7231108f6459bc9e41ee324",
       "role_sha256": "f11dd388f4f8270668693184f70c82b9bc6066e60f8c7d4fcf86147911766542",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "5bf2dcc8085f0d3fe8ff257d434e80c87f56d862f06bdcbc84005de6730cfeed",
-      "ansible_vars_sha256": "7cd3a1a580a2f7343f2ca444f4930061e0f001ec5f858c8deecbf492a1816102",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "caf6f7ad515031d356bd200b275c8a7c2ca5ebe71b7b8efa840de7e15e6511e8",
+      "ansible_vars_sha256": "5b10a0631edba3c7d30d8d8499c162551be9d58d24de03a0d5ae25a50890c1d6",
       "role_ansible_vars_sha256": "13bbda7abe55057399d8623cae30bcc9dfdcc2685623a1aab0bb3f92f74d2fa8",
       "gateway_dns": {
         "unit": "# Managed by Orbit.\n[Unit]\nDescription=Orbit Gateway DNS routing\nAfter=wg-quick@orbit.service\nConditionPathExists=/sys/class/net/orbit\nConditionPathExists=!/etc/wireguard/orbit.dns-link\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/resolvectl domain orbit ~orbit\nExecStart=/usr/bin/resolvectl default-route orbit false\nExecStart=/usr/bin/resolvectl dns orbit 10.44.0.1\n\n[Install]\nWantedBy=wg-quick@orbit.service\n"
@@ -27,54 +27,54 @@
     "failed/active": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     },
     "removing/active": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     },
     "provisioning/active": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     },
     "active/failed": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     },
     "active/removing": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     },
     "active/provisioning": {
       "runtime_sha256": "c08bb3aad86750d29d029a213e462397c3380b76574a6c92726d8a3a96af1293",
       "role_sha256": "96d3280d14cf60b1450d32deda56963e50118dd27985277adcb5be3fdb63bdf0",
-      "recipe_sha256": "1049e8659584679328dbac7faeb10d514596d0ed585c9b022804a4699e9607c8",
-      "converge_sha256": "3d564a42a7afff0a914fd14eac52fa859ae831cfd66b4d86da0ebe3780bdd322",
-      "ansible_vars_sha256": "786495912ca6a86b61157b609d079263f4552757452605d2a78c2ce8b6050b0e",
+      "recipe_sha256": "4cdebbdbd6d19e6cec8944ec896f1876e39ca1b812209443af6cd76d70988305",
+      "converge_sha256": "2b44421b2cfcd54c1d3b404891cda9c2a61df839be154113f4cf657eed5e3c99",
+      "ansible_vars_sha256": "79fbad90f83933cdf5400d9df559982ef1e76f64628b2cc4df5cdcf46789543e",
       "role_ansible_vars_sha256": "3f14fd56f95f30bfbb1dbed6f48f436e728921da4f6892e5976b070fb532a41d",
       "gateway_dns": null
     }

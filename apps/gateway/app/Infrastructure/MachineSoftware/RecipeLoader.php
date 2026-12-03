@@ -511,11 +511,20 @@ final readonly class RecipeLoader
         return $mirrors;
     }
 
-    /** The longest one download attempt of a part, in seconds: from 30 seconds to two hours. */
+    /**
+     * The whole fetch budget of a part, in seconds: every attempt, every URL and the delays between attempts. The fetch task gives each of its
+     * four runs a quarter of it and adds three delays of five seconds, so a part at the ceiling takes at most 1,615 seconds, which the roles
+     * phase of an Instance host holds (NodeDesiredConvergeInput::InstanceHostRolesSeconds, 1,800) with the rest of its work. The floor is the
+     * 30 seconds that a run must have to try a URL, four times over.
+     */
+    public const int MinFetchSeconds = 120;
+
+    public const int MaxFetchSeconds = 1600;
+
     private function maxSeconds(mixed $value, string $field): int
     {
-        if (! is_int($value) || $value < 30 || $value > 7200) {
-            throw new InvalidArgumentException("{$field}.max_seconds: expected whole seconds from 30 to 7200.");
+        if (! is_int($value) || $value < self::MinFetchSeconds || $value > self::MaxFetchSeconds) {
+            throw new InvalidArgumentException("{$field}.max_seconds: expected whole seconds from ".self::MinFetchSeconds.' to '.self::MaxFetchSeconds.'.');
         }
 
         return $value;
