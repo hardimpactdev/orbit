@@ -12,7 +12,7 @@ use super::metrics_credential_admission;
 use crate::activity_http::{self, Answer, error, gateway_db};
 use crate::credential_admission::{self, Operation, Request};
 use crate::public_http::{
-    CommandAudit, PublicInput, strict_body, operation_identity, operation_replay_receipt,
+    CommandAudit, PublicInput, operation_identity, operation_replay_receipt, strict_body,
 };
 
 const COMMAND: &str = "metrics:credentials:reset";
@@ -37,15 +37,7 @@ pub(super) async fn reset(
 
 async fn run(peer: SocketAddr, uri: Uri, headers: HeaderMap, bytes: Bytes, id: String) -> Response {
     let input = PublicInput::from_http(&headers, &uri, bytes);
-    let audit = match CommandAudit::start(
-        COMMAND,
-        &id,
-        peer,
-        &uri,
-        &input.fields,
-    )
-    .await
-    {
+    let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
         Ok(audit) => audit,
         Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
     };
@@ -95,7 +87,8 @@ async fn prepare(
     if let Some(identity) = &replay {
         let mut tx = gateway_db()?.begin().await?;
         if let Some(answer) =
-            operation_replay_receipt(&mut tx, metrics_credential_admission::KIND, identity, id).await?
+            operation_replay_receipt(&mut tx, metrics_credential_admission::KIND, identity, id)
+                .await?
         {
             return Ok(answer);
         }

@@ -58,11 +58,21 @@ final readonly class RouteRustFamily
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
-            'analytics:update' => ['analytics', 'analytics.update'],
-            'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
+        ],
+    ];
+
+    private const array ANALYTICS_OPERATIONS = [
+        'POST' => [
+            'analytics:update' => ['analytics', 'analytics.update'],
+        ],
+    ];
+
+    private const array METRICS_OPERATIONS = [
+        'POST' => [
+            'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
         ],
     ];
 
@@ -87,6 +97,8 @@ final readonly class RouteRustFamily
 
         $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::ANALYTICS_OPERATIONS[$request->method()][$name]
+            ?? self::METRICS_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
         if ($capability === null) {

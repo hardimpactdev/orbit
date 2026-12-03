@@ -57,16 +57,7 @@ async fn public(
     id: String,
 ) -> Response {
     let input = PublicInput::from_http(&headers, &uri, body);
-    let audit = match CommandAudit::start(
-        COMMAND,
-        &laravel::axum::http::Method::POST,
-        &id,
-        peer,
-        &uri,
-        &input.fields,
-    )
-    .await
-    {
+    let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
         Ok(audit) => audit,
         Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
     };

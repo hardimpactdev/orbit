@@ -110,6 +110,10 @@ pub(crate) async fn drain(transport: &VaultTransport) -> laravel::Result<()> {
             .await?;
         if matches.is_some() {
             firewall_swamp::start(&mut tx, row.id, row.node_id, Some(&handoff.workflow)).await?;
+            tx.query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
+                .bind(row.id)
+                .statement()
+                .await?;
             tx.commit().await?;
         }
     }

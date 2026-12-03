@@ -312,10 +312,12 @@ pub fn operation_identity(
     bytes: &[u8],
     target: &Value,
 ) -> Result<Option<crate::credential_admission::Replay>, Answer> {
-    Ok(idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
-        key: key.to_owned(),
-        fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
-    }))
+    Ok(
+        idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
+            key: key.to_owned(),
+            fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
+        }),
+    )
 }
 
 pub async fn operation_receipt(

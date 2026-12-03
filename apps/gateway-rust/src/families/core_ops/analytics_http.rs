@@ -41,11 +41,10 @@ async fn run_update(
     id: String,
 ) -> Response {
     let input = PublicInput::from_http(&headers, &uri, bytes);
-    let audit =
-        match CommandAudit::start(UPDATE, &id, peer, &uri, &input.fields).await {
-            Ok(audit) => audit,
-            Err(error) => return activity_http::gateway_response(UPDATE, &id, Err(error)),
-        };
+    let audit = match CommandAudit::start(UPDATE, &id, peer, &uri, &input.fields).await {
+        Ok(audit) => audit,
+        Err(error) => return activity_http::gateway_response(UPDATE, &id, Err(error)),
+    };
     let (status, body, _) = prepare(peer, &headers, input, &id)
         .await
         .unwrap_or_else(|_| {
