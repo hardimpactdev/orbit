@@ -137,7 +137,7 @@ class PlayFailureRecordTest(unittest.TestCase):
 
     @NEEDS_ANSIBLE
     def test_an_older_result_of_an_earlier_step_does_not_hide_the_failure_and_keeps_its_other_fields(self):
-        (self.work / 'run/result.json').write_text('{"commit": "abc", "phases_passed": ["start"], "detail": "an old detail", "error_code": "x.old"}')
+        (self.work / 'run/result.json').write_text('{"commit": "abc", "phases_passed": ["start"], "detail": "an old detail"}')
         old = (self.work / 'run/result.json').stat().st_mtime - 3600
         os.utime(self.work / 'run/result.json', (old, old))
         code, *_ = self.play()
@@ -146,6 +146,57 @@ class PlayFailureRecordTest(unittest.TestCase):
         self.assertEqual('instance.host_unavailable', result['error_code'])
         self.assertNotIn('old detail', result['detail'])
         self.assertEqual(['start'], result['phases_passed'])
+
+    @NEEDS_ANSIBLE
+    def test_a_failure_that_no_step_rewrote_is_left_as_it_is_whoever_could_not_reach_the_node(self):
+        # A step that runs after a failure (`stop`, a restore) and cannot reach the Node does not replace the failure it follows.
+        earlier = '{"error_code": "instance.container_checkout_failed", "detail": "The checkout failed."}'
+        (self.work / 'run/result.json').write_text(earlier)
+        code, *_ = self.play()
+        self.assertEqual(4, code)
+        self.assertEqual(json.loads(earlier), self.result)
+
+    @NEEDS_ANSIBLE
+    def test_a_result_written_a_moment_before_by_the_step_before_does_not_hide_the_failure(self):
+        # `fleet_check && fleet_resume`: the first play wrote its result a moment ago, and the second cannot reach the Node. The file is
+        # not this run's, however new it is, so the failure is written over what it said, keeping the phases that passed.
+        (self.work / 'run/result.json').write_text('{"commit": "abc", "phases_passed": ["fleet_check"]}')
+        code, *_ = self.play()
+        self.assertEqual(4, code)
+        result = self.result
+        self.assertEqual('instance.host_unavailable', result['error_code'])
+        self.assertEqual(['fleet_check'], result['phases_passed'])
+        self.assertIn('Ansible could not reach node (exit 4)', result['detail'])
+
+    @NEEDS_ANSIBLE
+    def test_a_failure_that_the_play_wrote_again_with_the_same_bytes_stays_the_plays_own(self):
+        before = '{"error_code": "instance.container_start_failed", "detail": "the phase failed"}'
+        (self.work / 'run/result.json').write_text(before)
+        code, out, err = self.play(reachable=True, phase_command='false', outside_failure='the check found a drift')
+        self.assertEqual(2, code, out + err)
+        # The rescue wrote the same bytes, which Ansible's `copy` leaves alone: the file is as it was, and it is the play's own failure.
+        self.assertEqual(json.loads(before), self.result)
+
+    @NEEDS_ANSIBLE
+    def test_a_failed_restore_step_keeps_the_deployments_failure_and_adds_its_own_text_as_restore_failure(self):
+        (self.work / 'run/failed.json').write_text('{"error_code": "deployment.branch_diverged", "detail": "The branch diverged.", "executor": {"status": "done"}}')
+        (self.work / 'run/result.json').write_text('{"error_code": "deployment.branch_diverged", "detail": "The branch diverged."}')
+        code, *_ = self.play()
+        self.assertEqual(4, code)
+        result = self.result
+        self.assertEqual('deployment.branch_diverged', result['error_code'])
+        self.assertEqual('The branch diverged.', result['detail'])
+        self.assertEqual({'status': 'done'}, result['executor'])
+        self.assertIn('Ansible could not reach node (exit 4)', result['restore_failure'])
+        self.assertNotIn('instance.host_unavailable', json.dumps(result))
+
+    @NEEDS_ANSIBLE
+    def test_a_failed_json_that_is_not_an_object_is_no_restore(self):
+        (self.work / 'run/failed.json').write_text('not json')
+        code, *_ = self.play()
+        self.assertEqual(4, code)
+        self.assertEqual('instance.host_unavailable', self.result['error_code'])
+        self.assertNotIn('restore_failure', self.result)
 
     @NEEDS_ANSIBLE
     def test_a_failed_task_that_the_play_rescued_keeps_the_result_of_its_rescue(self):
@@ -210,6 +261,32 @@ class PlayFailureRecordTest(unittest.TestCase):
         self.assertEqual(('node', 'it broke'), play_record.failed("fatal: [node]: FAILED! => changed=false\n  msg: it broke\n\nPLAY RECAP\n"))
         self.assertEqual('Run the first phase', play_record.last_task(YAML_UNREACHABLE))
         self.assertIsNone(play_record.last_task('no tasks'))
+
+    def test_a_block_scalar_message_is_read_as_its_text_and_not_as_its_indicator(self):
+        for indicator in ['|-', '|', '>-', '>', '|2-', '>+']:
+            for marker, extract in [('UNREACHABLE', play_record.unreachable), ('FAILED', play_record.failed)]:
+                with self.subTest(indicator=indicator, marker=marker):
+                    output = (f'TASK [Start the units] ****\nfatal: [node]: {marker}! => changed=false\n  msg: {indicator}\n'
+                              '    Failed to connect to the host via ssh: ssh: connect to host 192.0.2.1 port 22:\n'
+                              '    Connection timed out during banner exchange\n  unreachable: true\n\nPLAY RECAP ****\n')
+                    self.assertEqual(('node', 'Failed to connect to the host via ssh: ssh: connect to host 192.0.2.1 port 22: Connection timed out during banner exchange'),
+                                     extract(output))
+
+    def test_a_wrapped_plain_or_quoted_message_and_the_keys_after_it_are_read_right(self):
+        wrapped = 'fatal: [node]: FAILED! => changed=false\n  msg: The drift check found\n    two containers\n  rc: 2\n'
+        self.assertEqual(('node', 'The drift check found two containers'), play_record.failed(wrapped))
+        single = "fatal: [node]: FAILED! => changed=false\n  msg: 'It''s a long message that wraps\n    onto a second line'\n  rc: 2\n"
+        self.assertEqual(('node', "It's a long message that wraps onto a second line"), play_record.failed(single))
+        double = 'fatal: [node]: FAILED! => changed=false\n  msg: "Said \\"no\\" twice"\n  rc: 2\n'
+        self.assertEqual(('node', 'Said "no" twice'), play_record.failed(double))
+        # A key before the message, and a block scalar that ends at the next key.
+        keyed = 'fatal: [node]: FAILED! => changed=false\n  cmd: ls\n  msg: |-\n    first\n    second\n  stderr: ignored\n'
+        self.assertEqual(('node', 'first second'), play_record.failed(keyed))
+        self.assertEqual(('node', 'no message'), play_record.failed('fatal: [node]: FAILED! => changed=false\n  rc: 2\n'))
+
+    def test_a_json_message_is_unescaped(self):
+        self.assertEqual(('node', 'line one line two "quoted"'),
+                         play_record.failed('fatal: [node]: FAILED! => {"changed": false, "msg": "line one\\nline two \\"quoted\\""}\n'))
 
     def test_a_detail_is_one_clean_line_within_the_limit(self):
         detail = play_record.detail(['x'], 4, 'TASK [t] ***\nfatal: [h]: UNREACHABLE! => {"msg": "' + 'a\\n' * 900 + '"}\n', '')
