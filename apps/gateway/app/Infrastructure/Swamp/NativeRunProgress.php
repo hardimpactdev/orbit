@@ -129,8 +129,30 @@ final readonly class NativeRunProgress
             $stored = $state['native_progress'] ?? null;
             $progress = is_array($stored) && ($stored['run'] ?? null) === $runId ? $stored : [];
             $steps = is_array($progress['steps'] ?? null) ? $progress['steps'] : [];
+            $history = [];
+            foreach ($recorded as $step) {
+                $history[$step['job']."\0".$step['name']] = true;
+            }
+            $covered = [];
+            foreach ($steps as $key => $row) {
+                if (is_array($row) && is_string($row['job'] ?? null) && is_string($row['name'] ?? null)) {
+                    $covered[NativeRunStepTimes::group($row['job'], $row['name'], $history)][] = $key;
+                }
+            }
+
             $active = array_diff_key($this->active($progress['active'] ?? null), $recorded);
+            foreach ($active as $key => $row) {
+                if (($row['parent'] ?? null) === $runId && isset($row['job'])
+                    && isset($recorded[$this->key($runId, $row['job'], $row['step'])])) {
+                    unset($active[$key]);
+                }
+            }
             foreach ($recorded as $key => $step) {
+                // Keep the indexed rows so the timing merge can match each iteration in order.
+                $keys = $covered[$step['job']."\0".$step['name']] ?? [];
+                if ($keys !== [] && $keys !== [$key]) {
+                    continue;
+                }
                 $prior = is_array($steps[$key] ?? null) ? $steps[$key] : [];
                 $steps[$key] = [...$step,
                     'started_at' => $this->timestamp($prior['started_at'] ?? null) ?? $step['started_at'],

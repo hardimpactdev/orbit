@@ -31,7 +31,7 @@ final readonly class NativeRunStepTimes
         $events = [];
         foreach ($steps as $key => $row) {
             if (is_array($row) && is_string($row['job'] ?? null) && is_string($row['name'] ?? null)) {
-                $events[$this->group($row['job'], $row['name'], $history)][] = $key;
+                $events[self::group($row['job'], $row['name'], $history)][] = $key;
             }
         }
         foreach ($events as $group => $keys) {
@@ -56,9 +56,9 @@ final readonly class NativeRunStepTimes
      * A repeated step of a nested workflow is named with its loop index after the step name. The history keeps the step
      * name alone, so a name that matches nothing is tried again without a trailing number.
      *
-     * @param  array<string,list<array<string,mixed>>>  $history
+     * @param  array<string,mixed>  $history
      */
-    private function group(string $job, string $name, array $history): string
+    public static function group(string $job, string $name, array $history): string
     {
         $exact = $job."\0".$name;
         if (isset($history[$exact]) || preg_match('/\A(.+)-[0-9]+\z/D', $name, $match) !== 1) {

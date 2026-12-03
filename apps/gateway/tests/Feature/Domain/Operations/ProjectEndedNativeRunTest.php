@@ -275,6 +275,41 @@ it('publishes the steps from finished history when the minute pass outruns the s
         ->and($steps[1]->status)->toBe('skipped');
 })->with(['stream never attached' => [false], 'stream partially caught up' => [true]]);
 
+it('keeps indexed progress and fills each item from repeated history steps', function (): void {
+    $operation = promptCloneCreate();
+    swampVaultStandIn();
+    workspaceReader();
+    $history = promptCreateHistory($operation, ready: true);
+    $first = $history['jobs'][0]['steps'][0];
+    $started = now()->subSeconds(15)->toISOString();
+    $between = now()->subSeconds(10)->toISOString();
+    $ended = now()->subSeconds(5)->toISOString();
+    $history['jobs'][0]['steps'] = [
+        [...$first, 'startedAt' => $started, 'completedAt' => $between],
+        [...$first, 'startedAt' => $between, 'completedAt' => $ended],
+    ];
+    promptSocket($history);
+    $progress = app(NativeRunProgress::class);
+    $step = ['jobId' => 'create', 'stepId' => 'finish'];
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_started', 'forEachIndex' => 0, 'seq' => 1]);
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_completed', 'seq' => 2]);
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_started', 'forEachIndex' => 1, 'seq' => 3]);
+    $clearedBeforeSettlement = false;
+    Event::listen(RecordBroadcast::class, function (RecordBroadcast $event) use ($operation, &$clearedBeforeSettlement): void {
+        if ($event->channel === "operation.{$operation->id}" && $event->data['status'] === 'running') {
+            $clearedBeforeSettlement = $operation->refresh()->state['native_progress']['active'] === [];
+        }
+    });
+
+    promptPass();
+
+    $steps = OperationData::summary($operation->refresh())->steps;
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and(array_map(fn ($step) => [$step->name, $step->started_at, $step->finished_at], $steps))
+        ->toBe([['finish-0', $started, $between], ['finish-1', $between, $ended]])
+        ->and($clearedBeforeSettlement)->toBeTrue();
+});
+
 it('leaves a failed read for the pass, which projects it', function (): void {
     $operation = promptPublish();
     $socket = promptSocket(promptHistory($operation, 'operation-task-publish', 'succeeded', [['name' => 'cleanup', 'status' => 'succeeded', 'steps' => [
