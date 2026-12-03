@@ -356,6 +356,10 @@ struct Member {
     repository: Option<String>,
     repository_identity: Option<String>,
     project_slug: String,
+    development: bool,
+    recorded_failure: bool,
+    seeded: bool,
+    task_workspace_routed: Option<bool>,
     checkout_path: Option<String>,
     root: Option<String>,
     branch: Option<String>,
@@ -363,6 +367,38 @@ struct Member {
     source_prepare_id: Option<String>,
     registration_request_id: Option<String>,
     user: String,
+}
+
+impl Member {
+    /// InstanceCreationRecovery::isPreActivation at first destroy admission.
+    fn failed_creation(&self) -> bool {
+        if !self.development
+            || !matches!(
+                self.status.as_str(),
+                "reserved" | "checkout_prepared" | "source_resolved"
+            )
+        {
+            return false;
+        }
+        if self.recorded_failure {
+            return true;
+        }
+        if self.registration_request_id.is_some()
+            || (self.task_workspace_routed == Some(false) && self.starting_commit.is_some())
+        {
+            return false;
+        }
+        match self.source_layout.as_str() {
+            "checkout" => self.source_prepare_id.is_some(),
+            "worktree" if self.starting_commit.is_none() => {
+                let prepared = self.source_prepare_id.is_some()
+                    && self.seeded
+                    && matches!(self.status.as_str(), "reserved" | "checkout_prepared");
+                prepared || (self.status == "reserved" && self.task_workspace_routed.is_some())
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(laravel::db::FromRow)]
@@ -390,7 +426,15 @@ async fn envelope(
     let member = tx.query(
         "select i.project_id as project,i.name,i.status,i.source_layout,p.repository_url as repository,
          p.repository_identity,p.slug as project_slug,i.checkout_path,coalesce(i.root,p.root) as root,
-         i.branch,i.starting_commit,i.source_prepare_id,i.registration_request_id,n.user
+         i.branch,i.starting_commit,i.source_prepare_id,i.registration_request_id,n.user,
+         not exists(select 1 from node_roles where node_id=n.id and role='app-prod') and
+           (exists(select 1 from node_roles where node_id=n.id and role='app-dev')
+            or (json_type(n.settings,'$.ci.places')='integer' and json_extract(n.settings,'$.ci.places')>0
+                and exists(select 1 from node_roles where node_id=n.id and role='ci-runner' and status<>'removing')))
+           is true as development,
+         i.failed_step is not null and i.error_code is not null as recorded_failure,
+         i.seed_repository is not null and i.seed_commit is not null as seeded,
+         i.task_workspace_routed
          from instances i join projects p on p.id=i.project_id join nodes n on n.id=i.node_id
          where i.id=? and i.node_id=?",
     ).bind(id).bind(node).select_one_as::<Member>().await?
@@ -398,10 +442,17 @@ async fn envelope(
     if let Some(refusal) = removal_refusal(tx, container, &member.name).await? {
         return Ok(Err(refusal));
     }
-    if member.status != "active" {
+    let failed_creation = member.failed_creation();
+    if member.status != "active" && !failed_creation {
         return Ok(Err(refuse(
             "instance.remove_refused",
             &format!("Instance [{}] is not active.", member.name),
+        )));
+    }
+    if !member.development {
+        return Ok(Err(refuse(
+            "instance.remove_refused",
+            "The Instance environment cannot be removed.",
         )));
     }
     if !matches!(member.source_layout.as_str(), "checkout" | "worktree") {
@@ -470,11 +521,11 @@ async fn envelope(
         "root":member.root,"branch":member.branch,"starting_commit":member.starting_commit,
         "source_commit":member.starting_commit.as_deref().unwrap_or_default(),
         "common_repository_path":parent,"source_identity":"pending","linked_worktree_paths":[],
-        "source_digest":"0".repeat(64),"runtime_published":true,"source_root":null,
+        "source_digest":"0".repeat(64),"runtime_published":member.status == "active","source_root":null,
         "user":member.user,"group":null,"run_teardown":false,"teardown_digest":digest(&json!(teardown)),
         "worktree_inventory":null,"origin":null,"source_prepare_id":member.source_prepare_id,
         "registration_request_id":member.registration_request_id,"stored_status":member.status,
-        "failed_creation":false,"row_deleted_at":null,
+        "failed_creation":failed_creation,"row_deleted_at":null,
     }]);
     let mut additional = Vec::new();
     for extra in routes
@@ -501,17 +552,16 @@ async fn removal_refusal(
     container: &ContainerRemoval,
     name: &str,
 ) -> laravel::Result<Option<Answer>> {
-    let (transfer, clone, reverb, analytics, app_dev) = tx.query(
+    let (transfer, clone, reverb, analytics) = tx.query(
         "select
          exists(select 1 from instance_transfers where instance_id=? and status<>'completed'
             and not (status='failed' and cutover_at is null and current_step='reserved'
                      and recovery_evidence is null and (imported_environment_keys is null or imported_environment_keys='[]'))),
          exists(select 1 from instances where clone_candidate_id=? and clone_completed_at is null),
          exists(select 1 from websocket_app_targets where instance_id=? and route_id is not null),
-         exists(select 1 from route_analytics_trackings where instance_id=?),
-         exists(select 1 from node_roles where node_id=? and role='app-dev' and status in ('active','removing'))",
+         exists(select 1 from route_analytics_trackings where instance_id=?)",
     ).bind(container.instance_id).bind(container.instance_id).bind(container.instance_id)
-        .bind(container.instance_id).bind(container.node).select_one_as::<(bool,bool,bool,bool,bool)>().await?
+        .bind(container.instance_id).select_one_as::<(bool,bool,bool,bool)>().await?
         .ok_or_else(|| crate::engine::fail("instance.removal_conflict"))?;
     Ok(if transfer {
         Some(refuse(
@@ -536,11 +586,6 @@ async fn removal_refusal(
             &format!(
                 "Instance [{name}] still publishes a tracking host. Disable its analytics first."
             ),
-        ))
-    } else if !app_dev {
-        Some(refuse(
-            "instance.remove_refused",
-            "The Instance environment cannot be removed.",
         ))
     } else {
         None

@@ -26,7 +26,6 @@ use super::{
 };
 
 const COMMAND: &str = "proof:pool:drain";
-const TRIGGER: &str = "proof-pool";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -138,30 +137,9 @@ pub(crate) async fn commit(caller: i64, id: &str) -> laravel::Result<Answer> {
     let warm_ids = proof_warm_pool::begin_drain(&mut tx, &at).await?;
     crate::credential_admission::task_deadline::commit(tx).await?;
 
-    for warm_id in warm_ids {
-        let mut tx = store.begin().await?;
-        let task_id = proof_warm_pool::claim_drop(&mut tx, warm_id).await?;
-        let group_status = match task_id {
-            Some(group) => {
-                tx.query("select status from tasks where parent_id is null and id=?")
-                    .bind(group)
-                    .scalar::<String>()
-                    .await?
-            }
-            None => None,
-        };
-        crate::credential_admission::task_deadline::commit(tx).await?;
-        let Some(group) = task_id else {
-            continue;
-        };
-        if !group_status
-            .as_deref()
-            .is_some_and(|status| status != "cancelled")
-        {
-            continue;
-        }
+    for (warm_id, group) in warm_ids {
         let replay = cancel_attempt_replay(&store, group).await?;
-        match task_group_cancel::admit_for_caller(&caller, TRIGGER, group, replay, id, None, true)
+        match task_group_cancel::admit_for_caller(&caller, group, replay, id, true, Some(warm_id))
             .await
         {
             Ok((status, _, _)) if status.is_success() => {}
@@ -374,7 +352,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(dropped, 2);
+            assert_eq!(dropped, 0, "Neither group admitted a copy destroy");
         })
         .await;
     }

@@ -182,6 +182,18 @@ $fixture = DB::transaction(static function () use ($slug, $password): array {
             'started_at' => now()->subMinute(),
         ]));
 
+        $completed = Task::withoutEvents(static fn (): Task => Task::query()->create([
+            'project_id' => $project,
+            'title' => "Complete retry {$slug} {$leg}",
+            'brief' => 'Already completed with no copy or removal failure.',
+            'status' => TaskGroupStatus::Completed,
+            'settled_at' => now()->subMinute(),
+            'orchestration' => 'external',
+            'mode' => 'manual',
+            'review_mode' => 'manual',
+        ]));
+        $allGroups[] = $completed->id;
+
         // 3. Settling group with a live copy, published Route, and managed PostgreSQL database.
         $liveGroup = Task::withoutEvents(static fn (): Task => Task::query()->create([
             'project_id' => $project,
@@ -237,6 +249,7 @@ $fixture = DB::transaction(static function () use ($slug, $password): array {
         ]));
 
         $legs[$leg] = [
+            'completed_group' => $completed->id,
             'todo_group' => $todoGroup->id,
             'child_task' => $childTask->id,
             'empty_group' => $emptyGroup->id,

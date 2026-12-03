@@ -26,6 +26,14 @@ $app->make(Kernel::class)->bootstrap();
 if ($argv[1] === 'cleanup') {
     $fixture = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
     DB::transaction(static function () use ($fixture): void {
+        $node = Node::query()->findOrFail(3);
+        $node->roles()->whereKey($fixture['proof_role'])->update(['role' => 'app-dev']);
+        $settings = $node->settings ?? [];
+        unset($settings['ci']);
+        if ($fixture['prior_ci'] !== null) {
+            $settings['ci'] = $fixture['prior_ci'];
+        }
+        $node->updateQuietly(['settings' => $settings === [] && $fixture['null_settings'] ? null : $settings]);
         $groupIds = $fixture['all_groups'] ?? [];
         $instanceIds = $fixture['all_instances'] ?? [];
         $operations = DB::table('operations')
@@ -298,6 +306,15 @@ $setup = DB::transaction(static function () use ($slug): array {
     $priorDrain = $settings->get($scope, ProofWarmPool::DrainKey);
     $settings->delete($scope, ProofWarmPool::DrainKey);
 
+    $node = Node::query()->findOrFail(3);
+    $role = $node->roles()->where('role', 'app-dev')->sole();
+    $priorSettings = $node->settings;
+    $role->updateQuietly(['role' => 'ci-runner']);
+    $node->updateQuietly(['settings' => [...($priorSettings ?? []), 'ci' => ['places' => 2, 'proof_only' => true]]]);
+    if ($node->fresh()->placementEnvironment() !== 'development') {
+        throw new RuntimeException('CI-only proof host must place development copies.');
+    }
+
     $ungranted = Node::withoutEvents(static fn (): Node => Node::query()->create([
         'name' => "pd-ungranted-{$slug}",
         'status' => 'active',
@@ -310,6 +327,9 @@ $setup = DB::transaction(static function () use ($slug): array {
     return [
         'slug' => $slug,
         'extension' => $previousExtension,
+        'proof_role' => $role->id,
+        'prior_ci' => $priorSettings['ci'] ?? null,
+        'null_settings' => $priorSettings === null,
         'prior_drain' => $priorDrain,
         'ungranted_peer_ip' => '10.45.0.211',
         'peers' => [$ungranted->id],

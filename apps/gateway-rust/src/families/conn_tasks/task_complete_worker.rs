@@ -40,6 +40,7 @@ struct GroupRow {
     default_branch: Option<String>,
     merge_check: Option<String>,
     source_access: Option<String>,
+    handoffs_gated: bool,
     review_and_merge: bool,
     project_pr_mode: Option<String>,
     task_implementer_provider: Option<String>,
@@ -260,8 +261,16 @@ pub(crate) async fn admit(caller: i64, group: i64, id: &str) -> laravel::Result<
             .await?;
         }
     }
-    stage_group(&mut tx, group, false).await?;
     let data = read_group_data(&mut tx, group).await?;
+    if data.status != row.status
+        || data.taskable_id != row.taskable_id
+        || data.assistance_requested != row.assistance_requested
+        || data.assistance_kind != row.assistance_kind
+        || data.assistance_reason != row.assistance_reason
+        || data.assistance_question != row.assistance_question
+    {
+        stage_group(&mut tx, group, false).await?;
+    }
     let body = crate::php_json::encode_ordered(&Envelope {
         data,
         meta: Meta { request_id: id },
@@ -946,7 +955,7 @@ async fn load_group_row(
     tx.query(
         "select t.id, t.project_id, p.slug as project_slug, p.code as project_code,
             p.repository_url, p.default_branch, p.merge_check, p.source_access,
-            coalesce(p.review_and_merge, 0) as review_and_merge,
+            t.handoffs_gated, coalesce(p.review_and_merge, 0) as review_and_merge,
             p.task_pr_mode as project_pr_mode,
             p.task_implementer_provider, p.task_implementer_model, p.task_implementer_effort,
             p.task_reviewer_provider, p.task_reviewer_model, p.task_reviewer_effort,
@@ -1461,13 +1470,13 @@ async fn read_work_review(
     }
     let check = tx
         .query(
-            "select status, commit_sha, approval_carried_from_check_id from task_checks
+            "select id, status, commit_sha, approval_carried_from_check_id from task_checks
              where task_id=? and kind='handoff' order by id desc limit 1",
         )
         .bind(work_id)
-        .select_one_as::<(String, Option<String>, Option<i64>)>()
+        .select_one_as::<(i64, String, Option<String>, Option<i64>)>()
         .await?;
-    let Some((check_status, commit_sha, carried_from)) = check else {
+    let Some((check_id, check_status, commit_sha, carried_from)) = check else {
         return Ok("not_approved".to_owned());
     };
     if check_status != "passed" {
@@ -1475,14 +1484,23 @@ async fn read_work_review(
     }
     let reviewed = matches!(
         turn,
-        Some((ref status, Some(sub), Some(ref cand), Some(ref state), Some(ref ended)))
+        Some((ref status, Some(sub), ref candidate, Some(ref state), Some(ref ended)))
             if status == "succeeded"
                 && sub == work_id
-                && commit_sha.as_deref() == Some(cand.as_str())
+                && candidate == &commit_sha
                 && state == "done"
                 && ended == "true"
     );
-    if reviewed || carried_from.is_some() {
+    if reviewed
+        || carried_from.is_some()
+            && super::task_pr_admission::recorded_approval_valid(
+                tx,
+                row.id,
+                row.handoffs_gated,
+                check_id,
+            )
+            .await?
+    {
         Ok("approved".to_owned())
     } else {
         Ok("not_approved".to_owned())
@@ -1582,8 +1600,8 @@ mod tests {
                 "create table node_access (id integer primary key, consumer_node_id integer, serving_node_id integer)",
                 "create table settings (id integer primary key, scope_type text, scope_id integer, key text, value text, is_secret integer not null default 0, created_at text, updated_at text, unique(scope_type, scope_id, key))",
                 "create table projects (id integer primary key, slug text, code text, repository_url text, default_branch text, merge_check text, source_access text, review_and_merge integer not null default 0, task_pr_mode text, task_implementer_provider text, task_implementer_model text, task_implementer_effort text, task_reviewer_provider text, task_reviewer_model text, task_reviewer_effort text)",
-                "create table tasks (id integer primary key, project_id integer, parent_id integer, position integer, taskable_type text, taskable_id integer, title text, brief text, deliverables text, status text, mode text, orchestration text, review_mode text, preview integer not null default 0, current_recipe integer not null default 0, implementer_agent_thread_id integer, reviewer_agent_thread_id integer, pr_url text, watched_pr_url text, watched_pr_number integer, watched_pr_state text, watched_pr_completion text, pr_branch text, merge_status text, merge_reason text, merged_sha text, assistance_requested integer not null default 0, assistance_kind text, assistance_question text, assistance_reason text, capacity_wait_reason text, implementer_agent_provider text, implementer_agent_model text, implementer_agent_effort text, reviewer_agent_provider text, reviewer_agent_model text, reviewer_agent_effort text, pr_mode text, issue_number integer, tokens integer, line_diff integer, lines_added integer, lines_deleted integer, duration_ms integer, questions integer, escalations integer, type text, completion_summary text, fixup_problem text, pr_opened_at text, deployed_at text, settled_at text, auto_queued_at text, updated_at text)",
-                "create table task_checks (id integer primary key, task_id integer, kind text, status text, started_at text, finished_at text, updated_at text, exit_code integer, changed_paths text, failed_step text, output text, commit_sha text, pid integer, process_started text, approval_carried_from_check_id integer)",
+                "create table tasks (id integer primary key, project_id integer, parent_id integer, position integer, taskable_type text, taskable_id integer, title text, brief text, deliverables text, status text, mode text, orchestration text, review_mode text, preview integer not null default 0, current_recipe integer not null default 0, implementer_agent_thread_id integer, reviewer_agent_thread_id integer, pr_url text, watched_pr_url text, watched_pr_number integer, watched_pr_state text, watched_pr_completion text, pr_branch text, merge_status text, merge_reason text, merged_sha text, handoffs_gated integer not null default 0, assistance_requested integer not null default 0, assistance_kind text, assistance_question text, assistance_reason text, capacity_wait_reason text, implementer_agent_provider text, implementer_agent_model text, implementer_agent_effort text, reviewer_agent_provider text, reviewer_agent_model text, reviewer_agent_effort text, pr_mode text, issue_number integer, tokens integer, line_diff integer, lines_added integer, lines_deleted integer, duration_ms integer, questions integer, escalations integer, type text, completion_summary text, fixup_problem text, pr_opened_at text, deployed_at text, settled_at text, auto_queued_at text, updated_at text)",
+                "create table task_checks (id integer primary key, task_id integer, kind text, status text, started_at text, finished_at text, updated_at text, exit_code integer, changed_paths text, failed_step text, output text, commit_sha text, pid integer, process_started text, approval_carried_from_check_id integer, merge_facts text, review_receipt_operation_id integer, review_receipt text, pr_text_operation_id integer)",
                 "create table task_comments (id integer primary key, task_group_id integer, type text, commit_sha text)",
                 "create table task_reviewed_commits (id integer primary key, task_id integer, sha text, source text, review_task_id integer, pushed_at text, github_review_id integer, created_at text)",
                 "create table instances (id integer primary key, project_id integer, node_id integer, name text, task_workspace_owner_id integer)",
@@ -1642,6 +1660,8 @@ mod tests {
             assert_eq!(body["data"]["pr_mode_source"], "gateway");
             assert!(body["data"]["todo_readiness"].is_null());
 
+            let retry = admit(1, 10, "req-retry").await.unwrap();
+            assert_eq!(retry.status(), StatusCode::OK);
             let staged: i64 = db
                 .query("select count(*) from rust_broadcast_outbox where event='task_group.updated'")
                 .scalar()
@@ -1651,6 +1671,34 @@ mod tests {
             assert_eq!(staged, 1);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn completed_work_revalidates_its_recorded_approval_without_writing() {
+        let (_dir, app) = setup_app().await;
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            let mut tx = db.begin().await.unwrap();
+            for sql in [
+                "insert into tasks (id, project_id, title, status) values (10, 2, 'Group', 'completed')",
+                "insert into tasks (id, project_id, parent_id, title, status, type) values (11, 2, 10, 'Work', 'completed', 'work')",
+                r#"insert into task_checks (id,task_id,kind,status,commit_sha,merge_facts,review_receipt_operation_id,review_receipt)
+                   values (1,11,'handoff','passed','base','{"patch_id":"p"}',20,'{"verdict":"approve"}')"#,
+                r#"insert into task_checks (id,task_id,kind,status,commit_sha,merge_facts,approval_carried_from_check_id)
+                   values (2,11,'handoff','passed','merge','{"parents":["base","main"],"default_parents":["main"],"patch_id":"p","git_merge":true,"tree_changed":false}',99)"#,
+                r#"insert into operations (id,kind,target_type,target_id,status,input,result)
+                   values (20,'tasks.copy_turn','task_group',10,'succeeded','{"role":"reviewer","subtask":11,"check":1,"candidate":"base"}','{"state":"done"}')"#,
+            ] {
+                tx.query(sql).statement().await.unwrap();
+            }
+            let group = load_group_row(&mut tx, 10).await.unwrap().unwrap();
+            assert_eq!(read_work_review(&mut tx, &group, 11, "completed").await.unwrap(), "approved");
+            tx.query(r#"insert into operations (id,kind,target_type,target_id,status,input)
+                         values (21,'tasks.copy_turn','task_group',10,'failed','{"role":"reviewer","subtask":11}')"#)
+                .statement().await.unwrap();
+            assert_eq!(read_work_review(&mut tx, &group, 11, "completed").await.unwrap(), "not_approved");
+            assert_eq!(tx.query("select count(*) from activity_log").scalar::<i64>().await.unwrap(), Some(0));
+        }).await;
     }
 
     #[tokio::test]

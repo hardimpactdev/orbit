@@ -276,6 +276,12 @@ def do_leg(proof_dir: Path, address: str, leg: str) -> None:
             (leg_data["idle_instance"],),
         ).fetchone()
         assert destroy_op is not None, f"{leg}: missing instance.destroy for idle warm copy"
+        if leg == "rust":
+            dropped = conn.execute(
+                "select id, dropped_at is not null from proof_warm_copies where id in (?,?)",
+                (leg_data["idle_warm"], leg_data["busy_warm"]),
+            )
+            assert dict(dropped) == {leg_data["idle_warm"]: 1, leg_data["busy_warm"]: 0}
         destroy_id = destroy_op["id"]
         cancel_id = cancel_op["id"]
 

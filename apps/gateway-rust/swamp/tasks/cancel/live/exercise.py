@@ -109,6 +109,7 @@ def do_setup():
     route_ids = []
     for leg_name in ("php", "rust"):
         leg = fixture["legs"][leg_name]
+        ssh(f"sudo -n incus init --project orbit-instances orbit-instance {leg['failed_container']} -c security.idmap.isolated=true")
         # Create managed PG role and database owned by this copy
         sql = (
             f"CREATE ROLE {leg['db_user']} LOGIN PASSWORD '{secrets.token_hex(12)}';\n"
@@ -158,8 +159,9 @@ def do_cleanup():
     fixture = json.loads(fixture_file.read_text())
     slug = fixture["slug"]
     for leg_name in ("php", "rust"):
-        cname = fixture["legs"][leg_name]["live_container"]
-        ssh(f"sudo -n incus delete --force --project orbit-instances {cname}", check=False)
+        for name in ("live_container", "failed_container"):
+            cname = fixture["legs"][leg_name][name]
+            ssh(f"sudo -n incus delete --force --project orbit-instances {cname}", check=False)
     ssh(f"sudo -n docker rm -fv {fixture['db_container']}", check=False)
     ssh(f"sudo -n docker network rm {slug} >/dev/null 2>&1 || true; rm -rf /home/orbit/{slug}", check=False)
     for ip in denied_ips:
@@ -299,6 +301,18 @@ def run_leg(leg_name):
     cancel_call(db, leg["live_group"], "{}", 403, "peer.identity_unknown", peer="10.45.0.245", key=f"cancel-p1-{leg_name}")
     cancel_call(db, leg["live_group"], "{}", 403, "peer.identity_unknown", peer="10.45.0.246", key=f"cancel-p2-{leg_name}")
     cancel_call(db, leg["live_group"], "{}", 403, "node_access.required", peer="10.45.0.247", key=f"cancel-p3-{leg_name}")
+
+    _, recovered, _ = cancel_call(db, leg["failed_group"], '{"discard":true}', 202, key=f"cancel-failed-{leg['failed_group']}")
+    recovered_destroy = recovered["data"]["result"]["destroy_operation_id"]
+    assert db.execute(
+        "select json_extract(input,'$.members[0].failed_creation'), json_extract(input,'$.members[0].runtime_published') from operations where id=?",
+        (recovered_destroy,),
+    ).fetchone() == (1, 0)
+    wait_operation(recovered_destroy)
+    wait_operation(recovered["data"]["id"])
+    assert db.execute("select status, taskable_id from tasks where id=?", (leg["failed_group"],)).fetchone() == ("cancelled", None)
+    assert db.execute("select id from instances where id=?", (leg["failed_instance"],)).fetchone() is None
+    assert ssh(f"sudo -n incus info --project orbit-instances {leg['failed_container']}", check=False).returncode != 0
 
     # 5. Live copy with Route and managed PostgreSQL database:
     #    First verify dirty copy refuses without discard, then cancel with discard:true (HTTP admission + MCP replay + terminal settlement)

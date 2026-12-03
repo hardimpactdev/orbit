@@ -264,6 +264,10 @@ def run_leg(leg_name: str) -> None:
     assert mcp_body["data"]["status"] == "completed", mcp_body
     norm_mcp = normalize_group(mcp_body, "Complete empty")
 
+    # This group's only request during the entire subscription is a no-op retry.
+    retry_status, retry, _ = http_req("POST", f"/api/v1/tasks/{leg['completed_group']}/complete", "{}")
+    assert retry_status == 200 and retry["data"]["status"] == "completed"
+
     # 7. Live copy: dirty refusal first, then clean complete + full native destroy!
     cname = leg["live_container"]
     ssh(f"sudo -n incus exec --project orbit-instances {cname} -- bash -lc 'echo dirty > /srv/workspace/untracked.txt'")
@@ -296,6 +300,7 @@ def run_leg(leg_name: str) -> None:
     assert group_after["status"] == "completed" and group_after["taskable_id"] is None, dict(group_after)
 
     (capture / leg_name / "identity.json").write_text(json.dumps({
+        "completed_group": leg["completed_group"],
         "empty_req": empty_req,
         "empty_group": leg["empty_group"],
         "empty_done_us": emp_done,
@@ -326,6 +331,7 @@ def collect_frames(directory: Path):
         payload = json.loads(frame["data"])
         data = payload["data"]
         event = frame["event"]
+        assert (event, payload["id"]) != ("task_group.updated", identity["completed_group"]), "No-op retry broadcast a group update"
         is_empty_act = event.startswith("activity.") and data.get("request_id") == identity["empty_req"]
         is_live_act = event.startswith("activity.") and data.get("request_id") == identity["live_req"]
         is_destroy = event == "operation.created" and payload["id"] == identity["destroy_op"]

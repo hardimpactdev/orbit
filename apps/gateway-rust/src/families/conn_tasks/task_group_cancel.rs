@@ -64,18 +64,22 @@ pub(crate) async fn admit(
     if let Some(answer) = extension_refusal().await? {
         return Ok(answer);
     }
-    admit_for_caller(&caller, &caller.name, group, replay, id, Some(id), discard).await
+    admit_for_caller(&caller, group, replay, id, discard, None).await
 }
 
 pub(super) async fn admit_for_caller(
     caller: &NodeRow,
-    triggered_by: &str,
     group: i64,
     replay: Replay,
     id: &str,
-    op_request_id: Option<&str>,
     discard: bool,
+    warm_id: Option<i64>,
 ) -> laravel::Result<Answer> {
+    let (triggered_by, op_request_id) = if warm_id.is_some() {
+        ("proof-pool", None)
+    } else {
+        (caller.name.as_str(), Some(id))
+    };
     let store = gateway_db()?;
     let mut snapshot = store.begin().await?;
     if let Some(answer) = replay_answer(&mut snapshot, &replay, id).await? {
@@ -163,6 +167,21 @@ pub(super) async fn admit_for_caller(
     if current.taskable != row.taskable || current.project != row.project {
         return Ok(workspace_refused());
     }
+    // A proof can take the row during preflight. Recheck under the same writer
+    // that admits the destroy, so a taken copy cannot be discarded.
+    if let Some(warm) = warm_id
+        && tx
+            .query(
+                "select id from proof_warm_copies where id=? and task_id=? and dropped_at is null",
+            )
+            .bind(warm)
+            .bind(group)
+            .scalar::<i64>()
+            .await?
+            .is_none()
+    {
+        return Ok(workspace_refused());
+    }
     if let Some((copy, prepared)) = live {
         let cancel = CopyCancellation {
             owner: copy.owner,
@@ -176,6 +195,15 @@ pub(super) async fn admit_for_caller(
         };
         let answer = match copy.record(&mut tx, prepared, cancel).await? {
             Ok(Cancellation::Admitted { operation, .. } | Cancellation::Replay { operation }) => {
+                if let Some(warm) = warm_id {
+                    let now = engine::now();
+                    tx.query("update proof_warm_copies set dropped_at=?, updated_at=? where id=?")
+                        .bind(&now)
+                        .bind(&now)
+                        .bind(warm)
+                        .statement()
+                        .await?;
+                }
                 operation_answer(&mut tx, operation, id).await?
             }
             Ok(Cancellation::IdempotencyConflict) => refuse(

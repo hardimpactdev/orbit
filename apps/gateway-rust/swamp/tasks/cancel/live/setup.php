@@ -324,6 +324,34 @@ $fixture = DB::transaction(static function () use ($slug, $password): array {
             'username' => $dbUser,
         ]));
 
+        // A stopped container whose checkout failed before any Route or database was published.
+        $failedGroup = Task::withoutEvents(static fn (): Task => Task::query()->create([
+            'project_id' => $project, 'title' => "Failed checkout {$slug} {$leg}", 'brief' => 'Interrupted create.',
+            'status' => TaskGroupStatus::Reserved, 'orchestration' => 'external',
+        ]));
+        $failed = $copy->replicate();
+        $failed->forceFill([
+            'name' => 'task-'.$failedGroup->id,
+            'status' => InstanceState::CheckoutPrepared,
+            'checkout_path' => "/tmp/{$slug}-{$leg}-checkout",
+            'starting_commit' => null,
+            'failed_step' => 'register',
+            'error_code' => 'instance.register_failed',
+            'task_workspace_owner_id' => $failedGroup->id,
+        ])->saveQuietly();
+        $failedName = 'instance-'.$failed->id;
+        $failed->updateQuietly(['checkout_path' => "/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_{$failedName}/rootfs/srv/workspace"]);
+        $runtime = $copy->runtime()->sole()->replicate();
+        $runtime->forceFill([
+            'instance_id' => $failed->id,
+            'container_name' => $failedName,
+            'bridge_address' => $leg === 'php' ? '10.253.1.243' : '10.253.1.244',
+            'power_state' => 'stopped',
+        ])->saveQuietly();
+        $failedGroup->updateQuietly(['taskable_type' => $failed->getMorphClass(), 'taskable_id' => $failed->id]);
+        $allGroups[] = $failedGroup->id;
+        $allInstances[] = $failed->id;
+
         $legs[$leg] = [
             'sub_group' => $subGroup->id,
             'sub_php' => $subQueuedPhp->id,
@@ -339,6 +367,9 @@ $fixture = DB::transaction(static function () use ($slug, $password): array {
             'busy_php_op' => $busyPhpOp->id,
             'busy_rust_group' => $busyRustGroup->id,
             'busy_rust_op' => $busyRustOp->id,
+            'failed_group' => $failedGroup->id,
+            'failed_instance' => $failed->id,
+            'failed_container' => $failedName,
             'live_group' => $liveGroup->id,
             'live_instance' => $copy->id,
             'live_container' => $cname,

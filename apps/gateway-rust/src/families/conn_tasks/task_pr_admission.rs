@@ -1574,17 +1574,7 @@ pub(super) async fn has_carried_approval(
     handoffs_gated: bool,
     check_id: i64,
 ) -> laravel::Result<bool> {
-    let Some(check) = tx
-        .query(
-            "select id, task_id, kind, status, commit_sha, merge_facts,
-                    review_receipt_operation_id, review_receipt,
-                    approval_carried_from_check_id, pr_text_operation_id
-             from task_checks where id = ?",
-        )
-        .bind(check_id)
-        .select_one_as::<CheckRow>()
-        .await?
-    else {
+    let Some(check) = load_approval_check(tx, check_id).await? else {
         return Ok(false);
     };
     Ok(
@@ -1594,12 +1584,38 @@ pub(super) async fn has_carried_approval(
     )
 }
 
-async fn carried_approval_for_check(
+/// TaskWorkReview reads the chain without recording a carry or copying PR text.
+pub(super) async fn recorded_approval_valid(
+    tx: &mut AnyTransaction<'_>,
+    group_id: i64,
+    handoffs_gated: bool,
+    check_id: i64,
+) -> laravel::Result<bool> {
+    let Some(check) = load_approval_check(tx, check_id).await? else {
+        return Ok(false);
+    };
+    Ok(resolve_approval(tx, group_id, handoffs_gated, &check)
+        .await?
+        .is_some())
+}
+
+async fn load_approval_check(
+    tx: &mut AnyTransaction<'_>,
+    check_id: i64,
+) -> laravel::Result<Option<CheckRow>> {
+    tx.query(
+        "select id, task_id, kind, status, commit_sha, merge_facts,
+                review_receipt_operation_id, review_receipt, approval_carried_from_check_id, pr_text_operation_id
+         from task_checks where id = ?",
+    ).bind(check_id).select_one_as::<CheckRow>().await
+}
+
+async fn resolve_approval(
     tx: &mut AnyTransaction<'_>,
     group_id: i64,
     handoffs_gated: bool,
     check: &CheckRow,
-) -> laravel::Result<Vec<String>> {
+) -> laravel::Result<Option<(Vec<CheckRow>, ReviewerTurnRow)>> {
     let has_final_review = tx
         .query("select 1 from tasks where parent_id = ? and type = 'final_review' limit 1")
         .bind(group_id)
@@ -1607,10 +1623,10 @@ async fn carried_approval_for_check(
         .await?
         .is_some();
     if has_final_review {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if check.kind != "handoff" || check.status != "passed" || check.commit_sha.is_none() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(turn) = tx
         .query(
@@ -1625,7 +1641,7 @@ async fn carried_approval_for_check(
         .select_one_as::<ReviewerTurnRow>()
         .await?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let turn_input: Value = turn
         .input
@@ -1638,10 +1654,10 @@ async fn carried_approval_for_check(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| json!({}));
     if turn.status != "succeeded" || turn_result["state"].as_str() != Some("done") {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(approved_check_id) = turn_input["check"].as_i64() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Some(approved) = tx
         .query(
@@ -1655,7 +1671,7 @@ async fn carried_approval_for_check(
         .select_one_as::<CheckRow>()
         .await?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let receipt_verdict = approved
         .review_receipt
@@ -1668,7 +1684,7 @@ async fn carried_approval_for_check(
         || approved.review_receipt_operation_id != Some(turn.id)
         || receipt_verdict.as_deref() != Some("approve")
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if handoffs_gated {
         let handoffs = tx
@@ -1685,7 +1701,7 @@ async fn carried_approval_for_check(
                 .is_some_and(|v| v["verdict"].as_str() == Some("approve"))
         });
         if !approved_handoff {
-            return Ok(Vec::new());
+            return Ok(None);
         }
     }
 
@@ -1731,7 +1747,16 @@ async fn carried_approval_for_check(
         current = next;
     };
 
-    let Some(chain) = resolved else {
+    Ok(resolved.map(|chain| (chain, turn)))
+}
+
+async fn carried_approval_for_check(
+    tx: &mut AnyTransaction<'_>,
+    group_id: i64,
+    handoffs_gated: bool,
+    check: &CheckRow,
+) -> laravel::Result<Vec<String>> {
+    let Some((chain, turn)) = resolve_approval(tx, group_id, handoffs_gated, check).await? else {
         return Ok(Vec::new());
     };
     if check.approval_carried_from_check_id != Some(chain[1].id) {

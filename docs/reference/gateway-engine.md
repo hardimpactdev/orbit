@@ -948,6 +948,12 @@ With `tasks` in `ORBIT_RUST_FAMILIES`, the public Task sync endpoint forwards th
 
 Removing `tasks` from the enabled list restores PHP admission. An HTTP or MCP retry with the original idempotency key and input can replay the same Operation across that change. A failed socket connect returns HTTP 503 `tasks.gateway_unavailable`. Keep the credential and execution workers available for pending Operations.
 
+#### Task copy cleanup
+
+The Rust credential worker admits the destroy of an owned copy when cancellation discards a failed checkout. A CI-only Node with proof places hosts development copies. Draining the proof pool marks an idle copy dropped in the same transaction that admits its destroy. A refusal leaves the copy available to a later drain.
+
+Task completion revalidates a [carried approval](/reference/tasks#a-carried-approval) before reporting the work as approved. Retrying completion on an already completed group with no copy, binding or removal failure returns the current group without broadcasting a group update.
+
 #### Task publication receipt plan
 
 The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
