@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:02:24Z",
+  "updated_at": "2026-12-03T05:11:19Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 124,
-    "proven_operations": 122,
-    "passed_swamp_baselines": 125,
-    "active_instances": 2,
-    "running_subagents": 1,
+    "implemented_operations": 125,
+    "proven_operations": 123,
+    "passed_swamp_baselines": 126,
+    "active_instances": 1,
+    "running_subagents": 0,
     "in_progress_families_count": 1,
-    "in_progress_operations_count": 5,
+    "in_progress_operations_count": 4,
     "reviewed_families_approved": 24
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "a68347f1fd",
+      "head_sha": "6fa5051e51",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "running",
-      "coordinator_run_status": "running",
-      "root_disk_pct": "23%",
-      "inner_pool_pct": "66%",
+      "status": "idle",
+      "coordinator_run_status": "completed",
+      "root_disk_pct": "21%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
         "route",
@@ -38,17 +38,9 @@
       ],
       "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:provider:codex:native-item:call_f84ebb6202ca444e840a524e76354197%3A01a239ee-792a-77d2-84e4-81ed486a20ab",
-          "title": "/root/ai_settlement",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 9,
-      "summary": "The veth fix passed its ownership and retry tests. I also confirmed that the stock Swamp SSH path inherited an egress proxy for the private bridge address. The next pairing will exempt only the synthetic addresses inside the disposable fixture."
+      "running_subagents": [],
+      "completed_subagents_count": 10,
+      "summary": "bre-paired-blocked.json)  Rust tests, serial Pest, Pint, and docs lint passed. `bin/task-check` still fails `docs-impact` because it requires updates to five pages outside the authorized file scope. Final disk usage was 23% on `/` and 61% on `/srv/inner-pool`."
     },
     {
       "name": "mig-tasks-sabre",
@@ -101,14 +93,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "61a601da93",
+      "head_sha": "fb5a101fb0",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "63%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -238,17 +230,10 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:02:24Z"
+      "updated_at": "2026-12-03T05:11:19Z"
     }
   },
   "in_progress_operations": {
-    "ai_router.model_forwarder": {
-      "instance": "mig-core-ops-sabre",
-      "family": "ai_router",
-      "branch": "migration/core-ops",
-      "activity": "Active in ledger",
-      "status": "in_progress"
-    },
     "ai_router.task_guard": {
       "instance": "mig-core-ops-sabre",
       "family": "ai_router",
