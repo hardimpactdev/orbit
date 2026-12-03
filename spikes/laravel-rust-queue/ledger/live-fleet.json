@@ -1,32 +1,32 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:18:52Z",
+  "updated_at": "2026-12-03T07:24:45Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
     "implemented_operations": 129,
-    "proven_operations": 127,
+    "proven_operations": 128,
     "passed_swamp_baselines": 127,
-    "active_instances": 2,
-    "running_subagents": 2,
-    "in_progress_families_count": 0,
+    "active_instances": 1,
+    "running_subagents": 0,
+    "in_progress_families_count": 7,
     "in_progress_operations_count": 0,
-    "reviewed_families_approved": 27
+    "reviewed_families_approved": 28
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "1d60ab0e75",
+      "head_sha": "4ee5c6df94",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
-      "coordinator_run_status": "queued",
+      "coordinator_run_status": "running",
       "root_disk_pct": "21%",
-      "inner_pool_pct": "61%",
+      "inner_pool_pct": "66%",
       "owned_families": [
         "firewall",
         "route",
@@ -36,19 +36,19 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
-      "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:183d7441-2501-44d5-b80f-9627cab07cbc:delegate-task:5a7c13af-4c38-4483-9321-59403f5da465",
-          "title": "Recall outage ZFS alert review",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
+      "active_families": [
+        "firewall",
+        "route",
+        "websocket",
+        "analytics",
+        "metrics",
+        "vault",
+        "ai_router"
       ],
-      "completed_subagents_count": 12,
-      "summary": "read-only [Recall outage ZFS alert review](conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/thread:delegated-task:command:mcp:183d7441-2501-44d5-b80f-9627cab07cbc:delegate-task:5a7c13af-4c38-4483-9321-59403f5da465) is running. The approval record is pending."
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 13,
+      "summary": "I\u2019ll use the ansible-phase and Swamp workflow skills for the two teardown paths that execute on Nodes. Both will stop the timer before removing its files."
     },
     {
       "name": "mig-tasks-sabre",
@@ -101,30 +101,22 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "9d5b3adca4",
+      "head_sha": "3594cacee7",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "running",
-      "coordinator_run_status": "queued",
-      "root_disk_pct": "34%",
-      "inner_pool_pct": "60%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "instance"
       ],
       "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:97a0d0f9-815c-4b5f-9fec-a883bb98f977:delegate-task:6d0bd4b9-76a3-48a1-b9ef-827ba5cddc73",
-          "title": "Review live stopped Wake proof",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
-      ],
-      "completed_subagents_count": 4,
-      "summary": " legs passed and Wake is committed as `proven`. The evidence records the original receipt and lock through the real product boot, plus the new init, healthy HTTPS route, callback, and zero leftovers. I\u2019ll send the exact ledger commit for the fresh Opus review."
+      "running_subagents": [],
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-instance-deploy",
@@ -134,18 +126,18 @@
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "25%",
-      "inner_pool_pct": "60%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "instance"
       ],
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 5,
-      "summary": "ance.start` changed in the family ledger. It is now `proven` with no blockers or changes to its proof records. Production Rust Start admission remains disabled, and full kept-fleet conversion remains unverified on Shark.  The worktree is clean at `63bf9c5dc6`."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-instance-provision",
@@ -178,7 +170,7 @@
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "status": "idle",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "21%",
+      "root_disk_pct": "22%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "conn",
@@ -237,7 +229,64 @@
       "summary": ""
     }
   ],
-  "in_progress_families": {},
+  "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "firewall": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "metrics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "vault": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    },
+    "websocket": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:24:45Z"
+    }
+  },
   "in_progress_operations": {},
   "family_reviews": {
     "ai_router": {
@@ -403,27 +452,135 @@
       "family": "instance-deploy",
       "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T07:12:41.403Z",
-      "commit": "392f8ae73e1dd710fe4e90da9662f25e19e9b953",
+      "reviewed_at": "2026-12-03T03:24:05.908Z",
+      "commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
       "blocking_findings": [],
-      "notes": "The original review approved the Rust executor changes and requested one stock checkout fix. The read-only follow-up confirmed B1 is closed. Checkout bundle cleanup requires a successful readiness probe and has a 10-second timeout with one second before forced termination. If readiness fails, the bundle may remain in the guest's temporary directory. The Ansible regression reproduced the overwritten readiness error before the fix and passed afterward.",
-      "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:d41719af-18e1-4fa8-8e45-2168a1464fd3",
-      "initial_review": {
-        "status": "changes_requested",
-        "reviewed_at": "2026-12-03T07:08:46.009Z",
-        "commit": "ce42c95afd7fc262d6e13728055bde509715d1a2",
-        "blocking_findings": [
-          "B1. Stock checkout attempted an unbounded guest bundle removal after the readiness probe failed. That command could overwrite instance.container_checkout_not_ready or prevent result.json from being written."
-        ],
-        "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:03a98478-ce68-474c-b962-7d31e3f460fe"
+      "notes": "Approved for the Rust-worker NATS execution scope through the kept-fleet boundary. The reviewer found no code or worker blockers and verified that production Rust admission stays disabled, the nftables guard precedes both group mutations, the planner drives both restarts, the failed terminal operation releases its fence, and the six proven operations are preserved. The sole remaining gate is the host UID/GID map, memory and swap limits, and absent tunnel-ready kept-fleet seed.",
+      "followup_verification": {
+        "implementation_commit": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
+        "evidence_commit": "fcc587b61eb42dac4d7d5bdd9e71057624fb846c",
+        "status": "verified_to_kept_fleet_boundary",
+        "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
+        "notes": "The disposable Gateway used internal receipt binding with real JetStream and the production Rust worker. The live proof observed 25 durable mutations, 23 successful reads, both restart changes, the expected unavailable inner socket and zero leftovers. The fixture binds its intent directly and does not exercise production admission or preparation. A subsequent evidence-only field rename preserves the observed terminal reason."
       },
-      "verification": {
-        "swamp_run_id": "dfce30b3-bab2-4ae1-9b0b-dd69c776a74b",
-        "swamp_source_commit": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
-        "swamp_leftovers": 0,
-        "swamp_scope": "Live signed Rust executor stop and checkout. Stock Ansible shutdown and checkout are covered by the focused Ansible fixture.",
-        "ansible_regression": "Passed in 49 seconds. The exhausted probe preserved instance.container_checkout_not_ready and issued zero subsequent guest commands.",
-        "task_check": "Passed CI plan, fixture capacity, docs impact, docs lint, Swamp control checks and fixture population."
+      "slice": "instance-deploy",
+      "provider_instance_id": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "reviewed_revision": "fcc587b61e",
+      "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6d8db705-477b-4b1d-9871-4d7b13ea2730:delegate-task:de1d688e-18b6-4e7e-8f8b-e20ea47ce254",
+      "review_verdict": "approved",
+      "blockers": [],
+      "conditions": [
+        {
+          "condition": "Refresh the paired Deploy proof for receipt input validation.",
+          "status": "satisfied",
+          "evidence_commit": "d18ec79ca4"
+        },
+        {
+          "condition": "Keep Start admission disabled and record that the ordinary component pair leaves the Conn-owned kept-fleet case unproven.",
+          "status": "satisfied",
+          "evidence_commit": "8293432993"
+        }
+      ],
+      "operations": {
+        "instance.deploy": {
+          "disposition": "proven",
+          "scope": "Manual fast-forward of one development host checkout and one private Project script. The review verified the per-mutation worktree flock, receipt ownership without a database hold, and operation-scoped private material."
+        },
+        "instance.rollback": {
+          "disposition": "proven",
+          "scope": "Retained release on an already converted AppProd Node. The review verified the instance fence, admitted material recheck, and recovery during cancellation."
+        },
+        "instance.start": {
+          "disposition": "blocked",
+          "scope": "Implemented and verified with real Rust-worker NATS execution through marker removal and terminal settlement at the unavailable inner fleet. Production admission stays disabled pending a tunnel-ready kept-fleet seed with 1,165,536 mapped IDs and 12 GiB memory and swap."
+        },
+        "instance.server_switch": {
+          "disposition": "proven",
+          "scope": "Running guest pair with the same build and image fingerprint, matching results and an instance lock."
+        },
+        "instance.connection_environment": {
+          "disposition": "proven",
+          "scope": "Stored key pair with endpoint ownership, content references, instance lock and zero leftovers."
+        },
+        "instance.mail_update": {
+          "disposition": "proven",
+          "scope": "Mailpit pair with matching results, instance lock and zero leftovers."
+        },
+        "instance.node_service_detach": {
+          "disposition": "proven",
+          "scope": "Local proxy pair with matching normalized results, instance lock and ACL ownership checks."
+        }
+      },
+      "advisory_findings": [
+        {
+          "operation": "instance.deploy",
+          "finding": "The private script workflow is an operator-staged prerequisite. The Rust admission capability check does not verify its presence before the checkout steps.",
+          "status": "open"
+        },
+        {
+          "operation": "instance.deploy",
+          "finding": "The planner accepts SHA-256 commit IDs before a script and projection that require 40 hexadecimal characters.",
+          "status": "open"
+        },
+        {
+          "operation": "instance.rollback",
+          "finding": "Narrow persisted receipt state before accessing nested offsets.",
+          "status": "addressed",
+          "commit": "489d42955a"
+        },
+        {
+          "operation": "shared",
+          "finding": "The review verified that later shared engine changes preserve the applicable fences and receipt behavior for the four Wave 1 proofs. Those proofs did not require a rerun.",
+          "status": "verified"
+        },
+        {
+          "operation": "instance.start",
+          "finding": "Before enabling Rust Start admission, add direct contract coverage for the stored firewall preflight and the prepared app guard and admission time fields. The live fixture intentionally binds its private intent directly.",
+          "status": "open_before_activation"
+        },
+        {
+          "operation": "instance.start",
+          "finding": "Use the Gateway-owned account IDs in the admitted intent to avoid repeating the UID and GID constants in the Rust planner.",
+          "status": "open_before_activation"
+        }
+      ],
+      "secret_handling": "The read-only review found no token, private key or plaintext secret pattern in the seven proof folders.",
+      "prior_review": {
+        "status": "approved",
+        "reviewer": "claude-opus-5-5",
+        "reviewed_at": "2026-12-03T02:18:08.566Z",
+        "commit": "40e91ae841c261e06b8506553705e827a286724e",
+        "blocking_findings": [],
+        "notes": "The original slice review approved the agreed scopes after the recorded Deploy proof refresh, with the Start kept-fleet gate accepted. This verdict covers the pinned review snapshot.",
+        "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:b64af9ae-7401-46a3-88dc-5935f0e50372:delegate-task:bfe6ac76-de8d-44e9-bfef-0ded3ef784cf",
+        "review_verdict": "approve_with_conditions",
+        "conditions": [
+          {
+            "condition": "Refresh the paired Deploy proof for receipt input validation.",
+            "status": "satisfied",
+            "evidence_commit": "d18ec79ca4"
+          },
+          {
+            "condition": "Keep Start admission disabled and record that the ordinary component pair leaves the Conn-owned kept-fleet case unproven.",
+            "status": "satisfied",
+            "evidence_commit": "8293432993"
+          }
+        ]
+      },
+      "previous_start_review": {
+        "status": "changes_requested",
+        "reviewer": "claude-opus-5-5",
+        "reviewed_at": "2026-12-03T02:50:49.512Z",
+        "commit": "ee6d24114df32e4b2f323d891f2d595199c47960",
+        "blocking_findings": [
+          "Kept-fleet proxy/T3 restart and Doctor have no paired stock-fixture run. The review snapshot also lacks a T3 restart gate test.",
+          "Changed-PHP service restart was exercised with signed fixture orders. Execution of that sequence by the Gateway Rust worker remains unproven.",
+          "Nested app-account reconciliation was missing from the reviewed snapshot.",
+          "The stock ordinary phase and signed relay case do not admit or settle a Gateway NATS Operation."
+        ],
+        "notes": "The reviewed ordinary component pair independently verified PHP settings, a pinned active-worker replacement and preservation of private names with 23 correlated receipts and zero leftovers. The verdict applies to the pinned Start follow-up and preserves the earlier approval of the six proven operations.",
+        "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:c05c696e-8d5c-42c3-8e09-2e765c405b4f:delegate-task:4d8f428d-1721-41ca-b4a5-7f4420d09294"
       },
       "branch": "migration/instance-deploy"
     },
@@ -468,13 +625,13 @@
       "family": "instance-shark",
       "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T06:12:59Z",
-      "commit": "5104570ded73976590b9866241319d6cc9192390",
+      "reviewed_at": "2026-12-03T07:20:08Z",
+      "commit": "9d5b3adca47a90f3ea4958026bb14f55a2308f51",
       "blocking_findings": [],
       "notes": [
-        "Read-only re-review resolved the sole Wake finding from e2a1b49653. The Gateway regression covers same-row lock and receipt preservation and one boot queue on replay. The reviewer did not rerun tests.",
-        "Approval covers ten proven operations, Wake in progress pending paired live stopped-guest boot evidence, and Fleet blocked on Shark nested-ZFS hardware with explicit opt-in admission and reviewed component evidence.",
-        "This verdict covers the revised Slice 1 ledger only. Release readiness and operations assigned to Slices 2 and 3 are outside its scope."
+        "Read-only Opus review confirmed the paired stopped-guest Wake recovery through genuine product Swamp, including same-row lock and receipt preservation, a single executed journal outcome, trusted HTTPS, the post-commit callback and zero leftovers.",
+        "The reviewed revision has 11 proven Slice 1 operations and Fleet hardware-blocked. Nick\u2019s later Fleet acceptance at 8240ac51da is outside this verdict.",
+        "Non-blocking notes concern directly checking the signed recovery state, the ledger updated_at timestamp, and the fixture volume-pool check."
       ],
       "branch": "migration/instance"
     },
@@ -558,6 +715,35 @@
         "Old copies of the modules in spikes/laravel-rust-queue/src/proof_*.rs are uncompiled; remove them to avoid confusion."
       ],
       "branch": "migration/conn-proof"
+    },
+    "recall-outage-deploy-stop": {
+      "schema_version": 1,
+      "family": "instance-deploy",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T07:12:41.403Z",
+      "commit": "392f8ae73e1dd710fe4e90da9662f25e19e9b953",
+      "blocking_findings": [],
+      "notes": "The original review approved the Rust executor changes and requested one stock checkout fix. The read-only follow-up confirmed B1 is closed. Checkout bundle cleanup requires a successful readiness probe and has a 10-second timeout with one second before forced termination. If readiness fails, the bundle may remain in the guest's temporary directory. The Ansible regression reproduced the overwritten readiness error before the fix and passed afterward.",
+      "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:d41719af-18e1-4fa8-8e45-2168a1464fd3",
+      "initial_review": {
+        "status": "changes_requested",
+        "reviewed_at": "2026-12-03T07:08:46.009Z",
+        "commit": "ce42c95afd7fc262d6e13728055bde509715d1a2",
+        "blocking_findings": [
+          "B1. Stock checkout attempted an unbounded guest bundle removal after the readiness probe failed. That command could overwrite instance.container_checkout_not_ready or prevent result.json from being written."
+        ],
+        "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:6da0500e-7c2f-4ede-8e63-9054d03c4399:delegate-task:03a98478-ce68-474c-b962-7d31e3f460fe"
+      },
+      "verification": {
+        "swamp_run_id": "dfce30b3-bab2-4ae1-9b0b-dd69c776a74b",
+        "swamp_source_commit": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+        "swamp_leftovers": 0,
+        "swamp_scope": "Live signed Rust executor stop and checkout. Stock Ansible shutdown and checkout are covered by the focused Ansible fixture.",
+        "ansible_regression": "Passed in 49 seconds. The exhausted probe preserved instance.container_checkout_not_ready and issued zero subsequent guest commands.",
+        "task_check": "Passed CI plan, fixture capacity, docs impact, docs lint, Swamp control checks and fixture population."
+      },
+      "branch": "migration/instance-deploy"
     },
     "recall-outage-wait-online": {
       "schema_version": 1,

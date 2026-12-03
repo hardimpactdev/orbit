@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T07:18:52Z",
+  "updated_at": "2026-12-03T07:24:45Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -411,9 +411,7 @@
       ]
     },
     "instance.fleet": {
-      "blockers": [
-        "The current app-dev proof Node has a Btrfs-only instance pool, no ZFS device, no nested-fleet Incus project or image, and no ready managed-tunnel default. The paired fixture needs a qualified hosting placement and its genuine nested seed. The Btrfs-only Shark placement cannot run the paired nested-ZFS proof. Rust Fleet requires explicit receipt-plan opt-in."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -421,7 +419,7 @@
         "brief_path": "spikes/laravel-rust-queue/instance-create-register/fleet-r2-review.md",
         "path": "spikes/laravel-rust-queue/instance-create-register/fleet-r2.mmd",
         "revision": "R2",
-        "scope_notes": "Composed background readiness child of a real nested clone, with PHP Start recovery.",
+        "scope_notes": "Composed background readiness child of a real nested clone, with PHP Start recovery. On 2026-12-03, Nick accepted the passing component Swamp checks and Claude Opus 5.5 code approval as the proof basis for Fleet. The paired live nested-ZFS proof remains unrun because Shark has a Btrfs inner pool.",
         "status": "approved"
       },
       "family": "instance",
@@ -437,7 +435,7 @@
         "uses_orbit_nats": true
       },
       "kind": "instance.fleet",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-fleet-stock",
