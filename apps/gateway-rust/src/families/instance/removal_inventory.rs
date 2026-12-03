@@ -248,6 +248,12 @@ mod tests {
                 "create table route_targets(route_id integer, instance_id integer)",
                 "create table route_publication_holds(node_id integer primary key, operation_id integer, created_at text)",
                 "create table route_withdrawal_holds(node_id integer, operation_id integer)",
+                "create table operations(id integer primary key, target_id integer, node_id integer,
+                    input text, triggered_by text, state text, kind text, operation_version integer,
+                    target_type text, status text, started_at text, cancel_requested_at text,
+                    lock_key text, parent_operation_id integer)",
+                "create table operation_engine_steps(operation_id integer)",
+                "create table rust_firewall_starts(operation_id integer primary key)",
                 "create table instance_removals(id text primary key, requested_instance_id integer, requested_name text,
                     kind text, force integer, inventory_digest text, total integer, status text, current_step text,
                     native_intent text, created_at text, updated_at text, failed_step text, error_code text,
@@ -283,9 +289,23 @@ mod tests {
             let mut stale = input.clone();
             stale["members"][0]["route_id"] = Value::Null;
             assert!(record(&mut tx, &stale).await.is_err());
-            record(&mut tx, &input).await?;
+            let mut native = input.clone();
+            native.as_object_mut().unwrap().remove("route_engine");
+            native["direct_destroy"]["database"] = json!({"intent_id":17});
+            native["native_destroy"] = json!({"ssh_execution":{}});
+            native["run_budget_seconds"] = json!(150);
+            tx.query("insert into operations values
+                (9,41,3,?,null,'[]','instance.destroy',1,'instance','queued',null,null,'instance:41',null)")
+                .bind(native.to_string()).statement().await?;
+            use super::super::admission::{PreparedPlan, bind_prepared};
+            bind_prepared(&mut tx, 9, PreparedPlan::NativeDestroy, 150).await?;
+            assert!(bind_prepared(&mut tx, 9, PreparedPlan::NativeDestroy, 150).await.is_err());
+            assert_eq!(tx.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=9")
+                .scalar::<String>().await?.as_deref(), Some("operation-instance-destroy"));
+            assert_eq!(tx.query("select operation_id from rust_firewall_starts").scalar::<i64>().await?, Some(9));
             tx.rollback().await?;
             assert_eq!(db.query("select count(*) from instance_removals").scalar::<i64>().await?, Some(0));
+            assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
 
             let mut tx = db.begin().await?;
             record(&mut tx, &input).await?;

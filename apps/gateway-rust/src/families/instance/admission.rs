@@ -133,6 +133,7 @@ pub(crate) enum PreparedPlan<'a> {
     Destroy {
         steps: &'a [crate::route_engine::Step],
     },
+    NativeDestroy,
     Complete,
     Sleep,
     Wake,
@@ -164,7 +165,7 @@ pub(crate) async fn bind_prepared(
 
     let kind = match plan {
         PreparedPlan::Create { .. } => "instance.create",
-        PreparedPlan::Destroy { .. } => "instance.destroy",
+        PreparedPlan::Destroy { .. } | PreparedPlan::NativeDestroy => "instance.destroy",
         PreparedPlan::Complete => "instance.complete",
         PreparedPlan::Sleep => "instance.sleep",
         PreparedPlan::Wake => "instance.wake",
@@ -205,6 +206,37 @@ pub(crate) async fn bind_prepared(
         "budget_seconds":budget_seconds, "deadline_ms":deadline,
     });
     match plan {
+        PreparedPlan::NativeDestroy => {
+            if !metadata.is_empty()
+                || input["instance_id"] != row.target_id
+                || input["node_id"] != row.node_id
+                || !input["rust_destroy"].is_null()
+                || !input["native_destroy"]["ssh_execution"].is_object()
+                || !input["direct_destroy"]["database"]["intent_id"].is_i64()
+                || input["run_budget_seconds"] != budget_seconds
+            {
+                return Err(invalid());
+            }
+            // Inventory and the durable start commit with the Task Operation.
+            // The caller acquires the native publication/placement holds first.
+            let mut start = tx.begin().await?;
+            super::removal_inventory::record(&mut start, &input).await?;
+            crate::firewall_swamp::start(
+                &mut start,
+                operation,
+                row.node_id,
+                Some("operation-instance-destroy"),
+            )
+            .await?;
+            if crate::broadcast_stage::enabled() {
+                start
+                    .query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
+                    .bind(operation)
+                    .statement()
+                    .await?;
+            }
+            return start.commit().await;
+        }
         PreparedPlan::Create { steps } => {
             let rows = steps
                 .as_array()
