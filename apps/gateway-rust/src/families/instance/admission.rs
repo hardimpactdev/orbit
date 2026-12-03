@@ -343,6 +343,8 @@ pub(crate) async fn bind_prepared(
                     .ok_or_else(invalid)?
                     .clone();
                 metadata.insert("executor_native_swamp_start".into(), boot);
+            } else {
+                worker["refresh_conn_threads"] = json!(true);
             }
             route_engine::bind_steps(
                 tx,
@@ -418,6 +420,8 @@ mod tests {
                     .bind(id).bind(kind).bind(input.to_string()).statement().await?;
             }
             bind_prepared(&mut tx, 1, PreparedPlan::Sleep, 150).await?;
+            assert_eq!(tx.query("select json_extract(state,'$.engine.refresh_conn_threads') from operations where id=1")
+                .scalar::<i64>().await?, Some(1));
             assert!(bind_prepared(&mut tx, 1, PreparedPlan::Sleep, 150).await.is_err());
             let rows = json!([
                 {"name":"z","node":2,"action":"file.read","target":"2","after":[],"budget_ms":1000,"resend_ms":100,"mode":"output"},

@@ -298,7 +298,42 @@ struct Order {
     nonce: Nonce,
 }
 
+async fn refresh_queued_sleep(
+    id: i64,
+    conn: &impl crate::families::instance::sleep_admission::BeforeSleep,
+) {
+    use crate::families::instance::sleep_admission::refresh_before_hibernation;
+
+    // PHP-admitted sleeps already refreshed their threads before opening the admission transaction.
+    let instance = async {
+        gateway_db()?
+        .query("select o.target_id from operations o join operation_engine_steps s on s.operation_id=o.id and s.name='sleep'
+            where o.id=? and o.kind='instance.sleep' and o.target_type='instance'
+            and o.status='queued' and o.cancel_requested_at is null and s.status='pending' and s.sends=0
+            and o.lock_key='instance:' || o.target_id
+            and json_extract(o.state,'$.engine.owner')='rust'
+            and json_extract(o.state,'$.swamp_run_id')='engine-' || o.id
+            and json_extract(o.state,'$.engine.refresh_conn_threads')=1")
+        .bind(id).scalar::<i64>().await
+    }.await;
+    match instance {
+        Ok(Some(instance)) => refresh_before_hibernation(instance, conn).await,
+        Ok(None) => {}
+        Err(_) => tracing::warn!(
+            operation = id,
+            "Could not check the queued sleep for thread refresh"
+        ),
+    }
+}
+
 pub(super) async fn advance(power: Power, id: i64, deadline: bool) -> laravel::Result<()> {
+    if power == Power::Sleep && !deadline {
+        refresh_queued_sleep(
+            id,
+            &crate::families::instance::sleep_admission::ConnBeforeSleep,
+        )
+        .await;
+    }
     let (schedule, order) = {
         let _writer = engine::WRITER.lock().await;
         let mut tx = gateway_db()?.begin().await?;
@@ -610,6 +645,59 @@ fn correlated<'a>(
 )]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refreshes_only_an_unissued_rust_admission_and_leaves_the_store_writable()
+    -> laravel::Result<()> {
+        struct Refresh;
+        impl crate::families::instance::sleep_admission::BeforeSleep for Refresh {
+            async fn refresh_threads(&self, instance: i64) -> laravel::Result<()> {
+                let mut tx = gateway_db()?.begin().await?;
+                tx.query("insert into refreshed values (?)")
+                    .bind(instance)
+                    .statement()
+                    .await?;
+                tx.commit().await
+            }
+        }
+
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let application = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        application.scope(async || {
+            let db = gateway_db()?;
+            for sql in [
+                "create table operations (id integer primary key, target_id integer, kind text,
+                    target_type text, status text, cancel_requested_at text, lock_key text, state text)",
+                "create table operation_engine_steps (operation_id integer, name text, status text, sends integer)",
+                "create table refreshed(instance_id integer)",
+                r#"insert into operations values
+                    (1, 21, 'instance.sleep', 'instance', 'queued', null, 'instance:21',
+                        '{"swamp_run_id":"engine-1","engine":{"owner":"rust","refresh_conn_threads":true}}'),
+                    (2, 22, 'instance.sleep', 'instance', 'queued', null, 'instance:22',
+                        '{"swamp_run_id":"engine-2","engine":{"owner":"rust"}}'),
+                    (3, 23, 'instance.sleep', 'instance', 'queued', null, 'instance:23',
+                        '{"swamp_run_id":"engine-3","engine":{"owner":"rust","refresh_conn_threads":true}}')"#,
+                "insert into operation_engine_steps values (1,'sleep','pending',0),
+                    (2,'sleep','pending',0),(3,'sleep','pending',1)",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            for operation in [1, 2, 3] {
+                refresh_queued_sleep(operation, &Refresh).await;
+            }
+            assert_eq!(db.query("select count(*) from refreshed").scalar::<i64>().await?, Some(1));
+            assert_eq!(db.query("select instance_id from refreshed").scalar::<i64>().await?, Some(21));
+            Ok(())
+        }).await
+    }
 
     #[test]
     fn only_a_correlated_attempt_can_settle_the_fence() {
