@@ -1,16 +1,14 @@
 {
   "schema_version": 1,
   "family": "instance-shark",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-03T06:10:53Z",
-  "commit": "e2a1b4965354ed589eda45c528921eaeb70a063c",
-  "blocking_findings": [
-    "Wake's stopped-guest boot handoff was listed in proven scope without a Gateway regression test or paired live evidence. Add a Gateway handoff test and either prove the stopped boot live or exclude it and update the ledger stage."
-  ],
+  "reviewed_at": "2026-12-03T06:12:59Z",
+  "commit": "5104570ded73976590b9866241319d6cc9192390",
+  "blocking_findings": [],
   "notes": [
-    "The five paired Complete proofs passed review for the admitted R5 and composed R1 scope. The other reviewed operations had no blocking findings.",
-    "Fleet admission requires explicit opt-in. Component evidence passed review; the paired nested proof remains blocked on Shark's Btrfs/ZFS placement.",
-    "The review was read-only and its evidence and ledger scan found no keys, tokens or bearers."
+    "Read-only re-review resolved the sole Wake finding from e2a1b49653. The Gateway regression covers same-row lock and receipt preservation and one boot queue on replay. The reviewer did not rerun tests.",
+    "Approval covers ten proven operations, Wake in progress pending paired live stopped-guest boot evidence, and Fleet blocked on Shark nested-ZFS hardware with explicit opt-in admission and reviewed component evidence.",
+    "This verdict covers the revised Slice 1 ledger only. Release readiness and operations assigned to Slices 2 and 3 are outside its scope."
   ]
 }
