@@ -332,6 +332,10 @@ fn ensure_metadata(path: &Path, ids: crate::Ids) -> std::io::Result<u32> {
 /// `host.input_invalid` for a name, path, mode or member outside the admitted shape; `file.input_invalid` for a folder to
 /// remove without `recursive`; the source and blob failures of the content; `file.ensure_failed` for a failed `incus file`
 /// call or read-back, a link or another type than the one asked for, and a parent that is not a folder.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     if !objects(input, &[&["at"], &["at", "instance"], &["owner"], &["content"], &["content", "blob"], &["from_revision"]]) {
         return Err(invalid("at, owner, content and from_revision are objects"));
@@ -522,7 +526,9 @@ fn ensure_guest_link(
             let _ = fs::unlinkat(&parent, temporary.as_str(), AtFlags::empty());
         }
         result?;
-        if !points(target) || !stat()?.is_some_and(|entry| (entry.st_uid, entry.st_gid) == (ids.uid, ids.gid)) {
+        if !points(target)
+            || stat()?.is_none_or(|entry| (entry.st_uid, entry.st_gid) != (ids.uid, ids.gid))
+        {
             return Err(failed("guest link read-back differs".into()));
         }
     } else {

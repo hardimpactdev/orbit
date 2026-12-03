@@ -37,6 +37,10 @@ pub fn laravel_config_cache(system: &impl System, raw: &Value) -> Result<u32, Fa
     config_cache(system, raw, true)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn config_cache(system: &impl System, raw: &Value, refresh: bool) -> Result<u32, Failure> {
     let (body, at) = at::take(raw)?;
     let at = at.ok_or_else(|| invalid("a guest is required"))?;

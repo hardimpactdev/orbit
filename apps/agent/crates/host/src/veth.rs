@@ -48,6 +48,7 @@ pub struct PairIdentity {
 /// Verified state of one veth pair.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum VethPair {
     /// Neither endpoint is present.
     Absent,
@@ -60,6 +61,10 @@ pub enum VethPair {
 }
 
 #[derive(Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Match the signed wire field names"
+)]
 struct Link {
     ifname: String,
     ifindex: NonZeroU32,
@@ -81,6 +86,10 @@ struct LinkInfo {
 /// # Errors
 ///
 /// Invalid input, a changed bridge or namespace identity, a foreign endpoint, or failed convergence.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn veth_pair_ensure(system: &impl System, input: &Value) -> Result<VethPair, Failure> {
     let order: Input = object(input)?;
     if !valid_name(&order.host)
@@ -267,7 +276,7 @@ fn identify(
         _ => return Err(conflict()),
     };
     let owner = order.namespace.owner();
-    let owned = |link: &Link, endpoint: &str| {
+    let matches_owner = |link: &Link, endpoint: &str| {
         link.address.as_deref() == Some(&owned_mac(owner, endpoint, &link.ifname))
             && link.ifalias.as_deref().is_none_or(|alias| alias == owner)
             && link
@@ -281,8 +290,8 @@ fn identify(
     };
     if host.ifname != order.host
         || peer.ifname != order.peer
-        || !owned(host, "host")
-        || !owned(peer, "peer")
+        || !matches_owner(host, "host")
+        || !matches_owner(peer, "peer")
         || host.link_index != Some(peer.ifindex)
         || peer.link_index != Some(host.ifindex)
         || host
@@ -301,8 +310,8 @@ fn identify(
 }
 
 fn link(system: &impl System, args: &[&str], name: &str) -> Result<Option<Link>, Failure> {
-    let argv: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let output = system.exec(3, &argv, None).map_err(|_| failed())?;
+    let command_args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = system.exec(3, &command_args, None).map_err(|_| failed())?;
     if output.code == Some(1)
         && output.stdout.is_empty()
         && output.stderr == format!("Device \"{name}\" does not exist.\n").as_bytes()
@@ -321,8 +330,8 @@ fn link(system: &impl System, args: &[&str], name: &str) -> Result<Option<Link>,
 }
 
 fn run(system: &impl System, args: &[&str]) -> Result<(), Failure> {
-    let argv: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let output = system.exec(3, &argv, None).map_err(|_| failed())?;
+    let command_args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = system.exec(3, &command_args, None).map_err(|_| failed())?;
     if output.code == Some(0) {
         return Ok(());
     }
@@ -344,7 +353,7 @@ fn failed() -> Failure {
 mod tests {
     use super::*;
 
-    fn order(state: &str, from: Value) -> Input {
+    fn order(state: &str, from: &Value) -> Input {
         serde_json::from_value(json!({
             "host": "vh0", "peer": "vp0",
             "bridge": {"interface":"br0","address":"10.0.0.3","ifindex":42},
@@ -370,7 +379,7 @@ mod tests {
 
     #[test]
     fn veth_pair_recovers_an_owned_down_pair_and_requires_a_complete_pair() {
-        let requested = order("present", Value::Null);
+        let requested = order("present", &Value::Null);
         let (mut host, mut peer) = endpoints();
         host.ifalias = None;
         peer.ifalias = None;
@@ -396,7 +405,7 @@ mod tests {
 
     #[test]
     fn veth_pair_cleanup_is_idempotent_and_refuses_foreign_endpoints() {
-        let requested = order("absent", json!({"host_ifindex":10,"peer_ifindex":11}));
+        let requested = order("absent", &json!({"host_ifindex":10,"peer_ifindex":11}));
         let (mut host, mut peer) = endpoints();
         assert!(identify(&requested, Some(&host), Some(&peer))
             .expect("owned pair")
@@ -427,7 +436,7 @@ mod tests {
 
     #[test]
     fn veth_pair_refuses_replaced_indices_even_with_matching_owner_and_names() {
-        let mut requested = order("present", json!({"host_ifindex":8,"peer_ifindex":9}));
+        let mut requested = order("present", &json!({"host_ifindex":8,"peer_ifindex":9}));
         let (host, peer) = endpoints();
         assert!(identify(&requested, Some(&host), Some(&peer)).is_err());
         assert!(identify(&requested, None, None).is_err());

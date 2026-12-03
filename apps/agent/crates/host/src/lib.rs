@@ -723,8 +723,9 @@ impl System for NodeSystem {
             .map_err(|error| error.to_string())?;
         let read = |pipe: &mut dyn std::io::Read| -> Result<Vec<u8>, String> {
             let mut bytes = Vec::new();
-            pipe.take((limit as u64).saturating_add(1))
-                .read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+            pipe.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
             if bytes.len() > limit {
                 return Err("command output limit exceeded".to_owned());
             }

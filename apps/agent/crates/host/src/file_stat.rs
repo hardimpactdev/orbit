@@ -165,6 +165,10 @@ pub fn file_stat(system: &impl System, input: &serde_json::Value) -> Result<File
     })
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn guest_revision(
     system: &impl System,
     at: &crate::at::At,

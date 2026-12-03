@@ -52,6 +52,7 @@ struct Discard {
 /// Observed directory identity or absence under the admitted parent.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DirectoryRead {
     /// The parent exists and has no such entry.
     Absent,
@@ -300,6 +301,8 @@ fn mount(dir: &OwnedFd) -> Result<u64, Failure> {
 }
 
 fn erase_tree(parent: &OwnedFd, name: &OsStr, expected_mount: u64) -> Result<(), Failure> {
+    use std::os::unix::ffi::OsStrExt as _;
+
     let dir = open_dir(parent, name).map_err(failed)?;
     if mount(&dir)? != expected_mount {
         return Err(conflict());
@@ -310,7 +313,6 @@ fn erase_tree(parent: &OwnedFd, name: &OsStr, expected_mount: u64) -> Result<(),
         if matches!(name, b"." | b"..") {
             continue;
         }
-        use std::os::unix::ffi::OsStrExt as _;
         let name = OsStr::from_bytes(name);
         let stat = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(failed)?;
         if FileType::from_raw_mode(stat.st_mode).is_dir() {
@@ -338,6 +340,7 @@ mod tests {
     use super::*;
     use crate::NodeSystem;
     use serde_json::json;
+    use std::os::unix::fs::DirBuilderExt as _;
     use std::{fs, path::PathBuf};
 
     fn prepare() -> (tempfile::TempDir, NodeSystem, PathBuf, Value) {
@@ -449,7 +452,6 @@ mod tests {
 
         fs::remove_dir(&directory).expect("remove replacement");
         let mut builder = fs::DirBuilder::new();
-        use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700).create(&staging).expect("owned stage");
         fs::rename(&moved, staging.join("tree")).expect("simulate already claimed");
         assert_eq!(directory_discard(&system, &order), Ok(1));

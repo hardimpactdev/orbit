@@ -131,6 +131,9 @@ pub fn unit_executable_read(system: &impl System, input: &Value) -> Result<Strin
     .to_string())
 }
 
+// systemd's ExecStart property has signature a(sasbttttuii).
+type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+
 fn remaining(deadline: Instant) -> Result<Duration, Failure> {
     deadline
         .checked_duration_since(Instant::now())
@@ -252,8 +255,6 @@ pub fn unit_exec_start_read(_system: &impl System, input: &Value) -> Result<Stri
                     .await
                     .map_err(|_| failure("loaded service unavailable"))?;
 
-                // systemd's ExecStart property has signature a(sasbttttuii).
-                type Command = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
                 let commands: Vec<Command> = service
                     .get_property("ExecStart")
                     .await

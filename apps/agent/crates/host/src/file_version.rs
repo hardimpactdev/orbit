@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{bounded, invalid, parse, Failure, System, DIGEST};
 
-const OUTPUT_LIMIT: usize = 64 * 1024;
+const OUTPUT_LIMIT: u64 = 64 * 1024;
 const COMMAND: &str = "/usr/bin/systemd-run";
 
 #[derive(Deserialize)]
@@ -200,10 +200,8 @@ fn observe(seconds: u8, argv: &[String]) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 fn bounded_output(reader: impl io::Read) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
-    reader
-        .take(OUTPUT_LIMIT as u64 + 1)
-        .read_to_end(&mut output)?;
-    if output.len() > OUTPUT_LIMIT {
+    reader.take(OUTPUT_LIMIT + 1).read_to_end(&mut output)?;
+    if u64::try_from(output.len()).map_or(true, |length| length > OUTPUT_LIMIT) {
         return Err(io::Error::other("version output exceeded its bound"));
     }
     Ok(output)
@@ -284,7 +282,7 @@ mod tests {
 
     #[test]
     fn bounds_both_streams() {
-        assert!(bounded_output(io::repeat(b'x').take(OUTPUT_LIMIT as u64)).is_ok());
-        assert!(bounded_output(io::repeat(b'x').take(OUTPUT_LIMIT as u64 + 1)).is_err());
+        assert!(bounded_output(io::repeat(b'x').take(OUTPUT_LIMIT)).is_ok());
+        assert!(bounded_output(io::repeat(b'x').take(OUTPUT_LIMIT + 1)).is_err());
     }
 }

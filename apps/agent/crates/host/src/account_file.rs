@@ -163,14 +163,13 @@ pub(crate) fn ensure(
         Ok(observed)
             if observed.is_file()
                 && observed.uid() == uid
-                && observed.len() <= MAX_BYTES as u64 =>
+                && usize::try_from(observed.len()).is_ok_and(|length| length <= MAX_BYTES) =>
         {
             (Some(observed), false)
         }
         Ok(observed) if observed.is_symlink() => (None, true),
-        Ok(_) => return Err(failed()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, false),
-        Err(_) => return Err(failed()),
+        Ok(_) | Err(_) => return Err(failed()),
     };
     if let Some(old) = &before {
         if writer.digest(path)? == content.blob.sha256 && old.mode() & 0o7777 == mode {
@@ -244,12 +243,14 @@ mod tests {
             argv: &[String],
             stdin: Option<&[u8]>,
         ) -> Result<Exit, String> {
-            assert!(argv.starts_with(&crate::strings(&[
+            if !argv.starts_with(&crate::strings(&[
                 "/usr/sbin/runuser",
                 "-u",
                 "writer",
-                "--"
-            ])));
+                "--",
+            ])) {
+                return Err(format!("unexpected writer command: {argv:?}"));
+            }
             if self.refuse_group_change && argv[4] == "/usr/bin/chgrp" {
                 return Ok(Exit {
                     code: Some(1),
@@ -261,12 +262,16 @@ mod tests {
         }
 
         fn user(&self, name: &str) -> Result<u32, String> {
-            assert_eq!(name, "writer");
+            if name != "writer" {
+                return Err(format!("unexpected writer name: {name}"));
+            }
             Ok(rustix::process::getuid().as_raw())
         }
 
         fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
-            assert_eq!(digest, sha256(b"replacement"));
+            if digest != sha256(b"replacement") {
+                return Err(format!("unexpected fixture digest: {digest}"));
+            }
             Ok(b"replacement".to_vec())
         }
     }

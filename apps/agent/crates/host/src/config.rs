@@ -89,6 +89,10 @@ struct LinkPrior {
 }
 
 impl LinkPrior {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
     fn replace(&self, system: &impl System, reverse: bool) -> Result<u32, Failure> {
         let (before, after) = if reverse { (&self.after, &self.before) } else { (&self.before, &self.after) };
         crate::conditional::replace_link_locked(system, &self.path, after, self.uid, self.gid, &sha256(before.as_bytes()))
@@ -206,6 +210,10 @@ fn bound_detail(detail: &str) -> String {
 /// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`.
 /// The configuration-set form restores the prior state on failure. Staged Caddy publication can
 /// also return `config.verify_failed` if the promoted revision changes across reload.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     if let Some(publication) = input.get("caddy_publication") {
         if input.as_object().is_none_or(|fields| fields.len() != 1) {

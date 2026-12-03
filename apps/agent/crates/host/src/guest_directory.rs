@@ -58,7 +58,8 @@ pub(crate) fn copy(system: &impl System, at: &At, input: Copy) -> Result<u32, Fa
             "a named guest directory entry changed",
         )
     };
-    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(5), argv);
+    let query =
+        |command_args: &[String]| At::query_local(system, Duration::from_secs(5), command_args);
     let guest = at.guest_with(system, query).map_err(|_| failed())?;
     let observe = |path| {
         guest
@@ -99,11 +100,11 @@ pub(crate) fn copy(system: &impl System, at: &At, input: Copy) -> Result<u32, Fa
         &path,
     ]);
     let limit = Duration::from_secs(45);
-    let argv = at.exec_local(limit, &args);
+    let command_args = at.exec_local(limit, &args);
     let still = || at.still_with(&guest, query).map_err(|_| failed());
     still()?;
     let output = system
-        .exec_bounded(47, &argv, 4 * 1024)
+        .exec_bounded(47, &command_args, 4 * 1024)
         .map_err(|_| failed())?;
     if output.code != Some(0) {
         return Err(failed());
@@ -115,6 +116,10 @@ pub(crate) fn copy(system: &impl System, at: &At, input: Copy) -> Result<u32, Fa
     Ok(1)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u32, Failure> {
     let Publish {
         path,
@@ -152,7 +157,8 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
             "a named guest directory entry changed",
         )
     };
-    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(5), argv);
+    let query =
+        |command_args: &[String]| At::query_local(system, Duration::from_secs(5), command_args);
     let guest = at.guest_with(system, query).map_err(|_| failed())?;
     let folder = guest
         .folder(parent)
@@ -224,9 +230,9 @@ pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u
         &staged,
         &path,
     ]);
-    let argv = at.exec_local(Duration::from_secs(5), &args);
+    let command_args = at.exec_local(Duration::from_secs(5), &args);
     if system
-        .exec_bounded(7, &argv, 4 * 1024)
+        .exec_bounded(7, &command_args, 4 * 1024)
         .map_err(|_| failed())?
         .code
         != Some(0)

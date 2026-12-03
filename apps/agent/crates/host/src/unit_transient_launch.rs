@@ -90,6 +90,10 @@ pub fn transient_exec_identity(
 ///
 /// Invalid input, a changed host/account or profile, invalid protected input, an unwritable journal note, or a manager
 /// submission whose outcome could not be confirmed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn transient_exec_start(
     system: &impl System,
     order: &VerifiedOrder,

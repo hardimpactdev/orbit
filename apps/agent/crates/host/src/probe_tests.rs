@@ -1010,7 +1010,7 @@ fn status_modes_match_only_completed_http_answers() {
             "host.input_invalid"
         );
     }
-    assert!(script.curls().is_empty());
+    assert_eq!(script.curls(), Vec::<Vec<String>>::new());
 }
 
 #[test]

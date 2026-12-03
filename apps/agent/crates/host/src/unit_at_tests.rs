@@ -82,6 +82,10 @@ impl Guest {
     }
 
     /// Answers one call: `incus query` of the state, `systemctl` inside the instance through `incus exec`, or on the Node.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep validation, execution, and settlement of this primitive together"
+    )]
     fn answer(&self, limit: Duration, argv: &[String]) -> Exit {
         self.calls.borrow_mut().push((limit, argv.to_vec()));
         let verb = if argv.get(1).map(String::as_str) == Some("query") {
@@ -219,7 +223,7 @@ fn manager_refuses_a_stopped_guest_or_an_implicit_guest_reload() {
     system.calls.borrow_mut().clear();
     input.as_object_mut().unwrap().remove("force");
     assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "host.input_invalid");
-    assert!(system.argvs().is_empty());
+    assert_eq!(system.argvs(), Vec::<Vec<String>>::new());
 }
 
 #[test]
@@ -235,7 +239,7 @@ fn unit_diagnostics_reads_the_five_properties_only_in_the_guest() {
     system.calls.borrow_mut().clear();
     input.as_object_mut().unwrap().remove("at");
     assert_eq!(unit_read(&system, &input).unwrap_err().code, "host.input_invalid");
-    assert!(system.argvs().is_empty());
+    assert_eq!(system.argvs(), Vec::<Vec<String>>::new());
 }
 
 impl System for Guest {

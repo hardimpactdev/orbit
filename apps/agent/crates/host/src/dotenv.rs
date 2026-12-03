@@ -195,16 +195,19 @@ pub fn dotenv_ensure_report(system: &impl System, raw: &Value) -> Result<Value, 
     let guest = at.guest_with(system, query).map_err(|_| failed())?;
     let still = || at.still_with(&guest, query).map_err(|_| failed());
     let (parent, leaf) = crate::guest::split(&input.path).ok_or_else(failed)?;
-    let entry = guest.entry_across_mounts(&input.path).map_err(|_| failed())?;
-    let regular = match entry {
-        Some(entry) => {
-            let stat = rustix::fs::fstat(&entry).map_err(|_| failed())?;
-            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
-        }
-        None => {
-            still()?;
-            return if input.literal_exchange.is_some() { Ok(json!({"status": "not_present"})) } else { Err(failed()) };
-        }
+    let entry = guest
+        .entry_across_mounts(&input.path)
+        .map_err(|_| failed())?;
+    let regular = if let Some(entry) = entry {
+        let stat = rustix::fs::fstat(&entry).map_err(|_| failed())?;
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+    } else {
+        still()?;
+        return if input.literal_exchange.is_some() {
+            Ok(json!({"status": "not_present"}))
+        } else {
+            Err(failed())
+        };
     };
     if !regular {
         still()?;
@@ -738,7 +741,7 @@ fn edited_keys(data: &[u8], values: &[Pair], changes: &mut KeyChanges) -> Result
         if let Some(span) = spans.iter().find(|span| span.start != span.end) {
             return Err(format!("line {}", span.start + 1));
         }
-        let mut changed = false;
+        let mut replaced = false;
         for span in spans {
             let mut next = Vec::new();
             if span.start == 0 && lines[0].starts_with(BOM) {
@@ -750,10 +753,10 @@ fn edited_keys(data: &[u8], values: &[Pair], changes: &mut KeyChanges) -> Result
             }
             if lines[span.start] != next {
                 lines[span.start] = next;
-                changed = true;
+                replaced = true;
             }
         }
-        if changed {
+        if replaced {
             changes.written.push(pair.key.clone());
         } else {
             changes.unchanged.push(pair.key.clone());
@@ -811,6 +814,10 @@ fn literal_edit(data: &[u8], input: &LiteralExchange) -> (Option<Vec<u8>>, Value
     (Some(lines.join(&b'\n')), json!({"status": "changed", "lines": numbers}))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
 fn simple_prefix(raw: &[u8], first: bool) -> bool {
     static ASSIGNMENT: LazyLock<regex::bytes::Regex> = LazyLock::new(||
         regex::bytes::Regex::new(r"(?-u)^[A-Za-z_][A-Za-z0-9_.]*=(.*)$").expect("dotenv prefix assignment"));

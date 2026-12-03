@@ -54,9 +54,16 @@ pub fn nft_chain_read(system: &impl System, input: &Value) -> Result<Value, Fail
     let args = strings(&[
         "/usr/sbin/nft", "--numeric", "--numeric-priority", "list", "chain", "inet", &input.table, &input.chain,
     ]);
-    let failed = || Failure::new("nft.chain_read_failed", "guest nftables chain could not be read");
-    let argv = input.at.exec_local(Duration::from_secs(5), &args);
-    let result = system.exec_bounded(5, &argv, 16 * 1024).map_err(|_| failed())?;
+    let failed = || {
+        Failure::new(
+            "nft.chain_read_failed",
+            "guest nftables chain could not be read",
+        )
+    };
+    let command_args = input.at.exec_local(Duration::from_secs(5), &args);
+    let result = system
+        .exec_bounded(5, &command_args, 16 * 1024)
+        .map_err(|_| failed())?;
     if result.code != Some(0) || !result.stdout.ends_with(b"}\n") {
         return Err(failed());
     }

@@ -153,8 +153,10 @@ impl System for Box {
     }
 
     fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        if argv.last().map(String::as_str) == Some("http://127.0.0.1:8080/api/auth/session") {
-            assert_eq!(stdin, Some(b"Authorization: Bearer disposable-session-token\n".as_slice()));
+        if argv.last().map(String::as_str) == Some("http://127.0.0.1:8080/api/auth/session")
+            && stdin != Some(b"Authorization: Bearer disposable-session-token\n".as_slice())
+        {
+            return Err("wrong session authorization input".to_owned());
         }
         let command = self.command.ok_or_else(|| format!("no incus exec call may run: {argv:?}"))?;
         self.calls.borrow_mut().push(argv.to_vec());
@@ -689,12 +691,20 @@ fn guest_archive_publication_replaces_only_an_admitted_empty_workspace() {
 #[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
-        assert_eq!(
-            argv.get(4..10),
-            Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
-        );
-        assert_eq!(argv.get(11).map(String::as_str), Some("local:copy-1"));
-        assert!(argv.ends_with(&strings(&["/usr/bin/mv", "--no-copy", "-T", "--", "/srv/pending", "/srv/current"])));
+        if argv.get(4..10)
+            != Some(strings(&["--user", "1000", "--group", "1001", "--cwd", "/"]).as_slice())
+            || argv.get(11).map(String::as_str) != Some("local:copy-1")
+            || !argv.ends_with(&strings(&[
+                "/usr/bin/mv",
+                "--no-copy",
+                "-T",
+                "--",
+                "/srv/pending",
+                "/srv/current",
+            ]))
+        {
+            return Err(format!("unexpected guest move: {argv:?}"));
+        }
         std::fs::rename(guest.guest("/srv/pending"), guest.guest("/srv/current"))
             .map_err(|error| error.to_string())?;
         Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
@@ -730,9 +740,14 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     const TOKEN: &str = "disposable-session-token";
     fn conn(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         if argv.iter().any(|arg| arg == "/usr/bin/curl") {
-            assert!(argv.iter().any(|arg| arg == "@-"));
-            assert!(argv.iter().all(|arg| !arg.contains(TOKEN) && arg != "--disable-stdin"));
-            assert_eq!(argv.last().map(String::as_str), Some("http://127.0.0.1:8080/api/auth/session"));
+            if !argv.iter().any(|arg| arg == "@-")
+                || argv
+                    .iter()
+                    .any(|arg| arg.contains(TOKEN) || arg == "--disable-stdin")
+                || argv.last().map(String::as_str) != Some("http://127.0.0.1:8080/api/auth/session")
+            {
+                return Err("unexpected guest session probe".to_owned());
+            }
             let body = json!({"authenticated": guest.invocation.get() != 4,
                 "expiresAt": "2026-12-02T15:12:05.038Z", "scopes": ["access:read"]});
             return Ok(Exit { code: Some(0), stdout: body.to_string().into_bytes(), stderr: Vec::new() });
@@ -860,7 +875,7 @@ fn stopped_guest_links_and_inventory_use_only_file_api() {
     let mut guest = Box::new();
     guest.status = "Stopped";
     guest.command = Some(command);
-    std::fs::create_dir(&guest.path("/tmp")).expect("scratch directory");
+    std::fs::create_dir(guest.path("/tmp")).expect("scratch directory");
     let mut input = json!({"at":at(),"state":"link","path":"/srv/link","target":"../not-followed"});
     assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
     assert_eq!(crate::file_ensure(&guest, &input), Ok(0));

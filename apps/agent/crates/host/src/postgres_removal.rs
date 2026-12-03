@@ -383,8 +383,10 @@ fn remove_before_database(
             note(&json!(binding)).map_err(|_| Failure::new(
                 "postgres.record_failed", "the drop intent could not be journaled"))?;
             run.check()?;
-            client.simple_query(&format!(r#"DROP ROLE "{}""#, input.owner))
-                .await.map_err(drop_error)?;
+            client
+                .simple_query(&format!(r#"DROP ROLE "{}""#, input.owner))
+                .await
+                .map_err(|error| drop_error(&error))?;
         }
         if let Some(oid) = binding.role_oid {
             if present(&client, Resource::Role, oid).await? {
@@ -399,6 +401,10 @@ fn remove_before_database(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 fn remove(
     order: &VerifiedOrder,
     key: &Path,
@@ -479,12 +485,14 @@ fn remove(
                 )
             })?;
             run.check()?;
-            match fence {
-                Some(fence) => drop_fenced(&client, &run, &input, identity, fence).await?,
-                None => {
-                    let sql = format!(r#"DROP ROLE "{}""#, input.owner);
-                    client.simple_query(&sql).await.map_err(drop_error)?;
-                }
+            if let Some(fence) = fence {
+                drop_fenced(&client, &run, &input, identity, fence).await?;
+            } else {
+                let sql = format!(r#"DROP ROLE "{}""#, input.owner);
+                client
+                    .simple_query(&sql)
+                    .await
+                    .map_err(|error| drop_error(&error))?;
             }
         } else if observed.is_some() || !(recovery || input.confirm_role_absence) {
             return Err(stale());
@@ -515,7 +523,7 @@ fn remove(
     })
 }
 
-fn drop_error(error: tokio_postgres::Error) -> Failure {
+fn drop_error(error: &tokio_postgres::Error) -> Failure {
     match error.code() {
         Some(&SqlState::OBJECT_IN_USE | &SqlState::DEPENDENT_OBJECTS_STILL_EXIST) => in_use(),
         _ => query_failed(),
@@ -575,7 +583,10 @@ async fn drop_fenced(
         run.check()?;
         // DROP DATABASE is one top-level statement and PostgreSQL independently refuses active sessions.
         let sql = format!(r#"DROP DATABASE "{}""#, input.database);
-        client.simple_query(&sql).await.map_err(drop_error)?;
+        client
+            .simple_query(&sql)
+            .await
+            .map_err(|error| drop_error(&error))?;
         Ok(())
     }
     .await;
