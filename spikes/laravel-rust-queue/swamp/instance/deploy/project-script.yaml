@@ -1,0 +1,140 @@
+id: 4a8ba266-e9c4-406e-9f4b-d347c212c856
+name: instance-deploy-project-script
+description: Execute one admitted development checkout script as its checkout account.
+autoContinue: false
+queueTimeout: 30
+vaults: [orbit-control-inputs]
+inputs:
+  type: object
+  additionalProperties: false
+  required: [operation_id, node_id, kind, worktree, repository_commit, account, ssh_execution, script, timeout_seconds]
+  properties:
+    operation_id: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+    node_id: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+    kind: {type: string, enum: [instance.deploy]}
+    worktree: {type: string, pattern: '^/[^\r\n]+$', maxLength: 4096}
+    repository_commit: {type: string, pattern: '^[a-f0-9]{40}$'}
+    timeout_seconds: {type: integer, minimum: 1, maximum: 5400}
+    account:
+      type: object
+      additionalProperties: false
+      required: [name, uid, gid, home]
+      properties:
+        name: {type: string, pattern: '^[a-z_][a-z0-9_-]{0,63}$'}
+        uid: {type: integer, minimum: 1, maximum: 4294967294}
+        gid: {type: integer, minimum: 1, maximum: 4294967294}
+        home: {type: string, pattern: '^/[^\r\n]+$', maxLength: 4096}
+    ssh_execution: {type: object}
+    script:
+      type: object
+      additionalProperties: false
+      required: [vault, key]
+      properties:
+        vault: {type: string, enum: [orbit-control-inputs]}
+        key: {type: string, pattern: '^instance-deploy-operation-[1-9][0-9]{0,18}-step-0$'}
+jobs:
+- name: project-script
+  labels: {role: swamp}
+  steps:
+  - name: check-script-owner
+    task:
+      type: assert
+      severity: high
+      message: The private script must belong to this deployment.
+      expr: 'inputs.script.key == "instance-deploy-operation-" + inputs.operation_id + "-step-0"'
+  - name: run-script
+    writes: true
+    dependsOn: [{step: check-script-owner, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/ssh'
+      behaviorName: ${{ "instance-deploy-script-" + inputs.node_id + "-" + inputs.operation_id }}
+      methodName: exec
+      globalArgs:
+        name: ${{ "instance-deploy-script-" + inputs.node_id + "-" + inputs.operation_id }}
+        transport:
+          kind: ssh
+          user: ${{ inputs.ssh_execution.target.user }}
+          port: ${{ inputs.ssh_execution.target.port }}
+          identityFile: ${{ inputs.ssh_execution.identity_file }}
+        hosts:
+        - name: target
+          address: ${{ inputs.ssh_execution.target.host }}
+          transport: {hostKeys: '${{ inputs.ssh_execution.target.host_keys }}'}
+      inputs:
+        hosts: name:target
+        timeoutSec: ${{ inputs.timeout_seconds + 20 }}
+        stdin: ${{ vault.get(inputs.script.vault, inputs.script.key) }}
+        argv:
+        - /bin/bash
+        - --noprofile
+        - --norc
+        - -c
+        - |
+          set -eu
+          exec 2>/dev/null
+          umask 077
+          worktree=$1 commit=$2 account=$3 uid=$4 gid=$5 home=$6 operation=$7 budget=$8
+          [[ $(/usr/bin/id -u) == "$uid" && $(/usr/bin/id -g) == "$gid" ]]
+          [[ $(/usr/bin/id -un) == "$account" ]]
+          IFS=: read -r name _ owned_uid owned_gid _ owned_home _ < <(/usr/bin/getent passwd "$account")
+          [[ $name == "$account" && $owned_uid == "$uid" && $owned_gid == "$gid" && $owned_home == "$home" ]]
+
+          exec 9< "$worktree"
+          locked=0
+          /usr/bin/flock --nonblock --conflict-exit-code 73 9 || locked=$?
+          if ((locked == 73)); then
+              printf '{"exit_code":73}\n'
+              exit 0
+          fi
+          ((locked == 0))
+          cd -P -- "$worktree"
+          [[ $(pwd -P) == "$worktree" ]]
+          [[ $(/usr/bin/stat -Lc '%d:%i' /proc/self/fd/9) == "$(/usr/bin/stat -Lc '%d:%i' .)" ]]
+          git_read() {
+              /usr/bin/env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/git --no-replace-objects "$@" 9<&-
+          }
+          [[ $(git_read rev-parse --show-toplevel) == "$worktree" ]]
+          [[ $(git_read rev-parse --verify HEAD) == "$commit" ]]
+          gitdir=$(git_read rev-parse --absolute-git-dir)
+          claims="$gitdir/orbit-deploy-script"
+          [[ ! -L $claims ]]
+          /usr/bin/mkdir -p -- "$claims"
+          [[ -d $claims && -O $claims ]]
+          claim="$claims/$operation-$commit"
+          if ! /usr/bin/mkdir -- "$claim"; then
+              [[ -d $claim && ! -L $claim && -O $claim ]] || exit 74
+              [[ -f $claim/result && ! -L $claim/result ]] || exit 74
+              IFS= read -r saved <"$claim/result" || exit 74
+              [[ $saved =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((saved <= 255)) || exit 74
+              printf '{"exit_code":%d}\n' "$saved"
+              exit 0
+          fi
+          /usr/bin/sync -f "$claims"
+
+          # Hold the script in an unlinked, private file. The child sees empty stdin as in native Deploy.
+          source_file=$(/usr/bin/mktemp)
+          trap '/usr/bin/rm -f -- "$source_file"' EXIT
+          exec 8<> "$source_file"
+          /usr/bin/rm -- "$source_file"
+          trap - EXIT
+          printf 'BASH_ARGV0=/bin/bash\n' >&8
+          /usr/bin/cat >&8
+          result=0
+          /usr/bin/env -i -C "$worktree" HOME="$home" USER="$account" LOGNAME="$account" \
+              PATH=/usr/local/bin:/usr/bin:/bin VP_HOME= ORBIT_SEED_PATH="$worktree" ORBIT_SEED_COMMIT="$commit" \
+              /usr/bin/timeout --kill-after=5 "$budget" /bin/bash --noprofile --norc -eu /proc/self/fd/8 \
+              </dev/null >/dev/null 2>&1 9<&- || result=$?
+          printf '%d\n' "$result" >"$claim/result.next"
+          /usr/bin/mv -T -- "$claim/result.next" "$claim/result"
+          /usr/bin/sync -f "$claim"
+          printf '{"exit_code":%d}\n' "$result"
+        - bash
+        - ${{ inputs.worktree }}
+        - ${{ inputs.repository_commit }}
+        - ${{ inputs.account.name }}
+        - ${{ string(inputs.account.uid) }}
+        - ${{ string(inputs.account.gid) }}
+        - ${{ inputs.account.home }}
+        - ${{ inputs.operation_id }}
+        - ${{ string(inputs.timeout_seconds) }}
