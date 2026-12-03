@@ -522,13 +522,16 @@ final class RoutePublicationHolds
         $nodes = self::nodes($operation);
         $deadline = microtime(true) + $waitSeconds;
         while ($nodes !== []) {
-            // A call repeated after a lost answer finds its own hold: renew it, whoever waits.
+            // Registration commits its Route at terminal projection. Its publisher must keep ownership until then.
+            $lease = $operation->kind === 'instance.register' && isset($operation->input['route_create'])
+                ? null : now()->addSeconds(self::LeaseSeconds);
+            // A call repeated after a lost answer finds its own hold, whoever waits.
             if ($this->holdsAll($operation->id, $nodes)) {
-                DB::table('route_publication_holds')->where('operation_id', $operation->id)->whereIn('node_id', $nodes)->update(['lease_until' => now()->addSeconds(self::LeaseSeconds)]);
+                DB::table('route_publication_holds')->where('operation_id', $operation->id)->whereIn('node_id', $nodes)->update(['lease_until' => $lease]);
 
                 return $nodes;
             }
-            if (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes, now()->addSeconds(self::LeaseSeconds))) {
+            if (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes, $lease)) {
                 return $nodes;
             }
             if (microtime(true) >= $deadline) {
@@ -588,7 +591,7 @@ final class RoutePublicationHolds
     /** @param list<int> $nodes */
     private function holdsAll(int $operationId, array $nodes): bool
     {
-        return DB::table('route_publication_holds')->where('operation_id', $operationId)->whereIn('node_id', $nodes)->whereNotNull('lease_until')->count() === count($nodes);
+        return DB::table('route_publication_holds')->where('operation_id', $operationId)->whereIn('node_id', $nodes)->count() === count($nodes);
     }
 
     /** @param list<int> $nodes */

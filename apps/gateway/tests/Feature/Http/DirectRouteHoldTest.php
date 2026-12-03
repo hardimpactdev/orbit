@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\Caddy\Build\CaddyListenerRule;
@@ -123,13 +124,19 @@ it('refreshes the registration Caddyfile with the sites published during setup a
     $admitted = $input['route_create'];
     expect($admitted['caddy'][0]['content'])->toContain('registration.bench.test')->not->toContain('sibling.bench.test', 'extension.test');
 
+    $nextRoute = $create('next', false);
+    $nextInput = app(NativeRouteAdmission::class)->capture('route.create', $nextRoute, ['mode' => 'converge'], $node->id,
+        preserveEnvironment: true, preparedWorkloads: true);
+    $next = hold_operation($node, 'instance.register', [$node->id]);
+    $next->update(['input' => ['route_id' => $nextRoute->id, ...$nextInput]]);
     $create('sibling', true);
     $extension = Mockery::mock(ContributedCaddySiteSource::class);
     app()->instance('test.caddy.extension', $extension);
     app()->tag('test.caddy.extension', ContributedCaddySiteSource::class);
     $extension->shouldReceive('order')->andReturn(100);
-    $extension->shouldReceive('sites')->once()->andReturnUsing(function (Node $held) use ($operation): array {
-        expect(DB::table('route_publication_holds')->where('node_id', $held->id)->value('operation_id'))->toBe($operation->id);
+    $owners = [$operation->id, $next->id];
+    $extension->shouldReceive('sites')->twice()->andReturnUsing(function (Node $held) use (&$owners): array {
+        expect(DB::table('route_publication_holds')->where('node_id', $held->id)->value('operation_id'))->toBe(array_shift($owners));
 
         return [new CaddySite('extension', 'extension.test', CaddyListenerRule::Shared, ['extension.test'], 443, 'extension.test { respond 204 }')];
     });
@@ -144,4 +151,15 @@ it('refreshes the registration Caddyfile with the sites published during setup a
     $expected = $operation->fresh()->input['route_create'];
     $expected['caddy'][0]['content'] = $fresh['caddy'][0]['content'];
     expect($fresh)->toBe($expected);
+
+    $this->travel(301)->seconds();
+    app(RoutePublicationHolds::class)->sweep();
+    hold_call($swamp, $next, 'hold')->assertStatus(423);
+
+    $route->targets()->firstOrFail()->instance->update(['status' => 'active']);
+    $route->update(['status' => 'active', 'sites_published' => true]);
+    $operation->update(['status' => OperationStatus::Succeeded, 'finished_at' => now()]);
+    app(RoutePublicationHolds::class)->sweep();
+    $nextPlan = hold_call($swamp, $next, 'hold')->assertOk()->json('data.route');
+    expect($nextPlan['caddy'][0]['content'])->toContain('registration.bench.test', 'next.bench.test');
 });

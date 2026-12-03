@@ -390,7 +390,7 @@ An engine-run `route.update` or `route.destroy` and any other Route write never 
 
 A timed-out write whose run is not proven stopped counts as writing its Nodes until it settles. An Ingress or Router move (`node.role_relocate`, `cluster.router_set`, `cluster.router_unset`) and an Instance registration (`instance.register`) learn their Nodes only at their step, so they and an engine-run update refuse each other fleet-wide.
 
-For `instance.register`, the hold response carries the admitted Route plan with fresh whole Caddyfiles for the serving Nodes. Each file includes the current catalog of Routes, roles and extension sites plus the registration's prepared Route.
+For `instance.register`, the hold response carries the admitted Route plan with fresh whole Caddyfiles for the serving Nodes. Each file includes the current catalog of Routes, roles and extension sites plus the registration's prepared Route. The registration keeps its hold through terminal projection so the next publisher sees the committed Route.
 
 On each Node, shared withdrawals and container clone site publications acquire `/etc/caddy/.orbit-publish.lock` and `/run/lock/orbit-dnsmasq.lock` (30-second wait; `caddy.publish_busy` / `dns.publish_busy`), validate candidates (`caddy validate`, `php-fpm -t`, `dnsmasq --test`), back up previous files to `/var/lib/orbit/route-previous/`, verify no foreign block changed (`route.withdraw_foreign_change` / `route.publish_foreign_change` / `route.live_changed`), and reload services atomically.
 
