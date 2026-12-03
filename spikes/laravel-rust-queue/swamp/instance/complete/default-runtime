@@ -253,20 +253,31 @@ fi
 if [[ $phase == reserve || $phase == finalize ]]; then
     [[ -f $base/finalize ]]
     iid=$(( $(cat "$base/high-id") + 1 ))
+    finalize_request() {
+        local response=$1 status
+        shift
+        status=$(curl --noproxy '*' -sS --max-time 10 --interface 127.0.0.3 \
+            -H 'Accept: application/json' -H 'Content-Type: application/json' \
+            -w '%{http_code}' -o "$response" "$@")
+        if [[ $status != 202 ]]; then
+            python3 -c 'import json,re,sys; d=json.load(sys.stdin); e=d.get("error", {}); code=e.get("code", "") if isinstance(e, dict) else ""; print("Finalize API", sys.argv[1], code if re.fullmatch(r"[a-z0-9_.]+", code) else "unavailable", file=sys.stderr)' "$status" <"$response"
+            return 1
+        fi
+    }
     if [[ $phase == reserve ]]; then
         fixture_php capabilities
         project=$(field project_id <"$base/admitted.json")
         [[ $project =~ ^[1-9][0-9]*$ ]]
-        api --interface 127.0.0.3 -H 'Content-Type: application/json' -d '{}' \
-            "http://127.0.0.1:18431/api/v1/conn/projects/$project/reservations" >"$base/reserve-response.json"
+        finalize_request "$base/reserve-response.json" -d '{}' \
+            "http://127.0.0.1:18431/api/v1/conn/projects/$project/reservations"
         reservation=$(python3 -c 'import json,re,sys; d=json.load(sys.stdin)["data"]; assert d["instance_id"]==int(sys.argv[1]) and re.fullmatch(r"[a-f0-9-]{36}",d["id"]); print(d["id"])' "$iid" <"$base/reserve-response.json")
         printf '%s\n' "$reservation" >"$base/reservation"
         ao=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["create_operation_id"])' <"$base/reserve-response.json")
     else
         reservation=$(cat "$base/reservation")
         [[ $reservation =~ ^[a-f0-9-]{36}$ ]]
-        api --interface 127.0.0.3 -H 'Content-Type: application/json' -H "Idempotency-Key: mig-$fixture-finalize" \
-            -d '{"name":"finalize-proof"}' "http://127.0.0.1:18431/api/v1/conn/reservations/$reservation/finalize" >"$base/finalize-response.json"
+        finalize_request "$base/finalize-response.json" -H "Idempotency-Key: mig-$fixture-finalize" \
+            -d '{"name":"finalize-proof"}' "http://127.0.0.1:18431/api/v1/conn/reservations/$reservation/finalize"
         ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.finalize" and d["target_id"]==int(sys.argv[1]); print(d["id"])' "$iid" <"$base/finalize-response.json")
     fi
 elif [[ $phase == create ]]; then
