@@ -26,8 +26,8 @@ pub fn stop(system: &impl System, input: &Value) -> Result<u32, Failure> {
     }
     let incus = Incus { system, code: "instance.stop_failed" };
     let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
-    let running = || incus.query(&url).map(|copy| copy.is_some_and(|copy| copy["status"] == "Running"));
-    if !running()? {
+    let read = || incus.query(&url);
+    if !read()?.is_some_and(|copy| copy["status"] == "Running") {
         return Ok(0);
     }
     let run = |seconds, flags: &[&str]| {
@@ -36,8 +36,14 @@ pub fn stop(system: &impl System, input: &Value) -> Result<u32, Failure> {
             .map(str::to_owned).collect::<Vec<_>>();
         system.run_for(Duration::from_secs(seconds), &argv, None)
     };
-    if run(32, &["--timeout", "30"]).is_err() && running()? {
-        run(15, &["--force"]).map_err(|detail| Failure::new(incus.code, format!("forced stop failed: {detail}")))?;
+    if let Err(detail) = run(32, &["--timeout", "30"]) {
+        match read()?.as_ref().and_then(|copy| copy["status"].as_str()) {
+            None | Some("Stopped") => {}
+            Some("Running" | "Stopping") => {
+                run(15, &["--force"]).map_err(|detail| Failure::new(incus.code, format!("forced stop failed: {detail}")))?;
+            }
+            _ => return Err(Failure::new(incus.code, format!("graceful stop failed: {detail}"))),
+        }
     }
     Ok(1)
 }

@@ -624,7 +624,7 @@ fn change(incus: &NodeSystem, input: &Input, change: Change) -> Result<(), Failu
         let instance_url = format!("/1.0/instances/{}?project={}", input.name, input.project);
         match read(incus, &instance_url)? {
             Some(instance) if instance.status == "Stopped" => return Ok(()),
-            Some(instance) if !instance.ephemeral && instance.status == "Running" => {
+            Some(instance) if !instance.ephemeral && matches!(instance.status.as_str(), "Running" | "Stopping") => {
                 return change_state(incus, &url, "stop", true);
             }
             _ => return Err(Failure::new(API_FAILED, format!("{url}: graceful shutdown failed and force is unsafe"))),
