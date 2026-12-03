@@ -9,7 +9,7 @@ export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh"
 cd "$base/repo"
-if [[ $owner == stock-php ]]; then
+if [[ $owner == stock-php || -f $base/native-candidate ]]; then
     swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
     cp "$base/stock-swamp/workflows/"workflow-*.yaml workflows/
     cp -a "$base/stock-swamp/extensions" .

@@ -62,6 +62,8 @@ issue_fixture_leaf() {
 issue_fixture_leaf gateway.orbit /etc/caddy/orbit-cert-current/gateway.key /etc/caddy/orbit-cert-current/gateway.pem 1
 install -d -o root -g caddy -m 0750 /etc/caddy/orbit-analytics-cert-current
 issue_fixture_leaf analytics.orbit /etc/caddy/orbit-analytics-cert-current/analytics.key /etc/caddy/orbit-analytics-cert-current/analytics.pem 2
+install -d -o root -g caddy -m 0750 /etc/caddy/orbit-ai-router-cert-current
+issue_fixture_leaf collector.ai-router.orbit /etc/caddy/orbit-ai-router-cert-current/ai_router.key /etc/caddy/orbit-ai-router-cert-current/ai_router.pem 4
 install -o orbit -g orbit -m 0600 "$base/ssh/known_hosts" "$ORBIT_HOME/ssh/known_hosts"
 as_orbit php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 as_orbit php "$bundle/observe.php" seed "$base" >"$base/base-caddyfile" 2>"$base/seed.log"
@@ -156,7 +158,7 @@ else
     export SPIKE_NATS_URL="nats://$GATEWAY_ADDRESS:14222" SPIKE_NATS_SEED_FILE="$base/keys/gateway"
     as_orbit "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .2; done'
-    curl --noproxy '*' -fsS --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans \
+    as_orbit curl --noproxy '*' -fsS --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans \
         | python3 -c 'import json,sys; sys.exit("analytics.enable.r1" not in json.load(sys.stdin)["plans"])'
     as_orbit php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .2; done' _ "$base/consumer.log"
@@ -211,6 +213,28 @@ timeout 30 docker exec plausible /app/bin/plausible rpc "$(cat "$bundle/provider
 grep -qx 'provider seeded' "$base/provider-seed.log"
 cd "$source"
 as_orbit php "$bundle/observe.php" enable "$base" "$owner" >"$base/result.pending.json"
+python3 - "$base" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+marker = b"# orbit: ai-router collector.ai-router.orbit\n"
+
+def collector(caddyfile):
+    data = caddyfile.read_bytes()
+    assert data.count(marker) == 1, "The AI Router collector site must exist exactly once"
+    return data.split(marker, 1)[1].split(b"\n# orbit: ", 1)[0].rstrip(b"\n")
+
+expected = collector(base / "base-caddyfile")
+actual = collector(Path("/etc/caddy/Caddyfile"))
+assert expected == actual, "Analytics publication changed the unrelated AI Router collector site"
+result = base / "result.pending.json"
+data = json.loads(result.read_text())
+data["extension_site_sha256"] = hashlib.sha256(actual).hexdigest()
+result.write_text(json.dumps(data))
+PYTHON
 docker rm -fv pg clickhouse plausible >/dev/null
 test -z "$(docker ps -aq)"
 test -z "$(docker volume ls -q)"

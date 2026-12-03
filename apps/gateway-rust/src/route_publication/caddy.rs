@@ -2,6 +2,7 @@
 mod routes;
 #[cfg(test)]
 mod tests;
+pub mod tracking;
 
 use std::{borrow::Cow, net::Ipv4Addr};
 
@@ -21,7 +22,7 @@ pub use routes::{ActivationOrigin, RouteSite, WebSocketAttachment};
 const BIND: &str = "__ORBIT_APP_BIND__";
 const ROOT_CA: &str = "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt";
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub struct GatewaySite<'a> {
     pub hostname: &'a str,
     pub checkout: &'a str,
@@ -44,7 +45,7 @@ pub struct WebSocketSite {
 
 /// Qualified site sources in PHP source order. The caller supplies committed or projected topology,
 /// including already-qualified extension contributions. All sites on the Node are rendered together.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Catalog<'a> {
     pub gateway: Option<GatewaySite<'a>>,
     pub metrics: &'a [MetricsSite<'a>],

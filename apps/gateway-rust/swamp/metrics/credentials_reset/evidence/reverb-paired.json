@@ -1,0 +1,546 @@
+{
+  "run_id": "5bf89b04-26fc-4d21-8906-192be69d9197",
+  "workflow": "metrics-credentials-reset-paired",
+  "stock_gateway_commit": "4cdfacc79de5aa88b76a4905eaaa6684683e1fe1",
+  "candidate_gateway_commit": "e5440a3a899572a923ccd2284f5224face07fa80",
+  "comparison": "Ordered lifecycle transitions on private-orbit and private-operation.1, with exact public payload fields. Generated clocks and request/Activity IDs are normalized. Sequence numbers remain in this evidence and were checked for monotonicity. Native within-state progress is retained here.",
+  "redaction": "Credential generations are absent from Activity properties and Reverb frames.",
+  "status": "succeeded",
+  "observed": {
+    "stock-php": {
+      "owner": "stock-php",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "reset": true
+      },
+      "run_id": "ca13475f-2759-47cb-a546-669c3971399c",
+      "protected_generation_promoted": true,
+      "old_login": 401,
+      "new_admin_login": 200,
+      "same_receipt": true,
+      "fence_released": true,
+      "host_engine_steps": 0,
+      "grafana_version": "12.1.1",
+      "terminal_ms": 5130,
+      "reverb_frames": [
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.created",
+          "payload": {
+            "type": "operation.created",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "queued",
+              "sequence": 1,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "succeeded",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 2,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 2,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 3,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 3,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 3,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 4,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "succeeded",
+              "sequence": 5,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "succeeded",
+              "sequence": 5,
+              "current_step": null
+            }
+          }
+        }
+      ],
+      "mcp_reverb_frames": [
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "failed",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": "metrics.credentials_missing",
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "succeeded",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        }
+      ]
+    },
+    "rust": {
+      "owner": "rust",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "reset": true
+      },
+      "run_id": "engine-1",
+      "protected_generation_promoted": true,
+      "old_login": 401,
+      "new_admin_login": 200,
+      "same_receipt": true,
+      "fence_released": true,
+      "host_engine_steps": 0,
+      "grafana_version": "12.1.1",
+      "terminal_ms": 1333,
+      "reverb_frames": [
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.created",
+          "payload": {
+            "type": "operation.created",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "queued",
+              "sequence": 1,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "succeeded",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 2,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "running",
+              "sequence": 2,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-operation.1",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "succeeded",
+              "sequence": 3,
+              "current_step": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "operation.updated",
+          "payload": {
+            "type": "operation.updated",
+            "id": 1,
+            "at": null,
+            "data": {
+              "id": 1,
+              "kind": "metrics.credentials_reset",
+              "target_type": "metrics",
+              "target_id": 2,
+              "status": "succeeded",
+              "sequence": 3,
+              "current_step": null
+            }
+          }
+        }
+      ],
+      "mcp_reverb_frames": [
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "failed",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": "metrics.credentials_missing",
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.created",
+          "payload": {
+            "type": "activity.created",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "running",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        },
+        {
+          "channel": "private-orbit",
+          "event": "activity.updated",
+          "payload": {
+            "type": "activity.updated",
+            "id": null,
+            "at": null,
+            "data": {
+              "id": null,
+              "request_id": null,
+              "command": "metrics:credentials:reset",
+              "status": "succeeded",
+              "caller_node_id": 1,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": null
+            }
+          }
+        }
+      ]
+    }
+  },
+  "leftovers": 0
+}

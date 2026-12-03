@@ -1,7 +1,13 @@
 //! Shared Route publication checks for Gateway admissions.
 pub mod caddy;
+pub mod catalog;
+mod catalog_app;
+mod catalog_proxy;
+mod catalog_routes;
+mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;
+pub mod contributions;
 pub mod topology;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};

@@ -1,0 +1,189 @@
+{
+  "run_id": "c1bb244a-4f06-42b4-90f6-228c840dcf08",
+  "workflow": "analytics-update-paired",
+  "candidate_application_commit": "f271aa363b036317e9971637618b8a0e6f53646f",
+  "fixture_commit": "18b892af95a875ebf670b9f16d90b62c679ca7c6",
+  "status": "succeeded",
+  "checks": [
+    "ordinary Gateway Rust admission",
+    "worker-staged Swamp execution copy before native start",
+    "native SSH workflow completion with no signed executor steps",
+    "one redacted Activity",
+    "same idempotency receipt over HTTP and MCP",
+    "terminal version and released fence",
+    "unchanged live Plausible container",
+    "private-orbit and private-operation lifecycle parity",
+    "zero leftovers"
+  ],
+  "observed": {
+    "stock-php": {
+      "owner": "stock-php",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "ready": true,
+        "version": "3.2.1",
+        "previous_version": "3.2.0"
+      },
+      "run_id": "715029c9-ef63-43cc-84e8-0366d56c63a9",
+      "same_receipt": true,
+      "fence_released": true,
+      "version_projected": true,
+      "native": true,
+      "engine_steps": 0,
+      "terminal_ms": 11987,
+      "container_unchanged": true,
+      "health_verified": true
+    },
+    "rust": {
+      "owner": "rust",
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "ready": true,
+        "version": "3.2.1",
+        "previous_version": "3.2.0"
+      },
+      "run_id": "6541181d-a8c2-4cab-8b1f-b52d7dbab13b",
+      "same_receipt": true,
+      "fence_released": true,
+      "version_projected": true,
+      "native": true,
+      "engine_steps": 0,
+      "terminal_ms": 10808,
+      "container_unchanged": true,
+      "health_verified": true
+    }
+  },
+  "http_and_mcp_reverb_lifecycle": {
+    "http": [
+      [
+        "private-orbit",
+        "activity.created",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.created",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "activity.updated",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-operation.1",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "running",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "running",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-operation.1",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": null,
+          "current_step": null
+        }
+      ]
+    ],
+    "mcp": [
+      [
+        "private-orbit",
+        "activity.created",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-orbit",
+        "activity.updated",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ]
+    ]
+  }
+}

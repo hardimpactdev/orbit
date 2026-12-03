@@ -46,6 +46,9 @@ final readonly class RouteRustFamily
     public function __construct(private CommandDeadline $deadline) {}
 
     private const array PUBLIC_OPERATIONS = [
+        'GET' => [
+            'conn:environment:session' => ['conn', 'conn.session_hold'],
+        ],
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
@@ -56,6 +59,18 @@ final readonly class RouteRustFamily
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
             'vault:sync' => ['vault', 'vault.sync'],
+
+            'conn:launch:create' => ['conn', 'conn.launch'],
+            'conn:launch:cancel' => ['conn', 'conn.launch'],
+            'conn:launch:retry' => ['conn', 'conn.launch'],
+            'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
+            'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
+            'conn:pairing:create' => ['conn', 'conn.pairing_create'],
+            'conn:pairing:revoke' => ['conn', 'conn.pairing_revoke'],
+
+            'project:maintenance:inspect' => ['project', 'project.detect'],
+            'project:maintenance:routine' => ['project', 'project.routine'],
+            'project:pr-merge' => ['project', 'project.pr_merge'],
         ],
         'PATCH' => [
             'database:update' => ['database', 'database.update'],
@@ -68,6 +83,18 @@ final readonly class RouteRustFamily
         ],
         'PUT' => [
             'vault:setup' => ['vault', 'vault.setup'],
+        ],
+    ];
+
+    private const array ANALYTICS_OPERATIONS = [
+        'POST' => [
+            'analytics:update' => ['analytics', 'analytics.update'],
+        ],
+    ];
+
+    private const array METRICS_OPERATIONS = [
+        'POST' => [
+            'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
         ],
     ];
 
@@ -92,6 +119,8 @@ final readonly class RouteRustFamily
 
         $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::ANALYTICS_OPERATIONS[$request->method()][$name]
+            ?? self::METRICS_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
         if ($capability === null) {

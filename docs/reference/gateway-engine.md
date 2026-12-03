@@ -145,6 +145,12 @@ The existing database workflows execute on the admitted Node, or on the Swamp No
 
 The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
 
+## Project maintenance admission
+
+Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
+
+Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
 ## Task pull request plans
 
 PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
@@ -154,6 +160,10 @@ A changed head can produce `tasks_pr.head_moved`. A deadline before the mutation
 Dependency merges run the existing dependency policy through a read-only provider. Its scoped read grant is revoked before the worker gets a write grant.
 
 The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
+
+## Conn held-session admission
+
+The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
 
 ## Conn environment restart
 
@@ -896,13 +906,17 @@ To record changes to the agent role in Rust, include `node_roles` in `ORBIT_RUST
 
 Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
 
-With the `websocket` family enabled, PHP relays app creation, app destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb. A fresh create returns `websocket.gateway_unavailable` if the private worker cannot answer.
+With the `websocket` family enabled, PHP relays app creation, rotation, destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation and rotation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app change, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb.
+
+An authorized keyed create or rotate retry returns HTTP 202 with the original Operation when the caller, target, and input match, even if the private worker is unavailable. A fresh create or rotate returns HTTP 503 `websocket.gateway_unavailable` if the worker cannot answer.
 
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 
 With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.
 
 Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.
+
+With `ORBIT_RUST_DIRECT_BROADCAST=true`, PHP stages Instance records when it settles work owned by Rust. Registration and restore stage `instance.updated`, and removal stages `instance.deleted`. The Instance record and the terminal Operation notices commit with the change in projection order. The Rust worker publishes the committed snapshots on their Reverb channels. Applying the same terminal result again creates no second snapshot.
 
 In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a Rust owner, a frozen public pin snapshot and a worker-file hold. The Rust worker stages the bytes and sends a signed file write followed by a signed metadata read. PHP projects readiness after the worker records both receipts and verifies the digest, account IDs and mode. Cancellation or timeout stops new steps. A step that may already have reached the executor keeps the hold until it settles. [Fixture settings](/reference/gateway-environment#node-worker-first-pin-fixture)
 

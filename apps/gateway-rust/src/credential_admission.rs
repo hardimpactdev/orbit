@@ -1,5 +1,8 @@
 //! One closed request envelope for admission on the key-holding worker.
 //! The private worker listener checks the Unix peer UID before this route is reached.
+pub(crate) mod conn;
+pub(crate) mod project_merge;
+
 use std::time::Duration;
 
 use laravel::axum::{
@@ -13,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::vault_public;
+use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
@@ -39,6 +43,10 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    AnalyticsUpdate {
+        version: String,
+    },
+    MetricsCredentialReset {},
     WebsocketAppCreate {
         name: String,
     },
@@ -49,6 +57,14 @@ pub(crate) enum Operation {
         slug: String,
         connection: i64,
         input: public_sql::Sql,
+    },
+    Conn {
+        input: conn::Request,
+    },
+    ProjectMergeEvidence {
+        project: i64,
+        number: i64,
+        head: String,
     },
     DatabaseUserCreate {
         slug: String,
@@ -94,7 +110,13 @@ pub(crate) async fn send(request: &Request) -> Option<Answer> {
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(
+            if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
+                120
+            } else {
+                8
+            },
+        ))
         .build()
     else {
         eprintln!("Could not configure the credential admission client");
@@ -136,8 +158,16 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 && value.fingerprint.len() == 64
                 && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
         });
+    let conn = matches!(&request.operation, Operation::Conn { .. });
     let result = if valid {
         match request.operation {
+            Operation::AnalyticsUpdate { version } if analytics_http::valid_version(&version) => {
+                analytics_update::admit(&version, &request.request_id, request.replay).await
+            }
+            Operation::AnalyticsUpdate { .. } => Ok(invalid()),
+            Operation::MetricsCredentialReset {} => {
+                metrics_credential_admission::commit(&request.request_id, request.replay).await
+            }
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
@@ -169,6 +199,12 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ProjectMergeEvidence {
+                project,
+                number,
+                head,
+            } => project_merge::evidence(request.caller, project, number, head).await,
             Operation::DatabaseUserCreate {
                 slug,
                 connection,
@@ -245,7 +281,14 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
     } else {
         invalid()
     };
-    activity_http::respond(result.0, &request.request_id, result.1)
+    let mut response = activity_http::respond(result.0, &request.request_id, result.1);
+    if conn {
+        response.headers_mut().insert(
+            laravel::axum::http::header::CACHE_CONTROL,
+            laravel::axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 fn invalid() -> Answer {

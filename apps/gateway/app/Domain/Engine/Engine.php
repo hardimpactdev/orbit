@@ -11,7 +11,9 @@ use App\Domain\Instances\RustInstanceFleet;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationBroadcaster;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
@@ -21,6 +23,8 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Jobs\Operations\PromoteRouteWrites;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
@@ -116,6 +120,28 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($subject === 'orbit.engine.start' && ($event['conn_cancel_promote_routes'] ?? false) === true) {
+                PromoteRouteWrites::dispatch();
+
+                return;
+            }
+            if ($subject === 'orbit.engine.start' && ($event['conn_native_cancel'] ?? false) === true) {
+                $current = Operation::query()->find($operation);
+                if ($current !== null && isset($current->state['native_cancel_requested_at'])) {
+                    app(NativeRunCancellation::class)->forward($current);
+                }
+
+                return;
+            }
+            if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
+                ->where('kind', OperationKinds::ConnLaunch)
+                ->where(static fn ($query) => $query->whereIn('status', [OperationStatus::Queued, OperationStatus::Waiting])
+                    ->orWhere(static fn ($retry) => $retry->where('status', OperationStatus::Succeeded)->whereNotNull('state->launch_retry_requests->application')))
+                ->exists()) {
+                ReconcileSwampOperations::dispatch();
+
+                return;
+            }
             if ($this->finishRustProjection($operation)) {
                 return;
             }

@@ -1,8 +1,13 @@
+pub(crate) mod analytics_http;
+pub(crate) mod analytics_update;
+pub(crate) mod metrics_credential_admission;
+mod metrics_credentials_http;
 mod metrics_credentials_reset;
 mod metrics_credentials_worker;
 mod metrics_disable;
 mod metrics_enable;
 pub(crate) mod metrics_exporter;
+pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_lifecycle;
 pub(crate) mod route_caddy;
@@ -30,6 +35,7 @@ use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_creat
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
+        route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
         route.post(
@@ -37,6 +43,10 @@ pub(crate) fn register(routing: &mut Routing) {
             firewall_remove::remove,
         );
         route.get("/v1/firewall-rules", firewall_list::list);
+        route.post(
+            "/v1/metrics/credentials/reset",
+            metrics_credentials_http::reset,
+        );
         route.post("/v1/websocket-apps", websocket_admission::public_create);
         route.post(
             "/v1/websocket-apps/{app}/rotate",

@@ -8,6 +8,7 @@ use App\Infrastructure\AgentView\WebSocketEndpoint;
 require getcwd().'/vendor/autoload.php';
 
 [$script, $capture, $gateway, $peer, $reverbAddress, $ca] = $argv;
+$unauthorizedPeer = $argv[6] ?? '127.0.0.1';
 
 function gatewayRequest(string $base, string $peer, string $path, string $ca, ?array $payload = null, int $status = 200): array
 {
@@ -43,7 +44,7 @@ while ($ws->isConnected()) {
         if ($event === 'pusher:connection_established') {
             $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
             if (($argv[6] ?? null) !== '--wireguard-only') {
-                gatewayRequest($gateway, $argv[6] ?? '127.0.0.1', 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
+                gatewayRequest($gateway, $unauthorizedPeer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
                 touch($capture.'/unauthorized-denied');
             }
         } elseif ($event === 'pusher_internal:subscription_succeeded') {

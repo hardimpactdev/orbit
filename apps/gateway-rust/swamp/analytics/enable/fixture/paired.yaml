@@ -64,6 +64,10 @@ jobs:
                   assert leg["engine_steps"] > 0
               comparable.append((leg["result"], leg["tracking_script_sha256"]))
           assert all(result == comparable[0] for result in comparable)
+          from re import fullmatch
+          digests = [json.loads((base / f"{owner}.json").read_text())["extension_site_sha256"] for owner in owners]
+          assert all(fullmatch("[a-f0-9]{64}", digest) for digest in digests)
+          assert len(set(digests)) == 1, "PHP and Rust workers published different extension sites"
           print("verified " + ("paired" if len(owners) == 2 else "stock") + " Analytics publication")
           PYTHON
   - name: verify-comparison

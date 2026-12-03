@@ -6,6 +6,7 @@ use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Http\Middleware\RecordCommandActivity;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -24,6 +25,7 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Route;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -187,6 +189,59 @@ it('records a WebSocket listener outage and admits the same request after switch
         ->assertJsonPath('data.kind', 'websocket.sync');
     expect(Operation::query()->where('kind', 'websocket.sync')->count())->toBe(1)
         ->and(Activity::query()->where('command', 'websocket:sync')->count())->toBe(2);
+});
+
+it('forwards a selected operation that opted out of Activity before PHP checks its peer', function (): void {
+    Route::getRoutes()->getByName('firewall:allow')->withoutMiddleware(RecordCommandActivity::class);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'peer.identity_unknown']], 403));
+
+    $this->withServerVariables(['REMOTE_ADDR' => '10.44.0.199'])
+        ->postJson($this->allow, ['port' => '9001'])->assertForbidden()->assertJsonPath('error.code', 'peer.identity_unknown');
+
+    Http::assertSent(fn (Request $request): bool => $request->header('X-Orbit-Ingress-Peer') === ['10.44.0.199']);
+    expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
+});
+
+it('returns a socket outage without writing Activity for a route that opted out', function (): void {
+    Route::getRoutes()->getByName('firewall:allow')->withoutMiddleware(RecordCommandActivity::class);
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+
+    $this->postJson($this->allow, ['port' => '9001'])->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'firewall.gateway_unavailable');
+
+    expect(Operation::query()->count())->toBe(0)
+        ->and(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
+});
+
+it('forwards Project maintenance operations and keeps Project reads on PHP', function (): void {
+    config(['orbit.rust_families' => 'project', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    foreach (['inspect', 'routine'] as $action) {
+        $path = '/api/v1/projects/901/maintenance/'.$action;
+        $this->postJson($path, [], ['Idempotency-Key' => 'project-retry'])
+            ->assertAccepted()->assertJsonPath('data.id', 77);
+        Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), $path)
+            && $request->hasHeader('Idempotency-Key', 'project-retry')
+            && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
+    }
+    $this->getJson('/api/v1/projects/901')->assertNotFound();
+    Http::assertSentCount(2);
+});
+
+it('forwards held-session acquisition without PHP reading the credentials', function (): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['pairing_id' => 77]], 200, ['Cache-Control' => 'no-store']));
+
+    $this->getJson('/api/v1/conn/environments/dev/session?view=thread', ['Idempotency-Key' => 'ignored'])
+        ->assertOk()->assertHeader('Cache-Control', 'no-store, private')->assertJsonPath('data.pairing_id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'GET'
+        && str_ends_with($request->url(), '/api/v1/conn/environments/dev/session?view=thread')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
+    expect(Activity::query()->where('command', 'conn:environment:session')->count())->toBe(0);
 });
 
 it('passes form bytes and query independently', function (): void {

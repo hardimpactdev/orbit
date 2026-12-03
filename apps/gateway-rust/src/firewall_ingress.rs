@@ -122,6 +122,22 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     app.scope(async || laravel::task::spawn(crate::families::core_ops::vault_public::drain_copies()))
                         .await;
                 }
+                if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
+                    app.scope(async || laravel::task::spawn(async move {
+                        let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {
+                            tracing::error!("The Swamp execution copy transport is unavailable");
+                            return;
+                        };
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tick.tick().await;
+                            if crate::swamp_execution_copies::drain(&transport).await.is_err() {
+                                tracing::error!("The Swamp execution copy handoff drain failed");
+                            }
+                        }
+                    })).await;
+                }
                 if !forward_peer && crate::broadcast_stage::enabled() {
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;
@@ -221,6 +237,10 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
+            (
+                "/api/v1/projects/",
+                &["maintenance/inspect", "maintenance/routine", "pr-merge"][..],
+            ),
         ]
         .iter()
         .any(|(prefix, actions)| {
@@ -269,8 +289,54 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
+    let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
+        );
+    let public_conn_held_session = matches!(
+        *request.method(),
+        laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
+    ) && request
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/conn/environments/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(environment, action)| !environment.is_empty() && action == "session");
+    let public_conn_launch = request.method() == laravel::axum::http::Method::POST
+        && (request.uri().path() == "/api/v1/conn/launches"
+            || request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/conn/launches/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(operation, action)| {
+                    !operation.is_empty() && matches!(action, "cancel" | "retry")
+                }));
+    let public_conn_cancel = request.method() == laravel::axum::http::Method::POST
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/conn/operations/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel");
+    let public_conn_provider = request.method() == laravel::axum::http::Method::POST
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/conn/environments/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(environment, action)| {
+                !environment.is_empty()
+                    && matches!(action, "sessions/cleanup" | "pairings" | "pairings/revoke")
+            });
     if !public_write
         && !public_websocket
+        && !public_analytics_metrics
+        && !public_conn_held_session
+        && !public_conn_cancel
+        && !public_conn_launch
+        && !public_conn_provider
         && !public_database_user
         && !public_database_server
         && !public_vault

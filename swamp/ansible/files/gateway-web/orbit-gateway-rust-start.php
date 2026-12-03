@@ -6,18 +6,31 @@ use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Models\Node;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'caddy-contributions') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Node ID is required.');
+        }
+
+        $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
+        echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'broadcast-config') {
         try {
@@ -89,11 +102,13 @@ try {
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
-        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT']);
+        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
+        $environment['ORBIT_RUST_CADDY_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
+        'ORBIT_RUST_METRICS_PACKAGE_VERSIONS' => json_encode(config('metrics.rust_package_versions'), JSON_THROW_ON_ERROR),
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
@@ -110,11 +125,15 @@ try {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
+        $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
+        $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'] = $layout->isPlainCheckout()
             ? $layout->applicationPath.'/.env'
             : $layout->environmentPath();
         $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
+        $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
+        $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
         $environment['APP_KEY'] = config()->string('app.key');
         $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
     }

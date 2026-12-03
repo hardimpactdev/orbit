@@ -14,6 +14,14 @@ case "$action" in
         for item in launch.sh runtime.sh metrics-fixture.php tls-front.php workflow.yaml grants nats worker registry.py docker images; do
             ln -s "$bundle/$item" "$base/$item"
         done
+        if [[ -x $bundle/vault-probe ]]; then
+            ln -s "$bundle/vault-probe" "$base/vault-probe"
+        fi
+        if [[ -d $bundle/reverb ]]; then
+            for item in reverb reverb.sh reverb-subscriber.php broadcast-projector.php; do
+                ln -s "$bundle/$item" "$base/$item"
+            done
+        fi
         ln -s "$bundle/$owner" "$base/source"
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
@@ -36,6 +44,8 @@ for path in sorted([*base.glob("*.log"), *base.glob("source/apps/gateway/storage
         r"AssertionError|RuntimeException|TypeError|Permission denied|Connection refused|"
         r"Host key verification failed|failed to start containerd|API listen|no space left|read-only file system|extension_not_found|Failed to download|no matching worker|no ready worker|"
         r"engine[.][a-z_]+|Authorization Violation|(?:metrics runtime|metrics launch) failed at (?:inner )?line [0-9]+|"
+        r"Gateway Reverb subscriber failed|first copy|renewed copy|test result: (?:ok|FAILED)|assertion failed|"
+        r"metrics credential refusal status=[0-9]+ activities=[0-9]+ expected_code=(?:yes|no)|"
         r"metrics-credentials fixture: [a-z-]+|unexpected admission [0-9]+|terminal status [a-z_]+|timed out|swamp[.][a-z_]+|job (?:due|delayed|reserved|unreserved)|StartAdmittedSwampRun|Failed to connect|Connection timed out|403 Forbidden|401 Unauthorized|open_basedir",
         log
     )))

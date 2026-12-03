@@ -39,6 +39,7 @@ client.close()
 PYTHON
 }
 
+if [[ $mode == broadcast-parity ]]; then
 as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
 <?php
 require 'vendor/autoload.php';
@@ -56,8 +57,99 @@ fwrite(STDERR, "Node 3 did not report ufw.ensure_rule.\n");
 exit(1);
 PHP
 
-systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
-horizon_paused=1
+fi
+
+merge=0
+if [[ $mode == broadcast-project-merge ]]; then merge=1; fi
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+    conn_fixture="$root/apps/gateway-rust/swamp/conn/session_cleanup/fixture.php"
+    project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" setup "$proof/cleanup-fixture.json" "$address")
+    cleanup_conn_session() {
+        as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" cleanup "$proof/cleanup-fixture.json"
+    }
+else
+project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" PROJECT_MERGE_PARITY="$merge" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+App\Domain\Nodes\SwampNode::id();
+$merge = getenv('PROJECT_MERGE_PARITY') === '1';
+$project = App\Models\Project::query()->create([
+    'name' => 'Broadcast parity', 'slug' => 'broadcast-parity',
+    'repository_url' => $merge ? 'https://github.com/nckrtl/launch.git' : 'https://github.com/example/orbit-broadcast-parity',
+    'default_branch' => 'main', 'task_check' => 'check', 'root' => '.', 'maintenance' => true,
+    ...($merge ? ['source_access' => 'github_app', 'review_and_merge' => true, 'merge_check' => 'Required checks'] : []),
+]);
+echo $project->id;
+PHP
+)
+test "$project" -gt 0
+
+cleanup_project() {
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" ORBIT_PROOF_PROJECT="$project" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$id = (int) getenv('ORBIT_PROOF_PROJECT');
+Illuminate\Support\Facades\DB::transaction(static function () use ($id): void {
+    App\Models\Operation::query()->where('target_type', 'project')->where('target_id', $id)->delete();
+    App\Models\Project::query()->whereKey($id)->delete();
+});
+PHP
+}
+
+fi
+
+capture_project() {
+    local action request key operation body prior_key prior_id path
+    local actions=(inspect routine)
+    if [[ $merge == 1 ]]; then actions=(merge); fi
+    if [[ $mode == broadcast-conn-cleanup ]]; then actions=(cleanup); fi
+    if [[ $mode == broadcast-conn-pairing-create ]]; then actions=(pairing-create); fi
+    if [[ $mode == broadcast-conn-pairing-revoke ]]; then actions=(pairing-revoke); fi
+    for action in "${actions[@]}"; do
+        body='{}'
+        path="/api/v1/projects/$project/maintenance/$action"
+        if [[ $action == inspect ]]; then body='{"open":false}'; fi
+        if [[ $action == merge ]]; then
+            body='{"pull_request":42,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+            path="/api/v1/projects/$project/pr-merge"
+        fi
+        if [[ $action == cleanup ]]; then path="/api/v1/conn/environments/$project/sessions/cleanup"; fi
+        if [[ $action == pairing-create ]]; then path="/api/v1/conn/environments/$project/pairings"; fi
+        if [[ $action == pairing-revoke ]]; then path="/api/v1/conn/environments/$project/pairings/revoke"; fi
+        key=$(cat /proc/sys/kernel/random/uuid)
+        request=$(cat /proc/sys/kernel/random/uuid)
+        expect_status 202 "$path" \
+            -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+            -H "X-Orbit-Request-Id: $request" --data "$body"
+        operation=$(field data id)
+        local target_field=-
+        if [[ $action == pairing-create ]]; then target_field=$(field data target_id); fi
+        printf '%s %s %s %s %s\n' "$action" no "$request" "$operation" "$target_field" >>"$capture/projects"
+        request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$key" "$operation")
+        printf '%s %s %s %s\n' "$action" yes "$request" "$operation" >>"$capture/projects"
+        local replay_file="$proof/project/$action.previous"
+        if [[ -s $replay_file ]]; then
+            read -r prior_key prior_id <"$replay_file"
+            request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$prior_key" "$prior_id")
+            printf '%s %s\n' "$request" "$prior_id" >>"$capture/project-cross-owner"
+        fi
+        printf '%s %s\n' "$key" "$operation" >"$replay_file"
+        if [[ $action == merge || $action == cleanup || $action == pairing-revoke ]]; then
+            # Keep admitted rows for cross-owner replay while allowing the next isolated admission.
+            as_gateway python3 - "$operation" <<'PYTHON'
+import sqlite3
+import sys
+with sqlite3.connect("/home/orbit/.orbit/gateway.sqlite") as db:
+    changed = db.execute("UPDATE operations SET lock_key = NULL WHERE id = ? AND kind IN ('project.pr_merge', 'conn.gateway_sessions_revoke', 'conn.pairing_revoke') AND status = 'queued'", (int(sys.argv[1]),))
+    assert changed.rowcount == 1
+PYTHON
+        fi
+    done
+}
 
 capture_leg() {
     local replicate=$1 leg=$2 verb key request_id id
@@ -66,7 +158,7 @@ capture_leg() {
     rollback=
     install -d -o orbit -g orbit -m 0700 "$capture"
     if [[ $leg == rust ]]; then
-        cache_config firewall
+        cache_config firewall,project
     else
         cache_config ''
     fi
@@ -150,10 +242,49 @@ PYTHON
     cat "$capture/ownership"
 }
 
+capture_project_leg() {
+    local replicate=$1 leg=$2
+    local capture="$proof/project/$replicate/$leg"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    if [[ $leg == php ]]; then
+        cache_config ''
+    elif [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+        cache_config conn
+    else
+        cache_config project
+    fi
+    systemctl restart "$web"
+    wait_web
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    wait_file "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    capture_project
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+    systemctl kill --kill-whom=all --signal=STOP orbit-gateway-schedule.service
+    schedule_paused=1
+fi
+
+if [[ $mode == broadcast-parity ]]; then
+    for replicate in 1 2 3; do
+        mkdir "$proof/$replicate"
+        capture_leg "$replicate" php
+        capture_leg "$replicate" rust
+    done
+fi
+
 for replicate in 1 2 3; do
-    mkdir "$proof/$replicate"
-    capture_leg "$replicate" php
-    capture_leg "$replicate" rust
+    capture_project_leg "$replicate" php
+    capture_project_leg "$replicate" rust
 done
 
 journalctl --sync
@@ -168,7 +299,11 @@ for line in sys.stdin:
         print(line.rstrip())
 ' >"$proof/publishers"
 
-for queue_log in "$proof"/[123]/php/php-queue.log; do
-    sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
-done
-python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
+if [[ $mode == broadcast-parity ]]; then
+    for queue_log in "$proof"/[123]/php/php-queue.log; do
+        sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
+    done
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
+else
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof" "$mode"
+fi

@@ -31,6 +31,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"public_operation_correct":true') &&
         steps.observe.outputs.stdout.contains('"public_instance_missing":true') &&
         steps.observe.outputs.stdout.contains('"removed_instance":true') &&
+        steps.observe.outputs.stdout.contains('"instance_record_reverb_parity":true') &&
         steps.observe.outputs.stdout.contains('"three_hibernation_files_absent":true') &&
         steps.observe.outputs.stdout.contains('"checkout_retained":true') &&
         steps.observe.outputs.stdout.contains('"head_unchanged":true') &&
@@ -38,6 +39,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"env_unchanged":true') &&
         steps.observe.outputs.stdout.contains('"sqlite_unchanged":true') &&
         steps.observe.outputs.stdout.contains('"rust_worker":true') &&
+        steps.observe.outputs.stdout.contains('"rust_published_instance_record":true') &&
         steps.observe.outputs.stdout.contains('"three_machine_steps_once":true') &&
         steps.observe.outputs.stdout.contains('"native_run_count":0')
       message: The public admission and Rust worker must settle the Operation with the independently observed fixture effects.
