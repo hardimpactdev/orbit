@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:43:56Z",
+  "updated_at": "2026-12-03T06:53:14Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,10 +8,10 @@
     "implemented_operations": 129,
     "proven_operations": 124,
     "passed_swamp_baselines": 127,
-    "active_instances": 1,
+    "active_instances": 4,
     "running_subagents": 0,
-    "in_progress_families_count": 1,
-    "in_progress_operations_count": 3,
+    "in_progress_families_count": 2,
+    "in_progress_operations_count": 1,
     "reviewed_families_approved": 26
   },
   "instances": [
@@ -23,10 +23,10 @@
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "sleeping",
-      "coordinator_run_status": "sleeping",
-      "root_disk_pct": null,
-      "inner_pool_pct": null,
+      "status": "running",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "21%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "firewall",
         "route",
@@ -36,11 +36,13 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
+      "active_families": [
+        "metrics"
+      ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 0,
-      "summary": ""
+      "completed_subagents_count": 12,
+      "summary": "I\u2019ll trace the Metrics exporter and rule-rendering paths first. I\u2019ll use the Gateway migration skill to check what the PHP and Rust paths share and how to verify the change in the paired fixture."
     },
     {
       "name": "mig-tasks-sabre",
@@ -107,14 +109,10 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [
-        "instance.complete",
-        "instance.sleep",
-        "instance.wake"
-      ],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 4,
-      "summary": "igned Sleep/Wake runs and same-row product Swamp boot remain unverified, so `instance.wake` is still `in_progress` and the fresh Opus review is pending.  The worktree is clean, `instance-2` is running, and disk usage is 34% on `/` and 60% on `/srv/inner-pool`."
+      "summary": "ed and its teardown assertions have passed on failed attempts. The current failure is earlier than Wake: Swamp refuses to mint the disposable run credentials because it cannot reach `swamp-club.com` to verify its identity. I\u2019ll check the fixture\u2019s egress path."
     },
     {
       "name": "mig-instance-deploy",
@@ -124,18 +122,20 @@
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "status": "sleeping",
-      "coordinator_run_status": "sleeping",
-      "root_disk_pct": null,
-      "inner_pool_pct": null,
+      "status": "running",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "25%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [],
+      "active_families": [
+        "instance"
+      ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 0,
-      "summary": ""
+      "completed_subagents_count": 3,
+      "summary": "I\u2019ll trace the shutdown and checkout paths from the incident and use the migrate-gateway-operation skill to verify the fixes on disposable guests."
     },
     {
       "name": "mig-instance-provision",
@@ -145,18 +145,20 @@
       "env_id": "470f4f89-22f1-4e7f-a596-5dc5adb1d69e",
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "status": "sleeping",
-      "coordinator_run_status": "sleeping",
-      "root_disk_pct": null,
-      "inner_pool_pct": null,
+      "status": "running",
+      "coordinator_run_status": "running",
+      "root_disk_pct": "25%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [],
+      "active_families": [
+        "instance"
+      ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 0,
-      "summary": ""
+      "completed_subagents_count": 2,
+      "summary": "I\u2019ll trace where the image and cached-image paths prepare guests before boot. I\u2019m using the ansible-phase and verifying-commands skills for the provisioning change and nested-fleet check."
     },
     {
       "name": "mig-conn-shark",
@@ -234,28 +236,18 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T06:43:56Z"
+      "updated_at": "2026-12-03T06:53:14Z"
+    },
+    "metrics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T06:53:14Z"
     }
   },
   "in_progress_operations": {
-    "instance.complete": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T06:43:56Z"
-    },
-    "instance.sleep": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T06:43:56Z"
-    },
     "instance.wake": {
       "instance": "mig-instance-shark",
       "family": "instance",
