@@ -21,7 +21,7 @@ final readonly class RustInstanceFinalize
 
     private const array Features = ['git.checkout.guarded_rename', 'git.worktree.counts_only',
         'hostname.ensure_at', 'file.read_at', 'file.read_content', 'systemd.unit.signal_at',
-        'systemd.unit.restart_at', 'http.probe.at', 'http.probe.body'];
+        'systemd.unit.restart_at', 'http.probe.at', 'http.probe.body', 'http.probe.guest_exec'];
 
     public function __construct(private RustReceiptPlan $receipts, private MachineBus $bus) {}
 
@@ -70,7 +70,7 @@ final readonly class RustInstanceFinalize
         $destination = ValidatedData::string($branch['to']);
         $source = ValidatedData::string($branch['from']);
         $hosts = self::hosts($contents, $hostname, $container['name']);
-        $probe = ['at' => $at, 'url' => 'http://127.0.0.1:'.InstanceHostIntent::T3Port.'/.well-known/t3/environment',
+        $probe = ['at' => $at, 'guest_exec' => true, 'url' => 'http://127.0.0.1:'.InstanceHostIntent::T3Port.'/.well-known/t3/environment',
             'budget_ms' => 1_500, 'answer' => 'body'];
         $unit = ['at' => $at, 'unit' => InstanceContainer::T3Unit];
 

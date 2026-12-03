@@ -768,6 +768,7 @@ mod tests {
             "file.read_content",
             "file.read_root",
             "http.probe.at",
+            "http.probe.guest_exec",
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",

@@ -869,6 +869,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at"]),
+        (5, "http.probe", &["http.probe.guest_exec"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
