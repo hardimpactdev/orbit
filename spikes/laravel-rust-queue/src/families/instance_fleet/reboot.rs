@@ -65,6 +65,7 @@ struct Assessment {
 enum ReadFailure {
     Unreachable,
     Cut,
+    Failed,
 }
 
 impl Assessment {
@@ -95,13 +96,15 @@ impl Assessment {
             request_read(self.operation, self.node, &name, action, input),
         )
         .await
-        .map_err(|_| ReadFailure::Unreachable)?
-        .map_err(|_| ReadFailure::Unreachable)?
-        .ok_or(ReadFailure::Cut)?;
-        let Outcome::Output { stdout } = serde_json::from_value(receipt).map_err(|_| ReadFailure::Cut)? else {
-            return Err(ReadFailure::Cut);
-        };
-        serde_json::from_str(&stdout).map_err(|_| ReadFailure::Cut)
+        .map_err(|_| {
+            if now_ms() >= self.deadline {
+                ReadFailure::Cut
+            } else {
+                ReadFailure::Unreachable
+            }
+        })?
+        .map_err(|_| ReadFailure::Unreachable)?;
+        decode_read(receipt)
     }
 
     async fn observe(&self, member: &Member) -> Result<Value, ReadFailure> {
@@ -135,7 +138,7 @@ impl Assessment {
         match marker {
             Marker::Absent => row["outcome"] = "not_due".into(),
             Marker::Present { mtime_unix_seconds } => {
-                let since = laravel::time::Timestamp::from_second(mtime_unix_seconds).map_err(|_| ReadFailure::Cut)?;
+                let since = laravel::time::Timestamp::from_second(mtime_unix_seconds).map_err(|_| ReadFailure::Failed)?;
                 row["outcome"] = "deferred".into();
                 row["reason"] = "operator_hold".into();
                 row["boot_id_before"] = before.boot_id.into();
@@ -145,6 +148,14 @@ impl Assessment {
         // Stock records the pre-boot failed list internally without exposing it in held rows.
         Ok(json!({"row": row, "failed_units": failed.units}))
     }
+}
+
+fn decode_read<T: DeserializeOwned>(receipt: Option<Value>) -> Result<T, ReadFailure> {
+    let receipt = receipt.ok_or(ReadFailure::Failed)?;
+    let Outcome::Output { stdout } = serde_json::from_value(receipt).map_err(|_| ReadFailure::Failed)? else {
+        return Err(ReadFailure::Failed);
+    };
+    serde_json::from_str(&stdout).map_err(|_| ReadFailure::Failed)
 }
 
 async fn load(
@@ -326,9 +337,13 @@ fn failed(member: &Member, failure: ReadFailure) -> Value {
         "step": "drain", "error_code": match failure {
             ReadFailure::Unreachable => "fleet.node_unreachable",
             ReadFailure::Cut => "fleet.reboot_cut",
+            ReadFailure::Failed => "fleet.reboot_drain_failed",
         }});
     if matches!(failure, ReadFailure::Unreachable) {
         row["error_detail"] = "The Node did not return a signed assessment reply.".into();
+    }
+    if matches!(failure, ReadFailure::Failed) {
+        row["failed_units"] = json!([]);
     }
     json!({"row": row, "failed_units": []})
 }
@@ -338,7 +353,7 @@ mod assessment_tests {
     use super::*;
 
     #[test]
-    fn assessment_failure_distinguishes_unreachable_nodes_from_cut_reads() {
+    fn assessment_failure_distinguishes_unreachable_cut_and_failed_reads() {
         let member = Member {
             node_id: 7, name: "held-node".into(), defer: "operator_hold".into(),
             group: 0, kind: "ordinary".into(), ci_project: None, gateway: None,
@@ -349,5 +364,15 @@ mod assessment_tests {
         let cut = failed(&member, ReadFailure::Cut);
         assert_eq!(cut["row"]["error_code"], "fleet.reboot_cut");
         assert!(cut["row"]["error_detail"].is_null());
+        let drain_failure = failed(&member, ReadFailure::Failed);
+        assert_eq!(drain_failure["row"]["error_code"], "fleet.reboot_drain_failed");
+        assert_eq!(drain_failure["row"]["failed_units"], json!([]));
+        for receipt in [
+            None,
+            Some(json!({"status":"failed", "code":"unit.read_failed"})),
+            Some(json!({"status":"output", "stdout":"malformed"})),
+        ] {
+            assert!(matches!(decode_read::<Boot>(receipt), Err(ReadFailure::Failed)));
+        }
     }
 }
