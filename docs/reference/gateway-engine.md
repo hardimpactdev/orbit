@@ -158,6 +158,10 @@ Dependency merges run the existing dependency policy through a read-only provide
 
 The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
 
+## Conn held-session admission
+
+The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
+
 ## Conn environment restart
 
 The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)

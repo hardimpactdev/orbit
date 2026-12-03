@@ -1,6 +1,6 @@
 //! One closed request envelope for admission on the key-holding worker.
 //! The private worker listener checks the Unix peer UID before this route is reached.
-mod conn;
+pub(crate) mod conn;
 
 use std::time::Duration;
 

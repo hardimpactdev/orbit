@@ -55,6 +55,9 @@ final readonly class RouteRustFamily
     public function __construct(private CommandDeadline $deadline) {}
 
     private const array PUBLIC_OPERATIONS = [
+        'GET' => [
+            'conn:environment:session' => ['conn', 'conn.session_hold'],
+        ],
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],

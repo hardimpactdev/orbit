@@ -230,6 +230,20 @@ it('forwards Project maintenance operations and keeps Project reads on PHP', fun
     Http::assertSentCount(2);
 });
 
+it('forwards held-session acquisition without PHP reading the credentials', function (): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['pairing_id' => 77]], 200, ['Cache-Control' => 'no-store']));
+
+    $this->getJson('/api/v1/conn/environments/dev/session?view=thread', ['Idempotency-Key' => 'ignored'])
+        ->assertOk()->assertHeader('Cache-Control', 'no-store, private')->assertJsonPath('data.pairing_id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'GET'
+        && str_ends_with($request->url(), '/api/v1/conn/environments/dev/session?view=thread')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint'));
+    expect(Activity::query()->where('command', 'conn:environment:session')->count())->toBe(0);
+});
+
 it('passes form bytes and query independently', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));

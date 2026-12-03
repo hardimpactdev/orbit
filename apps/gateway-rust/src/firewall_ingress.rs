@@ -242,7 +242,16 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
-    if !public_write && !public_websocket {
+    let public_conn_held_session = matches!(
+        *request.method(),
+        laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
+    ) && request
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/conn/environments/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(environment, action)| !environment.is_empty() && action == "session");
+    if !public_write && !public_websocket && !public_conn_held_session {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

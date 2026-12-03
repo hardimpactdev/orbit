@@ -16,6 +16,7 @@ mod tasks_sync_plan;
 
 pub(super) fn register(routing: &mut Routing) {
     project::register(routing);
+    conn::public::register(routing);
 }
 
 pub(super) fn register_conn_provider(routing: &mut Routing) {

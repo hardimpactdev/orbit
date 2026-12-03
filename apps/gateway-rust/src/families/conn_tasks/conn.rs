@@ -18,3 +18,5 @@ use selection::{
 };
 
 pub(super) use gateway::register;
+
+pub(super) mod public;

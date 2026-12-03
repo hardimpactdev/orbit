@@ -42,22 +42,26 @@ pub(super) async fn apply(
             }
             // Load only Conn's currently usable session for the caller. Never
             // accept arbitrary ciphertext supplied by the listener.
-            let ciphertext = gateway_db()?
-                .query(
-                    "select session from conn_pairings where id = ? and node_id = ?
+            #[derive(laravel::db::FromRow)]
+            struct HeldSession {
+                session: String,
+                expires_at: String,
+            }
+            let held = gateway_db()?
+                .query("select session, strftime('%Y-%m-%dT%H:%M:%S',session_expires_at)||'+00:00' expires_at
+                    from conn_pairings where id = ? and node_id = ?
                     and conn_environment_id = ? and held = 1 and session is not null
                     and withdrawn_at is null and revoked_at is null
-                    and session_expires_at > datetime('now')",
-                )
+                    and session_expires_at > datetime('now')")
                 .bind(pairing_id)
                 .bind(caller)
                 .bind(environment_id)
-                .scalar::<String>()
+                .select_one_as::<HeldSession>()
                 .await?;
-            match ciphertext {
-                Some(ciphertext) => Ok((
+            match held {
+                Some(held) => Ok((
                     StatusCode::OK,
-                    json!({"session": encrypter.decrypt_string(&ciphertext)?}),
+                    json!({"session": encrypter.decrypt_string(&held.session)?, "expires_at": held.expires_at}),
                     None,
                 )),
                 None => Ok(error(
