@@ -284,14 +284,19 @@ Deno.test("Node snapshot packages use direct HTTPS configuration, bounded retrie
     // deno-lint-ignore no-explicit-any
     const read = (name: string) => parse(Deno.readTextFileSync(new URL(`../ansible/${name}`, import.meta.url))) as Record<string, any>[];
     const target = read("operation-node-converge.yml").find((play) => play.hosts === "target")!;
-    assertEquals([target.vars.apt_retries, target.vars.apt_delay], [4, 30]);
+    assertEquals([target.vars.apt_retries, target.vars.apt_delay, target.vars.apt_call_seconds], [3, 30, 200]);
+    // Every apt call is an async job that the Node kills at its bound, so a hung fetch fails the call and leaves no apt holding the dpkg lock
+    // after the phase's own 900 s `timeout`, and the retries of a failed call fit that bound.
+    assertEquals(target.vars.apt_retries * (target.vars.apt_call_seconds + target.vars.apt_delay) <= 800, true);
     assertEquals(target.module_defaults["ansible.builtin.apt"].lock_timeout, 300);
-    assertEquals(target.vars.apt_index_environment, "{{ apt_environment }}");
+    assertEquals("apt_index_environment" in target.vars, false);
     const config = read("tasks/node-converge-apt-config.yml");
     const sources = config.find((task) => task.name === "Point apt at the Ubuntu snapshot")!["ansible.builtin.copy"].content;
     assertEquals(sources.includes("URIs: https://snapshot.ubuntu.com/ubuntu/{{ recipe.ubuntu.snapshot }}/"), true);
     const direct = config.find((task) => task.name === "Write the apt configuration")!["ansible.builtin.copy"].content;
     assertEquals(direct.includes("Proxy"), false);
+    // No second, cached source set: the apt configuration of the phase is this one direct file pair.
+    assertEquals(config.filter((task) => "ansible.builtin.copy" in task).map((task) => task["ansible.builtin.copy"].dest.split("/").pop()), ["ubuntu.sources", "apt.conf"]);
     const packages = read("tasks/node-converge-apt.yml");
     const operations = [...config, ...packages, ...packages.flatMap((task) => task.block ?? [])];
     const installs = operations.filter((task) => "ansible.builtin.apt" in task || String(task["ansible.builtin.command"]?.argv).includes("apt-get"));
@@ -301,7 +306,8 @@ Deno.test("Node snapshot packages use direct HTTPS configuration, bounded retrie
     }
     for (const task of installs) {
         const index = task.name === "Read the package indexes";
-        assertEquals(task.environment, index ? "{{ apt_index_environment }}" : "{{ apt_environment }}");
+        assertEquals(task.environment, "{{ apt_environment }}");
+        assertEquals([task.async, task.poll], ["{{ apt_call_seconds }}", 5], task.name);
         if (index) {
             assertEquals(task["ansible.builtin.apt"], { update_cache: true, update_cache_retries: 12, update_cache_retry_max_delay: 30 });
         } else {

@@ -207,6 +207,7 @@ Every other open run still defers the restart as before. That covers an interact
 To avoid extra SSH round trips, phases batch read-only checks into a single call on the target host and pass only drifted items to repair tasks:
 
 - `software` reads all package holds in one `dpkg --get-selections` call.
+- `software` reads the Ubuntu snapshot directly over HTTPS: the Node's apt configuration names no package cache. Each of its apt calls (the index read, the Ubuntu packages, the packages that come as files) runs as an async job of 200 s that the Node kills with its apt children, so a hung fetch fails the call and never outlives the phase's 900 s bound holding the dpkg lock. A failed install waits 30 s and tries up to 3 times.
 - `network` uses `tasks/managed-files-check.yml` to compare file types, modes, ownership, and SHA-256 digests in one read per file group.
 - `check` uses `tasks/check-read.yml` to batch file stats, `systemctl is-active` checks, and version commands (`dpkg-query`, JS, browser, Deno) into one call per section.
 

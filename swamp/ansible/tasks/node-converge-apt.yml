@@ -37,6 +37,8 @@
         allow_downgrade: true
         allow_change_held_packages: true
       environment: "{{ apt_environment }}"
+      async: "{{ apt_call_seconds }}"
+      poll: 5
       register: apt_install
       until: apt_install is succeeded
       retries: "{{ apt_retries }}"
@@ -70,6 +72,8 @@
           '--allow-change-held-packages', '-o', 'Dpkg::Options::=--force-confold', '--']
           + deb_missing | map(attribute='path') | list }}
       environment: "{{ apt_environment }}"
+      async: "{{ apt_call_seconds }}"
+      poll: 5
       register: apt_debs
       until: apt_debs is succeeded
       retries: "{{ apt_retries }}"
