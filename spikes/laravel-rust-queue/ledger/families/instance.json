@@ -46,7 +46,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Finish composed workspace and runtime qualification and the Rust receipt graph, then run the paired composed live proof against the passing stock case."
+        "Finish private Node store preparation and the composed Rust receipt graph using the tested workspace metadata, PHP version, manager reload and unit diagnostic primitives. Prove the paired composed live case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -62,7 +62,8 @@
       "implementation": {
         "commit": "ea52d09232",
         "missing_primitives": [
-          "Composed only: Guest workspace ownership traversal and guest runtime setup/PHP verification."
+          "Composed: Account-scoped private Vite+ store preparation, including guarded inherited-symlink exchange and copying pinned recipe versions.",
+          "Composed with Vite+ demand: Resolve, validate and fetch the requested Node version in each consumer's app account and working directory."
         ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs"
