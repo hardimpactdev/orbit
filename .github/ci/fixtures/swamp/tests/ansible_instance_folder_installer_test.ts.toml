@@ -1,11 +1,16 @@
 order = 85
 cases = [
-  "a part that ships an installer runs it in a scratch folder, keeps only what it wrote into the part, and a failing installer leaves current alone",
-  "two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused",
+  "an installer runs in a scratch folder with an environment of its own, and only what it wrote into the part stays",
+  "a failing installer publishes no version and leaves current where it was",
+  "the installed part is exactly its fixed tree, whatever the staging path: records are removed and a relative link is kept",
+  "an installer record that the recipe does not list holds the staging path and fails the build",
+  "a link into the staging folder fails the build, though grep never reads a link's target",
+  "a record that the recipe lists and the installer did not write fails the build",
 ]
 file = "swamp/tests/ansible_instance_folder_installer_test.ts"
-# Local runs of the two cases: 24 s and 56 s. Estimate ceil(body seconds * 2.1) + 1; startup is added separately.
-cost = 162
+# One run of the install per case. Local seconds (the larger of two passes, on a host under heavy load): 26, 7, 28, 16, 9, 7.
+# Estimate ceil(seconds * 3.5) + 1: the pool took more than 3.2 times the local seconds of the one case that CI cut at 180 s.
+cost = 333
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
@@ -38,5 +43,9 @@ inputs = [
 ]
 
 [case_costs]
-"a part that ships an installer runs it in a scratch folder, keeps only what it wrote into the part, and a failing installer leaves current alone" = 43
-"two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused" = 119
+"an installer runs in a scratch folder with an environment of its own, and only what it wrote into the part stays" = 92
+"a failing installer publishes no version and leaves current where it was" = 26
+"the installed part is exactly its fixed tree, whatever the staging path: records are removed and a relative link is kept" = 99
+"an installer record that the recipe does not list holds the staging path and fails the build" = 57
+"a link into the staging folder fails the build, though grep never reads a link's target" = 33
+"a record that the recipe lists and the installer did not write fails the build" = 26
