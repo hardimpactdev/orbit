@@ -8,7 +8,9 @@ compiler than CI proves nothing, so both name one version, and the check is not 
 - Rust. At least one CI file selects a toolchain, and every selection is an exact version equal to the recipe's, or is read from the
   recipe itself with `bin/rust-pin rust`, the one shared pin. A channel such as `stable`, a loose version and a value the check
   cannot trace fail it. So does a `dtolnay/rust-toolchain` step of the release workflow without a `toolchain` input, which floats to
-  `stable`; its input must be the output of an earlier step of its job that runs `bin/rust-pin rust`, or an exact version.
+  `stable`; its input must be an exact version or the output of an earlier step of the same job that reads `bin/rust-pin rust`
+  strictly (`set -euo pipefail`, an exact-version test) and falls back to the workflow's `ORBIT_RUST_FALLBACK`, which must equal the
+  recipe's pin, for a release commit from before the pin reader existed.
 - cargo-nextest. Where CI runs `cargo nextest`, the same holds for the release it installs (`bin/rust-pin cargo-nextest`, or an exact
   `get.nexte.st/<version>/linux`). A CI that runs no nextest has nothing to tie, and the check says so.
 
@@ -28,6 +30,8 @@ TOOLCHAIN_FILES = ('.github/actions/agent-cargo-cache/action.yml', '.github/acti
 RELEASE_FILES = ('.github/workflows/orbit-cli-release.yml',)
 ACTION = 'dtolnay/rust-toolchain@'
 STEP = re.compile(r'(?m)^\s*- (?=\w+:)')
+JOB = re.compile(r'(?m)^  (?=[\w-]+:\s*$)')
+FALLBACK = re.compile(r'^\s*ORBIT_RUST_FALLBACK:\s*(\S+)\s*$', re.M)
 STEP_OUTPUT = re.compile(r'\$\{\{\s*steps\.(\w+)\.outputs\.(\w+)\s*\}\}')
 # `rustup toolchain install X ...`, `rustup default X`, `RUSTUP_TOOLCHAIN: X`; X may be quoted or a shell variable.
 TOOLCHAIN = re.compile(r'(?:rustup (?:toolchain install|default)\s+|RUSTUP_TOOLCHAIN:\s*)(\S+)')
@@ -63,26 +67,46 @@ def resolve(value, text, tool):
     return ('exact', value) if EXACT.fullmatch(value) else ('other', value)
 
 
+def pin_step_flaws(step, output, text):
+    """What a step that writes `output` from the recipe's pin lacks: [] when it holds, else a short reason each."""
+    checks = (
+        (rf'{output}=\S.*>>\s*"?\$GITHUB_OUTPUT', f'writes no `{output}` output'),
+        (r'\$\(\s*bin/rust-pin rust\s*\)', 'does not read `bin/rust-pin rust`'),
+        (r'set -euo pipefail', 'lacks `set -euo pipefail`, so a failed read would not fail the step'),
+        (r'=~ \^\[0-9\]', 'has no exact-version test, so an empty read would pass'),
+        (r'\$ORBIT_RUST_FALLBACK', 'has no fallback for a release commit without bin/rust-pin'),
+    )
+    flaws = [reason for pattern, reason in checks if not re.search(pattern, step)]
+    return flaws + ([] if FALLBACK.search(text) else ['has no ORBIT_RUST_FALLBACK constant in the workflow'])
+
+
 def action_selections(text):
-    """The toolchain of each `dtolnay/rust-toolchain` step: ('omitted', None), ('shared', None), ('exact', version) or ('other', value)."""
-    steps = [step for step in STEP.split(text)]
+    """The toolchain of each `dtolnay/rust-toolchain` step: ('omitted', None), ('shared', None), ('exact', version) or ('other', value).
+
+    A step output is read from earlier steps of the same job only: `steps.<id>` is job-scoped, so a step of another job never writes it.
+    """
     found = []
-    for index, step in enumerate(steps):
-        if ACTION not in step:
-            continue
-        given = re.search(r'^\s*toolchain:\s*(.+?)\s*$', step, re.M)
-        if not given:
-            found.append(('omitted', None))
-            continue
-        value = given.group(1).strip('"\'')
-        output = STEP_OUTPUT.fullmatch(value)
-        if output:
-            # The nearest earlier step with that id must write the output from the recipe's pin.
+    parts = re.split(r'(?m)^jobs:[ \t]*\n', text, maxsplit=1)
+    for job in JOB.split(parts[1]) if len(parts) == 2 else []:
+        steps = STEP.split(job)
+        for index, step in enumerate(steps):
+            if ACTION not in step:
+                continue
+            given = re.search(r'^\s*toolchain:\s*(.+?)\s*$', step, re.M)
+            if not given:
+                found.append(('omitted', None))
+                continue
+            value = given.group(1).strip('"\'')
+            output = STEP_OUTPUT.fullmatch(value)
+            if not output:
+                found.append(('exact', value) if EXACT.fullmatch(value) else ('other', value))
+                continue
             earlier = [candidate for candidate in steps[:index] if re.search(rf'^\s*id:\s*{output.group(1)}\s*$', candidate, re.M)]
-            written = earlier and re.search(rf'{output.group(2)}=\$\(\s*bin/rust-pin rust\s*\)', earlier[-1])
-            found.append(('shared', None) if written else ('other', value))
-        else:
-            found.append(('exact', value) if EXACT.fullmatch(value) else ('other', value))
+            if not earlier:
+                found.append(('other', f'{value} (no earlier step of the job has that id)'))
+                continue
+            flaws = pin_step_flaws(earlier[-1], output.group(2), text)
+            found.append(('other', f'{value} (the step {output.group(1)} {flaws[0]})') if flaws else ('shared', None))
     return found
 
 
@@ -97,7 +121,9 @@ def selections(root):
     for name in RELEASE_FILES:
         path = root / name
         if path.is_file():
-            found += [(name, 'rust', *selection) for selection in action_selections(path.read_text())]
+            text = path.read_text()
+            found += [(name, 'rust', *selection) for selection in action_selections(text)]
+            found += [(name, 'rust', *(('exact', value) if EXACT.fullmatch(value) else ('other', value))) for value in FALLBACK.findall(text)]
     for path in sorted((root / '.github').rglob('*.y*ml')) if (root / '.github').is_dir() else []:
         text = path.read_text()
         name = str(path.relative_to(root))

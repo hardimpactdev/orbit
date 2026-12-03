@@ -15,7 +15,12 @@ CARGO = '.github/actions/rust-gateway-cargo/action.yml'
 WORKFLOW = '.github/workflows/rust-gateway.yml'
 NEXTEST = '.github/actions/nextest/action.yml'
 RELEASE = '.github/workflows/orbit-cli-release.yml'
-PIN_STEP = '      - name: Read the pinned Rust version\n        id: pin\n        run: echo "rust=$(bin/rust-pin rust)" >> "$GITHUB_OUTPUT"\n'
+PIN_SCRIPT = (
+    '          set -euo pipefail\n'
+    '          if [ -x bin/rust-pin ]; then\n            rust=$(bin/rust-pin rust)\n          else\n            rust="$ORBIT_RUST_FALLBACK"\n          fi\n'
+    '          [[ "$rust" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || { echo "No exact Rust version: $rust" >&2; exit 1; }\n'
+    '          echo "rust=$rust" >> "$GITHUB_OUTPUT"\n')
+PIN_STEP = '      - name: Read the pinned Rust version\n        id: pin\n        run: |\n' + PIN_SCRIPT
 ACTION_STEP = '      - name: Install the Rust toolchain\n        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec\n        with:\n{inputs}'
 
 
@@ -94,21 +99,28 @@ class RustPinsTest(unittest.TestCase):
         self.write(WORKFLOW, 'env:\n  RUSTUP_TOOLCHAIN: 1.99.0\n')
         self.assertEqual(1, len(self.problems()))
 
-    def release(self, *steps):
+    def release(self, *steps, fallback=True):
+        """A release workflow whose one job has the steps; `fallback` is its ORBIT_RUST_FALLBACK value, or True for the recipe's, or None."""
+        self.jobs({'agent-linux': steps}, fallback=fallback)
+
+    def jobs(self, jobs, fallback=True):
         self.write(CACHE, 'run: |\n  toolchain=$(bin/rust-pin rust)\n  rustup default "$toolchain"\n')
-        self.write(RELEASE, 'jobs:\n  agent-linux:\n    steps:\n' + ''.join(steps))
+        constant = self.rust if fallback is True else fallback
+        env = f'env:\n  ORBIT_RUST_FALLBACK: {constant}\n' if constant else ''
+        self.write(RELEASE, env + 'jobs:\n' + ''.join(f'  {name}:\n    steps:\n' + ''.join(steps) for name, steps in jobs.items()))
 
     def action(self, **inputs):
         return ACTION_STEP.format(inputs=''.join(f'          {name}: {value}\n' for name, value in inputs.items()))
 
     def test_the_real_release_workflow_installs_the_recipes_rust_in_both_jobs(self):
         release = [found for found in pins.selections(ROOT) if found[0] == RELEASE]
-        self.assertEqual([(RELEASE, 'rust', 'shared', None)] * 2, release)
+        self.assertEqual([(RELEASE, 'rust', 'shared', None)] * 2 + [(RELEASE, 'rust', 'exact', self.rust)], release)
 
     def test_the_release_workflow_may_take_the_shared_pin_or_the_exact_version(self):
         shared = '${{ steps.pin.outputs.rust }}'
         self.release(PIN_STEP, self.action(toolchain=shared, targets='x86_64-unknown-linux-musl'))
-        self.assertEqual([(RELEASE, 'rust', 'shared', None)], [found for found in pins.selections(self.root) if found[0] == RELEASE])
+        self.assertEqual([(RELEASE, 'rust', 'shared', None), (RELEASE, 'rust', 'exact', self.rust)],
+                         [found for found in pins.selections(self.root) if found[0] == RELEASE])
         self.assertEqual([], self.problems())
         self.release(self.action(toolchain=self.rust))
         self.assertEqual([], self.problems())
@@ -127,13 +139,55 @@ class RustPinsTest(unittest.TestCase):
 
     def test_the_release_workflow_fails_when_the_step_output_is_not_the_recipes_pin(self):
         stale = '      - name: Read a Rust version\n        id: pin\n        run: echo "rust=1.99.0" >> "$GITHUB_OUTPUT"\n'
-        for steps in ((self.action(toolchain='${{ steps.pin.outputs.rust }}'),),  # no step with that id
-                      (stale, self.action(toolchain='${{ steps.pin.outputs.rust }}')),  # an id that reads no pin
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        for steps in ((use,),  # no step with that id
+                      (stale, use),  # an id that reads no pin
                       (PIN_STEP, self.action(toolchain='${{ steps.pin.outputs.other }}')),  # another output
-                      (self.action(toolchain='${{ steps.pin.outputs.rust }}'), PIN_STEP)):  # a step after the install
+                      (use, PIN_STEP)):  # a step after the install
             with self.subTest(steps=steps):
                 self.release(*steps)
                 self.assertEqual(1, len(self.problems()), self.problems())
+
+    def test_a_step_output_of_another_job_is_not_read(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        self.jobs({'agent-linux': [PIN_STEP, use], 'agent-macos': [use]})
+        problems = self.problems()
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn('no earlier step of the job has that id', problems[0])
+        self.jobs({'agent-linux': [PIN_STEP, use], 'agent-macos': [PIN_STEP, use]})
+        self.assertEqual([], self.problems())
+
+    def test_a_later_job_cannot_borrow_the_pin_step_of_an_earlier_one_even_with_the_same_step_name(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        self.jobs({'agent-macos': [use], 'agent-linux': [PIN_STEP, use]})
+        self.assertEqual(1, len(self.problems()))
+
+    def test_a_pin_step_must_fail_on_a_failed_or_inexact_read_and_have_the_fallback(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        weaker = {
+            'no strict shell': PIN_STEP.replace('          set -euo pipefail\n', ''),
+            'no exact-version test': PIN_STEP.replace('=~ ^[0-9]', '== ^[0-9]'),
+            'no fallback for an old release commit': PIN_STEP.replace('rust="$ORBIT_RUST_FALLBACK"', 'rust=""'),
+            'no read of the recipe pin': PIN_STEP.replace('$(bin/rust-pin rust)', '$(echo 1.100.1)'),
+            'no output': PIN_STEP.replace('echo "rust=$rust" >> "$GITHUB_OUTPUT"', 'echo "$rust"'),
+        }
+        for reason, step in weaker.items():
+            with self.subTest(reason):
+                self.release(step, use)
+                self.assertEqual(1, len(self.problems()), self.problems())
+
+    def test_the_fallback_constant_must_exist_and_equal_the_recipes_pin(self):
+        use = self.action(toolchain='${{ steps.pin.outputs.rust }}')
+        self.release(PIN_STEP, use, fallback='1.99.0')
+        problems = self.problems()
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn(f'pins rust 1.99.0, the recipe pins {self.rust}', problems[0])
+        self.release(PIN_STEP, use, fallback='stable')
+        self.assertEqual(1, len([problem for problem in self.problems() if "selects rust 'stable'" in problem]))
+        self.release(PIN_STEP, use, fallback=None)
+        self.assertTrue([problem for problem in self.problems() if 'no earlier step' in problem or 'ORBIT_RUST_FALLBACK' in problem], self.problems())
+        self.release(PIN_STEP, use)
+        self.assertEqual([], self.problems())
 
     def test_each_toolchain_step_of_the_release_workflow_is_checked(self):
         self.release(PIN_STEP, self.action(toolchain='${{ steps.pin.outputs.rust }}'), self.action(targets='aarch64-apple-darwin'))
