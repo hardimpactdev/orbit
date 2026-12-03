@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:21:15Z",
+  "updated_at": "2026-12-03T05:23:27Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -23,10 +23,10 @@
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "21%",
-      "inner_pool_pct": "61%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "firewall",
         "route",
@@ -39,8 +39,8 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 12,
-      "summary": "del_forwarder` remains proven. `task_guard` is implemented, with its proof stage still blocked by the measured nested-Incus `LoadCredential` failure.  The checkout is clean, fixture leftovers are zero, and disk usage is 21% on `/` and 61% on `/srv/inner-pool`."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-tasks-sabre",
@@ -93,7 +93,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "55a7be46e7",
+      "head_sha": "8201e166ce",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -110,7 +110,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": " pinned Node version. The worker now handles the executor\u2019s numeric install receipt, and the paired rerun is underway. Finalize\u2019s stock guard reached Caddy validation over SSH. Its next run will use a checksum-verified Caddy binary from the stock app-dev Node."
+      "summary": "rocess units with Node 24.22.1, preserving checkout and T3 identity with zero leftovers. The fixture used a binary copied from the recipe, so fresh download still needs proof. Finalize\u2019s real stock AI-router guard passed and its fixture has moved on to Create."
     },
     {
       "name": "mig-instance-deploy",
@@ -230,7 +230,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:21:15Z"
+      "updated_at": "2026-12-03T05:23:27Z"
     }
   },
   "in_progress_operations": {
