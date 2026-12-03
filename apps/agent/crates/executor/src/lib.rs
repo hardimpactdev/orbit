@@ -159,6 +159,7 @@ impl Run for Families {
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
+            Action::LaravelConfigCache => host(order, orbit_executor_host::laravel_config_cache, applied),
             Action::LaravelConfigClear => host(order, orbit_executor_host::laravel_config_clear, applied),
             Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
             Action::MachineKernelRead => host(order, orbit_executor_host::kernel_read, json),

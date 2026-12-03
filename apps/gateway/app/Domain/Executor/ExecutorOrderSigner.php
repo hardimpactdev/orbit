@@ -97,6 +97,7 @@ final readonly class ExecutorOrderSigner
         'instance.t3',
         'instance.work_read',
         'json.ensure',
+        'laravel.config.cache',
         'laravel.config.clear',
         'machine.boot.read',
         'machine.kernel.read',

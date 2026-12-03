@@ -169,7 +169,7 @@ pub use wireguard::{wireguard_dns_hook_ensure, wireguard_key_read, wireguard_lin
 pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
-pub use laravel_cache::laravel_config_clear;
+pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};

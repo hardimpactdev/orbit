@@ -343,6 +343,8 @@ actions! {
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// One existing Laravel configuration cache inside a guest, refreshed as its application account.
+    LaravelConfigCache = "laravel.config.cache", Host, Node, fenced;
     /// Attempt to clear one Laravel application's configuration cache under its guest account.
     LaravelConfigClear = "laravel.config.clear", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
