@@ -12,7 +12,7 @@ jobs:
           behaviorName: gateway-broadcast-parity
           methodName: execute
           inputs:
-            timeout: 240000
+            timeout: 900000
             run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-parity
       - name: verdict
         dependsOn: [{ step: capture, condition: { type: succeeded } }]

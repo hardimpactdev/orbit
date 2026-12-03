@@ -14,7 +14,9 @@ def lines(path):
 def normalize_record(payload, allocated_id):
     identifier = payload["id"]
     nested = payload["data"].get("id")
-    assert type(nested) is int and nested == identifier, ("record ID mismatch", identifier, nested)
+    assert type(identifier) is int and type(nested) is int and nested == identifier, (
+        "record ID mismatch", identifier, nested
+    )
     at = payload.get("at")
     assert isinstance(at, str) and re.fullmatch(
         r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]", at
