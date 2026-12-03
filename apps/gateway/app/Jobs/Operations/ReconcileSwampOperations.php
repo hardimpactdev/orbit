@@ -75,9 +75,6 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     private function pass(SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): int
     {
         $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
-        if ($kinds === []) {
-            return 0;
-        }
         $operations = 0;
         $started = microtime(true);
         $cancellation = app(NativeRunCancellation::class);
@@ -152,7 +149,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     public function settleOne(int $operationId, SwampCommandStep $step, ExpireOperationAction $expire): void
     {
         $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
-        $operation = $kinds === [] ? null : self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
+        $operation = self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
         if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
         }

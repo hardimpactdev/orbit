@@ -326,7 +326,7 @@ final class EngineBus implements MachineBus, NodeReadBus
             return null;
         }
         $report = json_decode($body ?? '', true);
-        if (! is_array($report['actions'] ?? null)) {
+        if (! is_array($report) || ! is_array($report['actions'] ?? null)) {
             return null;
         }
         $listed = static fn (string $key): array => is_array($report[$key] ?? null)
