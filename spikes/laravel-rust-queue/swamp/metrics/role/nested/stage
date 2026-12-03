@@ -39,7 +39,8 @@ cleanup() {
             remote "$base/bundle/adapter" down "$fixture" "$owner" >/dev/null || return 1
         done
     fi
-    remote rm -rf -- "$base"
+    [[ $base =~ ^/home/orbit/metrics-role-[A-Za-z0-9]{8}$ ]] || return 1
+    remote sudo -n rm -rf -- "$base"
     remote test ! -e "$base"
 }
 trap cleanup EXIT
