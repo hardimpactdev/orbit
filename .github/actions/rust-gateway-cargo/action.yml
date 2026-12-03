@@ -7,18 +7,18 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install stable Rust
+    - name: Install the pinned Rust toolchain
       id: rust
       shell: bash
       run: |
         for attempt in 1 2 3; do
-          if rustup toolchain install stable --profile minimal --component clippy --component rustfmt; then
+          if rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt; then
             break
           fi
           if [[ "$attempt" == 3 ]]; then exit 1; fi
           sleep 5
         done
-        rustup default stable
+        rustup default 1.100.1
         echo "version=$(rustc -Vv | sha256sum | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
