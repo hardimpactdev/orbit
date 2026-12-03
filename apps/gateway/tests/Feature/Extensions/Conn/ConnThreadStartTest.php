@@ -1210,7 +1210,8 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
                         }
                     }
                     $socket = $pairs[$index][1];
-                    stream_set_timeout($socket, 1);
+                    // The barrier waits for the other admission to boot and read: a loaded host delays that by seconds, not by the 1 s of an idle one.
+                    stream_set_timeout($socket, 4);
                     config(['database.connections.sqlite.database' => $database]);
                     DB::purge('sqlite');
                     // Both reads see an unoccupied target before either create takes the writer lock.
@@ -1239,7 +1240,7 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
         }
         foreach ($pairs as $pair) {
             fclose($pair[1]);
-            stream_set_timeout($pair[0], 1);
+            stream_set_timeout($pair[0], 4);
             expect(fread($pair[0], 1))->toBe('R');
         }
         foreach ($pairs as $pair) {
