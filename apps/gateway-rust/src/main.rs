@@ -784,6 +784,14 @@ fn main() -> ExitCode {
                         ));
                     route
                         .post(
+                            process_admission::upgrade_target::PATH,
+                            process_admission::upgrade_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(36),
+                        ));
+                    route
+                        .post(
                             schedule_admission::create_target::PATH,
                             schedule_admission::create_target::qualify,
                         )

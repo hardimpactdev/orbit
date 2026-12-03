@@ -121,6 +121,27 @@ it('forwards public Process stop unchanged with zero PHP Activities', function (
     expect(Activity::query()->where('command', 'process:stop')->count())->toBe(0);
 });
 
+it('forwards public Process upgrade unchanged with zero PHP Activities', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(['http://127.0.0.1/api/v1/processes/7/upgrade' => Http::response(['data' => ['id' => 98]], 202)]);
+
+    $body = json_encode(['version' => 'v1.2.3'], JSON_THROW_ON_ERROR);
+    $this->call('POST', '/api/v1/processes/7/upgrade', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-upgrade-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 98);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7/upgrade'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-upgrade-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:upgrade')->count())->toBe(0);
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';

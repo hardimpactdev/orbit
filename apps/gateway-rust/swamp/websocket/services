@@ -184,6 +184,8 @@ CADDY
             php "$bundle/process-update-record.php" "$dir" "$backend"
         elif [[ $4 == process_stop_record ]]; then
             php "$bundle/process-stop-record.php" "$dir" "$backend"
+        elif [[ $4 == process_upgrade_record ]]; then
+            php "$bundle/process-upgrade-record.php" "$dir" "$backend"
         else
             php "$bundle/probe.php" "$dir" "$backend" "$4"
         fi

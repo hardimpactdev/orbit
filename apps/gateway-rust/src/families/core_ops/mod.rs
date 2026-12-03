@@ -13,6 +13,7 @@ mod process_create_public;
 mod process_lifecycle;
 mod process_stop_public;
 mod process_update_public;
+mod process_upgrade_public;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 pub(crate) mod schedule_create;
@@ -52,6 +53,12 @@ pub(crate) fn register(routing: &mut Routing) {
             "/v1/processes/{process}/stop",
             process_stop_public::public_stop,
         );
+        route
+            .post(
+                "/v1/processes/{process}/upgrade",
+                process_upgrade_public::public_upgrade,
+            )
+            .middleware(Timeout::after(Duration::from_secs(45)));
         route
             .post("/v1/schedules", schedule_create::public_create)
             .middleware(Timeout::after(Duration::from_secs(229)));

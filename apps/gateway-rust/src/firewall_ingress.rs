@@ -301,7 +301,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     .strip_prefix("/api/v1/processes/")
                     .and_then(|path| path.split_once('/'))
                     .is_some_and(|(id, action)| {
-                        !id.is_empty() && !id.contains('/') && action == "stop"
+                        !id.is_empty() && !id.contains('/') && matches!(action, "stop" | "upgrade")
                     })))
             || (request.method() == laravel::axum::http::Method::PATCH
                 && path

@@ -10,6 +10,7 @@ pub mod stage;
 pub mod stop;
 pub mod stop_target;
 pub mod update_target;
+pub mod upgrade_target;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};

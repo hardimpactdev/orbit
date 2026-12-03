@@ -273,16 +273,36 @@ pub(crate) async fn stage_swamp(
     request: &str,
     key: Option<(&str, &str)>,
 ) -> laravel::Result<i64> {
+    stage_swamp_with_lock(
+        tx, kind, process_id, node_id, None, input, workflow, request, key,
+    )
+    .await
+}
+
+/// Insert a Swamp-backed Process Operation with an optional lock key and stage its native start.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_swamp_with_lock(
+    tx: &mut AnyTransaction<'_>,
+    kind: &str,
+    process_id: i64,
+    node_id: i64,
+    lock_key: Option<&str>,
+    input: &Value,
+    workflow: &str,
+    request: &str,
+    key: Option<(&str, &str)>,
+) -> laravel::Result<i64> {
     let op = tx
         .query(
-            "insert into operations (operation_version,kind,target_type,target_id,node_id,
+            "insert into operations (operation_version,kind,target_type,target_id,node_id,lock_key,
                 input,state,child_versions,status,sequence,attempts,triggered_by,request_id,
                 idempotency_key,idempotency_fingerprint,created_at,updated_at)
-             values (1,?,'process',?,?,?,'[]','[]','queued',1,0,'operator',?,?,?,datetime('now'),datetime('now')) returning id",
+             values (1,?,'process',?,?,?,?,'[]','[]','queued',1,0,'operator',?,?,?,datetime('now'),datetime('now')) returning id",
         )
         .bind(kind)
         .bind(process_id)
         .bind(node_id)
+        .bind(lock_key)
         .bind(input.to_string())
         .bind(request)
         .bind(key.map(|(k, _)| k))
