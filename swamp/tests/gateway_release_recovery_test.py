@@ -262,6 +262,9 @@ def stub(name, args):
                 elif "tee" in command:
                     marker.write_bytes(sys.stdin.buffer.read())
                 return 0
+            elif "rust-release" in command and command[-1].endswith("/orbit-gateway-rust-start.php"):
+                # The release fixture has no enabled Rust family sockets in the guest.
+                print("optional")
             elif "config:cache" in command:
                 if (state / "broken-config").exists():
                     return 1

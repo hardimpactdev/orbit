@@ -1,95 +1,88 @@
+//! A development container serves HTTP on its bridge. During a checkout migration,
+//! the reserved runtime starts serving only after the move reaches cutover.
 use std::net::Ipv4Addr;
 
 use laravel::db::AnyTransaction;
 use serde_json::Value;
 
-use super::caddy::{RouteSite, WebSocketAttachment};
+use super::caddy::RouteSite;
 use crate::route_engine::{invalid, valid_domain};
 
 #[derive(laravel::db::FromRow)]
-struct StoredContainer {
+struct Container {
     node_id: i64,
     domain: String,
-    publication: String,
     web_root: Option<String>,
+    publication: String,
     bridge_address: String,
     t3_port: Option<i64>,
     vite_port: Option<i64>,
     ssr_port: Option<i64>,
-    websocket_key: Option<String>,
-    websocket_id: Option<String>,
 }
 
-pub(super) async fn capture(
+pub(super) async fn placed(
     tx: &mut AnyTransaction<'_>,
     route: i64,
     instance: i64,
     development: bool,
 ) -> laravel::Result<Option<RouteSite>> {
-    let row = tx.query(
-        "select i.node_id,r.domain,r.publication,r.web_root,runtime.bridge_address,
-            runtime.t3_port,i.vite_port,i.ssr_port,a.key as websocket_key,a.app_id as websocket_id
-         from instances i join instance_runtimes runtime on runtime.instance_id=i.id
-         join route_targets t on t.instance_id=i.id join routes r on r.id=t.route_id
-         left join websocket_app_targets wa on wa.route_id=r.id left join websocket_apps a on a.id=wa.websocket_app_id
-         where i.id=? and r.id=? order by wa.id limit 1",
-    ).bind(instance).bind(route).select_one_as::<StoredContainer>().await?;
-    let Some(row) = row else {
+    let container = tx.query(
+        "select i.node_id,r.domain,r.web_root,r.publication,rt.bridge_address,rt.t3_port,i.vite_port,i.ssr_port
+         from route_targets t join routes r on r.id=t.route_id join instances i on i.id=t.instance_id
+         join instance_runtimes rt on rt.instance_id=i.id
+         where r.id=? and i.id=? and not coalesce((
+             select status!='succeeded' and coalesce(json_type(result,'$.moved'),'null')!='true'
+             from operations where kind='instance.migrate' and target_type='instance' and target_id=i.id
+             order by id desc limit 1),0)",
+    ).bind(route).bind(instance).select_one_as::<Container>().await?;
+    let Some(container) = container else {
         return Ok(None);
     };
-    let pending = tx.query(
-        "select id from operations where id=(select id from operations where kind='instance.migrate'
-            and target_type='instance' and target_id=? order by id desc limit 1)
-            and status<>'succeeded' and coalesce(json_extract(result,'$.moved'),0)<>1",
-    ).bind(instance).scalar::<i64>().await?;
-    if pending.is_some() {
-        return Err(invalid("caddy.route_catalog_unavailable"));
-    }
-    let bridge = row
-        .bridge_address
-        .parse::<Ipv4Addr>()
-        .map_err(|_| invalid("caddy.input_invalid"))?;
-    if !valid_domain(&row.domain) {
+    if !valid_domain(&container.domain) {
         return Err(invalid("caddy.input_invalid"));
     }
-    let processes = tx
-        .query(
-            "select runtime_config from processes where owner_type='instance' and owner_id=?
-         and status<>'removing' order by id",
-        )
-        .bind(instance)
-        .select_as::<Process>()
-        .await?;
-    let processes = processes
-        .iter()
-        .map(|row| serde_json::from_str(&row.runtime_config))
-        .collect::<Result<Vec<Value>, _>>()
-        .map_err(|_| invalid("caddy.route_catalog_unavailable"))?;
+    let bridge: Ipv4Addr = container
+        .bridge_address
+        .parse()
+        .map_err(|_| invalid("caddy.input_invalid"))?;
     let scope = format!("app-instance-{instance}");
-    let vite = vite_port(&processes, row.vite_port, row.ssr_port)?;
+    let vite_port = vite_port(tx, instance, &container).await?;
     Ok(Some(RouteSite {
-        node_id: row.node_id,
-        domain: row.domain,
-        certificate_scope: row.web_root.map(|_| format!("route-{route}")),
+        node_id: container.node_id,
+        domain: container.domain,
+        certificate_scope: container.web_root.map(|_| format!("route-{route}")),
         local_http_upstream: Some(format!("{bridge}:8080")),
-        dev_upstream: (row.publication != "public" && row.t3_port.is_some()).then_some(bridge),
-        vite_upstream: vite.map(|port| format!("{bridge}:{port}")),
+        dev_upstream: (container.t3_port.is_some() && container.publication != "public")
+            .then_some(bridge),
+        vite_upstream: vite_port.map(|port| format!("{bridge}:{port}")),
         asleep_marker: development.then(|| format!("/data/caddy/orbit/hibernation/{scope}.asleep")),
-        websocket: row
-            .websocket_key
-            .zip(row.websocket_id)
-            .map(|(key, app_id)| WebSocketAttachment { key, app_id }),
         scope,
         ..RouteSite::default()
     }))
 }
 
-#[derive(laravel::db::FromRow)]
-struct Process {
-    runtime_config: String,
+// ContainerProcesses::devServer validates the single preset and its port. Only
+// vp-dev uses the assigned port on the ordinary site; vite uses the dev listener.
+async fn vite_port(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    container: &Container,
+) -> laravel::Result<Option<i64>> {
+    #[derive(laravel::db::FromRow)]
+    struct Process {
+        runtime_config: String,
+    }
+    let rows = tx.query("select runtime_config from processes where owner_type='instance' and owner_id=? and status!='removing' order by id")
+        .bind(instance).select_as::<Process>().await?;
+    let configs: Vec<Value> = rows
+        .iter()
+        .map(|row| serde_json::from_str(&row.runtime_config))
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid("caddy.input_invalid"))?;
+    checked_vite_port(&configs, container.vite_port, container.ssr_port)
 }
 
-fn vite_port(
+fn checked_vite_port(
     processes: &[Value],
     allocated: Option<i64>,
     ssr: Option<i64>,
@@ -142,13 +135,13 @@ mod tests {
     #[test]
     fn only_a_valid_vp_dev_preset_adds_the_vite_proxy() -> laravel::Result<()> {
         assert_eq!(
-            vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
+            checked_vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
             Some(5174)
         );
-        assert_eq!(vite_port(&[json!({"preset":"vite"})], None, None)?, None);
-        assert!(vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
+        assert_eq!(checked_vite_port(&[json!({"preset":"vite"})], None, None)?, None);
+        assert!(checked_vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
         assert!(
-            vite_port(
+            checked_vite_port(
                 &[
                     json!({"preset":"vp-dev"}),
                     json!({"command":["npm","--port","5174"]}),

@@ -205,29 +205,43 @@ async fn lineage(
     Ok(visited)
 }
 
+// Match PHP's three indexed candidate reads while the caller holds the SQLite writer.
+// Converge cannot own a Rust-local plan or hold native cancellation for a copy step.
+const CONVERGE_BLOCKERS: &str = "
+    with target_nodes as (select value from json_each(?)),
+    candidates as (
+        select id from operations indexed by operations_kind_node_id_status_created_at_index
+        where kind='node.converge' and node_id in target_nodes
+          and status in ('queued','running','waiting')
+        union
+        select id from operations indexed by operations_lock_key_unique
+        where lock_key is not null and kind='node.converge' and node_id in target_nodes
+        union
+        select id from operations indexed by operations_error_code_index
+        where error_code='operation.timed_out' and status='failed'
+          and kind='node.converge' and node_id in target_nodes
+          and json_type(state,'$.native_cancel_requested_at')='text'
+          and julianday(json_extract(state,'$.native_cancel_requested_at')) > julianday('now','-60 minutes')
+          and json_extract(state,'$.native_cancel_confirmed_at') is null
+          and json_extract(state,'$.swamp_run_id') is not null
+          and json_type(state,'$.native_timeout') in ('array','object')
+          and json_extract(state,'$.native_timeout.native_terminal_status') is null
+    )
+    select id,json_extract(state,'$.admitted_beside') from operations
+    where id in (select id from candidates)
+      and json_extract(input,'$._converge.intent.automatic')=true
+    order by id";
+
 async fn converges(
     tx: &mut AnyTransaction<'_>,
     nodes: &[i64],
     lineage: &BTreeSet<i64>,
 ) -> laravel::Result<Vec<i64>> {
-    // Converge cannot own a Rust-local plan or hold native cancellation for a copy step.
-    let rows = tx.query(
-        "select id,json_extract(state,'$.admitted_beside') from operations
-         where kind='node.converge' and node_id in (select value from json_each(?))
-           and json_extract(input,'$._converge.intent.automatic')=true
-           and (
-               status in ('queued','running','waiting') or lock_key is not null or (
-                   status='failed' and error_code='operation.timed_out'
-                   and json_type(state,'$.native_cancel_requested_at')='text'
-                   and julianday(json_extract(state,'$.native_cancel_requested_at')) > julianday('now','-60 minutes')
-                   and json_extract(state,'$.native_cancel_confirmed_at') is null
-                   and json_extract(state,'$.swamp_run_id') is not null
-                   and json_type(state,'$.native_timeout') in ('array','object')
-                   and json_extract(state,'$.native_timeout.native_terminal_status') is null
-               )
-           )
-         order by id",
-    ).bind(serde_json::to_string(nodes)?).select_as::<(i64, Option<String>)>().await?;
+    let rows = tx
+        .query(CONVERGE_BLOCKERS)
+        .bind(serde_json::to_string(nodes)?)
+        .select_as::<(i64, Option<String>)>()
+        .await?;
     let mut blocking = Vec::new();
     for (id, beside) in rows {
         let beside = beside
@@ -331,7 +345,11 @@ mod tests {
                 for statement in [
                     "create table operations (id integer primary key, parent_operation_id integer,
                         node_id integer, kind text, input text, state text, status text,
-                        lock_key text, error_code text)",
+                        lock_key text, error_code text, created_at text)",
+                    "create index operations_kind_node_id_status_created_at_index
+                        on operations(kind, node_id, status, created_at)",
+                    "create unique index operations_lock_key_unique on operations(lock_key)",
+                    "create index operations_error_code_index on operations(error_code)",
                     r#"insert into operations (id,parent_operation_id,input) values
                         (10,11,'{}'),(11,null,'{"create_operation_id":12}'),
                         (12,13,'{}'),(13,14,'{}'),(14,null,'{}')"#,
@@ -349,9 +367,27 @@ mod tests {
                                 'native_timeout',json_object()),'failed',null,'operation.timed_out'),
                         (48,7,'node.converge','{"_converge":{"intent":{"automatic":true}}}',
                             json_object('native_cancel_requested_at',datetime('now'),'swamp_run_id','ended',
-                                'native_timeout',json_object('native_terminal_status','failed')),'failed',null,'operation.timed_out')"#,
+                                'native_timeout',json_object('native_terminal_status','failed')),'failed',null,'operation.timed_out'),
+                        (49,4,'node.converge','{"_converge":{"intent":{"automatic":true}}}','{}','waiting','node:4',null)"#,
+                    r#"with recursive history(id) as (
+                        values (1000) union all select id + 1 from history where id < 10999
+                    ) insert into operations (id,node_id,kind,input,status)
+                      select id,4,'node.converge','{"_converge":{"intent":{"automatic":true}}}','succeeded' from history"#,
                 ] {
                     db.query(statement).statement().await?;
+                }
+                let plan = db.query(laravel::db::sqlx::AssertSqlSafe(format!(
+                    "explain query plan {CONVERGE_BLOCKERS}"
+                ))).bind("[4,7]").select_as::<(i64, i64, i64, String)>().await?;
+                let searches: Vec<_> = plan.iter().map(|(_, _, _, detail)| detail.as_str())
+                    .filter(|detail| detail.starts_with("SEARCH operations ")).collect();
+                for index in [
+                    "operations_kind_node_id_status_created_at_index",
+                    "operations_lock_key_unique",
+                    "operations_error_code_index",
+                    "INTEGER PRIMARY KEY",
+                ] {
+                    assert!(searches.iter().any(|search| search.contains(index)), "{plan:?}");
                 }
                 let mut tx = db.begin().await?;
                 let input = json!({"create_operation_id":10,"participant_node_ids":[7,4]});
@@ -369,7 +405,7 @@ mod tests {
                 assert_eq!(answer.1["error"]["details"], json!([]));
                 let answer = check_with_wait(&mut tx, work("instance.complete"), async |_| Ok(wait(13).waits))
                     .await?.unwrap();
-                assert_eq!(answer.1["error"]["details"]["operation_ids"],json!([42,46]));
+                assert_eq!(answer.1["error"]["details"]["operation_ids"],json!([42,46,49]));
                 let answer = check_with_wait(&mut tx, work("conn.launch"), async |_| Err(unavailable()))
                     .await?.unwrap();
                 assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE);

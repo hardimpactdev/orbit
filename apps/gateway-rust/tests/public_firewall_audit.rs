@@ -53,6 +53,7 @@ impl Gateway {
             .env("DB_DATABASE", database)
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
+            .env("ORBIT_RUST_ENGINE_SOCKET", dir.path().join("evidence.sock"))
             .env("ORBIT_RUST_BROADCAST_PROJECTOR", "1")
             .stdout(Stdio::null())
             .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
@@ -61,9 +62,9 @@ impl Gateway {
         Self { child, dir, db }
     }
 
-    async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
+    async fn connect(&self) -> UnixStream {
         let socket = self.dir.path().join("gateway.sock");
-        let mut stream = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(stream) = UnixStream::connect(&socket).await {
                     break stream;
@@ -72,7 +73,11 @@ impl Gateway {
             }
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
+        let mut stream = self.connect().await;
         stream
             .write_all(
                 format!(
@@ -98,6 +103,67 @@ impl Gateway {
         .await
         .unwrap()
     }
+}
+
+#[tokio::test]
+async fn late_project_merge_evidence_cannot_admit_an_operation() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');
+         CREATE TABLE projects (id INTEGER, repository_url TEXT, default_branch TEXT,
+            merge_check TEXT, review_and_merge INTEGER, source_access TEXT);
+         INSERT INTO projects VALUES (7,'https://github.com/acme/demo','main','CI',1,'github_app');
+         CREATE TABLE tasks (id INTEGER, parent_id INTEGER, project_id INTEGER, watched_pr_number INTEGER,
+            watched_pr_completion TEXT, status TEXT);
+         ALTER TABLE operations ADD COLUMN input TEXT;
+         ALTER TABLE operations ADD COLUMN result TEXT;
+         ALTER TABLE operations ADD COLUMN idempotency_key TEXT;
+         ALTER TABLE operations ADD COLUMN idempotency_fingerprint TEXT;
+         CREATE TABLE operation_idempotency_aliases (operation_id INTEGER, kind TEXT, key TEXT, fingerprint TEXT);",
+    ).execute(&mut gateway.db).await.unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let mut client = gateway.connect().await;
+    let cutoff = (std::time::SystemTime::now() + Duration::from_secs(1))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let body = serde_json::json!({"pull_request": 42, "head_sha": "b".repeat(40)}).to_string();
+    client.write_all(format!(
+        "POST /api/v1/projects/7/pr-merge HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+        X-Orbit-Merge-Deadline-Ms: {cutoff}\r\nIdempotency-Key: slow-evidence\r\nContent-Type: application/json\r\n\
+        Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+    ).as_bytes()).await.unwrap();
+    let (mut evidence, _) = tokio::time::timeout(Duration::from_secs(3), worker.accept())
+        .await
+        .expect("handler requested GitHub evidence")
+        .unwrap();
+
+    // Hold back success until the caller has actually received its refusal.
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .expect("admission returned while evidence was pending")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 503"));
+    assert!(response.contains("project.gateway_unavailable"));
+    let body = r#"{"repository":"acme/demo","base_ref":"main","head_ref":"feature","check":"CI"}"#;
+    let _ = evidence
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

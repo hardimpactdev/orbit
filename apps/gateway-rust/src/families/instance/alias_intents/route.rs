@@ -1457,7 +1457,7 @@ pub(crate) async fn renders(
     if sole_target != Some(instance) {
         return Err(invalid());
     }
-    let site = checkout::placed(tx, route, instance)
+    let site = checkout::placed(tx, route, instance, checkout::WorkloadSite::Instance)
         .await?
         .filter(|site| site.node_id == node && node == certificate_node.id)
         .ok_or_else(invalid)?;
