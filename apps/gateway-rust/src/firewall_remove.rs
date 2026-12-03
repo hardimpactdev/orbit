@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use laravel::axum::extract::{ConnectInfo, Path, Request};
 use laravel::axum::http::StatusCode;
 use laravel::axum::response::Response;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{Answer, error};
@@ -200,43 +201,46 @@ async fn admit(
     ))
 }
 
-/// FirewallMutationInput::capture's `retain`: a desired (role-managed) rule with the same tuple owns the ufw line too. The
-/// rule is matched and locked by this transaction's writer; the desired rules are a read of Node and role state. Where PHP's
-/// read throws, the request answers as PHP's handler would.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct RetainedProtocols {
+    tcp: bool,
+    udp: bool,
+}
+
+/// Record the desired rules that share each ufw line. Read Node and role state while the writer holds the rule lock.
 async fn retained(
     tx: &mut laravel::db::AnyTransaction<'_>,
     node: i64,
     rule: &RuleRow,
-) -> Result<bool, Answer> {
+) -> Result<RetainedProtocols, Answer> {
     crate::firewall_desired::desired_rules(tx, node)
         .await
         .map(|desired| retains(rule, &desired))
         .map_err(|e| e.answer())
 }
 
-/// The predicate itself: same action, source and port, a protocol among the rule's (FirewallRule::protocols(): `any` is tcp
-/// and udp), inbound, to any destination, on no interface.
-fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> bool {
-    let protocols: &[&str] = match rule.protocol.as_str() {
-        "any" => &["tcp", "udp"],
-        "udp" => &["udp"],
-        _ => &["tcp"],
+fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> RetainedProtocols {
+    let owned = |protocol| {
+        desired.iter().any(|other| {
+            other.action == rule.action
+                && other.source == rule.source
+                && other.port == rule.port
+                && other.protocol == protocol
+                && other.direction == "in"
+                && other.destination == "any"
+                && other.interface.is_none()
+                && other.out_interface.is_none()
+        })
     };
-    desired.iter().any(|other| {
-        other.action == rule.action
-            && other.source == rule.source
-            && other.port == rule.port
-            && protocols.contains(&other.protocol.as_str())
-            && other.direction == "in"
-            && other.destination == "any"
-            && other.interface.is_none()
-            && other.out_interface.is_none()
-    })
+    RetainedProtocols {
+        tcp: rule.protocol != "udp" && owned("tcp"),
+        udp: matches!(rule.protocol.as_str(), "any" | "udp") && owned("udp"),
+    }
 }
 
 /// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
 /// does not read).
-pub fn intent(rule: &RuleRow, node: i64, caller: i64, retain: bool) -> Value {
+fn intent(rule: &RuleRow, node: i64, caller: i64, retain: RetainedProtocols) -> Value {
     json!({"rule_id": rule.id, "node_id": node, "label": rule.label, "action": rule.action, "source": rule.source,
         "protocol": rule.protocol, "port": rule.port, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
@@ -473,32 +477,66 @@ mod tests {
     #[test]
     fn a_role_rule_with_the_same_tuple_retains_the_line() {
         let tcp = row(4, "tcp", "10.231.0.1");
-        assert!(retains(&tcp, &[desired("tcp", None, "any")]));
-        assert!(
-            retains(&row(4, "any", "10.231.0.1"), &[desired("udp", None, "any")]),
-            "any covers tcp and udp"
+        let neither = RetainedProtocols {
+            tcp: false,
+            udp: false,
+        };
+        assert_eq!(
+            retains(
+                &tcp,
+                &[desired("tcp", None, "any"), desired("udp", None, "any")]
+            ),
+            RetainedProtocols {
+                tcp: true,
+                udp: false
+            }
         );
-        assert!(!retains(&tcp, &[desired("udp", None, "any")]));
-        assert!(
-            !retains(&tcp, &[desired("any", None, "any")]),
-            "a desired `any` is not among a rule's protocols"
+        for other in [
+            desired("udp", None, "any"),
+            desired("any", None, "any"),
+            desired("tcp", Some("orbit"), "any"),
+            desired("tcp", None, "10.0.0.1"),
+        ] {
+            assert_eq!(retains(&tcp, &[other]), neither);
+        }
+        assert_eq!(
+            retains(&row(4, "tcp", "any"), &[desired("tcp", None, "any")]),
+            neither
         );
-        assert!(!retains(&tcp, &[desired("tcp", Some("orbit"), "any")]));
-        assert!(!retains(&tcp, &[desired("tcp", None, "10.0.0.1")]));
-        assert!(!retains(
-            &row(4, "tcp", "any"),
-            &[desired("tcp", None, "any")]
-        ));
-        assert!(!retains(&tcp, &[]));
+    }
+
+    #[test]
+    fn any_records_ownership_for_each_protocol() {
+        let rule = row(4, "any", "10.231.0.1");
+        for (tcp, udp) in [(true, false), (false, true), (true, true), (false, false)] {
+            let desired = [("tcp", tcp), ("udp", udp)]
+                .into_iter()
+                .filter(|&(_, owned)| owned)
+                .map(|(protocol, _)| desired(protocol, None, "any"))
+                .collect::<Vec<_>>();
+            let input = intent(&rule, 2, 1, retains(&rule, &desired));
+            assert_eq!(
+                input["firewall"]["rule"]["retain"],
+                json!({"tcp": tcp, "udp": udp})
+            );
+        }
     }
 
     #[test]
     fn the_intent_removes_the_rules_own_lines() {
-        let input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
+        let input = intent(
+            &row(4, "any", "10.231.0.1"),
+            2,
+            1,
+            RetainedProtocols {
+                tcp: false,
+                udp: false,
+            },
+        );
         assert_eq!(
             input["firewall"],
             json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
-            "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"})
+            "source": "10.231.0.1", "comment": "orbit proof", "retain": {"tcp": false, "udp": false}}, "ensure": "absent"})
         );
         assert_eq!(
             (input["rule_id"].clone(), input["caller_node_id"].clone()),
