@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "family": "node",
+  "status": "changes_requested",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:49:55Z",
+  "commit": "b100c68ec7c738852cc8dd098f155981dc336650",
+  "blocking_findings": [
+    "Relocate needs receipt projection coverage for preparation failure, source withdrawal failure, cancellation, and expiry. Live stop coverage is limited."
+  ],
+  "notes": "The review accepted ten proven scopes. Node Add remains gated on a physical macOS peer."
+}
