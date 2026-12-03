@@ -1147,6 +1147,10 @@ fn liveness(node: &ListedNode) -> Option<Value> {
     if !eligible {
         return None;
     }
+    Some(agent_view_state(node.id))
+}
+
+pub(crate) fn agent_view_state(node: i64) -> Value {
     let view = std::env::var("ORBIT_HOME")
         .ok()
         .filter(|h| !h.is_empty())
@@ -1155,12 +1159,12 @@ fn liveness(node: &ListedNode) -> Option<Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let get = |key: &str| view.as_deref().and_then(|dir| cache_get(dir, key, now));
-    Some(agent_state(
+    agent_state(
         get("agent-view.subscriber"),
-        get(&format!("agent-view.node.{}", node.id)),
-        get(&format!("agent-view.last-seen.{}", node.id)),
+        get(&format!("agent-view.node.{node}")),
+        get(&format!("agent-view.last-seen.{node}")),
         now,
-    ))
+    )
 }
 
 /// The state from the three cache entries (subscriber, node, last seen) at `now`.
