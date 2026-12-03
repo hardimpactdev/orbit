@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use laravel::db::AnyTransaction;
 use orbit_nats::machine::NodeCapabilities;
 use serde_json::{Value, json};
 
@@ -77,4 +78,31 @@ pub(crate) fn registration_protection_order(input: &Value) -> Option<Value> {
         "state": "metadata", "path": format!("{path}/.env"),
         "owner": {"user": user, "group": "orbit-env", "mode": "0640"}
     }))
+}
+
+/// Check the reserved checkout identity within the caller's write transaction.
+pub(crate) async fn registration_reservation_matches(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    node: i64,
+    input: &Value,
+) -> laravel::Result<bool> {
+    let invalid = || laravel::abort_with(503, "engine.instance_plan_mismatch");
+    let matches = tx
+        .query(
+            "select count(*) from instances i join nodes n on i.node_id=n.id
+             where i.id=? and i.status='reserved' and i.node_id=? and i.project_id=?
+             and i.registration_request_id=? and i.registration_source_digest is ?
+             and i.checkout_path=? and n.user=?",
+        )
+        .bind(instance)
+        .bind(node)
+        .bind(input["project_id"].as_i64().ok_or_else(invalid)?)
+        .bind(input["registration_id"].as_str().ok_or_else(invalid)?)
+        .bind(input["source_digest"].as_str())
+        .bind(input["checkout"].as_str().ok_or_else(invalid)?)
+        .bind(input["user"].as_str().ok_or_else(invalid)?)
+        .scalar::<i64>()
+        .await?;
+    Ok(matches == Some(1))
 }
