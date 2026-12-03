@@ -94,7 +94,7 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual(run.partials, [])
 
     def test_a_failed_candidate_falls_back_to_the_next_in_the_same_run(self):
-        for code in [22, 6, 28, 18, 56]:
+        for code in [22, 6, 28, 18, 56, 16, 92]:
             with self.subTest(code=code):
                 run = Run(self)
                 def curl(argv, partial, code=code):
@@ -127,6 +127,28 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual(run.content, b'pinned')
         self.assertEqual(run.partials, [])
         self.assertEqual([attempt['bytes'] for attempt in second['attempts']], [6])
+
+    def test_an_http2_stream_or_framing_error_keeps_the_bytes_and_the_next_run_resumes_them(self):
+        # GitHub and CDN downloads end mid-transfer with curl 92 (stream reset) or 16 (framing error): resuming what was received is safe.
+        for code, said in [(92, 'curl: (92) HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)'), (16, 'curl: (16) Error in the HTTP2 framing layer')]:
+            with self.subTest(code=code):
+                run = Run(self, urls=[MIRROR])
+                failed = run.fetch(fails(code, b'pin', said))
+                self.assertTrue(failed['failed'])
+                self.assertTrue(failed['retryable'])
+                self.assertEqual(failed['msg'], f'All artifact candidates failed in transport: {MIRROR}: curl exit {code}: {said}')
+                self.assertEqual(len(run.partials), 1)
+                seen = []
+                def resumes(argv, partial, seen=seen):
+                    seen.append(partial.stat().st_size)
+                    partial.write_bytes(partial.read_bytes() + b'ned')
+                    return 0, ''
+                self.assertTrue(run.fetch(resumes)['published'])
+                self.assertEqual(seen, [3])
+                self.assertEqual(run.content, b'pinned')
+
+    def test_the_shared_transport_policy_names_the_http2_errors_beside_the_older_ones(self):
+        self.assertEqual(CODES, [5, 6, 7, 16, 18, 22, 28, 35, 52, 55, 56, 92])
 
     def test_each_url_has_its_own_partial_file_and_never_resumes_another_urls_bytes(self):
         run = Run(self)
@@ -166,7 +188,7 @@ class ArtifactTest(unittest.TestCase):
         self.assertTrue(run.fetch(serve())['published'])
 
     def test_a_failure_says_whether_a_retry_can_pass(self):
-        for code, stderr, passable in [(18, '', True), (28, '', True), (6, '', True), (56, '', True), (35, '', True),
+        for code, stderr, passable in [(18, '', True), (28, '', True), (6, '', True), (56, '', True), (35, '', True), (16, '', True), (92, '', True),
                                        (22, 'curl: (22) The requested URL returned error: 503', True), (22, 'curl: (22) The requested URL returned error: 429', True),
                                        (22, 'curl: (22) The requested URL returned error: 408', True),
                                        (22, NOT_FOUND, False), (22, 'curl: (22) The requested URL returned error: 403', False), (22, '', False),
