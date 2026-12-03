@@ -4,13 +4,17 @@ use crate::{
     snapshot,
 };
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use time::{format_description::well_known::Rfc2822, OffsetDateTime};
 
 pub const LOCK_KEY: &str = "orbit:ai-router:lock";
 pub const RAW_KEY: &str = "orbit:ai-router:raw";
 pub const SNAPSHOT_KEY: &str = "orbit:ai-router:snapshot";
 pub const MODEL_FILES_KEY: &str = "orbit:ai-router:model-files";
+pub const MODEL_FILE_IDS_KEY: &str = "orbit:ai-router:model-file-ids";
 pub const ACCOUNT_PREFIX: &str = "orbit:ai-router:account:";
 pub const BACKOFF_PREFIX: &str = "orbit:ai-router:backoff:";
 
@@ -176,7 +180,15 @@ impl<C: Cache, A: Api> Collector<C, A> {
             }
         }
         let models = self.models(&files).await?;
-        self.publish(json!({"providers": snapshot::pools(&accounts), "accounts": accounts, "models": models, "collected_at": iso(now)})).await
+        let by_file: Value = self
+            .cache
+            .get(MODEL_FILE_IDS_KEY)
+            .await?
+            .or(self.cache.get(MODEL_FILES_KEY).await?)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(json!({}));
+        let offered = offered_by_provider(&accounts, &files, &by_file);
+        self.publish(json!({"providers": snapshot::pools(&accounts), "accounts": accounts, "models": models, "offered": offered, "collected_at": iso(now)})).await
     }
     pub async fn snapshot(&self, now: f64) -> Result<Value, Error> {
         let snapshot: Value = match self.cache.get(SNAPSHOT_KEY).await? {
@@ -207,6 +219,19 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 Some(json!({"name": file["name"], "disabled": disabled})),
             )
             .await?;
+        let key = format!("{ACCOUNT_PREFIX}{account}");
+        if let Some(raw) = self.cache.get(&key).await? {
+            let mut cached: Value = serde_json::from_str(&raw).map_err(|_| Error::Cache)?;
+            if !cached.is_object() {
+                return Err(Error::Cache);
+            }
+            cached["disabled"] = json!(disabled);
+            cached["error"] = Value::Null;
+            if let Some(object) = cached.as_object_mut() {
+                object.remove("status");
+            }
+            self.cache.set(&key, &cached.to_string(), None).await?;
+        }
         let snapshot = self.snapshot(now).await?;
         let mut accounts = array(&snapshot["accounts"]).to_vec();
         let mut result = json!({"id": account, "disabled": disabled});
@@ -214,10 +239,19 @@ impl<C: Cache, A: Api> Collector<C, A> {
             if item["id"] == account {
                 item["disabled"] = json!(disabled);
                 item["status"] = json!(if disabled { "disabled" } else { "enabled" });
+                item["error"] = Value::Null;
                 result = item.clone();
             }
         }
-        self.publish(json!({"providers": snapshot::pools(&accounts), "accounts": accounts, "models": array(&snapshot["models"]), "collected_at": snapshot["collected_at"]})).await?;
+        let by_file: Value = self
+            .cache
+            .get(MODEL_FILE_IDS_KEY)
+            .await?
+            .or(self.cache.get(MODEL_FILES_KEY).await?)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(json!({}));
+        let offered = offered_by_provider(&accounts, &files, &by_file);
+        self.publish(json!({"providers": snapshot::pools(&accounts), "accounts": accounts, "models": array(&snapshot["models"]), "offered": offered, "collected_at": snapshot["collected_at"]})).await?;
         Ok(result)
     }
     async fn auth_files(&self) -> Result<Vec<Value>, Error> {
@@ -235,7 +269,14 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or(json!({}));
+        let previous_ids: Value = self
+            .cache
+            .get(MODEL_FILE_IDS_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(json!({}));
         let mut by_file = Map::new();
+        let mut by_file_ids = Map::new();
         let mut seen = BTreeSet::new();
         let mut ordered = Vec::new();
         for file in files {
@@ -247,13 +288,33 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 reqwest::Url::parse("http://localhost/auth-files/models").expect("fixed URL");
             url.query_pairs_mut().append_pair("name", name);
             let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-            let current = match self.api.request("GET", &path, None).await {
-                Ok(payload) => models_from_file(file, &payload),
-                Err(_) => array(&previous[name])
-                    .iter()
-                    .filter(|m| !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty())
-                    .map(|m| json!({"id": m["id"], "provider": m["provider"]}))
-                    .collect(),
+            let (current, ids) = match self.api.request("GET", &path, None).await {
+                Ok(payload) => (
+                    models_from_file(file, &payload),
+                    model_ids_from_payload(&payload),
+                ),
+                Err(_) => {
+                    let cached_ids = array(&previous_ids[name]);
+                    let fallback_ids = if cached_ids.is_empty() {
+                        array(&previous[name])
+                    } else {
+                        cached_ids
+                    };
+                    (
+                        array(&previous[name])
+                            .iter()
+                            .filter(|m| {
+                                !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty()
+                            })
+                            .map(|m| json!({"id": m["id"], "provider": m["provider"]}))
+                            .collect(),
+                        fallback_ids
+                            .iter()
+                            .filter(|m| !text(&m["id"]).is_empty())
+                            .map(|m| json!({"id": m["id"]}))
+                            .collect(),
+                    )
+                }
             };
             for model in &current {
                 if seen.insert(text(&model["id"]).to_owned()) {
@@ -261,9 +322,17 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 }
             }
             by_file.insert(name.into(), json!(current));
+            by_file_ids.insert(name.into(), json!(ids));
         }
         self.cache
             .set(MODEL_FILES_KEY, &Value::Object(by_file).to_string(), None)
+            .await?;
+        self.cache
+            .set(
+                MODEL_FILE_IDS_KEY,
+                &Value::Object(by_file_ids).to_string(),
+                None,
+            )
             .await?;
         Ok(ordered)
     }
@@ -310,8 +379,10 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|until| until as f64 > now.floor());
         if number(&previous["next_check_at"]).unwrap_or(0.) > now || backed_off {
-            if let Some(status) = previous.get("status") {
-                account["status"] = status.clone();
+            if previous["error"].is_string()
+                && matches!(text(&previous["status"]), "backoff" | "error")
+            {
+                account["status"] = previous["status"].clone();
             }
             return Ok(Some(account));
         }
@@ -495,6 +566,52 @@ fn models_from_file(file: &Value, payload: &Value) -> Vec<Value> {
         .collect()
 }
 
+fn model_ids_from_payload(payload: &Value) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    array(&payload["models"])
+        .iter()
+        .filter_map(|entry| {
+            let id = text(&entry["id"]);
+            if id.is_empty() || !seen.insert(id) {
+                return None;
+            }
+            Some(json!({"id": id}))
+        })
+        .collect()
+}
+fn offered_by_provider(accounts: &[Value], files: &[Value], by_file: &Value) -> Map<String, Value> {
+    let enabled: BTreeSet<String> = accounts
+        .iter()
+        .filter(|a| a["disabled"].as_bool() != Some(true))
+        .map(|a| text(&a["id"]).to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for file in files {
+        let id = account_id(file);
+        if !enabled.contains(id) {
+            continue;
+        }
+        let Some(prov) = provider(file) else {
+            continue;
+        };
+        let entry = map.entry(prov.to_owned()).or_default();
+        for model in array(&by_file[text(&file["name"])]) {
+            let model_id = text(&model["id"]);
+            if !model_id.is_empty() {
+                entry.insert(model_id.to_owned());
+            }
+        }
+    }
+    let mut out = Map::new();
+    for (prov, ids) in map {
+        out.insert(
+            prov,
+            Value::Array(ids.into_iter().map(Value::String).collect()),
+        );
+    }
+    out
+}
 #[cfg(test)]
 #[path = "collector_tests.rs"]
 mod tests;

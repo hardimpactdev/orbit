@@ -41,12 +41,14 @@ const [threadId, runId, stored] = command === "create" || launchCommand ? [] : r
 const answeredOwner = command === "answered" ? rest[1] : undefined;
 const answeredRequests = command === "answered" ? rest.slice(2) : [];
 const [title, instance, model, options] = command === "create" ? rest : [];
-if (!T3 || (!launchCommand && (!["read", "usage", "interrupt", "answered", "stop", "create"].includes(command) || (command !== "create" && !threadId)))
+const [configThread, configInstance, configModel, configOptions] = command === "configure" ? rest : [];
+if (!T3 || (!launchCommand && (!["read", "usage", "interrupt", "answered", "stop", "create", "configure"].includes(command) || (!["create", "configure"].includes(command) && !threadId)))
     || (command === "inspect-launch" && (rest.length < 1 || rest.length > 2)) || (["launch", "reconcile-launch"].includes(command) && rest.length !== 0)
     || (command === "interrupt" && (!runId || !stored)) || (command === "stop" && !runId)
     || (command === "answered" && (!answeredOwner || answeredRequests.length === 0 || answeredRequests.some((id) => !id)))
-    || (command === "create" && (!title || !instance || !model || options === undefined))) {
-    process.stderr.write("usage: T3 read THREAD | T3 usage THREAD | T3 interrupt THREAD RUN REQUESTS | T3 answered THREAD OWNER REQUEST... | T3 stop THREAD RUN | T3 create TITLE INSTANCE MODEL OPTIONS | T3 inspect-launch ENVIRONMENT [PROVIDER] | T3 launch | T3 reconcile-launch\n");
+    || (command === "create" && (!title || !instance || !model || options === undefined))
+    || (command === "configure" && (!configThread || !configInstance || !configModel || configOptions === undefined))) {
+    process.stderr.write("usage: T3 read THREAD | T3 usage THREAD | T3 interrupt THREAD RUN REQUESTS | T3 answered THREAD OWNER REQUEST... | T3 stop THREAD RUN | T3 create TITLE INSTANCE MODEL OPTIONS | T3 configure THREAD INSTANCE MODEL OPTIONS | T3 inspect-launch ENVIRONMENT [PROVIDER] | T3 launch | T3 reconcile-launch\n");
     process.exit(64);
 }
 
@@ -179,6 +181,17 @@ async function create(rpc) {
         return { thread_id: null, error: cause.message };
     }
     return { thread_id: created, error: null };
+}
+
+/** Updates an existing thread's modelSelection before continuing it (e.g. an effort-only switch). */
+async function configure(rpc) {
+    try {
+        await rpc.call("orchestration.dispatchCommand", { type: "thread.model-selection.set", commandId: `orbit:${randomUUID()}`,
+            threadId: configThread, modelSelection: { instanceId: configInstance, model: configModel, options: JSON.parse(configOptions) } });
+    } catch (cause) {
+        return { thread_id: null, error: cause.message };
+    }
+    return { thread_id: configThread, error: null };
 }
 
 async function workspaceProject(rpc) {
@@ -408,6 +421,8 @@ try {
         out = await launchMessage(rpc, command === "launch");
     } else if (command === "create") {
         out = await create(rpc);
+    } else if (command === "configure") {
+        out = await configure(rpc);
     } else if (command === "answered") {
         out = await answered(rpc);
     } else if (command === "read") {
@@ -417,8 +432,16 @@ try {
     } else if (command === "usage") {
         // Each provider turn's usage as T3 keeps it, or null without one; only the fields the result step reads.
         const projection = await rpc.call("orchestration.getThreadProjection", { threadId });
-        out = { turns: (projection.providerTurns ?? []).map(({ turnTokenUsage: usage }) => usage == null ? null : { usageStatus: usage.usageStatus,
-            inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens }) };
+        out = { turns: (projection.providerTurns ?? []).map(({ turnTokenUsage: usage, model }) => usage == null ? null : {
+            usageStatus: usage.usageStatus,
+            model: usage.model ?? model ?? null,
+            inputTokens: usage.inputTokens,
+            cachedInputTokens: usage.cachedInputTokens ?? null,
+            cacheCreationTokens: usage.cacheCreationTokens ?? null,
+            outputTokens: usage.outputTokens,
+            reasoningTokens: usage.reasoningTokens ?? null,
+            costUsd: usage.costUsd ?? null,
+        }) };
     } else if (command === "interrupt") {
         // Only the run whose questions the phase stored, while it waits for exactly those: a run that someone answered meanwhile, or that
         // now asks something else, goes on.

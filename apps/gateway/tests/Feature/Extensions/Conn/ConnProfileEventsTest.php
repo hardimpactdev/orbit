@@ -3,16 +3,21 @@
 declare(strict_types=1);
 
 use App\Actions\Nodes\RemoveNodeAccessAction;
-use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Metrics\MetricsAccessRevoker;
 use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Nodes\NodeAccessRemovalHook;
 use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketCredentials;
+use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
 use App\Models\NodeAccess;
 use App\Models\NodeRole;
+use Basis\Nats\Client;
+use Basis\Nats\Message\Payload;
+use Illuminate\Contracts\Broadcasting\Factory;
+use Illuminate\Contracts\Broadcasting\ShouldBroadcast;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -29,6 +34,7 @@ use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -86,14 +92,22 @@ function profile_event_key(Node $node): ?string
     return ConnProfileBinding::query()->where('node_id', $node->id)->value('event_key');
 }
 
-/** @return list<array{channel: string, event: string, payload: array<string, mixed>}> */
-function profile_events_sent(): array
+/** @return list<array{channel: string, subject: string, payload: array<string, mixed>}> */
+function profile_events_sent(NatsTestClient $nats): array
 {
-    return Event::dispatched(NamedBroadcast::class)->map(static fn (array $call): array => [
-        'channel' => $call[0]->broadcastOn()[0]->name,
-        'event' => $call[0]->broadcastAs(),
-        'payload' => $call[0]->broadcastWith(),
-    ])->values()->all();
+    $sent = [];
+
+    foreach ($nats->requests as $subject => $payload) {
+        if (preg_match('/^orbit\.conn\.profile\.([0-9a-f]{32})\.updated$/', $subject, $match) === 1) {
+            $sent[] = [
+                'channel' => ConnProfileEvents::ChannelPrefix.$match[1],
+                'subject' => $subject,
+                'payload' => json_decode((string) $payload, true, flags: JSON_THROW_ON_ERROR),
+            ];
+        }
+    }
+
+    return $sent;
 }
 
 function profile_event_patch(Node $caller, ConnProfile $profile, int $sectionVersion): TestResponse
@@ -126,80 +140,20 @@ beforeEach(function (): void {
 describe('subscription', function (): void {
     beforeEach(fn () => profile_event_realtime(true));
 
-    it('signs only the caller\'s own current channel for a Conn peer without Gateway authority', function (): void {
+    it('removes the legacy Conn Reverb broadcasting auth route', function (): void {
         $channel = profile_event_channel($this->phone);
         expect($channel)->toMatch('/^private-conn-profile\.[0-9a-f]{32}$/');
 
-        $response = profile_event_auth($this->phone, $channel)->assertOk();
-
-        expect($response->json())->toBe(['auth' => 'reverb-key:'.hash_hmac('sha256', "123.456:{$channel}", 'reverb-secret')]);
-        profile_event_auth($this->phone, 'orbit', 'broadcasting/auth')->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        profile_event_auth($this->phone, $channel)->assertNotFound();
     });
 
-    it('refuses every channel but the caller\'s current one', function (string $channel): void {
-        profile_event_auth($this->phone, $channel)->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
-    })->with([
-        'another key' => fn (): string => 'private-conn-profile.'.str_repeat('a', 32),
-        'another Node\'s channel' => fn (): string => (string) profile_event_channel($this->desktop),
-        'the key without its prefix' => fn (): string => (string) profile_event_key($this->phone),
-        'another prefix' => fn (): string => 'private-operation.'.profile_event_key($this->phone),
-        'orbit' => fn (): string => 'orbit',
-        'private-orbit' => fn (): string => 'private-orbit',
-        'a presence channel' => fn (): string => 'presence-node.'.$this->phone->id,
-        'a presence form of the key' => fn (): string => 'presence-conn-profile.'.profile_event_key($this->phone),
-    ]);
-
-    it('refuses the current channel with spaces around it, because only the exact name is signed', function (string $form): void {
-        $channel = ' '.profile_event_channel($this->phone).' ';
-        $response = $form === 'json'
-            ? profile_event_auth($this->phone, $channel)
-            : test()->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->withHeader('Accept', 'application/json')
-                ->post('/api/v1/conn/broadcasting/auth', ['socket_id' => '123.456', 'channel_name' => $channel]);
-
-        $response->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
-    })->with(['json', 'form']);
-
-    it('refuses a socket id with a trailing line feed instead of signing it', function (string $form): void {
-        $channel = profile_event_channel($this->phone);
-        $body = ['socket_id' => "123.456\n", 'channel_name' => $channel];
-        $response = $form === 'json'
-            ? profile_event_call($this->phone, 'POST', 'conn/broadcasting/auth', $body)
-            : test()->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->withHeader('Accept', 'application/json')
-                ->post('/api/v1/conn/broadcasting/auth', $body);
-
-        $response->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
-    })->with(['json', 'form']);
-
-    it('refuses an ended key, a replaced key and a caller with no binding', function (): void {
-        $channel = profile_event_channel($this->phone);
-
-        Carbon::setTestNow(Carbon::now()->addMinutes(15)->addSecond());
-        profile_event_auth($this->phone, $channel)->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
-        $renewed = profile_event_channel($this->phone);
-        expect($renewed)->not->toBe($channel);
-        profile_event_auth($this->phone, $renewed)->assertOk();
-
-        app(BindConnNodeProfileAction::class)->execute($this->phone, $this->profile);
-        profile_event_auth($this->phone, $renewed)->assertForbidden();
-
-        ConnProfileBinding::query()->where('node_id', $this->phone->id)->delete();
-        profile_event_auth($this->phone, $renewed)->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
-    });
-
-    it('refuses a Node without collection access, a malformed socket and a switched-off extension', function (): void {
-        $channel = profile_event_channel($this->phone);
+    it('refuses a Node without collection access and a switched-off extension on GET /api/v1/conn/realtime', function (): void {
         $taskVm = profile_event_node('beast-tvm-1', '10.44.0.120');
 
-        profile_event_auth($taskVm, $channel)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
-        profile_event_call($this->phone, 'POST', 'conn/broadcasting/auth', ['socket_id' => 'x', 'channel_name' => $channel])
-            ->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
-        $this->phone->accessibleNodes()->detach();
-        profile_event_auth($this->phone, $channel)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
-        $this->phone->accessibleNodes()->attach($this->beast->id);
+        profile_event_call($taskVm, 'GET', 'conn/realtime')->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
 
         app(ExtensionStore::class)->set('conn', false);
-        profile_event_auth($this->phone, $channel)->assertStatus(409)->assertJsonPath('error.code', 'extension.disabled');
-        profile_event_call($this->phone, 'GET', 'conn/realtime')->assertStatus(409);
+        profile_event_call($this->phone, 'GET', 'conn/realtime')->assertStatus(409)->assertJsonPath('error.code', 'extension.disabled');
     });
 
     it('keeps every Conn profile channel out of the Gateway\'s own auth route', function (): void {
@@ -213,17 +167,24 @@ describe('subscription', function (): void {
             ->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
         profile_event_auth($operator, profile_event_channel($this->phone), 'broadcasting/auth')
             ->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
-        profile_event_auth($operator, 'orbit', 'conn/broadcasting/auth')->assertForbidden()->assertJsonPath('error.code', 'broadcast.channel_forbidden');
     });
 
-    it('discovers the Reverb URL and key, and answers null and not configured without a Reverb connection', function (): void {
+    it('discovers only nats_url on GET /api/v1/conn/realtime', function (): void {
+        config(['orbit.engine.nats.seed' => '', 'orbit.engine.nats.ws_cert' => '', 'orbit.engine.nats.ws_key' => '']);
         profile_event_call($this->phone, 'GET', 'conn/realtime')->assertOk()
-            ->assertJsonPath('data', ['url' => 'wss://reverb.orbit', 'key' => 'reverb-key']);
+            ->assertJsonPath('data', ['nats_url' => null]);
 
-        profile_event_realtime(false);
-        app()->forgetScopedInstances();
-        profile_event_call($this->phone, 'GET', 'conn/realtime')->assertOk()->assertJsonPath('data', ['url' => null, 'key' => null]);
-        profile_event_auth($this->phone, profile_event_channel($this->phone))->assertNotFound()->assertJsonPath('error.code', 'realtime.not_configured');
+        $gateway = profile_event_node('gateway-ws', '10.44.0.1');
+        NodeRole::withoutEvents(fn () => $gateway->roles()->create(['role' => 'gateway', 'status' => 'active']));
+        config([
+            'orbit.engine.nats.seed' => NatsCredentials::newSeed(),
+            'orbit.engine.nats.ws_port' => 4223,
+            'orbit.engine.nats.ws_cert' => '/etc/nats/cert.pem',
+            'orbit.engine.nats.ws_key' => '/etc/nats/key.pem',
+        ]);
+
+        profile_event_call($this->phone, 'GET', 'conn/realtime')->assertOk()
+            ->assertJsonPath('data', ['nats_url' => 'wss://10.44.0.1:4223']);
     });
 });
 
@@ -394,48 +355,68 @@ describe('keys', function (): void {
 
 describe('publication', function (): void {
     beforeEach(function (): void {
-        Event::fake([NamedBroadcast::class]);
+        $this->nats = NatsTestClient::install();
         // A write outside a request, as in a job or a console command, sends at once after its commit.
         request()->setRouteResolver(static fn (): null => null);
     });
 
-    it('sends a PATCH\'s committed version, with exactly the profile id and version, once to each bound Node', function (): void {
+    it('sends a PATCH\'s committed version, with exactly the profile id and version, once to each bound Node over NATS', function (): void {
         $phone = profile_event_channel($this->phone);
-        $desktop = profile_event_channel($this->desktop);
         profile_event_call($this->desktop, 'PUT', 'conn/me/profile', ['profile_id' => $this->other->id])->assertOk();
         profile_event_call($this->desktop, 'PUT', 'conn/me/profile', ['profile_id' => $this->profile->id])->assertOk();
         $desktop = profile_event_channel($this->desktop);
+        $phoneKey = substr((string) $phone, strlen(ConnProfileEvents::ChannelPrefix));
+        $desktopKey = substr((string) $desktop, strlen(ConnProfileEvents::ChannelPrefix));
 
         $version = profile_event_patch($this->phone, $this->profile, 0)->assertOk()->json('data.version');
 
         expect($version)->toBe(2)
             ->and(profile_event_call($this->phone, 'GET', "conn/profiles/{$this->profile->id}/settings")->json('data.version'))->toBe($version)
-            ->and(profile_event_sent_sorted())->toBe(collect([
-                ['channel' => $phone, 'event' => 'conn.profile.updated', 'payload' => ['profile_id' => $this->profile->id, 'version' => 2]],
-                ['channel' => $desktop, 'event' => 'conn.profile.updated', 'payload' => ['profile_id' => $this->profile->id, 'version' => 2]],
+            ->and(profile_event_sent_sorted($this->nats))->toBe(collect([
+                ['channel' => $phone, 'subject' => "orbit.conn.profile.{$phoneKey}.updated", 'payload' => ['profile_id' => $this->profile->id, 'version' => 2]],
+                ['channel' => $desktop, 'subject' => "orbit.conn.profile.{$desktopKey}.updated", 'payload' => ['profile_id' => $this->profile->id, 'version' => 2]],
             ])->sortBy('channel')->values()->all())
-            ->and(json_encode(profile_events_sent()[0]['payload']))->toBe('{"profile_id":'.$this->profile->id.',"version":2}');
+            ->and(json_encode(profile_events_sent($this->nats)[0]['payload']))->toBe('{"profile_id":'.$this->profile->id.',"version":2}');
+    });
+
+    it('does not dual-publish profile updates to Reverb even when Reverb is configured', function (): void {
+        profile_event_realtime(true);
+        $broadcastFactory = Mockery::spy(Factory::class);
+        app()->instance(Factory::class, $broadcastFactory);
+
+        profile_event_patch($this->phone, $this->profile, 0)->assertOk()->assertJsonPath('data.version', 2);
+
+        $broadcastFactory->shouldNotHaveReceived('queue', [Mockery::on(
+            static fn (mixed $event): bool => $event instanceof ShouldBroadcast
+                && (
+                    (method_exists($event, 'broadcastAs') && $event->broadcastAs() === ConnProfileEvents::Event)
+                    || collect($event->broadcastOn())->contains(static fn (mixed $channel): bool => str_contains((string) $channel, 'conn-profile.'))
+                ),
+        )]);
+        expect(profile_events_sent($this->nats))->toHaveCount(2);
     });
 
     it('sends a PUT\'s committed version and nothing for a conflict or a refused body', function (): void {
         profile_event_call($this->phone, 'PUT', "conn/profiles/{$this->profile->id}/settings", ['version' => 1, 'settings' => ['workspaces' => []]])->assertOk();
-        expect(collect(profile_events_sent())->pluck('payload.version')->unique()->all())->toBe([2])
-            ->and(profile_events_sent())->toHaveCount(2);
+        expect(collect(profile_events_sent($this->nats))->pluck('payload.version')->unique()->all())->toBe([2])
+            ->and(profile_events_sent($this->nats))->toHaveCount(2);
 
+        $this->nats->requests = [];
         profile_event_call($this->phone, 'PUT', "conn/profiles/{$this->profile->id}/settings", ['version' => 1, 'settings' => ['workspaces' => []]])->assertStatus(409);
         profile_event_patch($this->phone, $this->profile, 7)->assertStatus(409);
         profile_event_call($this->phone, 'PUT', "conn/profiles/{$this->profile->id}/settings", ['version' => 2, 'settings' => ['attachedThreads' => []]])->assertUnprocessable();
 
-        expect(profile_events_sent())->toHaveCount(2);
+        expect(profile_events_sent($this->nats))->toHaveCount(0);
     });
 
     it('sends only after the outermost transaction commits, and nothing for a rolled-back write', function (): void {
         DB::transaction(function (): void {
             DB::transaction(fn () => profile_event_write($this->profile));
-            expect(profile_events_sent())->toBe([]);
+            expect(profile_events_sent($this->nats))->toBe([]);
         });
-        expect(profile_events_sent())->toHaveCount(2)->and(profile_events_sent()[0]['payload']['version'])->toBe(2);
+        expect(profile_events_sent($this->nats))->toHaveCount(2)->and(profile_events_sent($this->nats)[0]['payload']['version'])->toBe(2);
 
+        $this->nats->requests = [];
         try {
             DB::transaction(function (): void {
                 profile_event_write($this->profile);
@@ -454,7 +435,7 @@ describe('publication', function (): void {
             }
         });
 
-        expect(profile_events_sent())->toHaveCount(2)->and($this->profile->fresh()->settings_version)->toBe(2);
+        expect(profile_events_sent($this->nats))->toHaveCount(0)->and($this->profile->fresh()->settings_version)->toBe(2);
     });
 
     it('sends nothing to a key replaced before the send, A then B then A', function (): void {
@@ -464,18 +445,18 @@ describe('publication', function (): void {
             app(BindConnNodeProfileAction::class)->execute($this->phone, $this->profile);
         });
 
-        expect(collect(profile_events_sent())->pluck('channel')->all())->toBe([profile_event_channel($this->desktop)]);
+        expect(collect(profile_events_sent($this->nats))->pluck('channel')->all())->toBe([profile_event_channel($this->desktop)]);
     });
 
     it('sends nothing to an ended key, nor while the extension is off', function (): void {
         Carbon::setTestNow(Carbon::now()->addMinutes(16));
         profile_event_write($this->profile);
-        expect(profile_events_sent())->toBe([]);
+        expect(profile_events_sent($this->nats))->toBe([]);
 
         profile_event_channel($this->phone);
         app(ExtensionStore::class)->set('conn', false);
         profile_event_write($this->profile);
-        expect(profile_events_sent())->toBe([]);
+        expect(profile_events_sent($this->nats))->toBe([]);
     });
 
     it('replaces the key of a Node it finds inactive or without collection access, and sends it nothing', function (): void {
@@ -486,7 +467,7 @@ describe('publication', function (): void {
 
         profile_event_write($this->profile);
 
-        expect(profile_events_sent())->toBe([])
+        expect(profile_events_sent($this->nats))->toBe([])
             ->and(profile_event_key($this->phone))->not->toBe($phone)
             ->and(profile_event_key($this->desktop))->not->toBe($desktop);
     });
@@ -498,25 +479,44 @@ describe('publication', function (): void {
         ]);
         app(ApplyConnProfileSectionsAction::class)->execute($this->profile, null,
             ['attachedThreads' => ['schema' => 1, 'threads' => [['environmentId' => 'env-gone', 'threadId' => 't-1']]]], launchEnvironment: $server);
-        expect(collect(profile_events_sent())->pluck('payload.version')->all())->toBe([2, 2]);
+        expect(collect(profile_events_sent($this->nats))->pluck('payload.version')->all())->toBe([2, 2]);
 
+        $this->nats->requests = [];
         DB::transaction(fn () => app(ConnAttachedThreads::class)->drop(['env-gone']));
 
         expect($this->profile->fresh()->settings_version)->toBe(3)
-            ->and(collect(profile_events_sent())->pluck('payload.version')->all())->toBe([2, 2, 3, 3]);
+            ->and(collect(profile_events_sent($this->nats))->pluck('payload.version')->all())->toBe([3, 3]);
     });
 
     it('stops the sends that have not started when the extension is switched off during a delivery', function (): void {
-        Event::swap(Event::getFacadeRoot()->dispatcher);
-        $sent = [];
-        Event::listen(NamedBroadcast::class, static function (NamedBroadcast $event) use (&$sent): void {
-            $sent[] = $event->channel;
-            app(ExtensionStore::class)->set('conn', false);
-        });
+        $state = (object) ['sent' => []];
+        $client = new class($state) extends Client
+        {
+            public function __construct(private object $state)
+            {
+                parent::__construct();
+            }
+
+            public function ping(): bool
+            {
+                return true;
+            }
+
+            public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
+            {
+                if (str_starts_with($name, 'orbit.conn.profile.')) {
+                    $this->state->sent[] = $name;
+                    app(ExtensionStore::class)->set('conn', false);
+                }
+
+                return new Payload('{"seq":1}');
+            }
+        };
+        app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
 
         profile_event_write($this->profile);
 
-        expect($sent)->toHaveCount(1);
+        expect($state->sent)->toHaveCount(1);
     });
 
     it('treats a Node deleted during the final check as ineligible and still notifies the next recipient', function (): void {
@@ -530,29 +530,35 @@ describe('publication', function (): void {
         });
 
         profile_event_write($this->profile);
+        $desktopKey = (string) profile_event_key($this->desktop);
 
         expect($this->profile->fresh()->settings_version)->toBe(2)
             ->and(Node::query()->find($phone))->toBeNull()
-            ->and(profile_events_sent())->toBe([['channel' => 'private-conn-profile.'.profile_event_key($this->desktop), 'event' => 'conn.profile.updated',
-                'payload' => ['profile_id' => $this->profile->id, 'version' => 2]]]);
+            ->and(profile_events_sent($this->nats))->toBe([[
+                'channel' => ConnProfileEvents::ChannelPrefix.$desktopKey,
+                'subject' => "orbit.conn.profile.{$desktopKey}.updated",
+                'payload' => ['profile_id' => $this->profile->id, 'version' => 2],
+            ]]);
     });
 
-    it('logs a failed broadcast and keeps the accepted write', function (): void {
-        Event::swap(Event::getFacadeRoot()->dispatcher);
-        Event::listen(NamedBroadcast::class, static fn () => throw new RuntimeException('Reverb is down'));
+    it('logs a failed NATS publish and keeps the accepted write', function (): void {
+        $bus = new EngineBus(static function (): never {
+            throw new RuntimeException('NATS is down');
+        });
+        app()->instance(EngineBus::class, $bus);
         Log::spy();
 
         profile_event_patch($this->phone, $this->profile, 0)->assertOk()->assertJsonPath('data.version', 2);
 
         expect(profile_event_call($this->phone, 'GET', "conn/profiles/{$this->profile->id}/settings")->json('data.version'))->toBe(2);
-        Log::shouldHaveReceived('warning')->with('Failed to broadcast a record event.', Mockery::on(
-            fn (array $context): bool => $context['type'] === 'conn.profile.updated' && $context['id'] === $this->profile->id && $context['exception'] === 'Reverb is down',
-        ))->twice();
+        Log::shouldHaveReceived('warning')->with('engine.realtime_publish_failed', Mockery::on(
+            fn (array $context): bool => $context['stream'] === 'PROFILE_NOTICES' && $context['reason'] === 'NATS is down',
+        ))->once();
     });
 });
 
-/** @return list<array{channel: string, event: string, payload: array<string, mixed>}> */
-function profile_event_sent_sorted(): array
+/** @return list<array{channel: string, subject: string, payload: array<string, mixed>}> */
+function profile_event_sent_sorted(NatsTestClient $nats): array
 {
-    return collect(profile_events_sent())->sortBy('channel')->values()->all();
+    return collect(profile_events_sent($nats))->sortBy('channel')->values()->all();
 }

@@ -10,6 +10,7 @@ use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\NativeRunCancellation;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationReconcileHealth;
 use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationRunBudgets;
@@ -23,6 +24,7 @@ use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampTerminalOutputUnavailable;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Operation;
+use App\Models\TaskPullRequestMergeQueue;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -258,6 +260,16 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             }
 
             return $operation->refresh();
+        }
+        // Once a tasks.pr_merge Operation is waiting with a durable pending merge-queue record (adopted, receipt-confirmed,
+        // or recovered from GitHub), GitHub owns its lifecycle until task:pr-merge-queue-poll reconciles a terminal outcome.
+        if ($operation->kind === OperationKinds::TasksPrMerge
+            && $operation->status === OperationStatus::Waiting
+            && TaskPullRequestMergeQueue::query()
+                ->where('operation_id', $operation->id)
+                ->where('status', TaskPullRequestMergeQueue::Pending)
+                ->exists()) {
+            return $operation;
         }
         if (! isset($operation->state['swamp_run_id'])) {
             $operation = $expire->execute($operation)->refresh();

@@ -39,6 +39,8 @@ A Node reaches the servers it registered and the server of each Instance it host
 
 Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings JSON up to 4 MB across top-level sections (`workspaces`, `appearance`, `devices.<type>`, `attachedThreads`, `sidebarHiddenThreads`, `panels`) at `GET/PUT/PATCH /api/v1/conn/profiles/{profile}/settings`. `PATCH` updates individual sections with per-section optimistic versioning (`409 conn.settings_version_conflict` on stale versions). `PUT` checks the profile `version` and replaces only the included `workspaces`, `appearance`, and `devices` sections while preserving omitted sections; sending `attachedThreads`, `sidebarHiddenThreads`, or `panels` to `PUT` returns HTTP `422` (`validation.failed`). Profiles have no `DELETE` endpoint.
 
+Every profile URL accepts the profile name or numeric ID in `{profile}`. An existing numeric ID takes precedence over a name with the same digits.
+
 ### Attached threads
 
 `attachedThreads` tracks threads pinned to the user's profile across devices so switching devices preserves open thread tabs.
@@ -49,11 +51,51 @@ Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings
 
 ### Panels
 
-`panels` stores descriptors for web panels hosted on Orbit (`{"schema": 1, "items": [{"id", "name", "url", "previewUrl"?, "orbitProject"?, "icon"?, "needsProject"?, "platforms"?, "capabilities"?, "tools"?}]}`), up to 32 panels and 128 KB. `url` holds the canonical default route, usually the `default` Instance. Optional `previewUrl` temporarily points clients at a route for a feature Instance without changing `url`. Optional `orbitProject` names the slug of the backing Orbit Project so clients and agents can discover or create feature Instances instead of modifying `default`. Optional `capabilities` accepts `"orbit.gateway"` so trusted Orbit panels can call the Gateway API through the client's local bridge. Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` or the `conn-profile-settings-patch` MCP tool, broadcasting `conn.profile.updated` to every device bound to that profile.
+The `panels` section holds the profile's ordered panel list. It accepts up to 64 items and 128 KB. Each item has a unique `id` of 1 to 64 lowercase letters, digits or hyphens and a `driver` of `builtin` or `orbit`. Stored descriptors without a driver read as `orbit` in schema 2.
+
+```json
+{
+  "schema": 2,
+  "items": [{
+    "id": "radar",
+    "driver": "orbit",
+    "name": "Radar",
+    "orbitProject": "conn-radar",
+    "url": "https://radar.conn-radar.test",
+    "previewUrl": "http://localhost:5173/preview",
+    "dev": {
+      "node": "macbook",
+      "path": "/Users/dev/Projects/conn-radar",
+      "url": "http://localhost:5173"
+    }
+  }]
+}
+```
+
+| Driver | Fields |
+| --- | --- |
+| `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, `tools`, and `dev`, even when empty. |
+| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and at least one of `url`, `previewUrl`, or `dev.url`. Accepts `tools` and the display and settings fields of `builtin`. |
+
+Both drivers preserve unknown item fields, including empty strings, objects, and lists. A panel upsert or settings patch with an unsupported driver returns `validation.failed` (422).
+
+Use any absolute HTTP or HTTPS URL without credentials for `url` and `previewUrl`, including loopback addresses such as `http://127.0.0.1:5201`. You can add the panel before its Project has an Instance.
+
+To record where you develop the panel, set all three fields in `dev`. Use an existing Node name in `node` and an absolute path on that Node in `path`. Set `dev.url` to an HTTP URL on `127.0.0.1`, `localhost`, or `[::1]`, with an explicit port from 1 to 65535 and no credentials.
+
+An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
+
+| MCP tool | HTTP operation under `/api/v1/conn/profiles/{profile}` | Result |
+| --- | --- | --- |
+| `conn-profile-panel-list` | `GET /panels` | Returns `items` in stored order and their section `version`. Before the first write, an absent section returns `[]` and `null`. |
+| `conn-profile-panel-upsert` | `PUT /panels` with `{"item": {...}}` | Replaces the item with that ID in place or appends a new item. Returns the updated settings document. |
+| `conn-profile-panel-delete` | `DELETE /panels/{panel_id}` | Removes the item and returns the updated settings document. An unknown ID returns `404 conn.panel_not_found`. |
+
+To replace the whole list, patch `sections.panels` with its last-read version and the schema 2 value. Send version 0 for an unwritten section. A stale version returns `409 conn.settings_version_conflict`. Every successful write publishes the usual [profile event](#profile-events). For shell usage, see [Conn commands](/cli/conn).
 
 ### Profile events
 
-When a profile write commits, the Gateway broadcasts `conn.profile.updated` (`{ profile_id, version }`, without the standard Realtime envelope) on `private-conn-profile.{key}`. Keys live for 15 minutes and renew every 5 minutes on `GET /me`. Clients discover Reverb via `GET /api/v1/conn/realtime` and authorize channel subscriptions via `POST /api/v1/conn/broadcasting/auth`.
+When a profile write commits, the Gateway publishes `conn.profile.updated` (`{ profile_id, version }`, without the standard Realtime envelope) to the NATS JetStream `PROFILE_NOTICES` stream (`orbit.conn.profile.{key}.updated`). Keys live for 15 minutes and renew every 5 minutes on `GET /me` (`profile_channel`: `private-conn-profile.{key}`). Clients discover the NATS WebSocket endpoint via `GET /api/v1/conn/realtime` (`nats_url`), and connect as `conn-profile:{key}` with a user JWT capped to the key's remaining lifetime.
 
 ## Registration
 
@@ -69,11 +111,27 @@ Remove a stale host T3 server entry from the Gateway registry with `DELETE /api/
 
 Access is owner-scoped and requires Conn enabled plus node access to the registering Node (or Gateway access after Node removal), returning `node_access.required` (403) otherwise. Servers bound to a container Instance (`instance_id` set) refuse with `conn.environment_is_instance` (409); destroy the Instance instead. A running `conn.*` Operation on the server refuses with `operation.target_busy` (409).
 
-Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
+Removal is synchronous, local, and idempotent without contacting the T3 server. In one transaction, the Gateway deletes the environment row (`admin_session`), pairings, held sessions, cached threads, and managed target records. After commit, it drops attached thread references from profiles and deletes execution secret vault copies. Device pairings go without a revoke on the server. It returns HTTP `200` with `{"environment_id": "...", "removed": true|false}`, and a still-running host T3 server that registers again reappears.
 
-T3 and the Conn Server refuse a session that revokes itself, so the Gateway's admin session stays valid on the server after the row goes. Unregister keeps it in a hidden `conn_owed_gateway_revokes` row that no server list reads. The owed-work reconcile revokes it only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It calls `POST /api/auth/logout` with that session's own bearer and no body. A 401 means an earlier logout already revoked it, so the row goes either way. Against an older server the row stays owed.
+T3 and the Conn Server refuse a session that revokes itself, so the Gateway's admin session stays valid on the server after the row goes. Unregister keeps it in a hidden `conn_owed_gateway_revokes` row that no server list reads. The same row keeps the client label of each [held session](#held-sessions) that still owes a revoke and is not past its recorded end. That is an active or withdrawn session no revoke settled, and a withdrawn one whose earlier revoke set `revoked_at` before its hold ended. On a Conn Server from 0.5.0 such a session lasts about 10 years, so the Gateway must still revoke it.
 
-A host server that registers again with the same bearer uses that session again: the registration deletes the owed row for its environment or URL, and the reconcile drops without logout any owed row whose session a registered server holds. The reconcile holds no transaction or lock across a network call. After the `/health` gate, it reads the owed row again and stops if a registration deleted it, drops it without logout if a registered server holds its session, and otherwise logs out at once and then deletes the row.
+A second unregister of the same server with the same bearer adds its labels to the earlier row while that row's logout has not started, so one row owes each bearer.
+
+The reconcile revokes what the row owes only on a server whose `GET /health` names `conn-server` 0.5.0 or later. It lists the server's sessions with `GET /api/auth/clients`. A session matches when its subject is `one-time-token` or `orbit-held-session`, it is not the caller's own, and its label is in the row. The reconcile revokes each match with `POST /api/auth/clients/revoke`, then drops the labels it covered. Then it calls `POST /api/auth/logout` with the kept admin session's own bearer and no body, and deletes the row.
+
+The held revokes use the kept admin session. When the server is registered again under the same environment ID, they use that registration's current admin session and URL instead. A registration with a replacement session starts a cleanup that revokes the kept one, so the held sessions are still revoked after that cleanup. When the kept session answers 401 and a registration of the server has appeared since the reconcile began, the labels stay owed for the next run, which uses that registration.
+
+The client list must be a JSON array of objects, as a Conn Server from 0.5.0 answers it. Each object has a non-empty string `sessionId`, a string `subject`, a boolean `current`, and a `client` object whose `label`, when present, is a string or null. Any other reply, such as `{}` or one row that omits a field, fails the list. A failed list or revoke keeps the labels and the logout owed, and the next run lists the server again.
+
+A 401 on the kept session means the server has dropped it, so the reconcile can revoke nothing more and the row goes. Against an older server the row stays owed. A row whose admin session has ended and whose server has no live registration goes. Both log a `conn.held_owed_revoke_lapsed` warning when the row still names held sessions.
+
+A host server that registers again with the same bearer uses that session again, so the Gateway owes it no logout. The registration deletes the owed row for its environment or URL, unless the row still names held sessions. The reconcile then revokes those first and drops the row without logout.
+
+The reconcile holds no transaction or lock across a network call. After the `/health` gate, it reads the owed row again and stops if a registration deleted it. It decides the logout in one transaction.
+
+If an unregister added labels, the row stays owed for the next run. If a registered server or another owed row uses the bearer, the row goes without logout; the other row logs the bearer out after its own held revokes. Otherwise the transaction records `logout_started_at`, and the reconcile then logs out and deletes the row. From then on a registration with that bearer is refused with `conn.session_revoking` (409), also while a failed logout is retried.
+
+A registration notes the owed rows of its bearer before it validates the bearer. It is refused at once when one of them has its logout claimed. It is refused the same way when one of them is gone by its write, or when the server rejects the bearer and one of them is gone or claimed: that logout may have finished during the validation.
 
 ### Session lifetimes
 
@@ -83,9 +141,19 @@ The Gateway session of an Instance's Conn Server is issued with `--ttl 3650d`. E
 
 Each pairing-token request sends `sessionTtl: "until-revoked"`. That covers held sessions and the pairing links that devices and peer links spend. The code itself still lasts 5 minutes. A server older than 0.5.0 ignores the field and grants 30 days.
 
+A held session's pairing-token request also sends `orbitHeld: true`. A Conn Server from 0.7.1 records the session it issues as Orbit-held, with the subject `orbit-held-session`. Its opt-out from linked environments and its sender attribution trust only that recorded mark. An older server ignores the field.
+
+A session held before the server took the field keeps the subject `one-time-token`. On a Conn Server from 0.7.1, `migrate` reads the client list: it marks a held session listed as `orbit-held-session` with `orbit_held`, and admits a renewal for one listed as `one-time-token`, however far its end. That renewal withdraws and revokes the old session.
+
+Registration, a wake, and the hourly sweep run it while a served held session lacks the mark. The sweep orders these renewals across servers, putting a session whose last provenance renewal failed after the others, within its renewals per tick. A session that such a renewal made is never renewed for provenance again, and an older server is left alone. Versions compare by SemVer: a prerelease such as `0.7.1-rc.1` comes before `0.7.1`, and build metadata such as `+sha.5` is ignored.
+
 At a host server's registration and at an Instance's wake, the Gateway reads `GET /health`. On a `conn-server` of 0.5.0 or later, it calls `POST /api/auth/clients/extend` for the Gateway session and each held session that ends within a year, each with its own bearer.
 
 Only `GET /health` tells an old server, which gets no `extend`. A 409 `operation_forbidden` keeps a T3-carried session dated and renewed. A 404 means the session is gone. A gone held session is settled, and the Node's next read holds a new one. A gone Gateway session is recorded as ended, so the renewal issues a new one. A 400 `invalid_session_ttl` is logged as an error and keeps the session dated.
+
+Before it extends a held session, the Gateway marks the pairing with `extending_at`. While the mark is set, the session's end is unknown, so a withdrawn session is never settled at its earlier end. Each attempt takes the claim in `extend_claim` and sets the mark in one locked write, and only the attempt that holds the claim may clear the mark. A grant removal can withdraw the session during the call. A confirmed new end is then still recorded on the withdrawn session, and its revoke stays owed until that end. A confirmed end never replaces a later one.
+
+If the call times out, fails with a 5xx, or answers unreadably, the server may have moved the end. A withdrawn session then gets no recorded end and owes its revoke until a revoke by its pairing id covers it. A served session keeps its mark and its date. A confirmed end clears the mark. An answer below 500, such as a 429, clears it only when this attempt set it: an earlier attempt whose answer was lost may have moved the end.
 
 Orbit does nothing for peer links: Conn owns them. The Gateway never extends a peer-link session, because the holder keeps the end it stored when it linked. A new link made with an until-revoked code lasts about 10 years on both sides. From Conn 0.5.1, the holder extends an existing dated link itself, with its own MCP bearer through `POST /api/auth/clients/extend`.
 
@@ -113,7 +181,13 @@ Devices pair with non-container T3 servers by requesting a pairing link through 
 
 ### Held sessions
 
-On container Instance T3 servers, devices never pair directly. On first `GET /api/v1/conn/environments/{environment}/session`, the Gateway admits `conn.session_hold` (deduplicating concurrent reads without `Idempotency-Key`), pairs itself for that Node, and stores and returns the held session. Set `ORBIT_CONN_HELD_SESSION_PREMINT=true` (default `false`) to pre-mint held sessions.
+A held session lets a Node reach a T3 server without pairing with it as a device. It works on a registered host server and on a container Instance's server, so a Node on one machine reaches a Conn Server on another through Orbit, with no peer link. On container servers, devices never pair directly. On first `GET /api/v1/conn/environments/{environment}/session`, the Gateway admits `conn.session_hold` (deduplicating concurrent reads without `Idempotency-Key`), pairs itself for that Node, and stores and returns the held session. Set `ORBIT_CONN_HELD_SESSION_PREMINT=true` (default `false`) to pre-mint held sessions on new clones.
+
+Any server refuses a new hold with `conn.session_expired` (409) once the Gateway admin session has ended. A container's server also refuses one while its Instance sleeps (`conn.environment_asleep`) or is being removed (`instance.removal_conflict`). A session the Node already holds still answers while the Instance sleeps. The hourly sweep renews each held session within seven days of its end, on host and container servers alike, and a container's wake renews its own. A withdrawn session owes its revoke as [owed work](#owed-work).
+
+A renewal locks the server, then reads and locks the session again. It renews nothing when the session was withdrawn, settled, or removed with an unregistered server since the caller read it, when the session ends outside the margin, or when the Node lost its access. The sweep reads Nodes and servers apart from the sessions and skips a session whose server an unregister removed meanwhile, then goes on with the next.
+
+A hold records the server's URL at admission and reads the admin session when its run starts. A registration that moves a host server to another URL is refused with `operation.target_busy` (409) while a `conn.*` Operation on the server is open. The start also checks that the server's URL is still the admitted one, and refuses with `conn.environment_changed` (409) before it copies the admin session. A start the Gateway refused reached no server, so the hold's pairing is settled. After the commit the Gateway deletes the admin session's vault copy, which a start refused later may already have made.
 
 ### Session cleanup
 
@@ -121,17 +195,21 @@ On container Instance T3 servers, devices never pair directly. On first `GET /ap
 
 ### Owed work
 
-A container T3 server's owed work lives in its rows, so it survives a Gateway restart: each withdrawn held session owes a revoke by its pairing id, and a `cleanup_version` above `cleanup_completed_version` owes the cleanup of earlier Gateway sessions.
+Registered host servers and container servers both carry owed work. A server's owed work lives in its rows, so it survives a Gateway restart: each withdrawn held session owes a revoke by its pairing id, and a `cleanup_version` above `cleanup_completed_version` owes the cleanup of earlier Gateway sessions.
 
-The end of a Conn Operation that holds the server (a hold, a revoke, a cleanup) and the Instance's wake admit the next owed revoke, then the cleanup, without the hourly tick. An interrupted revoke or cleanup is admitted again at once. A sleeping or removing Instance starts nothing until its wake. The Gateway stops serving a withdrawn session at once.
+The end of a Conn Operation that holds the server (a hold, a revoke, a cleanup) and a container Instance's wake admit the next owed revoke, then the cleanup, without the hourly tick. An interrupted revoke or cleanup is admitted again at once. A container whose Instance sleeps or is being removed starts nothing until its wake; a host server has no such pause. The Gateway stops serving a withdrawn session at once.
 
-The `conn:owed-work:advance` command runs every five minutes while Conn is on. It admits what no such event will. A revoke or cleanup that failed, as an unreachable host leaves it, is admitted again once 15 minutes have passed. A revoke that waited while the Gateway admin session had ended starts once a session is recorded. Work whose after-commit admission a crash lost starts at the next run. A withdrawn session past its recorded end owes nothing, because T3 refuses it already. One whose end is unknown owes its revoke until a revoke by its pairing id covers it, however old.
+The `conn:owed-work:advance` command runs every five minutes while Conn is on. It admits what no such event will. A revoke or cleanup that failed, as an unreachable host leaves it, is admitted again once 15 minutes have passed. A host server whose registering Node was removed is cleaned up for the active Gateway Node.
+
+A revoke that waited while the Gateway admin session had ended starts once a session is recorded. Work whose after-commit admission a crash lost starts at the next run. A withdrawn session past its recorded end owes nothing, because T3 refuses it already. One whose end is unknown owes its revoke until a revoke by its pairing id covers it, however old.
+
+A revoke can match the session and still fail: its request times out, is refused, or leaves an unreadable reply. Such a revoke fails as `conn.revocation_failed`, and the pairing stays withdrawn and owed. A revoke ends as `conn.revocation_unmatched` only when every revoke request answered, or when its inventory lookup found nothing to revoke. That code settles a held pairing that the revoke named alone.
 
 ### Managed grant revocation
 
 When `ORBIT_CONN_MANAGED_TARGETS=true` (default `false`; returns `404 conn.managed_disabled` while off), Conn enforces revision-fenced revocation of target grants using `conn_svc_` and `conn_mt_` credentials enrolled via `php artisan conn:managed-target:enrol`. Targets poll or receive grant revisions, acknowledge revocation leases, and reject stale tokens (`conn.managed_*` error codes).
 
-Managed realtime discovery includes `relay_url` when the Gateway offers [JetStream replay](/reference/events#jetstream-replay). The target uses its registered environment ID, existing service credential and current generation to read revocations. Enrolment accepts the same environment IDs as registration.
+Managed realtime discovery includes `nats_url`, repeated as `relay_url` for `conn-server 0.6.6`, when the Gateway offers [JetStream replay](/reference/events#jetstream-replay). The target uses its registered environment ID, existing service credential and current generation to read revocations. Enrolment accepts the same environment IDs as registration.
 
 ## Thread index
 
@@ -165,6 +243,45 @@ Set `ANTHROPIC_BASE_URL` to a model endpoint on [Orbit's AI router](/reference/a
 The thread index exposes the librarian's `classification`: `existing` with a Project ID and a short reason, `new` with a suggested name and slug, or `none`. Only an `existing` answer can change Conn. Already-filed threads and threads manually returned to General are skipped. The Gateway retains the answer across archiving and never creates a Project from a suggestion. It doesn't store the message.
 
 A model outage or invalid answer leaves the thread unfiled. The job has at most three attempts, with retries after 15 seconds and then 60 seconds. On exhaustion the index shows `given_up` with the last `error_code`, and later pushes and polls do not restart the job.
+
+### Thread usage
+
+Conn Server pushes each thread's usage with `POST /api/v1/conn/environments/{environment}/threads/{threadId}/usage` (`conn:thread:usage:record`). It reads the usage back with `GET` on the same path (`conn:thread:usage:show`). Both take the access of `conn:thread:record` and record no Activity.
+
+The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thread_id, revision, driver, provider_instance_id, model, usage}`. The `usage` object holds `status`, `tokens`, `input_tokens`, `cached_input_tokens`, `cache_creation_tokens`, `output_tokens`, `reasoning_tokens`, `peak_context_tokens`, `model_calls`, `tool_uses`, `turn_count`, `duration_ms`, `cost_usd` and `by_model`. `by_model` is an object keyed by model name holding the same counts and `cost_usd` for each model. `tokens`, `input_tokens`, `cached_input_tokens`, `output_tokens` and `model_calls` are required integers; the other counts and `cost_usd` may be null. `input_tokens` includes `cached_input_tokens`.
+
+A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
+
+The Gateway hashes the submitted body for replay and conflict detection, estimates any missing `cost_usd` at the accepted revision's single Gateway timestamp, and stores the resulting snapshot in `conn_thread_usages`, one row per environment and thread:
+
+- A higher `revision` replaces the row and freezes its stored cost (or `null`) at that revision's Gateway timestamp.
+- A lower revision changes nothing and answers `200` with the stored row.
+- An identical submitted body again changes nothing and answers `200`, keeping the frozen stored cost (including `null`).
+- The same revision with another submitted body fails with `conn.thread_usage_conflict` (409).
+- A thread's first snapshot answers `201`.
+- `GET` answers `conn.thread_usage_missing` (404) for a thread with no snapshot.
+
+The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost sums each member's stored cost once, ignores zero-usage members, and is `null` when any member with usage has no stored cost.
+
+Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
+
+- The agent thread of the root takes the family total. A former root whose own row names another root takes its own row.
+- The agent thread of a child takes only its own row.
+- Within an unchanged family, an agent thread keeps the highest revision it took; a membership move can legitimately lower a former root's family sum.
+
+So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
+
+An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
+
+### Model prices
+
+When a Conn usage push or a copy turn reports tokens without a provider `cost_usd`, the `conn` extension estimates an API-equivalent USD cost through the `App\Domain\Tasks\ModelCostEstimator` plug-in point. Provider-supplied costs (including `0`) are always kept as sent.
+
+List prices (USD per 1M tokens) live in the append-only, effective-dated `conn_model_prices` table (`model`, `effective_from` stored in UTC, `input`, `cached_input`, `cache_creation`, `output`, `source_url`), unique on `(model, effective_from)` and seeded with the fleet models' list prices. Operators with Gateway access list prices with `GET /api/v1/conn/model-prices` (`conn:model-price:list`, optional `?model=`) and append new effective-dated rows with `POST /api/v1/conn/model-prices` (`conn:model-price:create`; `effective_from` requires an explicit UTC offset, duplicates return `conn.model_price_exists` 409). Existing rows never change.
+
+Each accepted revision takes one Gateway timestamp and prices its token counts against the newest row at or before that timestamp: uncached input is `input_tokens - cached_input_tokens - cache_creation_tokens`, cache reads and writes use their own rates, and reasoning tokens are included in `output_tokens`.
+
+The estimate is then frozen on the stored row: identical replays keep the frozen value (including `null`), and a copy turn at an equal revision never reprices. If any used model has no price in effect, required splits are missing, cache exceeds input, or `conn` is disabled, the estimate is `null` (never `0`). A family sums each member's stored cost once, is `null` if any member with usage has no cost, and ignores zero-usage members.
 
 ## Tasks panel
 
@@ -253,12 +370,14 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | --- | --- |
 | `GET /me`, `PUT /me/profile` | Caller identity, profile binding, and profile event key |
 | `PUT/GET /me/push-device`, `DELETE /me/push-device/{device}` | iOS push device registration, lookup, and removal (behind `ORBIT_CONN_PUSH`) |
-| `GET /realtime`, `POST /broadcasting/auth` | Reverb discovery and `private-conn-profile.{key}` authorization |
+| `GET /realtime` | NATS WebSocket endpoint discovery (`data.nats_url`, nullable) for `PROFILE_NOTICES` |
+| `GET/PUT /profiles/{profile}/panels`, `DELETE /profiles/{profile}/panels/{panel_id}` | List, upsert or remove [profile panels](#panels) |
 | `GET/POST /profiles`, `GET/PUT/PATCH /profiles/{profile}/settings` | Profile creation, listing, and settings document management |
 | `GET/POST /environments`, `DELETE /environments/{env}` | T3 server listing, registration, and idempotent host-server unregistration (`conn.environment_is_instance` 409 for container servers) |
 | `GET/POST /environments/{env}/pairings`, `GET /environments/{env}/pairings/{pairing}`, `POST /environments/{env}/pairings/revoke` | Device pairing creation, lookup, and revocation |
 | `GET /environments/{env}/session`, `POST /environments/{env}/sessions/cleanup` | Held session retrieval and stale session cleanup |
 | `GET /threads`, `POST /environments/{env}/threads` | Thread index reads and recording |
+| `GET/POST /environments/{env}/threads/{thread}/usage` | [Thread usage](#thread-usage) snapshots and family totals |
 | `POST /environments/{env}/attention`, `POST /managed/attention` | Native and managed Conn Server attention event ingestion (behind `ORBIT_CONN_PUSH`) |
 | `GET /projects`, `GET /projects/{project}/branches`, `GET /projects/{project}/instances/check`, `POST /projects/{project}/instances` | Project discovery, branch listing, and clone creation |
 | `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, completion, removal, and T3 restarts |

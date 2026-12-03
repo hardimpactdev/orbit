@@ -57,7 +57,23 @@ Preparation containers already sleep and wake via `orbit-instance-power --releas
 
 ## Database and storage
 
-Orbit derives each MySQL or PostgreSQL route from the Instance's Database attachment and binds a guest-loopback listener inside the container to the server's WireGuard or LAN port. Preparation, `hot`, and rollback verify each attachment with `SELECT 1` before cutover. Every schema migration and queued job payload must be expand-only across one release so `live` and `old` both run safely against the current database.
+Orbit derives each MySQL, PostgreSQL, or Redis/Valkey route from the Instance's Database attachment and binds a guest-loopback listener inside the container to the server's WireGuard or LAN port. Each attachment gets its own `127.64.x.y` listener derived from its attachment ID, so attaching another Database never moves an existing one, and `<PREFIX>_HOST` and `<PREFIX>_PORT` name that listener while credentials and the Valkey index stay as recorded.
+
+A Redis/Valkey attachment must belong to a running Orbit-managed Valkey server that publishes container port `6379` on a private Node address. Preflight refuses each of these with `deployment.database_endpoint_unconfirmed` (409):
+
+- An unmanaged, stopped, or public-only server.
+- A Valkey LAN attachment whose Node has no LAN address.
+- A non-empty `<PREFIX>_URL` or `<PREFIX>_SOCKET` for an attached Valkey prefix in the Instance or a Process environment.
+- A Process `<PREFIX>_HOST` or `<PREFIX>_PORT`, even an empty one, other than the listener of an attachment that the serving release routes.
+- A Process value that names a `127.64.x.y` or higher listener address the container does not route, such as one of a detached attachment.
+
+An omitted Process key keeps the value from `.env`. `process:stop` and `process:destroy` skip the Process check, and so does a Schedule that installs only its own timer.
+
+Detaching an attachment removes its listener.
+
+Each confirmed serving receipt records the Valkey attachments, by attachment and connection, that its release serves. A rollback and `env:sync` route only those for the selected release, and leave the listener and keys of any other out of `.env` and `.env.testing`. A rollback also drops each managed Process key of such an attachment, such as its password, and keeps the Process's other keys. A connection that replaced the recorded one under the same attachment needs a deploy.
+
+Preparation, `hot`, and rollback verify each attachment before cutover. SQL runs `SELECT 1`. Valkey runs `AUTH`, then `SELECT` for a non-zero index, and then `PING`, which may answer `NOPERM`. Every schema migration and queued job payload must be expand-only across one release so `live` and `old` both run safely against the current database.
 
 Shared paths (default `storage`) symlink from the checkout into `/srv/shared`. For Laravel apps with `storage` shared, preparation automatically links `public/storage` to `../storage/app/public` when absent. Keep release-specific compiled views and caches off `/srv/shared`.
 

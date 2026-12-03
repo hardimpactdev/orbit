@@ -31,7 +31,6 @@ final readonly class AiRouterWindowResponse
         if (
             ! is_string($label)
             || $label === ''
-            || strlen($label) > 32
             || ! is_numeric($used)
             || ! is_numeric($remaining)
             || ($resetsAt !== null && (! is_string($resetsAt) || $resetsAt === '' || strlen($resetsAt) > 64))

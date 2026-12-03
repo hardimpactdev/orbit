@@ -20,7 +20,7 @@ orbit proof:pool:resume [--json]
 orbit proof:pool:resume
 ```
 
-Use it after a maintenance window that [`orbit proof:pool:drain`](/cli/proof/pool-drain) started. The command clears the drain and refills the pool: it starts [warm copies](/cli/proof/run#warm-copies) on CI Nodes with a free place until the pool holds `proof.warm_copies`. A Node without a free place gets its warm copy at a later refill. With `proof.warm_copies` at 0, or with proof execution switched off, the pool stays empty.
+Use it after a maintenance window that [`orbit proof:pool:drain`](/cli/proof/pool-drain) started. The command clears the drain and refills the pool: it starts [warm copies](/cli/proof/run#warm-copies) on CI Nodes with a free place and remaining tasks-in-motion capacity (`tasks_max`) until the pool holds `proof.warm_copies`. Already-counted warm copies are reused; a Node without a free place or whose tasks-in-motion slots are full skips starting new warm copies and gets its warm copy at a later refill. With `proof.warm_copies` at 0, or with proof execution switched off, the pool stays empty.
 
 A pool that is not drained stays as it is. The caller needs Gateway access, as for [`orbit proof:run`](/cli/proof/run).
 

@@ -21,7 +21,7 @@ const Folder = z.string().regex(/^\/tmp\/orbit-ansible-[0-9a-f-]{36}$/);
 // read, `usage.json` with the exit code and stdout of `t3_copy_rpc.mjs usage` for the thread it found, and for a reviewer turn `restore.json` with whether the checkout is clean on its branch at its tip again.
 const Settle = z.object({ list_exit: z.number().int().nullable(), settled: z.array(z.number().int()), open: z.array(z.number().int()),
     stopped: z.array(z.object({ operation_id: z.number().int(), run: z.string() }).strict()) }).strict();
-const Resumed = z.object({ list_exit: z.number().int().nullable(), found: z.number().int() }).strict();
+const Resumed = z.object({ list_exit: z.number().int().nullable(), found: z.number().int(), replaced: z.boolean().optional() }).strict();
 const Answer = z.object({ answered_exit: z.number().int().nullable(), answered: z.string() }).strict();
 const Answered = z.object({ resolved: z.boolean(), pending: z.array(z.string()), error: z.string().nullable() });
 const Review = z.object({ ready: z.boolean(), error_code: z.enum(["tasks.copy_tree_dirty", "tasks.copy_turn_failed"]).nullable() }).strict();
@@ -35,8 +35,16 @@ const Stop = z.object({ stop_exit: z.number().int(), stop: z.string() }).strict(
 const UsageRead = z.object({ usage_exit: z.number().int(), usage: z.string() }).strict();
 const Count = z.number().int().nonnegative();
 // What `t3_copy_rpc.mjs usage` prints: the usage T3 keeps on each provider turn of the thread, null on a turn that has none.
-const ProviderUsage = z.object({ turns: z.array(z.object({ usageStatus: z.string().nullish(), inputTokens: Count.nullish(),
-    cachedInputTokens: Count.nullish(), outputTokens: Count.nullish() }).nullable()) });
+const ProviderUsage = z.object({ turns: z.array(z.object({
+    usageStatus: z.string().nullish(),
+    model: z.string().nullish(),
+    inputTokens: Count.nullish(),
+    cachedInputTokens: Count.nullish(),
+    cacheCreationTokens: Count.nullish(),
+    outputTokens: Count.nullish(),
+    reasoningTokens: Count.nullish(),
+    costUsd: z.number().nonnegative().nullish(),
+}).nullable()) });
 // One question as `t3_copy_rpc.mjs read` prints it from T3's `user_input_request` item: the agent's own words and options, with what T3
 // may leave out made explicit. The evidence file's bound is the only size bound, so a read the phase stopped on always parses.
 const Question = z.object({
@@ -137,6 +145,7 @@ export const Turn = z.object({
     // keeps its group from more work until task:cancel.
     ended: z.boolean(),
     t3_thread_id: z.string().nullable(),
+    replaced_thread: z.boolean().optional(),
     run_id: z.string().nullable(),
     // Whether the turn's message may have reached T3, and whether T3 confirmed the run it started from it. A turn sent but not launched
     // is possibly sent: it keeps the thread's stored questions (docs/reference/development-containers.md#stable-ids).
@@ -145,6 +154,7 @@ export const Turn = z.object({
     // The thread's provider instance and model as T3 shows them; the Gateway records the ones the thread started with instead.
     provider_instance: z.string().nullable(),
     model: z.string().nullable(),
+    thought_level: z.string().nullable().optional(),
     // What the agent asked, in its own words and options: set when the turn ends at a question.
     questions: z.array(AskedQuestion),
     // The earlier turns whose run this turn's phase found over, with a reviewer's detach undone.
@@ -156,8 +166,27 @@ export const Turn = z.object({
     // its validated fields, its part names redacted, or is `invalid`; null when the turn left none. The reviewer posts its review
     // receipt to the Gateway instead.
     receipts: z.object({ delivery: z.union([DeliveryReceipt, z.literal("invalid")]).nullable() }).strict().optional(),
-    // The thread's token use over all its provider turns, which replaces what the thread holds; null when unknown.
-    usage: z.object({ tokens: Count, input_tokens: Count, cached_input_tokens: Count, output_tokens: Count, model_calls: Count }).strict().nullable(),
+    // The thread's token use over all its provider turns as an unrevisioned usage snapshot (cache-inclusive input); null when unknown.
+    usage: z.object({
+        tokens: Count,
+        input_tokens: Count,
+        cached_input_tokens: Count,
+        cache_creation_tokens: Count.nullable(),
+        output_tokens: Count,
+        reasoning_tokens: Count.nullable(),
+        model_calls: Count,
+        cost_usd: z.number().nonnegative().nullable(),
+        by_model: z.record(z.string(), z.object({
+            tokens: Count,
+            input_tokens: Count,
+            cached_input_tokens: Count.nullable(),
+            cache_creation_tokens: Count.nullable(),
+            output_tokens: Count,
+            reasoning_tokens: Count.nullable(),
+            model_calls: Count,
+            cost_usd: z.number().nonnegative().nullable(),
+        }).strict()).nullable(),
+    }).strict().nullable(),
 });
 export type Turn = z.infer<typeof Turn>;
 const Receipts = z.object({ delivery: z.string().optional() }).strict();
@@ -172,23 +201,81 @@ const parse = <T>(schema: z.ZodType<T>, text: string): T | null => {
 };
 
 /**
- * The thread's token use in Orbit's columns, summed over every provider turn T3 holds for it, so a continued thread's use is its
- * total. T3's `inputTokens` holds the cache reads, which Orbit's input excludes. No provider turn, a turn without complete usage (still
- * running, partial or unavailable), or a read that failed, is unknown: null, never zeros.
+ * The thread's token use as an unrevisioned usage snapshot summed over every provider turn T3 holds for it (never carrying a family
+ * revision, so a root-only copy report cannot overwrite a versioned Conn family). `input_tokens` is cache-inclusive; unknown optional
+ * splits stay null; per-model entries are preserved in `by_model` whenever turns report models.
  */
 export function usage(read: z.infer<typeof UsageRead> | null | undefined): Turn["usage"] {
     const turns = read?.usage_exit === 0 ? parse(ProviderUsage, read.usage)?.turns ?? [] : [];
     let input = 0, cached = 0, output = 0;
+    let cachedKnown = true;
+    let cacheCreation: number | null = 0;
+    let reasoning: number | null = 0;
+    let costUsd: number | null = 0;
+    type ModelEntry = {
+        tokens: number;
+        input_tokens: number;
+        cached_input_tokens: number | null;
+        cache_creation_tokens: number | null;
+        output_tokens: number;
+        reasoning_tokens: number | null;
+        model_calls: number;
+        cost_usd: number | null;
+    };
+    const byModel: Record<string, ModelEntry> = {};
+    let hasModel = false;
     for (const turn of turns) {
         if (turn?.usageStatus !== "complete" || turn.inputTokens == null || turn.outputTokens == null) return null;
-        const reads = turn.cachedInputTokens ?? 0;
-        if (reads > turn.inputTokens) return null;
-        input += turn.inputTokens - reads;
-        cached += reads;
+        const reads = turn.cachedInputTokens ?? null;
+        const writes = turn.cacheCreationTokens ?? null;
+        if ((reads ?? 0) + (writes ?? 0) > turn.inputTokens) return null;
+        input += turn.inputTokens;
+        if (reads === null) cachedKnown = false;
+        else cached += reads;
         output += turn.outputTokens;
+        cacheCreation = cacheCreation !== null && writes !== null ? cacheCreation + writes : null;
+        reasoning = reasoning !== null && turn.reasoningTokens != null ? reasoning + turn.reasoningTokens : null;
+        costUsd = costUsd !== null && turn.costUsd != null ? costUsd + turn.costUsd : null;
+        const modelName = typeof turn.model === "string" && turn.model !== "" ? turn.model : null;
+        if (modelName !== null) {
+            hasModel = true;
+            const prev = byModel[modelName];
+            if (prev) {
+                prev.tokens += turn.inputTokens + turn.outputTokens;
+                prev.input_tokens += turn.inputTokens;
+                prev.cached_input_tokens = prev.cached_input_tokens !== null && reads !== null ? prev.cached_input_tokens + reads : null;
+                prev.cache_creation_tokens = prev.cache_creation_tokens !== null && writes !== null ? prev.cache_creation_tokens + writes : null;
+                prev.output_tokens += turn.outputTokens;
+                prev.reasoning_tokens = prev.reasoning_tokens !== null && turn.reasoningTokens != null ? prev.reasoning_tokens + turn.reasoningTokens : null;
+                prev.model_calls += 1;
+                prev.cost_usd = prev.cost_usd !== null && turn.costUsd != null ? prev.cost_usd + turn.costUsd : null;
+            } else {
+                byModel[modelName] = {
+                    tokens: turn.inputTokens + turn.outputTokens,
+                    input_tokens: turn.inputTokens,
+                    cached_input_tokens: reads,
+                    cache_creation_tokens: writes,
+                    output_tokens: turn.outputTokens,
+                    reasoning_tokens: turn.reasoningTokens ?? null,
+                    model_calls: 1,
+                    cost_usd: turn.costUsd ?? null,
+                };
+            }
+        }
     }
-    return turns.length === 0 ? null
-        : { tokens: input + cached + output, input_tokens: input, cached_input_tokens: cached, output_tokens: output, model_calls: turns.length };
+    if (turns.length === 0) return null;
+    // When any turn omitted cachedInputTokens and there is no by_model breakdown, mark cache_creation_tokens null too so Gateway does not price an incomplete split.
+    return {
+        tokens: input + output,
+        input_tokens: input,
+        cached_input_tokens: cached,
+        cache_creation_tokens: cachedKnown ? cacheCreation : null,
+        output_tokens: output,
+        reasoning_tokens: reasoning,
+        model_calls: turns.length,
+        cost_usd: costUsd,
+        by_model: hasModel ? byModel : null,
+    };
 }
 
 /**
@@ -236,16 +323,21 @@ function shapeRun(evidence: Evidence): Turn {
     const halted = evidence.stop?.stop_exit === 0 ? parse(Halted, evidence.stop.stop) : null;
     const cutEnded = halted?.over === true;
     const listed = evidence.read?.list_exit === 0 ? evidence.read : null;
+    const shownThread = shown?.thread as Record<string, unknown> | undefined;
+    const shownOptions = (shownThread?.options ?? (shownThread?.modelSelection as Record<string, unknown> | undefined)?.options) as Record<string, unknown> | undefined;
+    const thoughtLevel = typeof shownOptions?.thought_level === "string" && shownOptions.thought_level !== "" ? shownOptions.thought_level : null;
     const base = {
         ended: over(evidence, started?.status, listed, cutEnded),
         // The thread the turn targeted stays named when the last read failed: a later turn settles that thread by its ID.
         t3_thread_id: started?.threadId ?? shown?.thread.threadId ?? evidence.read?.thread_id ?? null,
+        ...(evidence.resumed?.replaced === true ? { replaced_thread: true } : {}),
         run_id: started?.runId ?? null,
         // The launch mark precedes the send, so it means possibly sent; only a run that T3 reported for the send confirms the launch.
         sent: evidence.launched,
         launched: evidence.launched && (started?.runId ?? null) !== null,
         provider_instance: shown?.thread.providerInstanceId ?? null,
         model: shown?.thread.model ?? null,
+        ...(thoughtLevel !== null ? { thought_level: thoughtLevel } : {}),
         questions: [],
         settled: evidence.settle?.settled ?? [],
         spent: [],

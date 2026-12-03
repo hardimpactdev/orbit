@@ -38,6 +38,9 @@ final readonly class AiRouterModelForwarder
 
     public const string Table = 'orbit_ai_router_forwarder';
 
+    /** The Node-part target scope that may sign {@see Table}. */
+    public const string TableScope = 'ai-router-forwarder';
+
     /** The oneshot unit that loads the table early at boot, before WireGuard, Docker and Incus; stopping it deletes the table. */
     public const string TableUnit = 'orbit-ai-router-forwarder-table.service';
 
@@ -141,7 +144,7 @@ final readonly class AiRouterModelForwarder
      * The forwarder part of each Node whose last succeeded run on the router's guard left a forwarder in place, keyed and ordered by
      * Node ID.
      *
-     * @return array<int, array{node: Node, bridge: string, address: string}>
+     * @return array<int, array{node: Node, bridge: string, address: string, caddyfile: string}>
      */
     public function present(Node $router): array
     {
@@ -151,7 +154,7 @@ final readonly class AiRouterModelForwarder
             // A Node that went away or lost its address drops out; the next guard run removes its allow.
             if ($node !== null && $node->status === LifecycleStatus::Active && $forwarder['state'] === 'present'
                 && is_string($node->wireguard_ip) && filter_var($node->wireguard_ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-                $present[$nodeId] = ['node' => $node, 'bridge' => $forwarder['bridge'], 'address' => $forwarder['address']];
+                $present[$nodeId] = ['node' => $node, 'bridge' => $forwarder['bridge'], 'address' => $forwarder['address'], 'caddyfile' => $forwarder['caddyfile']];
             }
         }
 
@@ -172,7 +175,7 @@ final readonly class AiRouterModelForwarder
         return $forwarder === null ? null : ['bridge' => $forwarder['bridge'], 'address' => $forwarder['address']];
     }
 
-    /** @return array<int, array{state: string, bridge: string, address: string}> */
+    /** @return array<int, array{state: string, bridge: string, address: string, caddyfile: string}> */
     private function latest(Node $router, bool $succeeded): array
     {
         $latest = [];
@@ -181,7 +184,8 @@ final readonly class AiRouterModelForwarder
         foreach ($runs as $run) {
             $forwarder = ValidatedData::object(ValidatedData::object($run->input['intent'])['forwarder']);
             $latest[$run->target_id] ??= ['state' => ValidatedData::string($forwarder['state']),
-                'bridge' => ValidatedData::string($forwarder['bridge']), 'address' => ValidatedData::string($forwarder['address'])];
+                'bridge' => ValidatedData::string($forwarder['bridge']), 'address' => ValidatedData::string($forwarder['address']),
+                'caddyfile' => ValidatedData::string($forwarder['caddyfile'])];
         }
 
         return $latest;

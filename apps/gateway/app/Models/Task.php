@@ -17,6 +17,7 @@ use App\Domain\Tasks\TaskHierarchyException;
 use App\Domain\Tasks\TaskInsightObserver;
 use App\Domain\Tasks\TaskLevelStatusCast;
 use App\Domain\Tasks\TaskMergeStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskQuestions;
@@ -88,6 +89,8 @@ use LogicException;
  * @property string $title
  * @property string $brief
  * @property TaskOrchestration|null $orchestration
+ * @property TaskMode|null $mode
+ * @property Carbon|null $auto_queued_at
  * @property TaskStatus|TaskGroupStatus $status
  * @property int $project_id
  * @property string|null $taskable_type
@@ -161,6 +164,8 @@ final class Task extends Model
     private const array TOP_LEVEL_COLUMNS = [
         'created_by_node_id',
         'orchestration',
+        'mode',
+        'auto_queued_at',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -258,6 +263,8 @@ final class Task extends Model
         'maintenance',
         'created_by_node_id',
         'orchestration',
+        'mode',
+        'auto_queued_at',
         'watched_pr_completion',
         'watched_pr_url',
         'watched_pr_number',
@@ -351,6 +358,7 @@ final class Task extends Model
         self::saving(static function (Task $task): void {
             $task->ensureParentId();
             $task->applyLevelDefaults();
+            $task->syncAutoQueueState();
             $task->guardHierarchy();
             $task->guardWorkspace();
             $task->guardStatus();
@@ -652,6 +660,8 @@ final class Task extends Model
             'maintenance' => 'array',
             'created_by_node_id' => 'integer',
             'orchestration' => TaskOrchestration::class,
+            'mode' => TaskMode::class,
+            'auto_queued_at' => 'datetime',
             'type' => TaskType::class,
             'position' => 'integer',
             'status' => TaskLevelStatusCast::class,
@@ -727,7 +737,10 @@ final class Task extends Model
     {
         if ($this->parentKey() === null) {
             if (! $this->exists) {
-                $this->fillIfMissing(['orchestration' => TaskOrchestration::External->value]);
+                $this->fillIfMissing([
+                    'orchestration' => TaskOrchestration::External->value,
+                    'mode' => TaskMode::Automatic->value,
+                ]);
             }
             $this->fillIfMissing([
                 'status' => TaskGroupStatus::Backlog->value,
@@ -753,6 +766,30 @@ final class Task extends Model
             'review_attempt' => 1,
             'communication_failures' => 0,
         ]);
+    }
+
+    private function syncAutoQueueState(): void
+    {
+        if ($this->parentKey() !== null) {
+            return;
+        }
+        $eligible = $this->status === TaskGroupStatus::Todo
+            && $this->mode === TaskMode::Automatic
+            && $this->taskable_id === null
+            && ! $this->assistance_requested
+            && $this->assistance_kind === null;
+        if ($eligible) {
+            if (! $this->exists || $this->isDirty(['status', 'mode', 'taskable_id', 'assistance_requested', 'assistance_kind']) || $this->auto_queued_at === null) {
+                $this->attributes['auto_queued_at'] = now()->format('Y-m-d H:i:s.u');
+            }
+
+            return;
+        }
+
+        $this->auto_queued_at = null;
+        if ($this->isDirty(['status', 'mode', 'assistance_requested', 'assistance_kind'])) {
+            $this->capacity_wait_reason = null;
+        }
     }
 
     /** @param  array<string, mixed>  $defaults */

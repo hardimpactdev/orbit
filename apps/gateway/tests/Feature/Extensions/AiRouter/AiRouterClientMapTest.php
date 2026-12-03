@@ -182,3 +182,37 @@ it('keeps the direct-client key that setup stores, keeps it on a setup without o
     $state->disable();
     expect($clients->clientKey())->toBeNull();
 });
+
+it('lists offered models per provider from the authoritative router snapshot, and returns null without one', function (): void {
+    $clients = app(RoutedAgentClients::class);
+    expect($clients->offeredModels())->toBeNull();
+
+    app(AiRouterSnapshotStore::class)->write(
+        [
+            new AiRouterAccount('claude-1', 'claude', 'claude', false, 'active', []),
+            new AiRouterAccount('codex-1', 'codex', 'codex', false, 'active', []),
+        ],
+        '2026-12-01T00:00:00Z',
+        [
+            new AiRouterModel('claude-sonnet-5-5', 'claude'),
+            new AiRouterModel('claude-opus-5-5', 'claude'),
+            new AiRouterModel('claude-opus-5-5', 'claude'),
+        ],
+    );
+
+    expect($clients->offeredModels())->toBe([
+        'claude' => ['claude-opus-5-5', 'claude-sonnet-5-5'],
+        'codex' => [],
+    ]);
+
+    // Excludes models whose provider pool left, and maps `google`-owned models onto an active `antigravity` pool.
+    app(AiRouterSnapshotStore::class)->write(
+        [new AiRouterAccount('ag-1', 'antigravity', 'ag', false, 'active', [])],
+        '2026-12-01T00:01:00Z',
+        [new AiRouterModel('gemini-4-neon', 'google'), new AiRouterModel('gpt-6.1-sol', 'codex')],
+    );
+
+    expect($clients->offeredModels())->toBe([
+        'antigravity' => ['gemini-4-neon'],
+    ]);
+});

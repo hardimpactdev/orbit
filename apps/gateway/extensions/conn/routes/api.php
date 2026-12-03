@@ -13,6 +13,7 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnEnvironmentsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnInstancesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnLaunchesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnManagedTargetsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnModelPricesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnNodesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnOperationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnPairingsController;
@@ -26,6 +27,7 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnReservationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnSessionsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnTasksController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnThreadsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnThreadUsageController;
 use Orbit\Extensions\Conn\Http\Middleware\AuthenticateConnManagedTarget;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnManagedTargets;
 use Orbit\Extensions\Conn\Http\Middleware\RequireConnPush;
@@ -50,10 +52,9 @@ Route::middleware([
             Route::post('launches/{operation_id}/cancel', [ConnLaunchesController::class, 'cancel'])->whereNumber('operation_id')->name('conn:launch:cancel');
             Route::post('launches/{operation_id}/retry', [ConnLaunchesController::class, 'retry'])->whereNumber('operation_id')->name('conn:launch:retry');
         });
-        // Profile events (/reference/conn#profile-events): discovery and the auth of the caller's own profile channel only.
+        // Profile events (/reference/conn#profile-events): NATS WebSocket discovery for Conn profile notices.
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('realtime', [ConnRealtimeController::class, 'show'])->name('conn:realtime:show');
-            Route::post('broadcasting/auth', [ConnRealtimeController::class, 'authenticate'])->name('conn:realtime:auth');
         });
         Route::put('me/profile', [ConnNodesController::class, 'bindProfile'])->name('conn:me:profile');
         Route::middleware(RequireConnPush::class)->group(function (): void {
@@ -66,15 +67,14 @@ Route::middleware([
         });
         Route::get('profiles', [ConnProfilesController::class, 'index'])->name('conn:profile:list');
         Route::post('profiles', [ConnProfilesController::class, 'store'])->name('conn:profile:create');
-        Route::get('profiles/{profile}/settings', [ConnProfilesController::class, 'settings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:show');
-        Route::put('profiles/{profile}/settings', [ConnProfilesController::class, 'replaceSettings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:update');
-        Route::patch('profiles/{profile}/settings', [ConnProfilesController::class, 'patchSettings'])
-            ->whereNumber('profile')
-            ->name('conn:profile:settings:patch');
+        Route::prefix('profiles/{profile}')->where(['profile' => '.+'])->controller(ConnProfilesController::class)->group(function (): void {
+            Route::get('settings', 'settings')->name('conn:profile:settings:show');
+            Route::put('settings', 'replaceSettings')->name('conn:profile:settings:update');
+            Route::patch('settings', 'patchSettings')->name('conn:profile:settings:patch');
+            Route::get('panels', 'panels')->name('conn:profile:panel:list');
+            Route::put('panels', 'upsertPanel')->name('conn:profile:panel:upsert');
+            Route::delete('panels/{panel_id}', 'deletePanel')->name('conn:profile:panel:delete');
+        });
         Route::get('projects/{project}/branches', [ConnProjectBranchesController::class, 'index'])->whereNumber('project')->name('conn:project:branches');
         Route::get('projects', [ConnProjectsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:project:list');
         Route::get('projects/{project}/instances/check', [ConnProjectsController::class, 'checkInstanceName'])
@@ -105,6 +105,13 @@ Route::middleware([
         });
         Route::get('threads', [ConnThreadsController::class, 'index'])->withoutMiddleware(RecordCommandActivity::class)->name('conn:thread:list');
         Route::post('environments/{environment}/threads', [ConnThreadsController::class, 'store'])->name('conn:thread:record');
+        // Thread usage (/reference/conn#thread-usage): Conn Server pushes it after every run, so it records no activity.
+        Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
+            Route::post('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'store'])->name('conn:thread:usage:record');
+            Route::get('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'show'])->name('conn:thread:usage:show');
+        });
+        Route::get('model-prices', [ConnModelPricesController::class, 'index'])->name('conn:model-price:list');
+        Route::post('model-prices', [ConnModelPricesController::class, 'store'])->name('conn:model-price:create');
         Route::get('environments/{environment}/pairings', [ConnPairingsController::class, 'index'])->name('conn:pairing:list');
         Route::get('environments/{environment}/pairings/{pairing}', [ConnPairingsController::class, 'show'])->whereNumber('pairing')->name('conn:pairing:show');
         Route::post('environments/{environment}/pairings', [ConnPairingsController::class, 'store'])->name('conn:pairing:create');

@@ -17,6 +17,8 @@ Loading task group...
 │
 ├  Status              running
 │
+├  Task mode           automatic
+│
 ├  Preview             no
 │
 ├  Last activity       —

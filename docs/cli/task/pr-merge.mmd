@@ -22,79 +22,108 @@ sequenceDiagram
   %%> - a Node with an access grant to the Gateway; there is no `orbit` command
   %%> Refused at once:
   %%> - a group whose workspace is a task copy, or that published from one, or whose watched PR a copy of any Project on the repository opened: `tasks.copy_pr_no_merge` (409), before any GitHub read; once read, also a PR whose head is a copy group's `task-<id>` branch; a person merges its PR on GitHub
-  GW->>GH: Read the PR reviews<br/>short poll · approval on head
+  GW->>GH: Read PR, reviews, rulesets<br/>short poll · approval · queue
   %%> What it does:
-  %%> - reads the PR, its reviews and the check runs of the head with read-only App tokens (`pull_requests: read`, `checks: read`)
+  %%> - reads the PR, its reviews, its head check runs and the effective rulesets for the PR's actual base branch (including non-default base branches, paginated) with read-only App tokens (`pull_requests: read`, `checks: read`, `metadata: read`)
   %%> Why:
   %%> - the Gateway is private and its App receives no webhooks, so a caller that polls this command sees the approval
-  GH-->>GW: Approval on the head
+  %%> - unreadable or malformed rulesets fail closed (`tasks_pr.github_unreadable`) and admit neither enqueue nor direct squash
+  GH-->>GW: Approval · merge mode<br/>on base branch
   %%> Result:
-  %%> - the reviewer's latest decision is an approval of exactly this head; a later push moves the head and voids it
-  Note over GW: Check the gate<br/>approval · CI green · key name
+  %%> - the reviewer's latest decision is an approval of exactly this head (or a carried approval in its validated chain); a later push moves the head and voids it
+  %%> - effective base-branch rulesets determine `merge_mode`: a required `SQUASH` merge queue selects `enqueue` (and reads any existing queue entry); a non-`SQUASH` queue refuses (`tasks_pr.merge_queue_unsupported`); a confirmed absence across all pages selects `squash`
+  Note over GW: Check the gate<br/>approval · CI · ruleset · key
   %%> Requirements:
   %%> - the tasks extension is on, and the group is an open external group with a published PR that is open and no longer a draft
   %%> - the PR head is exactly `head_sha`, and the Project's merge check (`Required checks`) passed on that head
   %%> - the gate holds: the configured reviewer's latest review is an approval on this exact head (manual mode); a missing approval, a request for changes or a moved head refuses with its own code
   %%> - no other task runs on the group; the Gateway holds one lock per group
   %%> What it does:
-  %%> - names the vault key `pr-merge-write-<uuid>` for the write token; it mints no token
+  %%> - when `merge_mode` is `enqueue` and the admitted head is already in the merge queue, adopts that entry directly into a `waiting` Operation and durable pending record without minting a token or dispatching Swamp
+  %%> - otherwise records a durable pending queue row (for `enqueue`: repository, PR number, admitted `head_sha`) and names the vault key `pr-merge-write-<uuid>` for the write token; it mints no token
   %%> Why:
   %%> - a token lives one hour and an approval can take longer, so the merge step mints its own token when it runs
+  %%> - the durable pending record survives lost enqueue responses, Gateway restarts and Swamp timeouts or replays
   %%> Not built:
   %%> - the automatic gate, a fresh self-review agent with at most 3 rounds; the approval is the only gate
-  GW->>SW: Start run, full intent<br/>operation-task-pr-merge
-  %%> What it does:
-  %%> - starts one Swamp run on serve (Node 209); no Node is a target
-  %%> Inputs:
-  %%> - the repository, PR number and expected head
-  %%> - the vault key name of the token, never the token
-  GW-->>CLI: 202 Accepted<br/>task id
-  %%> What you get:
-  %%> - the task number, at once
-  %%> Next:
-  %%> - the caller follows the task with `operation:show`
-  SW->>GW: Mint the token<br/>operation:direct:github-token
-  %%> What it does:
-  %%> - the first step posts the run id to the Gateway; the Gateway checks the Operation, the run and the repository, mints a token with only `contents: write` and `pull_requests: write`, and writes it to the vault key that admission named
-  %%> Why here and not at admission:
-  %%> - an installation token lives one hour; the token is minted when the step that uses it runs
-  %%> - no task VM holds a GitHub credential
-  SW->>GH: Squash on expected head
-  %%> What it does:
-  %%> - one squash merge straight into the base branch, with the admitted `sha`; a moved head refuses without merging
-  %%> - no read of the PR comes first: admission read the head, and the `sha` of the call is the guard for the seconds in between
-  %%> - no merge queue and no GitHub auto-merge
-  %%> Refuses:
-  %%> - a conflict with the base branch; the author rebases, which reruns CI and the proof, and the gate starts again
-  SW->>GH: Clean up the token<br/>task-github-cleanup
-  %%> What it does:
-  %%> - runs the shared cleanup child: it revokes the token, best effort because the token expires within one hour, and removes the private GitHub CLI configuration directory of this run
-  %%> When:
-  %%> - always, on success and failure
-  Note over SW: Confirm the merge
-  alt merged
-    GH-->>SW: PR merged · sha
-    %%> Returns:
-    %%> - the merge commit SHA
-    SW-->>GW: Run succeeded<br/>terminal event · merge sha
-    %%> How the Gateway learns it:
-    %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
-    Note over GW: Record the merge<br/>task succeeded
+  alt existing queue entry on admitted head
+    GW-->>CLI: 202 Accepted<br/>adopted · waiting
+    %%> What you get:
+    %%> - the Operation starts in `waiting` with `adopted: true`; no write token is minted and no Swamp enqueue runs
+  else cancelled before dispatch
+    GW-->>CLI: Cancelled<br/>before write
     %%> Result:
-    %%> - the task succeeds with the merge SHA; CI then runs on the new base commit, and nothing is deployed here
-  else refused or failed
-    GH--xSW: head moved or conflict
+    %%> - pre-dispatch cancellation ends the Operation as `cancelled` before any write runs; reconciliation marks the pending record cancelled without overwriting the Operation
+  else dispatch enqueue or squash
+    GW->>SW: Start run, full intent<br/>operation-task-pr-merge
+    %%> What it does:
+    %%> - starts one Swamp run on serve (Node 209); no Node is a target
+    %%> Inputs:
+    %%> - the repository, PR number, expected head, `merge_mode` (`enqueue` or `squash`) and `base_ref`
+    %%> - the vault key name of the token, never the token
+    GW-->>CLI: 202 Accepted<br/>task id
+    %%> What you get:
+    %%> - the task number, at once
+    %%> Next:
+    %%> - the caller follows the task with `operation:show`
+    SW->>GW: Mint the token<br/>operation:direct:github-token
+    %%> What it does:
+    %%> - the first step posts the run id to the Gateway; the Gateway checks the Operation, the run and the repository, mints a token with only `contents: write` and `pull_requests: write`, and writes it to the vault key that admission named
+    %%> Why here and not at admission:
+    %%> - an installation token lives one hour; the token is minted when the step that uses it runs
+    %%> - no task VM holds a GitHub credential
+    SW->>GH: Enqueue or squash<br/>on expected head
+    %%> What it does:
+    %%> - when `merge_mode` is `enqueue`: reads the PR node ID and verifies the head matches `head_sha`, calls GitHub's GraphQL `enqueuePullRequest` mutation with `pullRequestId` and `expectedHeadOid` equal to the admitted head, validates `mergeQueueEntry.id` and `MergeQueueEntryState`, and emits a pending queue receipt
+    %%> - when `merge_mode` is `squash`: sends one direct squash merge (`PUT .../merge` with `merge_method=squash` and `sha`) into the base branch; a moved head refuses without merging
+    %%> Refuses:
+    %%> - a conflict with the base branch or a moved head during the write fails the step with `tasks_pr.merge_refused`; the author rebases, which reruns CI and the proof, and the gate starts again
+    SW->>GH: Clean up the token<br/>task-github-cleanup
+    %%> What it does:
+    %%> - runs the shared cleanup child: it revokes the token, best effort because the token expires within one hour, and removes the private GitHub CLI configuration directory of this run
     %%> When:
-    %%> - the head moved, the PR conflicts with the base branch, or GitHub refused the merge
-    SW--xGW: Run failed<br/>error_code, failed step
-    %%> The Gateway reads:
-    %%> - which step failed and its error code, such as `tasks_pr.merge_refused`
-    Note over GW: Mark the task failed<br/>PR open · author fixes
-    %%> Result:
-    %%> - the task fails; the PR stays open, unmerged
-    %%> Retry:
-    %%> - a new request for the same head is a new task with a new token; the gate is read again
+    %%> - always, on success and failure
+    Note over SW: Confirm the merge
+    alt direct squash merged
+      GH-->>SW: PR merged · sha
+      %%> Returns:
+      %%> - the merge commit SHA
+      SW-->>GW: Run succeeded<br/>terminal event · merge sha
+      %%> How the Gateway learns it:
+      %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
+      Note over GW: Record the merge<br/>task succeeded
+      %%> Result:
+      %%> - the task succeeds with the merge SHA; CI then runs on the new base commit, and nothing is deployed here
+    else enqueued or lost response
+      GH-->>SW: Pending receipt or lost
+      %%> Returns:
+      %%> - `queued: true`, `merged: false`, `queue_entry_id` and `queue_state` (or a lost response / failed Swamp enqueue while the durable pending record stays open on the original Operation)
+      SW-->>GW: Run ended<br/>waiting or pending record
+      %%> Result:
+      %%> - a valid enqueue receipt moves the Operation to `waiting`; a lost response or failed enqueue leaves the durable pending record on the original Operation for reconciliation
+    else direct squash refused
+      GH--xSW: head moved or conflict
+      %%> When:
+      %%> - the head moved after admission, the PR conflicts with the base branch, or GitHub refused the direct squash
+      SW--xGW: Run failed<br/>error_code, failed step
+      %%> The Gateway reads:
+      %%> - which step failed and its error code (`tasks_pr.merge_refused`)
+      Note over GW: Mark the task failed<br/>PR open · author fixes
+      %%> Result:
+      %%> - the task fails; the PR stays open, unmerged
+      %%> Retry:
+      %%> - for direct squash, a new request for the same head starts a new Operation with a new token; the gate is read again
+    end
   end
+  Note over GW: Poll and reconcile queue<br/>poll · replay · re-request
+  %%> How the Gateway reconciles pending queue records:
+  %%> - scheduled poll (`task:pr-merge-queue-poll`), same-key HTTP idempotency replay, and a subsequent merge request that finds the pending record read GitHub for the repository, PR and admitted head
+  %%> - still queued: compares the PR head (not GitHub's synthetic merge-group `headCommit.oid`) and keeps the original Operation `waiting` (recovering even if a lost enqueue response had marked it failed)
+  %%> - confirmed merge on the admitted head: completes the original Operation once with `merge_sha`
+  %%> - removed while open and unmerged: confirmed after a fresh PR read, fails with `tasks_pr.merge_queue_removed` and never authorizes direct merge or completion
+  %%> - closed unmerged on the admitted head: fails with `tasks_pr.no_pull_request`
+  %%> - moved head: fails with `tasks_pr.head_moved` and never returns another head's success
+  %%> - copy settlement (`task:copy-settle`) is separate: it skips groups without a copy (`tasks.no_copy`) and settles a watched copy's task group after merge
   loop every 2 s until terminal
     CLI->>GW: operation:show TASK
     %%> What it does:

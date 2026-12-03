@@ -381,7 +381,17 @@ Deno.test({ name: "a turn reads and removes the handoff receipts it left, and re
 Deno.test({ name: "the read-back reads the thread's token use through the helper; a failed read leaves it unknown and fails nothing", ignore: !available, async fn() {
     const done = await phase("completed");
     assertEquals(done.calls[8].args.slice(15), ["/usr/bin/timeout", "60", turn.node, "-", turn.t3, "usage", "mcp:66105c2c"]);
-    assertEquals([done.usage!.usage_exit, done.result.usage], [0, { tokens: 1050, input_tokens: 200, cached_input_tokens: 800, output_tokens: 50, model_calls: 1 }]);
+    assertEquals([done.usage!.usage_exit, done.result.usage], [0, {
+        tokens: 1050,
+        input_tokens: 1000,
+        cached_input_tokens: 800,
+        cache_creation_tokens: null,
+        output_tokens: 50,
+        reasoning_tokens: null,
+        model_calls: 1,
+        cost_usd: null,
+        by_model: null,
+    }]);
     const failed = await phase("completed", {}, "clean", "questions", "", { T3_USAGE: "fail" });
     assert(failed.ok, failed.output);
     assertEquals([failed.usage!.usage_exit, failed.result.state, failed.result.ended, failed.result.usage], [1, "done", true, null]);
@@ -565,8 +575,8 @@ Deno.test({ name: "a Codex thread is created with its effort as the reasoningEff
         ["fail", "T3 could not create the thread: T3 refused a WebSocket ticket (HTTP 401)."]]) {
         const refused = await phase("completed", { provider: "codexHigh", model: "gpt-6.1-sol", options }, "clean", "questions", "", { ...codex, T3_CREATE: create });
         assert(refused.ok, refused.output);
-        assertEquals([refused.launched, refused.start, refused.calls.some((call) => call.args.includes("send"))],
-            [true, { start_exit: 1, start: "", error }, false], create);
+        assertEquals([refused.launched, refused.result.sent, refused.start, refused.calls.some((call) => call.args.includes("send"))],
+            [false, false, { start_exit: 1, start: "", error }, false], create);
         assertEquals([refused.result.state, refused.result.error_code], ["failed", "tasks.copy_turn_failed"], create);
     }
 } });
@@ -636,11 +646,12 @@ const reads = (calls: Phase["calls"]) => calls.map((call) => call.args.slice(15)
 
 Deno.test({ name: "a new thread reads T3's catalog first and runs a model it offers, by slug or alias", ignore: !available, async fn() {
     for (const model of ["claude-sonnet-5-5", "opus"]) {
-        const done = await phase("completed", { model });
+        const done = await phase("completed", { model }, "clean", "questions", "", { T3_MODEL: model });
         assert(done.ok, done.output);
         assertEquals(reads(done.calls), ["/home/agent/.t3/userdata/settings.json", "/home/agent/.t3/userdata/model-manifest.json"]);
         assertEquals(done.model, { model, offered: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], accepted: true });
         assertEquals(done.launched, true);
+        assertEquals(done.result.state, "done");
     }
 } });
 
@@ -656,9 +667,9 @@ Deno.test({ name: "a new thread whose model T3's catalog does not list launches 
 } });
 
 Deno.test({ name: "without T3's cached catalog the check is skipped and the turn runs", ignore: !available, async fn() {
-    const done = await phase("completed", { model: "claude-opus-9" }, "clean", "questions", "", { T3_CATALOG: "missing" });
+    const done = await phase("completed", { model: "claude-opus-9" }, "clean", "questions", "", { T3_CATALOG: "missing", T3_MODEL: "claude-opus-9" });
     assert(done.ok, done.output);
-    assertEquals([done.model, done.launched], [{ model: "claude-opus-9", offered: null, accepted: true }, true]);
+    assertEquals([done.model, done.launched, done.result.state], [{ model: "claude-opus-9", offered: null, accepted: true }, true, "done"]);
 } });
 
 Deno.test({ name: "a turn admitted before the base model, with none in its intent, starts a Claude, Codex or Antigravity thread on its model", ignore: !available, async fn() {
@@ -751,9 +762,9 @@ Deno.test({ name: "a catalog entry without a slug is left out, and a model list 
     assert(!refused.ok && refused.output.includes("tasks.copy_turn_model_unoffered"), refused.output);
     // A list without one valid entry is no catalog either.
     for (const catalog of ["notlist", "noentry"]) {
-        const skipped = await phase("completed", { model: "claude-opus-9" }, "clean", "questions", "", { T3_CATALOG: catalog });
+        const skipped = await phase("completed", { model: "claude-opus-9" }, "clean", "questions", "", { T3_CATALOG: catalog, T3_MODEL: "claude-opus-9" });
         assert(skipped.ok, skipped.output);
-        assertEquals([skipped.model, skipped.launched], [{ model: "claude-opus-9", offered: null, accepted: true }, true], catalog);
+        assertEquals([skipped.model, skipped.launched, skipped.result.state], [{ model: "claude-opus-9", offered: null, accepted: true }, true, "done"], catalog);
     }
 } });
 
