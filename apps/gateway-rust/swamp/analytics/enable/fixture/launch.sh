@@ -24,7 +24,11 @@ cp -a "$bundle/swamp/"{extensions,ansible,manifest.yaml,proof,scripts} .
 cp "$bundle/grants/"*.yaml grants/
 printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
 # Restore the installed artifacts, then let Swamp verify the fixture lockfile.
-cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/{pulled-extensions,bundles} .swamp/
+for cache in pulled-extensions bundles; do
+    if [[ -d /home/orbit/orbit/swamp/.swamp/$cache ]]; then
+        cp -a --reflink=auto "/home/orbit/orbit/swamp/.swamp/$cache" .swamp/
+    fi
+done
 swamp extension install --json >"$base/extensions.log" 2>&1
 swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
 for token in serve-driver user-run user-read worker-access; do
