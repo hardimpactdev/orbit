@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,instance/{restore,seed_copy}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
+  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,instance/{clone,restore,seed_copy}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -43,7 +43,9 @@ Set `ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns` to opt in to signed peer DNS recon
 
 ## Receipt-bound Instance plans in the development spike
 
-Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore` or `instance.clone` on the private worker. PHP records the admitted Instance, Nodes, Operation version and locks. Seed copy binds the destination listener's certificate and WireGuard address before any copy. Each target gets its own result, and the worker retains the seed hold until outstanding signed mutation receipts settle. A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
+Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore` or `instance.clone` on the private worker. PHP records the admitted Instance, Nodes, Operation version and locks. Seed copy binds the destination listener's certificate and WireGuard address before any copy. Each target gets its own result, and the worker retains the seed hold until outstanding signed mutation receipts settle.
+
+A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
 
 Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. Set `ORBIT_DATABASE_RECIPIENTS` to enroll the database executor's public key. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
 
