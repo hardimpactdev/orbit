@@ -54,6 +54,7 @@ cp "$base/id.pub" "$base/orbit/ssh/id_ed25519.pub"
 cp "$base/known_hosts" "$base/orbit/ssh/known_hosts"
 export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
 export ORBIT_GATEWAY_CHECKOUT="$PWD" APP_VERSION="$(cat "$base/live")"
+export ORBIT_GATEWAY_RELEASE_CHECKOUT="$ORBIT_GATEWAY_CHECKOUT"
 export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
 export APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
