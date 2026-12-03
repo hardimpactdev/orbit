@@ -150,9 +150,11 @@ final readonly class RustAiRouterTaskGuardAdmission
             } catch (SodiumException) {
                 return null;
             }
-            $input = ['path' => AiRouterTaskGuard::Directory.'/'.$slot.'.key', 'sha256' => hash('sha256', $key),
-                'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600']];
-            $steps['deliver-'.$slot] = ['action' => 'file.sealed.ensure', 'input' => [...$input, 'recipient_path' => self::RecipientPath, 'sealed' => $sealed]];
+            $input = ['path' => AiRouterTaskGuard::Directory.'/'.$slot.'.key', 'sha256' => hash('sha256', $key)];
+            $steps['deliver-'.$slot] = ['action' => 'file.sealed.ensure', 'input' => [
+                ...$input, 'recipient_path' => self::RecipientPath, 'sealed' => $sealed,
+                'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600'],
+            ]];
             $steps['verify-'.$slot] = ['action' => 'file.private.match', 'input' => $input, 'expect' => ['matches' => true]];
         }
 
