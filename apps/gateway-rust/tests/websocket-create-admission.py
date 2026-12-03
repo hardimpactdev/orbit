@@ -163,9 +163,10 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
 
         php_read()
         original_ciphertext = db.execute("select secret from websocket_apps where name='target'").fetchone()[0]
-        status, rotated, _ = exchange(worker_socket, "POST", "/engine/credential-admission/websocket", {
-            "actor_node_id": 2, "key": "rotate", "fingerprint": "a" * 64,
-            "command": {"action": "rotate", "name": "target"},
+        status, rotated, _ = exchange(worker_socket, "POST", "/engine/credential-admission", {
+            "request_id": str(uuid.uuid4()), "caller": 2,
+            "replay": {"key": "rotate", "fingerprint": "a" * 64},
+            "operation": {"kind": "websocket_app_rotate", "name": "target"},
         }, peer=None)
         assert status == 202, (status, rotated.get("error", {}).get("code"))
         php_read()

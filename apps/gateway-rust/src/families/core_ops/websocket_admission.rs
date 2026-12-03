@@ -6,13 +6,12 @@ use laravel::axum::extract::{ConnectInfo, Path};
 use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
 use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{
     Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
 };
-use crate::credential_admission::{self, Authorized};
+use crate::credential_admission::{self, Operation, Replay};
 use crate::public_http::{CommandAudit, PublicInput};
 use crate::{firewall, firewall_notices};
 
@@ -67,29 +66,30 @@ struct Request {
     registry_key: String,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub(crate) enum CredentialChange {
-    Create { name: String },
-    Rotate { name: String },
+pub(crate) async fn commit_create(name: &str, caller: i64, replay: Option<Replay>) -> Answer {
+    commit_credentials(Change::Create(name), caller, replay).await
 }
 
-const CREDENTIAL_ADMISSION: &str = "/engine/credential-admission/websocket";
+pub(crate) async fn commit_rotate(name: &str, caller: i64, replay: Option<Replay>) -> Answer {
+    commit_credentials(Change::Rotate(name), caller, replay).await
+}
 
-pub(crate) async fn credential_worker(
-    laravel::axum::Json(authorized): laravel::axum::Json<Authorized<CredentialChange>>,
-) -> (StatusCode, laravel::axum::Json<Value>) {
-    let change = match &authorized.command {
-        CredentialChange::Create { name } => Change::Create(name),
-        CredentialChange::Rotate { name } => Change::Rotate(name),
-    };
+async fn commit_credentials(change: Change<'_>, caller: i64, replay: Option<Replay>) -> Answer {
     let request = Request {
-        actor_node_id: authorized.actor_node_id,
-        registry_key: authorized.key,
+        actor_node_id: caller,
+        registry_key: replay.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |replay| replay.key.clone(),
+        ),
     };
-    let (status, body, _) =
-        admission_answer(admit(change, &request, authorized.fingerprint.as_deref()).await);
-    (status, laravel::axum::Json(body))
+    admission_answer(
+        admit(
+            change,
+            &request,
+            replay.as_ref().map(|replay| replay.fingerprint.as_str()),
+        )
+        .await,
+    )
 }
 
 #[derive(laravel::db::FromRow)]
@@ -272,11 +272,18 @@ async fn public_http(
         let audit =
             CommandAudit::start(command, &request_id, peer, &method, &uri, &input.fields).await;
         let (status, body, _) = match audit.as_ref() {
-            Ok(_) => public_admit(action, name.as_deref(), peer, &headers, &input.bytes)
-                .await
-                .unwrap_or_else(|_| {
-                    public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
-                }),
+            Ok(_) => public_admit(
+                action,
+                name.as_deref(),
+                peer,
+                &headers,
+                &input.bytes,
+                &request_id,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
+            }),
             Err(_) => public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled"),
         };
         if let Ok(audit) = audit
@@ -300,6 +307,7 @@ async fn public_admit(
     peer: SocketAddr,
     headers: &HeaderMap,
     content: &[u8],
+    request_id: &str,
 ) -> laravel::Result<Answer> {
     let actor = match active_peer(peer).await? {
         Ok(actor) => actor,
@@ -362,21 +370,23 @@ async fn public_admit(
             Ok(name) => name,
             Err(answer) => return Ok(answer),
         };
-        let request = Authorized {
-            actor_node_id: actor.id,
-            key: registry_key,
-            fingerprint,
-            command: CredentialChange::Create { name },
+        let request = credential_admission::Request {
+            request_id: request_id.to_owned(),
+            caller: actor.id,
+            replay: fingerprint.map(|fingerprint| Replay {
+                key: registry_key,
+                fingerprint,
+            }),
+            operation: Operation::WebsocketAppCreate { name },
         };
-        return Ok(
-            match credential_admission::send(CREDENTIAL_ADMISSION, &request).await {
-                Some((status, body)) => (status, body, None),
-                None => public_error(
+        return Ok(credential_admission::send(&request)
+            .await
+            .unwrap_or_else(|| {
+                public_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "websocket.gateway_unavailable",
-                ),
-            },
-        );
+                )
+            }));
     }
     let change = name.map_or(Change::Sync, Change::Destroy);
     let request = Request {
