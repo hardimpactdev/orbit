@@ -41,9 +41,7 @@
       ]
     },
     "fleet.conn_server_rollout": {
-      "blockers": [
-        "Paired Swamp proof needs fresh private Gateway and signed Linux x64 Node fixtures, plus direct HTTPS access to the exact serving catalogue archive."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:43Z",
         "approved_by": "delegated-parent",
@@ -66,16 +64,16 @@
         "uses_orbit_nats": true
       },
       "kind": "fleet.conn_server_rollout",
-      "stage": "implemented",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "conn-linux-explicit-dry-run",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/validation.json",
-          "notes": "The previous stock scaffold was validated. The paired workflow and real service enrollment driver are committed and await disposable fixture runs.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/evidence/paired-linux-dry-run.json",
+          "notes": "Both public admissions verified the pinned Linux archive, checked and observed Conn Server 0.6.3, and preserved the current release and service invocation. Signed Rust receipts and zero leftovers were verified.",
+          "php_vs_rust_parity": true,
+          "run_id": "fa51587b-f984-44eb-95f3-e321e23f902f",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:10:52Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/proof.yaml"
         }
       ]

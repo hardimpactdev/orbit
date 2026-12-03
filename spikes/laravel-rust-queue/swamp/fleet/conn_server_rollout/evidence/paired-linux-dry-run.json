@@ -1,0 +1,28 @@
+{
+  "scenario": "conn-linux-explicit-dry-run",
+  "stock_revision": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "candidate_revision": "f483773a57",
+  "verified_at": "2026-12-03T02:10:52Z",
+  "legs": [
+    {
+      "owner": "php",
+      "scenario": "conn-linux-explicit-dry-run",
+      "proof_run_id": "016895c0-7b49-41c5-a2c9-a90cb080e594",
+      "operation_id": 2,
+      "version": "0.6.3",
+      "checked_and_observed_version_matches": true,
+      "current_and_invocation_unchanged": true,
+      "service_leftovers": 0
+    },
+    {
+      "owner": "rust",
+      "scenario": "conn-linux-explicit-dry-run",
+      "proof_run_id": "fa51587b-f984-44eb-95f3-e321e23f902f",
+      "operation_id": 2,
+      "version": "0.6.3",
+      "checked_and_observed_version_matches": true,
+      "current_and_invocation_unchanged": true,
+      "service_leftovers": 0
+    }
+  ]
+}
