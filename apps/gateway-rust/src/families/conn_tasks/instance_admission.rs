@@ -230,6 +230,8 @@ mod tests {
                 taskable_type text, taskable_id integer, status text, reserved_at text,
                 capacity_wait_reason text, updated_at text, lines_added integer,
                 lines_deleted integer, line_diff integer);
+             create table projects (id integer primary key, nested_fleet integer not null);
+             create table nodes (id integer primary key, name text, tasks_max integer);
              create table instances (id integer primary key, project_id integer,
                 task_workspace_owner_id integer, node_id integer, name text default 'task-1');
              create table task_drive_claims (id integer primary key, task_id integer, idempotency_key text, status text);
@@ -610,5 +612,97 @@ mod tests {
             }
         );
         tx.commit().await.unwrap();
+    }
+    #[tokio::test]
+    async fn copy_placement_checks_legacy_runtime_and_claim_before_capacity() {
+        use super::super::task_copy_placement::{check_room, qualify};
+
+        let (_directory, writer, _db) = store("backlog").await;
+        let mut tx = writer.begin().await.unwrap();
+        for sql in [
+            "insert into projects values (2,0)",
+            "insert into nodes values (3,'node',0)",
+            "insert into instances (id,project_id,node_id,name) values (9,2,3,'default')",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
+        let refused = qualify(&mut tx, 1, None).await.unwrap().err().unwrap();
+        assert_eq!(refused.1["error"]["code"], "tasks.vm_runtime_removed");
+        tx.query("insert into instance_runtimes(instance_id,node_id) values (9,3)")
+            .statement()
+            .await
+            .unwrap();
+        let refused = qualify(&mut tx, 1, None).await.unwrap().err().unwrap();
+        assert_eq!(refused.1["error"]["code"], "tasks.not_todo");
+        tx.query("update tasks set status='todo' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        let place = qualify(&mut tx, 1, None).await.unwrap().ok().unwrap();
+        assert_eq!(place.default_node, Some(3));
+        assert!(matches!(place.reservation, Reservation::Todo));
+        let full = check_room(&mut tx, 3, 5).await.unwrap().unwrap();
+        assert_eq!(full.1["error"]["details"]["limit"], 0);
+
+        tx.query("update tasks set status='running' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("insert into task_drive_claims values (5,1,'claim','claimed')")
+            .statement()
+            .await
+            .unwrap();
+        let place = qualify(&mut tx, 1, Some("claim"))
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            place.reservation,
+            Reservation::Claimed { key: "claim" }
+        ));
+        let refused = qualify(&mut tx, 1, Some("other"))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(refused.1["error"]["code"], "tasks.already_claimed");
+    }
+
+    #[tokio::test]
+    async fn capacity_counts_a_bound_unsettled_turn_until_a_receipt_releases_it() {
+        use super::super::task_copy_placement::{in_motion, live_nested_copies};
+
+        let (_directory, writer, _db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, 3)
+            .await
+            .unwrap();
+        tx.query("insert into instance_runtimes(instance_id,node_id) values (41,3)")
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(live_nested_copies(&mut tx, 3).await.unwrap(), 1);
+        assert_eq!(in_motion(&mut tx, 3, Some(1)).await.unwrap(), 0);
+        tx.query("update tasks set status='settling' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query(
+            r#"insert into operations (id,kind,target_type,target_id,status,state)
+            values (9,'tasks.copy_turn','task_group',1,'cancelled','{"swamp_run_id":"retained"}')"#,
+        )
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(in_motion(&mut tx, 3, None).await.unwrap(), 1);
+        tx.query(
+            r#"insert into operations (id,kind,target_type,target_id,status,result)
+            values (10,'tasks.copy_turn','task_group',1,'succeeded','{"settled":[9]}')"#,
+        )
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(in_motion(&mut tx, 3, None).await.unwrap(), 0);
     }
 }
