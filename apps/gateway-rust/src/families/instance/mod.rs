@@ -1,5 +1,6 @@
 pub(crate) mod admission;
 pub(crate) mod clone;
+mod completion;
 pub(crate) mod create;
 mod default_readiness;
 pub(crate) mod environment;
