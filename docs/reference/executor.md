@@ -204,6 +204,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `netns.ensure` | One privately owned Linux network namespace pin, present or absent | Built | Isolate a network path observation |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
@@ -513,6 +514,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
+| `netns.ensure` | Absolute pin `path`, 64 lowercase hex digit `owner`, `state` (`present` or `absent`), and optional `from` with `device` and `inode` | Claims the pin's containing directory under a protected root-owned parent. Returns `state` and, when present, the namespace's `device` and `inode`. Refuses a foreign owner or a changed pin with `netns.conflict`. Removal unmounts the pin and removes its private directory. |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |

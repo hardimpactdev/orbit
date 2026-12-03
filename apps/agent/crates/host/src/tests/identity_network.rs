@@ -1,6 +1,75 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crypto_box::{aead::OsRng, SecretKey};
+use std::os::unix::fs::symlink;
+
+#[test]
+fn netns_ensure_recovers_an_owned_slot_after_a_failed_mount() {
+    let system = Fake::new();
+    fs::create_dir(system.path("/leases")).expect("protected parent");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    let owner = "a".repeat(64);
+    let mut order = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    let command = [
+        "/usr/bin/unshare".to_owned(),
+        format!("--net={}", system.path("/leases/probe/pin").display()),
+        "/usr/bin/true".to_owned(),
+    ];
+
+    for _ in 0..2 {
+        assert_eq!(netns_ensure(&system, &order).expect_err("no mount performed").code, "netns.ensure_failed");
+        assert!(system.path("/leases/probe/pin").is_file());
+    }
+    assert_eq!(system.ran.borrow().as_slice(), &[command.clone(), command]);
+    order["state"] = json!("absent");
+    order["from"] = json!({"device":1,"inode":2});
+    for _ in 0..2 {
+        assert!(matches!(netns_ensure(&system, &order).expect("cleanup"), Namespace::Absent));
+    }
+    assert_eq!(fs::read_dir(system.path("/leases")).expect("parent").count(), 0);
+    assert_eq!(system.ran.borrow().len(), 2);
+}
+
+#[test]
+fn netns_ensure_refuses_foreign_paths_owners_and_extra_entries() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/leases/foreign")).expect("foreign directory");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    let owner = "a".repeat(64);
+    let foreign = json!({"path":"/leases/foreign/pin","owner":owner,"state":"absent"});
+    assert_eq!(netns_ensure(&system, &foreign).expect_err("foreign slot").code, "netns.conflict");
+    assert!(system.path("/leases/foreign").exists());
+    assert!(system.ran.borrow().is_empty());
+
+    let mut order = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    let _ = netns_ensure(&system, &order).expect_err("failed mount");
+    order["state"] = json!("absent");
+    order["owner"] = json!("b".repeat(64));
+    assert_eq!(netns_ensure(&system, &order).expect_err("different owner").code, "netns.conflict");
+
+    order["owner"] = json!(owner);
+    system.write("/leases/probe/foreign", b"unrelated");
+    assert_eq!(netns_ensure(&system, &order).expect_err("unknown entry").code, "netns.conflict");
+    assert_eq!(system.read("/leases/probe/foreign"), b"unrelated");
+    assert_eq!(system.ran.borrow().len(), 1);
+}
+
+#[test]
+fn netns_ensure_refuses_path_traversal_and_untrusted_parents_before_effects() {
+    let system = Fake::new();
+    fs::create_dir(system.path("/leases")).expect("protected parent");
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o700)).expect("root-only parent");
+    symlink(system.path("/leases"), system.path("/link")).expect("linked parent");
+    let owner = "a".repeat(64);
+    for path in ["/leases/../probe/pin", "/link/probe/pin", "/leases/pin"] {
+        let input = json!({"path":path,"owner":owner,"state":"present"});
+        assert!(netns_ensure(&system, &input).is_err());
+    }
+    fs::set_permissions(system.path("/leases"), fs::Permissions::from_mode(0o777)).expect("unprotected parent");
+    let input = json!({"path":"/leases/probe/pin","owner":owner,"state":"present"});
+    assert_eq!(netns_ensure(&system, &input).expect_err("unprotected").code, "netns.conflict");
+    assert!(system.ran.borrow().is_empty());
+}
 
 #[test]
 fn bridge_link_read_qualifies_the_exact_local_identity() {

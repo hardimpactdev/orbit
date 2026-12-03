@@ -106,6 +106,7 @@ final readonly class ExecutorOrderSigner
         'mysql.grant.ensure',
         'mysql.restore',
         'mysql.role.ensure',
+        'netns.ensure',
         'nft.counter.read',
         'nft.table.ensure',
         'package.ensure',

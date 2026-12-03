@@ -75,6 +75,7 @@ mod package;
 mod hostname;
 mod json;
 mod machine;
+mod netns;
 mod line;
 mod lock;
 mod nft;
@@ -157,6 +158,7 @@ pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use tcp_connect::{tcp_connect_read, TcpConnect};
 pub use bridge::{bridge_link_read, BridgeIdentity};
+pub use netns::{netns_ensure, Namespace};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
