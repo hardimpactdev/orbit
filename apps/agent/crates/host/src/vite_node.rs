@@ -1,5 +1,6 @@
 //! Resolve a Vite+ Node selection in one guest working directory.
 
+use std::net::SocketAddrV4;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -7,8 +8,8 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::at::{At, objects};
-use crate::{Exit, Failure, System, bounded, guest::Guest, invalid, parse, strings};
+use crate::at::{objects, At};
+use crate::{bounded, guest::Guest, invalid, parse, strings, Exit, Failure, System};
 
 const QUERY: Duration = Duration::from_secs(5);
 
@@ -68,9 +69,11 @@ pub fn vite_node_select(
     let failed = unavailable;
     let query = |argv: &[String]| At::query_local(system, QUERY, argv);
     let guest = input.at.guest_with(system, query).map_err(|_| failed())?;
+    let proxy = input.proxy_environment(system)?;
     let output = input.run(
         system,
         &guest,
+        &proxy,
         30,
         &[&input.vite, "env", "current", "node", "--json"],
     )?;
@@ -119,7 +122,7 @@ pub fn vite_node_install(system: &impl System, input: &serde_json::Value) -> Res
         return Err(invalid("guest Vite+ Node executable path"));
     }
     let installed = || match input
-        .run(system, &guest, 5, &["/usr/bin/test", "-f", &bin])?
+        .run(system, &guest, &[], 5, &["/usr/bin/test", "-f", &bin])?
         .code
     {
         Some(0) => Ok(true),
@@ -129,9 +132,11 @@ pub fn vite_node_install(system: &impl System, input: &serde_json::Value) -> Res
     if installed()? {
         return Ok(0);
     }
+    let proxy = input.proxy_environment(system)?;
     let output = input.run(
         system,
         &guest,
+        &proxy,
         60,
         &[&input.vite, "env", "install", &version],
     )?;
@@ -172,10 +177,54 @@ impl Context {
         Ok(input)
     }
 
+    fn proxy_environment(&self, system: &impl System) -> Result<Vec<String>, Failure> {
+        let info = At::query_local(system, QUERY, &self.at.info()).map_err(|_| unavailable())?;
+        let info: serde_json::Value = serde_json::from_str(&info).map_err(|_| unavailable())?;
+        let Some(config) = info.get("expanded_config") else {
+            return Ok(Vec::new());
+        };
+        let mut assignments = Vec::new();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "NODE_USE_ENV_PROXY",
+        ] {
+            let Some(value) = config
+                .get(format!("environment.{key}"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let valid = match key {
+                "NO_PROXY" | "no_proxy" => {
+                    value.len() <= 4096
+                        && value.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || b".,-_:/*[]".contains(&byte)
+                        })
+                }
+                "NODE_USE_ENV_PROXY" => value == "1",
+                _ => value
+                    .strip_prefix("http://")
+                    .and_then(|endpoint| endpoint.parse::<SocketAddrV4>().ok())
+                    .is_some_and(|endpoint| endpoint.port() != 0),
+            };
+            if !valid {
+                return Err(unavailable());
+            }
+            assignments.push(format!("{key}={value}"));
+        }
+        Ok(assignments)
+    }
+
     fn run(
         &self,
         system: &impl System,
         guest: &Guest,
+        proxy: &[String],
         seconds: u32,
         command: &[&str],
     ) -> Result<Exit, Failure> {
@@ -197,6 +246,7 @@ impl Context {
             "VP_NO_UPDATE_CHECK=1",
             "PATH=/usr/bin:/bin",
         ]);
+        args.extend_from_slice(proxy);
         if let Some(hint) = &self.version_hint {
             args.push(format!("VP_NODE_VERSION={hint}"));
         }

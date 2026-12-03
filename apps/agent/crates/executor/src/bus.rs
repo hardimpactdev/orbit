@@ -799,6 +799,7 @@ mod tests {
             "file.read_entries",
             "file.read.guest_entries",
             "file.read.guest_line_prefix",
+            "vite.node.guest_proxy",
             "file.stat.guest_revision",
             "file.stat.guest_permissions",
             "file.stat.guest_metadata",

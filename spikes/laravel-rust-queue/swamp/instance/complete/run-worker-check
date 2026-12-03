@@ -27,7 +27,7 @@ gateway_unit="mig-complete-gateway-$fixture.service"
 ssh_relay_unit="mig-complete-relay-$fixture.service"
 bus_unit="mig-complete-bus-$fixture.service"
 retry_unit="mig-complete-retry-$fixture.service"
-node_owned= gateway_owned= egress= placement_owned= router_owned= router_nic= proof_pid=
+node_owned= gateway_owned= egress= node_egress= placement_owned= router_owned= router_nic= proof_pid=
 retire() {
     local runner=$1 stop_unit=$2
     "$runner" bash -ec '
@@ -126,6 +126,9 @@ cleanup() {
     fi
     if [[ -n $egress ]]; then
         sudo -n incus config device remove nested-gateway "$egress" >/dev/null
+    fi
+    if [[ -n $node_egress ]]; then
+        sudo -n incus config device remove nested-app-dev "$node_egress" >/dev/null || status=1
     fi
     if (( status == 0 )); then
         if [[ $(node systemctl show "$node_worker_unit" -p LoadState --value) != not-found ]]; then
@@ -263,9 +266,10 @@ done
 placement_owned=yes
 proxy=${HTTPS_PROXY:-${https_proxy:-}}
 [[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+parent_proxy=${BASH_REMATCH[1]}
 egress="$fixture-egress"
 sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
-    listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+    listen=tcp:127.0.0.1:38081 "connect=tcp:$parent_proxy" >/dev/null
 for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml proof-composed-paired.yaml; do
     orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
 done
@@ -485,6 +489,25 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
                 test ! -e "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/$1"
             ' _ "$node_version"; then
                 printf '%s\n' 'The fetch fixture requires a version absent from the inherited store and recipe.' >&2
+                exit 1
+            fi
+        fi
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            relay_port=38082
+            [[ -z $(node ss -H -ltn "sport = :$relay_port") ]]
+            node_egress="$fixture-node-egress"
+            sudo -n incus config device add nested-app-dev "$node_egress" proxy bind=instance \
+                "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:$parent_proxy" >/dev/null
+            node incus config device add "$guest" complete-fetch-egress proxy --project orbit-instances bind=instance \
+                "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:127.0.0.1:$relay_port" >/dev/null
+            relay="http://127.0.0.1:$relay_port"
+            node incus config set "$guest" --project orbit-instances \
+                "environment.HTTP_PROXY=$relay" "environment.HTTPS_PROXY=$relay" \
+                "environment.http_proxy=$relay" "environment.https_proxy=$relay"
+            if ! node incus exec "$guest" --project orbit-instances -- runuser -u www-data -- \
+                curl --noproxy '' --silent --fail --head --max-time 10 \
+                "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" >/dev/null; then
+                printf '%s\n' 'The disposable guest could not reach the Node release through its fixture relay.' >&2
                 exit 1
             fi
         fi

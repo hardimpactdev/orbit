@@ -202,7 +202,7 @@ final readonly class RustInstanceCompleteServices
         if (($storeChanges !== [] || $demand !== []) && ! $this->receipts->available('instance.complete', $node,
             $demand === [] ? [] : ['vite.node.select', 'vite.node.install'],
             [...($storeChanges === [] ? [] : ['file.ensure.guest_directory_publish_account', 'file.ensure.guest_directory_copy']),
-                ...($demand === [] ? [] : ['file.read.guest_line_prefix'])])) {
+                ...($demand === [] ? [] : ['file.read.guest_line_prefix', 'vite.node.guest_proxy'])])) {
             return $this->refused('node-capabilities');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));

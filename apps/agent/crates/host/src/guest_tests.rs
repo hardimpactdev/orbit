@@ -25,6 +25,7 @@ struct Box {
     location: &'static str,
     clustered: bool,
     status: &'static str,
+    config: Value,
     /// One pid per state query; the last stays.
     pids: RefCell<Vec<u32>>,
     /// The kernel name in the init's UTS namespace; `lost` drops a set.
@@ -48,6 +49,7 @@ impl Box {
             location: "none",
             clustered: false,
             status: "Running",
+            config: json!({}),
             pids: RefCell::new(vec![PID]),
             uts: RefCell::new("old".to_owned()),
             lost: false,
@@ -102,7 +104,7 @@ impl System for Box {
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
-            return Ok(json!({"type": self.kind, "status": self.status, "location": self.location}).to_string());
+            return Ok(json!({"type": self.kind, "status": self.status, "location": self.location, "expanded_config": self.config}).to_string());
         }
         if argv == strings(&["/usr/bin/incus", "query", "/1.0"]) {
             return Ok(json!({"environment": {"server_name": "beast", "server_clustered": self.clustered}}).to_string());
@@ -936,6 +938,9 @@ fn vite_node_install_runs_only_for_an_absent_version_and_verifies_its_binary() {
     fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert!(argv.iter().any(|arg| arg == "--init-groups"));
         let code = if argv.ends_with(&strings(&["/runtime/bin/vp", "env", "install", "24.1.0"])) {
+            assert!(argv.contains(&"HTTPS_PROXY=http://10.253.1.1:3128".to_owned()));
+            assert!(argv.contains(&"NO_PROXY=localhost,127.0.0.1,::1".to_owned()));
+            assert!(!argv.iter().any(|arg| arg.starts_with("LD_PRELOAD=")));
             if guest.invocation.get() == 0 {
                 guest.invocation.set(1);
             }
@@ -950,6 +955,11 @@ fn vite_node_install_runs_only_for_an_absent_version_and_verifies_its_binary() {
     let mut guest = Box::new();
     guest.command = Some(command);
     guest.invocation.set(0);
+    guest.config = json!({
+        "environment.HTTPS_PROXY": "http://10.253.1.1:3128",
+        "environment.NO_PROXY": "localhost,127.0.0.1,::1",
+        "environment.LD_PRELOAD": "/workspace/lib.so"
+    });
     let mut input = json!({"context": {"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
         "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp"}, "version": "24.1.0"});
     assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 1);

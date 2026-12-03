@@ -918,6 +918,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_entries"]),
         (5, "file.read", &["file.read.guest_entries"]),
         (5, "file.read", &["file.read.guest_line_prefix"]),
+        (5, "vite.node.install", &["vite.node.guest_proxy"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         (5, "file.stat", &["file.stat.guest_permissions"]),
         (5, "file.stat", &["file.stat.guest_metadata"]),
