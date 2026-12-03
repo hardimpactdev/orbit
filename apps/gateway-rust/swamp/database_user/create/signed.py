@@ -52,6 +52,13 @@ def fixture(runtime, action):
     spec = importlib.util.spec_from_file_location("stock_fixture", module)
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
+    if pass_through:
+        request = loaded.request
+
+        def through_stock(method, path, body=None, *, key=None, endpoint=None):
+            return request(method, path, body, key=key, endpoint=endpoint or stock)
+
+        loaded.request = through_stock
     return loaded
 
 

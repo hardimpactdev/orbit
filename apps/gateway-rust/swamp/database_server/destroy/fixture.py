@@ -133,7 +133,10 @@ def server(base, slug):
     assert receipt["status"] == "succeeded", ("destroy terminal", receipt["status"], receipt["error_code"])
     assert receipt["result"] == {"backend": "absent"}
     assert api(stock, "GET", route)[0] == 404
-    keyed_status, keyed = api(base, "DELETE", route, key=slug)
+    if pass_through:
+        keyed_status, keyed = mcp_start(base, "database-server-destroy", slug, slug)
+    else:
+        keyed_status, keyed = api(base, "DELETE", route, key=slug)
     assert keyed_status == 202 and keyed["id"] == admitted["id"]
     conflict = api(base, "DELETE", f"{route}-different", key=slug)
     assert conflict == (409, "operation.idempotency_conflict"), ("conflict", conflict)
@@ -218,6 +221,8 @@ def close(base, slug):
               "result": receipt["result"], "published_noauth": True, "authenticated_ping": True,
               "keyed_replay": True, "blank_password_refused": True}
     evidence = {"server": result, "operation_id": admitted["id"], "owner": owner or "php"}
+    if pass_through:
+        evidence["admission"] = "rust" if base == candidate else "php"
     if base == candidate and not pass_through:
         assert owner == "rust"
         rows = db.execute(
@@ -247,8 +252,9 @@ def close(base, slug):
                              (ready["id"],)).fetchone()[0]
     assert ready_owner is None
     result["already_closed"] = {"http": ready_http, "kind": readiness["kind"],
-                                "status": readiness["status"], "result": readiness["result"],
-                                "owner": "php"}
+                                "status": readiness["status"], "result": readiness["result"]}
+    if not pass_through:
+        result["already_closed"]["owner"] = "php"
     return evidence
 
 
@@ -336,6 +342,88 @@ def create(base, slug):
     return evidence
 
 
+def compare_events(leg, slug, capture):
+    operations = dict(db.execute(
+        "select id,request_id from operations where idempotency_key in (?,?)",
+        (slug, f"{slug}-ready"),
+    ))
+    assert len(operations) == (2 if scenario == "close" else 1)
+    request_ids = {request: number for number, request in enumerate(operations.values(), 1)}
+    ids = {identifier: number for number, identifier in enumerate(operations, 1)}
+    for _ in range(50):
+        records = []
+        if (capture / "frames.jsonl").exists():
+            for line in (capture / "frames.jsonl").read_text().splitlines():
+                frame = json.loads(line)
+                if frame["channel"] != "private-orbit":
+                    continue
+                notice = json.loads(frame["data"])
+                data = notice["data"]
+                event = frame["event"]
+                if event.startswith("operation.") and notice["id"] in ids:
+                    notice["id"] = data["id"] = ids[notice["id"]]
+                    data["target_id"] = "server"
+                elif event.startswith("activity.") and data["request_id"] in request_ids:
+                    notice["id"] = data["id"] = request_ids[data["request_id"]]
+                    data["request_id"] = notice["id"]
+                    data["occurred_at"] = "timestamp"
+                    if data["duration_ms"] is not None:
+                        data["duration_ms"] = 0
+                else:
+                    continue
+                notice["at"] = "timestamp"
+                records.append(notice)
+        if sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
+               for item in records) == len(operations):
+            break
+        time.sleep(0.1)
+    for event in ("operation.created", "activity.created", "activity.updated"):
+        assert sum(item["type"] == event for item in records) == len(operations), f"{leg} {event} count"
+    assert sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
+               for item in records) == len(operations), "terminal Reverb event"
+    records.sort(key=lambda item: (item["type"], item["id"], item["data"].get("sequence", 0)))
+    for identifier, normalized in ids.items():
+        changes = [item["data"] for item in records
+                   if item["type"].startswith("operation.") and item["id"] == normalized]
+        sequences = [change["sequence"] for change in changes]
+        assert sequences == sorted(set(sequences)), "Operation event sequences must strictly increase"
+        terminal_sequence, = db.execute("select sequence from operations where id=?", (identifier,)).fetchone()
+        assert sequences[-1] == terminal_sequence, "Reverb terminal sequence matches the persisted Operation"
+        changes[-1]["sequence"] = "terminal"
+    (stage / f"{leg}-broadcast.json").write_text(json.dumps(records) + "\n")
+
+
+def with_subscriber(runtime, listener):
+    if not pass_through:
+        exercise(runtime, listener)
+        return
+    assert stock != candidate, "the two legs must use different listeners"
+    capture = stage / f"{runtime}-reverb"
+    capture.mkdir(mode=0o700)
+    address = (stage / "reverb-address").read_text().strip()
+    with (capture / "subscriber.log").open("w") as log:
+        process = subprocess.Popen(
+            ["php", str(stage / "subscriber.php"), str(capture), stock, address, address,
+             str(Path.home() / ".orbit/ca/root.pem")],
+            cwd=Path.home() / "orbit/apps/gateway", stdout=subprocess.DEVNULL, stderr=log,
+        )
+        try:
+            for _ in range(100):
+                if (capture / "subscribed-private-orbit").exists():
+                    assert (capture / "unauthorized-denied").exists()
+                    break
+                assert process.poll() is None, "Reverb subscriber exited"
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Reverb subscription timed out")
+            exercise(runtime, listener)
+            compare_events(runtime, f"{stage.name}-{runtime}", capture)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
 def exercise(runtime, listener):
     if scenario == "create":
         emit(create(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
@@ -370,7 +458,10 @@ def compare():
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
     if scenario in ("close", "create"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
-        data["owners"] = {"stock": php["owner"], "candidate": rust["owner"]}
+        if pass_through:
+            data["admission"] = {"stock": php["admission"], "candidate": rust["admission"]}
+        else:
+            data["owners"] = {"stock": php["owner"], "candidate": rust["owner"]}
         if not pass_through:
             data["receipted_actions"] = rust["receipted_actions"]
         if scenario == "create":
@@ -383,6 +474,10 @@ def compare():
         assert stock_connection == {"http": 200, "record_absent": True, "error_family": None, "reason": None}
         data["database.destroy_unmanaged"] = {"stock": stock_connection, "candidate": rust_connection,
                                               "matched": stock_connection == rust_connection}
+    if pass_through:
+        php_events, rust_events = (json.loads((stage / f"{leg}-broadcast.json").read_text()) for leg in ("php", "rust"))
+        assert php_events == rust_events, "Database Server Reverb payloads differed"
+        data["reverb_frames_per_runtime"] = len(php_events)
     emit(data, "comparison.json")
 
 def cleanup():
@@ -414,7 +509,7 @@ def cleanup():
 
 
 try:
-    {"stock": lambda: exercise("php", stock), "candidate": lambda: exercise("rust", candidate),
+    {"stock": lambda: with_subscriber("php", stock), "candidate": lambda: with_subscriber("rust", candidate),
      "compare": compare, "cleanup": cleanup}[phase]()
 except Exception as error:
     line = __import__("traceback").extract_tb(error.__traceback__)[-1].lineno
