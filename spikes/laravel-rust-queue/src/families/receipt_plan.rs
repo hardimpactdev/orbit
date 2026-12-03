@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
-use super::instance::restore;
+use super::instance::{clone, restore};
 use super::instance::seed_copy;
 
 use crate::{
@@ -137,12 +137,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         }
                 }),
             };
+            let cloning = row.kind == clone::KIND;
             let work = if let Some(step) = next {
                 let mut spec = spec(step).clone();
                 let restore = row.kind == restore::KIND;
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != if restore && step.node_id == 0 { "gateway".into() } else { step.node_id.to_string() }
+                    || step.target != if (restore || cloning) && step.node_id == 0 { "gateway".into() } else { step.node_id.to_string() }
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
@@ -191,7 +192,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         vec![json!(step.name)],
                     )
                     .await?;
-                    let context = restore.then(|| {
+                    let context = (restore || cloning).then(|| {
                         let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
                         Ok::<_, laravel::Error>((input, restore::outputs(&steps)))
                     }).transpose()?;
@@ -199,6 +200,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         step,
                         spec,
                         conn_restart,
+                        cloning,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                         context,
                     ))
@@ -233,6 +235,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         "failed_step": failed.map(|step| step.name.as_str()),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some()),
                     });
+                    if cloning && state["engine"]["receipt_outcome"]["status"] == "succeeded" {
+                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        state["engine"]["receipt_outcome"]["result"] = clone::report(&input, &restore::outputs(&steps))?;
+                    }
                     if seed {
                         state["engine"]["receipt_outcome"]["targets"] =
                             json!(seed_copy::reports(&row, &steps)?);
@@ -251,11 +257,16 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence, context)) = work else {
+        let Some((step, spec, conn_restart, cloning, fence, context)) = work else {
             return Ok(());
         };
         if let Some((input, outputs)) = context {
-            if !restore::execute(id, &step, &spec, &fence, &input, &outputs).await? {
+            let executed = if cloning {
+                clone::execute(id, &step, &spec, &fence, &input, &outputs).await?
+            } else {
+                restore::execute(id, &step, &spec, &fence, &input, &outputs).await?
+            };
+            if !executed {
                 return Ok(());
             }
         } else if spec["expect"].is_null() {

@@ -31,6 +31,9 @@ struct ReadInput {
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    /// The non-root account Git runs as on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     #[serde(default, deserialize_with = "crate::given")]
     budget_ms: Option<u64>,
@@ -41,6 +44,9 @@ struct ReadInput {
     /// branch.
     #[serde(default)]
     counts_only: bool,
+    /// Compare the configured origin against this normalized host/path and check for index gitlinks.
+    #[serde(default, deserialize_with = "crate::given")]
+    source_identity: Option<String>,
     /// Decode paths, branch names and stash labels as UTF-8 with U+FFFD instead of failing, and answer `heads` as a list
     /// of pairs, so two names that decode alike stay two entries.
     #[serde(default)]
@@ -200,6 +206,12 @@ pub enum Worktree {
         untracked: u32,
         /// How many entries the stash's reflog holds.
         stashes: u32,
+        /// Match to the supplied repository identity. The configured URL is never returned.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin_matches: Option<bool>,
+        /// Whether the index has any gitlinks. Any recursive submodule has a top-level gitlink.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        has_gitlinks: Option<bool>,
     },
 }
 
@@ -221,11 +233,21 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
     }
+    if input.source_identity.is_some() && !input.counts_only {
+        return Err(crate::invalid("source_identity requires counts_only"));
+    }
     let excludes_file = input
         .excludes_file
         .as_deref()
         .map(|file| crate::path(file, "excludes_file"))
         .transpose()?;
+    let user;
+    let system = if let Some(host_user) = &input.user {
+        user = host_user.apply(system, input.at.as_ref())?;
+        &user
+    } else {
+        system
+    };
     let (except, stashes_except) = options(system, &input)?;
     let system = &system
         .targeted(input.at.as_ref(), input.budget_ms)?
@@ -466,6 +488,11 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         )?;
         count(entries(&log).count())
     };
+    let source = input
+        .source_identity
+        .as_deref()
+        .map(|expected| source_observation(system, tree, expected))
+        .transpose()?;
     let read = Worktree::Counted {
         head: listed.head,
         branch,
@@ -474,6 +501,8 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         modified: count(listed.modified.len()),
         untracked: count(listed.untracked.len()),
         stashes,
+        origin_matches: source.map(|(origin_matches, _)| origin_matches),
+        has_gitlinks: source.map(|(_, has_gitlinks)| has_gitlinks),
     };
     if embedded(&read) > ANSWER_BYTES {
         return Err(Failure::new(
@@ -482,6 +511,60 @@ fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktr
         ));
     }
     Ok(read)
+}
+
+/// Keep the URL and Git diagnostics local, including invalid URLs that may contain credentials.
+fn source_observation(
+    system: &NodeSystem,
+    tree: &Path,
+    expected: &str,
+) -> Result<(bool, bool), Failure> {
+    let origin = system.git(
+        crate::LOCAL_SECONDS,
+        tree,
+        &["config", "--get", "remote.origin.url"],
+    )?;
+    let matches = match origin.code {
+        Some(0) => std::str::from_utf8(&origin.stdout)
+            .ok()
+            .and_then(|origin| repository_identity(origin.trim_end()))
+            .is_some_and(|identity| identity == expected),
+        Some(1) => false,
+        _ => return Err(Failure::new(CODE, "could not read the configured origin")),
+    };
+    let index = system.bytes(CODE, tree, &["ls-files", "--stage", "-z"])?;
+    let has_gitlinks = entries(&index).any(|entry| entry.starts_with(b"160000 "));
+    Ok((matches, has_gitlinks))
+}
+
+fn repository_identity(origin: &str) -> Option<String> {
+    let (host, path) = if let Some(scp) = origin.strip_prefix("git@") {
+        let (host, path) = scp.split_once(':')?;
+        if host.is_empty() || host.contains('/') || scp.contains(char::is_whitespace) {
+            return None;
+        }
+        (host.to_ascii_lowercase(), path.to_owned())
+    } else {
+        let url = url::Url::parse(origin).ok()?;
+        if !matches!(url.scheme(), "https" | "ssh")
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (!url.username().is_empty() && (url.scheme() != "ssh" || url.username() != "git"))
+        {
+            return None;
+        }
+        (url.host_str()?.to_ascii_lowercase(), url.path().to_owned())
+    };
+    let path = path.trim_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("{host}/{path}"))
 }
 
 /// Whether the branch `HEAD` names exists, by the rules of [`head_branch`]; `None` when `HEAD` is detached.

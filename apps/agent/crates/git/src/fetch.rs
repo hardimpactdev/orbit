@@ -33,6 +33,12 @@ struct FetchInput {
     /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    /// The non-root account Git runs as on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
+    /// Mirror every source head into the corresponding origin tracking ref and prune absent heads.
+    #[serde(default)]
+    tracking_heads: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +49,9 @@ enum Source {
         url: String,
         #[serde(default)]
         credential: Option<BlobRef>,
+        /// The credential is delivered in memory for this order, without using the cache.
+        #[serde(default, deserialize_with = "crate::given")]
+        private_credential: Option<BlobRef>,
     },
     /// A bundle file on this host: the bundle transfer between two repositories.
     Bundle { path: String },
@@ -57,12 +66,22 @@ enum Layout {
 }
 
 /// A credential for one host: what askpass answers when, and only when, the server asks.
-#[derive(Debug)]
 pub(crate) struct Credential {
     /// The environment entries askpass reads: `GIT_ASKPASS` and one answer per prompt Git asks for the host.
     env: Vec<(String, String)>,
     /// Every form of the secret, decoded and as the line encodes it, to mask in any detail.
     masks: Vec<String>,
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.env.iter_mut().for_each(|(key, value)| {
+            key.zeroize();
+            value.zeroize();
+        });
+        self.masks.zeroize();
+    }
 }
 
 /// A source whose operands are checked and whose credential is read.
@@ -99,6 +118,19 @@ pub struct Fetched {
 /// `git.input_invalid`, `git.credential_missing`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`
 /// or `git.fetch_failed`. No detail holds the credential, and a credentialed call keeps none of Git's own messages.
 pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
+    fetch_with_private(system, input, |_| None)
+}
+
+/// Runs a fetch with a reader for an order's private in-memory credential.
+///
+/// # Errors
+///
+/// The errors of [`fetch`], including `git.credential_missing` when private content is unavailable.
+pub fn fetch_with_private(
+    system: &NodeSystem,
+    input: &Value,
+    private: impl Fn(&str) -> Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> Result<Fetched, Failure> {
     let input: FetchInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
     crate::trustable(input.at.as_ref(), &repository)?;
@@ -115,29 +147,52 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     if input.at.is_some() && input.create {
         return Err(invalid("create makes a repository on the Node only"));
     }
-    if let (
-        Some(_),
-        Source::Url {
-            credential: Some(_),
-            ..
-        },
-    ) = (&input.at, &input.source)
-    {
-        return Err(invalid("a credential never goes into an instance"));
-    }
+    let user;
+    let system = if let Some(host_user) = &input.user {
+        user = host_user.apply(system, input.at.as_ref())?;
+        &user
+    } else {
+        system
+    };
     if let Some(at) = &input.at {
         at.checked()?;
     }
     // Every operand and the credential are checked before anything runs.
     let source = match &input.source {
-        Source::Url { url, credential } => {
+        Source::Url {
+            url,
+            credential,
+            private_credential,
+        } => {
             let url = https(url)?;
-            let credential = credential
-                .as_ref()
-                .map(|credential| {
-                    askpass(&credential.bytes(system, "git.credential_missing")?, url)
-                })
-                .transpose()?;
+            if credential.is_some() && private_credential.is_some() {
+                return Err(invalid("a fetch takes only one credential"));
+            }
+            if input.at.is_some() && (credential.is_some() || private_credential.is_some()) {
+                return Err(invalid("a credential never goes into an instance"));
+            }
+            let credential = if let Some(reference) = private_credential {
+                use sha2::Digest as _;
+                let digest = &reference.blob.sha256;
+                let bytes = private(digest)
+                    .filter(|bytes| {
+                        format!("{:x}", sha2::Sha256::digest(bytes.as_slice())) == *digest
+                    })
+                    .ok_or_else(|| {
+                        Failure::new(
+                            "git.credential_missing",
+                            "private credential is unavailable",
+                        )
+                    })?;
+                Some(askpass(&bytes, url)?)
+            } else {
+                credential
+                    .as_ref()
+                    .map(|credential| {
+                        askpass(&credential.bytes(system, "git.credential_missing")?, url)
+                    })
+                    .transpose()?
+            };
             Checked::Url(url, credential)
         }
         Source::Bundle { path: bundle } => {
@@ -150,6 +205,24 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         _ => Vec::new(),
     };
     let system = &system.targeted(input.at.as_ref(), None)?;
+    if input.tracking_heads {
+        let branch = reference
+            .strip_prefix("refs/heads/")
+            .ok_or_else(|| invalid("tracking_heads ref"))?;
+        if into != Some(format!("refs/remotes/origin/{branch}").as_str())
+            || !matches!(source, Checked::Url(..))
+            || input.user.is_none()
+            || input
+                .layout
+                .is_some_and(|layout| layout != Layout::Worktree)
+        {
+            return Err(invalid(
+                "tracking_heads needs host user, HTTPS, and the matching origin ref",
+            ));
+        }
+        return mirror_heads(system, &repository, &source, into.unwrap(), input.create)
+            .map_err(|failure| failure.without(&masks));
+    }
     if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
         let plain = std::fs::symlink_metadata(bundle)
             .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
@@ -342,7 +415,7 @@ fn converge(
             commit: Some(after),
         });
     }
-    let scratch = Scratch::new()?;
+    let scratch = Scratch::new(system.identity)?;
     let Some(object) = listed(system, &scratch.0, source, reference)? else {
         return Ok(Fetched {
             commit: None,
@@ -370,6 +443,115 @@ fn converge(
     }
 }
 
+/// Mirrors a repository's tracking namespace atomically and reads the requested ref back.
+fn mirror_heads(
+    system: &NodeSystem,
+    repository: &Path,
+    source: &Checked<'_>,
+    selected: &str,
+    create: bool,
+) -> Result<Fetched, Failure> {
+    let Checked::Url(url, _) = source else {
+        return Err(invalid("tracking_heads requires HTTPS"));
+    };
+    let (settings, env) = transport(source);
+    let list = || {
+        system.bytes(
+            CODE,
+            repository,
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname) %(symref)",
+                "refs/remotes/origin/",
+            ],
+        )
+    };
+    let created = !system.exists(CODE, repository)?;
+    let before = if created {
+        if !create {
+            return Err(Failure::new(
+                "git.repository_missing",
+                "repository is absent",
+            ));
+        }
+        let scratch = Scratch::new(system.identity)?;
+        let heads = system.run(
+            REMOTE_SECONDS,
+            &scratch.0,
+            &settings,
+            env,
+            &["ls-remote", "--refs", "--heads", "--", url],
+        )?;
+        if heads.code != Some(0) {
+            return Err(transport_failure(source, "ls-remote", &heads));
+        }
+        let object = std::str::from_utf8(&heads.stdout)
+            .ok()
+            .and_then(|heads| heads.lines().next())
+            .and_then(|entry| entry.split_once('\t'))
+            .and_then(|(object, _)| crate::commit(object).ok())
+            .ok_or_else(|| Failure::new(CODE, "the source holds no branch object"))?;
+        let format_arg = format!("--object-format={}", format(object));
+        let name = repository
+            .to_str()
+            .ok_or_else(|| invalid("repository is not UTF-8"))?;
+        system.text(
+            CODE,
+            &scratch.0,
+            &["init", "--quiet", "--template=", &format_arg, "--", name],
+        )?;
+        Vec::new()
+    } else {
+        crate::require_repository(system, CODE, repository, crate::Kind::WorkTree)?;
+        let before = list()?;
+        if before
+            .split(|byte| *byte == b'\n')
+            .any(|line| !line.is_empty() && !line.ends_with(b" "))
+        {
+            return Err(Failure::new(
+                "git.ref_symbolic",
+                "the tracking namespace has a symbolic ref",
+            ));
+        }
+        before
+    };
+    let result = system.run(
+        REMOTE_SECONDS,
+        repository,
+        &settings,
+        env,
+        &[
+            "fetch",
+            "--atomic",
+            "--quiet",
+            "--no-tags",
+            "--prune",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--",
+            url,
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    let verify = || {
+        let result = result?;
+        if result.code != Some(0) {
+            return Err(transport_failure(source, "fetch", &result));
+        }
+        let after = list()?;
+        let commit = resolve(system, CODE, repository, selected)?;
+        Ok(Fetched {
+            commit,
+            changes: u32::from(created) + u32::from(before != after),
+        })
+    };
+    let result = verify();
+    if result.is_err() && created {
+        let _ = std::fs::remove_dir_all(repository);
+    }
+    result
+}
+
 fn format(object: &str) -> &'static str {
     if object.len() == 64 {
         "sha256"
@@ -382,7 +564,7 @@ fn format(object: &str) -> &'static str {
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Self, Failure> {
+    fn new(user: Option<(u32, u32)>) -> Result<Self, Failure> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -396,7 +578,12 @@ impl Scratch {
             .mode(0o700)
             .create(&folder)
             .map_err(|error| Failure::new(CODE, format!("scratch: {error}")))?;
-        Ok(Self(folder))
+        let scratch = Self(folder);
+        if let Some((uid, gid)) = user {
+            std::os::unix::fs::chown(&scratch.0, Some(uid), Some(gid))
+                .map_err(|error| Failure::new(CODE, format!("scratch owner: {error}")))?;
+        }
+        Ok(scratch)
     }
 }
 
@@ -511,7 +698,7 @@ fn fetched(
 
 /// An https URL with a host and nothing that can carry a secret or another meaning: no user information, query, fragment,
 /// percent sign, space or control byte.
-fn https(url: &str) -> Result<&str, Failure> {
+pub(crate) fn https(url: &str) -> Result<&str, Failure> {
     let host = url
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
@@ -592,6 +779,30 @@ fn decode(value: &str) -> Option<String> {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn private_fetch_credential_does_not_read_the_cache() {
+        let input = serde_json::json!({
+            "repository": "/repo",
+            "source": {"url": {
+                "url": "https://example.com/repo.git",
+                "private_credential": {"blob": {"sha256": "a".repeat(64)}},
+            }},
+            "ref": "refs/heads/main",
+            "into": "refs/remotes/origin/main",
+        });
+        let system = NodeSystem::new("/blobs");
+        assert_eq!(
+            fetch(&system, &input).unwrap_err().code,
+            "git.credential_missing"
+        );
+        let failure = fetch_with_private(&system, &input, |_| {
+            Some(zeroize::Zeroizing::new(b"wrong credential digest".to_vec()))
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, "git.credential_missing");
+        assert!(!failure.detail.contains("wrong credential digest"));
+    }
 
     /// Git's own credential prompt, through the fixed askpass and the environment the fetch would set: the answers arrive
     /// only because Git asked, and no header or configuration carries them.

@@ -3,11 +3,7 @@
   "family": "instance",
   "operations": {
     "instance.clone": {
-      "blockers": [
-        "App-prod publisher with staged Caddy validation and exact inode promotion, scoped production environment and credential custody, member and root-mount qualification, recursive submodule and origin observations, optional SQLite and Vite+ contracts.",
-        "Isolated stock fixture driver pending.",
-        "Phase 2 contract and runtime audit: spikes/laravel-rust-queue/instance-create-register/phase-2-audit.md"
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:25:56Z",
         "approved_by": "delegated-parent",
@@ -15,31 +11,41 @@
         "brief_path": "spikes/laravel-rust-queue/instance-copy-removal/clone-review.md",
         "path": "spikes/laravel-rust-queue/instance-copy-removal/clone.mmd",
         "revision": "phase1-f9f06d2cb1",
-        "scope_notes": "Fresh app-prod clone from an active candidate with a private same-Node preview. SQLite and Vite+ branches require separate qualification.",
+        "scope_notes": "Fresh same-branch app-prod clone from an active host checkout with a private same-Node preview. SQLite, runtime members, container candidates, and PHP/Vite setup are outside this proven scope. Stock refuses any candidate with a nonempty recursive submodule report.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
         "commit": null,
-        "missing_primitives": [
-          "Production publisher with as-caddy validation of the staged candidate and promotion of that exact inode, with stock reload failure handling. Complete the bound member root-mount observation, recursive submodule checkout and origin verification, and qualify private production environment and credential delivery on app-prod. SQLite backup/install and Vite+ install/inventory are separate branches."
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/instance/clone.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "instance.clone",
-      "stage": "approved",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "production-clone-private-preview",
-          "evidence_path": null,
-          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/clone/evidence/preview-pair.json",
+          "notes": "Matched exact commit and origin, protected production environment, trusted TLS with the stock undeployed preview response, lock release, and cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "16bd84f8-778c-4221-820f-9a3754ac5b68",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:40:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
+        },
+        {
+          "case_id": "production-clone-private-repository",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/clone/evidence/private-repository-pair.json",
+          "notes": "The isolated origin refused anonymous access. Both owners fetched using credentials from the fixture GitHub App API and matched the public Clone effects. Rust checked absence of the credential digest in the destination blob cache.",
+          "php_vs_rust_parity": true,
+          "run_id": "a8546530-2e49-4b86-8368-a83a4f700071",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:40:03Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/clone/proof.yaml"
         }
       ]

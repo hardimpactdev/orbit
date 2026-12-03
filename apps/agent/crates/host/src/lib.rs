@@ -533,6 +533,16 @@ impl NodeSystem {
         Self { blobs: blobs.into() }
     }
 
+    /// Reads the private content provided for the current blocking order.
+    pub fn private_order_blob(digest: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        PRIVATE_BLOB.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(held, _)| held == digest)
+                .map(|(_, bytes)| bytes.clone())
+        })
+    }
+
     /// Make one private blob available to this blocking order without writing it to the content cache.
     pub fn with_private_blob<T>(digest: String, bytes: Vec<u8>, run: impl FnOnce() -> T) -> T {
         struct Clear;

@@ -8,6 +8,7 @@ use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
+use App\Domain\Instances\RustInstanceClone;
 use App\Domain\Instances\RustInstanceRestore;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
@@ -782,6 +783,11 @@ final class RoutePublicationHolds
             }
             try {
                 $this->refreshPublication($operation);
+                if ($operation->kind === RustInstanceClone::Kind && isset($operation->input['rust_clone'])) {
+                    app(RustInstanceClone::class)->promote($operation);
+
+                    continue;
+                }
                 if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
                     app(RustInstanceRestore::class)->promote($operation);
 

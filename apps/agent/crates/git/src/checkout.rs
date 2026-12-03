@@ -42,6 +42,9 @@ struct CheckoutInput {
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    /// The non-root account Git runs as on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
     /// With `start`: the branch is made at `start` even when it exists (`switch --force-create`), carrying local changes or
     /// refused by Git, never discarding them (feature `git.checkout.recreate`).
     #[serde(default)]
@@ -163,6 +166,16 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
+    let user;
+    let system = if let Some(host_user) = &input.user {
+        if input.add.is_some() || input.remove == Removal::Drop {
+            return Err(invalid("user goes only with checkout of an existing work tree"));
+        }
+        user = host_user.apply(system, input.at.as_ref())?;
+        &user
+    } else {
+        system
+    };
     if let Some(done) = special(system, &input, &tree)? {
         return Ok(done);
     }

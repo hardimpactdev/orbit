@@ -1,12 +1,9 @@
-# production-clone-private-preview
+# Production Clone with a private preview
 
-Phase 1 scaffold for `instance.clone`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+Run the persistent Swamp workflow with `./run-proof php anonymous` against the stock PHP revision. Use `./run-proof rust anonymous` with `MIG_CLONE_GATEWAY`, `MIG_CLONE_AGENT`, and `MIG_CLONE_NATS` pointing to the rebuilt worker, rebuilt agent, and pinned NATS server. The `private` scenario uses disposable GitHub App credentials and a fixture HTTPS repository that requires authentication.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+The Swamp controller runs on `nested-gateway`. The two Node identities run in an isolated mount and network namespace on `nested-app-prod`. Each proof creates its own Gateway database, accounts, checkouts, Caddy configuration, certificates, and Git repository. The launcher holds `/run/lock/mig-instance-fleet-proof.lock` for the whole run and checks each filesystem against the 75% limit.
 
-- **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
-- **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. Use instance:clone and verify active Instance and preview, trusted HTTPS marker, Git identity and protected environment metadata.
-- **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
+The workflow submits Clone through the Gateway API, waits for terminal settlement, and verifies the requested owner. It checks the active Instance and private preview, the exact release commit and origin, the untouched candidate, and the linked environment's contents and permissions. The trusted TLS request must return the stock undeployed preview response with status 503. The cleanup job stops the namespace and verifies that the fixture account and home disappeared. The launcher removes fixture staging and temporary access.
 
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+Stock Clone checks recursive submodule status and refuses candidates with submodules before creating a release. Successful recursive checkout would require a change to that contract.

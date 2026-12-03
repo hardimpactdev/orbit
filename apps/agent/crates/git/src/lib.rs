@@ -45,7 +45,7 @@ pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use config::config_ensure;
 pub use export::{bind_export, export_scan};
-pub use fetch::fetch;
+pub use fetch::{fetch, fetch_with_private};
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
 pub use reference::ref_ensure;
@@ -127,6 +127,23 @@ pub(crate) fn invalid(detail: impl Into<String>) -> Failure {
     Failure::new("git.input_invalid", detail)
 }
 
+/// A non-root identity for a Git command on the Node.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostUser {
+    uid: u32,
+    gid: u32,
+}
+
+impl HostUser {
+    pub(crate) fn apply(&self, system: &NodeSystem, at: Option<&At>) -> Result<NodeSystem, Failure> {
+        if at.is_some() || self.uid == 0 || self.gid == 0 {
+            return Err(invalid("user names one non-root account on the Node and takes no at"));
+        }
+        Ok(system.as_user(self.uid, self.gid))
+    }
+}
+
 /// The host this family runs on: Git itself and the executor's blob cache.
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
@@ -141,7 +158,7 @@ pub struct NodeSystem {
     /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
     home: Option<String>,
     /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
-    identity: Option<(u32, u32)>,
+    pub(crate) identity: Option<(u32, u32)>,
     /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stdout_limit: Option<usize>,
     /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
@@ -2437,13 +2454,14 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.worktree.read", &["git.at_safe_directory"]),
         // `git.checkout` takes `recreate` and `excludes_file` on a clean; `git.worktree.read` takes `excludes_file`.
         (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clean_excludes"]),
-        (8, "git.worktree.read", &["git.worktree.excludes_file"]),
+        (8, "git.worktree.read", &["git.worktree.excludes_file", "git.worktree.source_identity", "git.worktree.host_user"]),
         // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
         (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
         // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
-        (8, "git.fetch", &["git.fetch.init"]),
+        (8, "git.fetch", &["git.fetch.init", "git.fetch.host_user", "git.fetch.private_credential", "git.fetch.tracking_heads"]),
+        (8, "git.checkout", &["git.checkout.host_user"]),
         // `git.config.ensure` takes `scope: file` and removes one key's values from that file.
-        (8, "git.config.ensure", &["git.config.file"]),
+        (8, "git.config.ensure", &["git.config.file", "git.config.file_origin"]),
         // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
         // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
         (8, "git.worktree.read", &["git.at_overridden_keys"]),

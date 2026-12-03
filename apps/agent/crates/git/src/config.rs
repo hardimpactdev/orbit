@@ -49,6 +49,9 @@ struct ConfigInput {
     /// The configuration file `scope: file` reads and writes. An absolute path of a plain file.
     #[serde(default, deserialize_with = "crate::given")]
     file: Option<String>,
+    /// The non-root account that writes a repository origin on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -111,6 +114,12 @@ pub struct Configured {
 /// `git.input_invalid`, `git.config_link`, `git.config_failed`, or the instance failures.
 pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, Failure> {
     let input: ConfigInput = parse(input)?;
+    if input.scope == Scope::File && input.state == State::Present {
+        return file_origin(system, &input);
+    }
+    if input.user.is_some() {
+        return Err(invalid("user goes only with the file-scoped origin"));
+    }
     if input.scope == Scope::File {
         return file_absent(system, &input);
     }
@@ -209,6 +218,58 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         changes,
         reason,
     })
+}
+
+/// Sets an HTTPS origin only when absent, as the account that owns the configuration.
+fn file_origin(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, Failure> {
+    let key = "remote.origin.url";
+    let [url] = input.values.as_slice() else {
+        return Err(invalid("a file-scoped origin takes one URL"));
+    };
+    if input.key != key || !input.keep_existing {
+        return Err(invalid("a file write only initializes remote.origin.url with keep_existing"));
+    }
+    crate::fetch::https(url)?;
+    let user = input
+        .user
+        .as_ref()
+        .ok_or_else(|| invalid("a file-scoped origin requires user"))?;
+    let system = user.apply(system, input.at.as_ref())?;
+    let file = path(
+        input.file.as_deref().ok_or_else(|| invalid("file is required"))?,
+        "file",
+    )?;
+    if file_place(&file)? != FilePlace::Plain {
+        return Err(Failure::new(CODE, "the repository configuration is missing"));
+    }
+    let file = file.to_str().ok_or_else(|| invalid("file is not UTF-8"))?;
+    let read = || {
+        let ran = system.git(
+            LOCAL_SECONDS,
+            Path::new("/"),
+            &["config", "--file", file, "--get", "--", key],
+        )?;
+        match ran.code {
+            Some(0) if ran.stdout.strip_suffix(b"\n") == Some(url.as_bytes()) => Ok(true),
+            Some(1) => Ok(false),
+            Some(0) => Err(Failure::new(CODE, "a different origin is already configured")),
+            _ => Err(Failure::new(CODE, "could not read the repository origin")),
+        }
+    };
+    let changes = if read()? {
+        0
+    } else {
+        let write = system.git(
+            LOCAL_SECONDS,
+            Path::new("/"),
+            &["config", "--file", file, "--", key, url],
+        )?;
+        if write.code != Some(0) || !read()? {
+            return Err(Failure::new(CODE, "the repository origin could not be set"));
+        }
+        1
+    };
+    Ok(Configured { values: input.values.clone(), changes, reason: None })
 }
 
 /// Removes values of one key from the file the order names. Every other key stays, a valueless boolean included. Exact

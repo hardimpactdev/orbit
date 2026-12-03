@@ -77,7 +77,7 @@ final readonly class RustReceiptPlan
                 'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $spec['after'] ?? $after,
                 'budget_ms' => $spec['budget_ms'] ?? 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000,
                 'optional' => $spec['optional'] ?? false,
-                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? null) === 'output' ? 'output' : 'applied',
+                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? $spec['clone'] ?? null) === 'output' ? 'output' : 'applied',
             ]);
             $after = [$name];
         }
