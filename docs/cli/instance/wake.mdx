@@ -70,7 +70,7 @@ For a nested-fleet clone:
 
 ### Proposed executor path
 
-On the Gateway engine, the start of a stopped nested-fleet clone reuses the `instance` and `power` primitives of `instance:create`. This design awaits implementation and runtime proof. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
+The stopped nested-fleet start uses the flow above. Its receipt-bound Gateway engine path awaits live proof of the kept-fleet start. Clone images with the older nftables guard use the stock start so it can update the guard before granting the app account access to the shared workspace.
 
 <div className="flow-at" data-chart="instance/container/start-engine"></div>
 

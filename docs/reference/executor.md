@@ -1661,7 +1661,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
-| `account.ensure_guest_member` | `account.ensure` | `state: member` with `at` adds one existing local guest user to one existing group. The order pins the uid and gid. The executor checks both local records against NSS, preserves other memberships, and reads back the addition. |
+| `account.ensure_guest_member` | `account.ensure` | `state: member` adds one local guest user to a group. The executor pins both IDs against NSS and reads back the membership. |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
@@ -1710,7 +1710,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `dotenv.ensure_guest_literal` | `dotenv.ensure` | `literal_exchange`: exact alternatives for one dotenv key after a safe assignment prefix |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
 | `systemd.unit.read_guest_runtime` | `systemd.unit.read` | `runtime: true` with `at` returns the unit runtime properties from one bounded guest call, including `active_state` and `job`. |
-| `systemd.unit.read_guest_active_services` | `systemd.unit.read` | `active_services: "prefix-*.service"` with `at` and a 1–10 second budget returns up to 64 sorted, complete names of matching loaded active services in the guest. The caller can pin each invocation separately before requesting a restart. |
+| `systemd.unit.read_guest_active_services` | `systemd.unit.read` | `active_services: "prefix-*.service"` with `at` returns up to 64 sorted names of loaded active services. Budget is 1–10 seconds. |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
