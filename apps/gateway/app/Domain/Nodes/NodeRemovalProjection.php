@@ -26,13 +26,24 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
 
     public function apply(Operation $operation, array $data): Operation
     {
-        return DB::transaction(function () use ($operation, $data): Operation {
+        $raw = ValidatedData::object($data['result'] ?? []);
+
+        return $this->project(
+            $operation,
+            $data,
+            NativeRunResult::stepStatus($raw, 'Confirm Node removal') === 'succeeded',
+            NativeRunResult::stepStatus($raw, 'Log in to departing Node-0') !== 'succeeded',
+        );
+    }
+
+    private function project(Operation $operation, array $data, bool $confirmed, bool $offline): Operation
+    {
+        return DB::transaction(function () use ($operation, $data, $confirmed, $offline): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $terminal = $operation->status->terminal();
             $raw = ValidatedData::object($data['result'] ?? []);
             $intent = ValidatedData::object($operation->input['intent']);
-            $offline = NativeRunResult::stepStatus($raw, 'Log in to departing Node-0') !== 'succeeded';
-            $result = ($data['status'] ?? null) === 'succeeded' && NativeRunResult::stepStatus($raw, 'Confirm Node removal') === 'succeeded'
+            $result = ($data['status'] ?? null) === 'succeeded' && $confirmed
                 ? ['schema_version' => 1, 'node_id' => $intent['node_id'], 'name' => $intent['name'], 'removed' => true,
                     'offline' => $offline, 'roles_shed' => array_column(RouteExecutionProof::objects($intent['roles']), 'role'),
                     'retained_on_node' => [...ValidatedData::stringList($intent['preserved_on_node']), ...($offline ? ValidatedData::stringList($intent['retained_on_node']) : [])],
@@ -67,13 +78,12 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
             $status === 'failed' => 'operation.native_failed',
             default => null,
         };
-        $this->apply($operation, [
+        $this->project($operation, [
             ...(new EngineRun($operation->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
             'status' => $status,
             'error_code' => $code,
-            'result' => $status === 'succeeded' ? ['steps' => ['Confirm Node removal' => ['status' => 'succeeded']]]
-                : ($code === null ? [] : ['error_code' => $code]),
-        ]);
+            'result' => $code === null ? [] : ['error_code' => $code],
+        ], confirmed: $status === 'succeeded', offline: true);
     }
 
     public function timedOut(Operation $operation): void

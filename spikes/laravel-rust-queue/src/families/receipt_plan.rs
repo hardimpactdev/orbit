@@ -5,8 +5,8 @@ use super::conn_tasks::environment_restart as restart;
 
 use crate::{
     activity_http::gateway_db,
-    families::node_tool::{agent_rekey, remove},
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
+    families::node_tool::{agent_rekey, remove},
 };
 
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
@@ -224,9 +224,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 };
                 if row.kind == "node.remove" {
                     let Some(input) = remove::guard_input(id, step, &spec, &plan, &steps) else {
-                        engine::step_update(&mut tx, step.id,
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
                             "status='failed', done_ms=?, error_code='engine.evidence_mismatch'",
-                            vec![json!(now)]).await?;
+                            vec![json!(now)],
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     };

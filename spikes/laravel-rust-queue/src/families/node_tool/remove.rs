@@ -342,7 +342,12 @@ mod tests {
             "uid": 0, "gid": 0, "mode": "0600"
         });
         let observed = serde_json::from_value(read).expect("executor file.read");
-        let revision = FileRevision { sha256: "a".repeat(64), uid: 0, gid: 0, mode: "0600".into() };
+        let revision = FileRevision {
+            sha256: "a".repeat(64),
+            uid: 0,
+            gid: 0,
+            mode: "0600".into(),
+        };
         assert_eq!(
             peer_file_removal("/etc/wireguard/orbit-peers.d/42.conf", &revision, &observed)
                 .unwrap()["from_revision"],
