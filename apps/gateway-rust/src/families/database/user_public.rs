@@ -231,6 +231,15 @@ fn fingerprint(connection: i64, body: &[u8]) -> String {
 }
 
 pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&str>) -> String {
+    fingerprint_for("database_connection", connection, body, secret)
+}
+
+pub(super) fn fingerprint_for(
+    target: &str,
+    selector: impl Into<Value>,
+    body: &[u8],
+    secret: Option<&str>,
+) -> String {
     let input = match unique_json(body) {
         Some(mut value) => {
             if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
@@ -240,8 +249,9 @@ pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&
         }
         None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
     };
+    let target = crate::php_json::encode(&json!({target: selector.into()}));
     let outer = format!(
-        "{{\"target\":{{\"database_connection\":{connection}}},\"input\":{}}}",
+        "{{\"target\":{target},\"input\":{}}}",
         crate::php_json::encode(&json!(input))
     );
     hex::encode(Sha256::digest(outer))

@@ -15,7 +15,7 @@ use super::create::{
     finish, outside_scope, problem, reserved_role, system_database, system_database_error,
 };
 use super::server_create::{accepted, authorize, blocked, key, replay};
-use super::{credentials, engine as worker};
+use super::{credentials, engine as worker, public_destroy};
 use crate::{
     activity_http::{Answer, error, gateway_db, request_id},
     engine, firewall,
@@ -26,11 +26,14 @@ pub(super) const KIND: &str = "database.destroy";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.delete("/v1/database-connections/{database_connection}", destroy);
+        route.delete(
+            "/v1/database-connections/{database_connection}",
+            public_destroy::dispatch,
+        );
     });
 }
 
-async fn destroy(
+pub(super) async fn destroy(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     Extension(ingress): Extension<PhpIngress>,
@@ -50,40 +53,10 @@ async fn destroy(
         let Some(target) = connection(&mut tx, &slug).await? else {
             return Ok(connection_missing());
         };
-        if target.attached != 0 {
-            return Ok(problem(StatusCode::CONFLICT, "database.connection_attached",
-                &format!("Detach Database connection [{slug}] from every Instance before removing it.")));
+        if let Some(answer) = public_destroy::dependency_guard(&mut tx, &slug, &target).await? {
+            return Ok(answer);
         }
-        if tx.query("select cache.scope_id from settings cache join settings enabled
-             on cache.scope_type=enabled.scope_type and cache.scope_id=enabled.scope_id
-             where cache.scope_type='gateway' and cache.scope_id=0 and cache.key='ai_router.cache_connection'
-             and cache.is_secret=0 and cache.value=? and enabled.key='ai_router.enabled'
-             and enabled.is_secret=0 and enabled.value='1'")
-            .bind(&slug).scalar::<i64>().await?.is_some() {
-            return Ok(problem(StatusCode::CONFLICT, "database_connection.required_by_ai_router",
-                &format!("Database connection [{slug}] is used by the AI router collector. Tear down ai-router before removing it.")));
-        }
-        let Some(server) = target.server_id else {
-            return Ok(outside_scope());
-        };
-        if target.database.as_deref() == Some("plausible_db")
-            && tx.query("select nr.node_id from node_roles nr join settings pg on pg.scope_type='node' and pg.scope_id=nr.node_id
-                join settings ch on ch.scope_type='node' and ch.scope_id=nr.node_id
-                join database_servers s on s.id=? and pg.value=cast(s.process_id as text)
-                where nr.role='analytics' and pg.key='analytics.postgres_process_id' and pg.is_secret=0
-                and ch.key='analytics.clickhouse_process_id' and ch.is_secret=0
-                and cast(cast(ch.value as integer) as text)=ch.value and cast(ch.value as integer)>0 limit 1")
-                .bind(server).scalar::<i64>().await?.is_some() {
-            return Ok(problem(StatusCode::CONFLICT, "database.required_by_analytics",
-                "Move or remove the analytics role before destroying its database connection."));
-        }
-        if tx.query("select id from operations where target_type='database_server' and target_id=?
-            and kind in ('database.create','database_user.create')
-            and status not in ('succeeded','failed','cancelled','interrupted') limit 1")
-            .bind(server).scalar::<i64>().await?.is_some() {
-            return Ok(problem(StatusCode::CONFLICT, "database.server_in_use",
-                "Database creation is unfinished on this server."));
-        }
+        let Some(server) = target.server_id else { return Ok(outside_scope()); };
         if target.database.as_deref().is_some_and(system_database) {
             return Ok(system_database_error());
         }
@@ -319,11 +292,11 @@ pub(super) struct Connection {
     pub process_image: Option<String>,
     pub process_name: Option<String>,
     owner_instance_id: Option<i64>,
-    test_database: Option<String>,
-    test_processes: Option<i64>,
+    pub(super) test_database: Option<String>,
+    pub(super) test_processes: Option<i64>,
     driver: String,
     server_driver: Option<String>,
-    attached: i64,
+    pub(super) attached: i64,
 }
 
 impl Connection {
@@ -565,7 +538,7 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
             let connection = intent["connection_id"]
                 .as_i64()
                 .ok_or_else(intent_invalid)?;
-            crate::firewall_notices::database_deleted(tx, connection).await?;
+            super::notices::connection(tx, "database.deleted", connection).await?;
             let deleted = tx
                 .query(
                     "delete from database_connections where id=? and database_server_id=?

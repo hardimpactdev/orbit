@@ -20,6 +20,7 @@ use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
 use App\Http\Middleware\RouteRustFamily;
+use App\Http\Middleware\RouteUnauditedRustOperation;
 use App\Http\Middleware\ValidateRequestBodySize;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
@@ -126,7 +127,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $middleware->convertEmptyStringsToNull(except: [ValidateRequestBodySize::keepsExactBody(...), $executorInput]);
         $middleware->prepend(GuardBrowserOrigins::class);
         $middleware->prepend(EnsureRequestId::class);
-        $middleware->api(prepend: [NormalizeErrorDetails::class, RecordCommandActivity::class], append: [AnnounceDesiredCliVersion::class, HandleOperationIdempotency::class]);
+        $middleware->api(prepend: [NormalizeErrorDetails::class, RouteUnauditedRustOperation::class, RecordCommandActivity::class], append: [AnnounceDesiredCliVersion::class, HandleOperationIdempotency::class]);
         $middleware->prependToPriorityList(SubstituteBindings::class, RequireActiveWireGuardPeer::class);
         $middleware->appendToPriorityList(SubstituteBindings::class, RequireNodeAccess::class);
         $middleware->appendToPriorityList(RequireNodeAccess::class, RequireEnabledExtension::class);

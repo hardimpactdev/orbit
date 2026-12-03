@@ -16,6 +16,8 @@ pub(crate) mod schedule_cron;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
+mod vault_catalog;
+pub(crate) mod vault_public;
 mod vault_retention;
 pub(crate) mod websocket_admission;
 
@@ -26,16 +28,20 @@ mod vault_result;
 mod vault_session;
 mod vault_worker;
 
-use laravel::routing::Routing;
+use std::time::Duration;
+
+use laravel::{http::middleware::Timeout, routing::Routing};
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post(
-            "/v1/schedules/{schedule}/disable",
-            schedule_disable::public_disable,
-        );
+        route
+            .post(
+                "/v1/schedules/{schedule}/disable",
+                schedule_disable::public_disable,
+            )
+            .middleware(Timeout::after(Duration::from_secs(99)));
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
@@ -71,10 +77,12 @@ pub(crate) fn register_private_routes(routing: &mut Routing, legacy_schedule: bo
         route.patch("/v1/routes/{route}", route_ingress::update);
         route.put("/v1/routes/{route}/target", route_target_set::admit);
         if legacy_schedule {
-            route.post(
-                "/v1/schedules/{schedule}/disable",
-                schedule_disable::disable,
-            );
+            route
+                .post(
+                    "/v1/schedules/{schedule}/disable",
+                    schedule_disable::disable,
+                )
+                .middleware(Timeout::after(Duration::from_secs(99)));
         }
     });
 }
@@ -99,7 +107,9 @@ pub(crate) fn register_analytics_disable(routing: &mut Routing) {
 
 pub(crate) fn register_vault(routing: &mut Routing) {
     routing.api(|route| {
-        route.delete("/v1/vault", vault_retention::retain);
+        route.put("/v1/vault", vault_public::dispatch);
+        route.post("/v1/vault/sync", vault_public::dispatch);
+        route.delete("/v1/vault", vault_public::dispatch);
     });
 }
 

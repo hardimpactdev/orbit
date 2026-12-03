@@ -118,6 +118,10 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                             .await,
                     )
                 };
+                if !forward_peer {
+                    app.scope(async || laravel::task::spawn(crate::families::core_ops::vault_public::drain_copies()))
+                        .await;
+                }
                 if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
                     app.scope(async || laravel::task::spawn(async move {
                         let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {
@@ -233,6 +237,10 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
+            (
+                "/api/v1/projects/",
+                &["maintenance/inspect", "maintenance/routine", "pr-merge"][..],
+            ),
         ]
         .iter()
         .any(|(prefix, actions)| {
@@ -257,6 +265,30 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
+    let public_database_user = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == axum::http::Method::POST
+        && path
+            .strip_prefix("/api/v1/database-connections/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(connection, action)| !connection.is_empty() && action == "users");
+    let public_database_server = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && ((request.method() == axum::http::Method::POST && path == "/api/v1/database-servers")
+            || (matches!(
+                *request.method(),
+                axum::http::Method::PATCH | axum::http::Method::DELETE
+            ) && path
+                .strip_prefix("/api/v1/database-servers/")
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))));
+    let public_vault = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && matches!(
+            (request.method(), path),
+            (
+                &axum::http::Method::PUT | &axum::http::Method::DELETE,
+                "/api/v1/vault"
+            ) | (&axum::http::Method::POST, "/api/v1/vault/sync")
+        );
+    let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_database_connection_write(request.method(), path);
     let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
@@ -268,7 +300,55 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .strip_prefix("/api/v1/schedules/")
             .and_then(|path| path.strip_suffix("/disable"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-    if !public_write && !public_websocket && !public_analytics_metrics && !public_schedule {
+    let public_conn_held_session = matches!(
+        *request.method(),
+        laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
+    ) && request
+        .uri()
+        .path()
+        .strip_prefix("/api/v1/conn/environments/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(environment, action)| !environment.is_empty() && action == "session");
+    let public_conn_launch = request.method() == laravel::axum::http::Method::POST
+        && (request.uri().path() == "/api/v1/conn/launches"
+            || request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/conn/launches/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(operation, action)| {
+                    !operation.is_empty() && matches!(action, "cancel" | "retry")
+                }));
+    let public_conn_cancel = request.method() == laravel::axum::http::Method::POST
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/conn/operations/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel");
+    let public_conn_provider = request.method() == laravel::axum::http::Method::POST
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/conn/environments/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(environment, action)| {
+                !environment.is_empty()
+                    && matches!(action, "sessions/cleanup" | "pairings" | "pairings/revoke")
+            });
+    if !public_write
+        && !public_websocket
+        && !public_analytics_metrics
+        && !public_conn_held_session
+        && !public_conn_cancel
+        && !public_conn_launch
+        && !public_conn_provider
+        && !public_database_user
+        && !public_database_server
+        && !public_vault
+        && !public_database_connection
+        && !public_schedule
+    {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }
@@ -330,5 +410,35 @@ mod tests {
         assert_eq!(ingress.fingerprint.as_deref(), Some(digest.as_str()));
         headers.remove("idempotency-key");
         assert!(PhpIngress::from_headers(&headers).is_err());
+    }
+}
+
+fn public_database_connection_write(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+
+    (*method == Method::POST && path == "/api/v1/database-connections")
+        || (matches!(*method, Method::PATCH | Method::DELETE)
+            && path
+                .strip_prefix("/api/v1/database-connections/")
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+}
+
+#[cfg(test)]
+mod database_connection_tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn public_database_writes_do_not_require_a_php_ingress_fingerprint() {
+        let collection = "/api/v1/database-connections";
+        let record = "/api/v1/database-connections/work";
+        assert!(public_database_connection_write(&Method::POST, collection));
+        assert!(public_database_connection_write(&Method::PATCH, record));
+        assert!(public_database_connection_write(&Method::DELETE, record));
+        assert!(!public_database_connection_write(&Method::GET, record));
+        assert!(!public_database_connection_write(
+            &Method::DELETE,
+            "/api/v1/database-connections/work/users"
+        ));
     }
 }

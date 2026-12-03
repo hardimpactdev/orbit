@@ -11,10 +11,11 @@ case "$action" in
     prepare)
         mkdir -p "$bundle/runs"
         mkdir "$base"
-        for item in launch.sh runtime.sh observe.php seed.mjs tls-front.php stock-swamp grants nats worker node vaultwarden libmariadb.so.3 bitwarden; do
+        for item in launch.sh runtime.sh observe.php seed.mjs tls-front.php subscriber.php broadcast-projector.php reverb stock-swamp grants nats worker node vaultwarden libmariadb.so.3 bitwarden; do
             ln -s "$bundle/$item" "$base/$item"
         done
         ln -s "$bundle/$owner" "$base/source"
+        if [[ ${VAULT_PROOF_MODE:-} == extended ]]; then touch "$base/extended"; fi
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
     observe)
@@ -68,7 +69,7 @@ for path in sorted([*base.glob("*.log"), *base.glob("source/apps/gateway/storage
         r"AssertionError|RuntimeException|TypeError|Permission denied|Connection refused|"
         r"Host key verification failed|failed to start containerd|API listen|no space left|read-only file system|extension_not_found|Failed to download|no matching worker|no ready worker|"
         r"engine[.][a-z_]+|Authorization Violation|(?:vault runtime|vault launch) failed at (?:inner )?line [0-9]+|"
-        r"vault fixture: [a-z-]+|unexpected admission [0-9]+|terminal status [a-z_]+|timed out|swamp[.][a-z_]+|job (?:due|delayed|reserved|unreserved)|StartAdmittedSwampRun|Failed to connect|Connection timed out|403 Forbidden|401 Unauthorized|open_basedir|vault\.[a-z_]+|SQLSTATE\[[a-zA-Z0-9]+\]",
+        r"vault fixture: [a-z0-9_.-]+|unexpected admission [0-9]+|terminal status [a-z_]+|timed out|swamp[.][a-z_]+|job (?:due|delayed|reserved|unreserved)|StartAdmittedSwampRun|Failed to connect|Connection timed out|403 Forbidden|401 Unauthorized|open_basedir|vault\.[a-z_]+|SQLSTATE\[[a-zA-Z0-9]+\]",
         log
     )))
     if indicators:

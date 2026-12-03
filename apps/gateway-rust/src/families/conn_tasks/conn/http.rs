@@ -204,6 +204,25 @@ impl<'a> Conn<'a> {
         })
     }
 
+    pub(super) async fn shell<T: DeserializeOwned>(&self) -> Result<T, &'static str> {
+        let request = client::get(format!("{}/api/orchestration/shell", self.base))
+            .token(self.admin)
+            .header("x-t3-orchestration-protocol", "2")
+            .configure_transport(|transport| {
+                transport
+                    .redirect(client::reqwest::redirect::Policy::none())
+                    .retry(client::reqwest::retry::never())
+                    .no_proxy()
+            });
+        match reply(request).await {
+            Reply::Valid(shell) => Ok(shell),
+            Reply::Refused(401) => Err("conn.session_rejected"),
+            Reply::Refused(_) => Err("conn.request_refused"),
+            Reply::Invalid => Err("conn.response_invalid"),
+            Reply::Lost => Err("conn.server_unreachable"),
+        }
+    }
+
     fn post(&self, path: &str) -> client::PendingRequest {
         request(format!("{}{path}", self.base))
     }

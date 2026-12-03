@@ -33,6 +33,11 @@ chown orbit:orbit "$proof"
 chmod 0700 "$proof"
 
 cleanup() {
+    if declare -F cleanup_conn_session >/dev/null; then cleanup_conn_session; fi
+    if declare -F cleanup_project >/dev/null; then cleanup_project; fi
+    if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
+    if declare -F cleanup_held_session >/dev/null; then cleanup_held_session; fi
+    if [[ ${schedule_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-schedule.service || true; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
     if [[ ${reverb_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-websocket.service || true; fi
@@ -64,6 +69,9 @@ cache_config() {
         export APP_CONFIG_CACHE="$1/config.php" ORBIT_RUST_FAMILIES="$2"
         export APP_PACKAGES_CACHE="$1/packages.php" APP_SERVICES_CACHE="$1/services.php"
         export ORBIT_RUST_DIRECT_BROADCAST="$4"
+        if [[ "$5" == broadcast-conn-cleanup || "$5" == broadcast-conn-pairing-create || "$5" == broadcast-conn-pairing-revoke ]]; then
+            export ORBIT_RUST_CONN_OPERATIONS_SOCKET="$1/stock-provider.sock"
+        fi
         if [[ "$5" == broadcast-parity ]]; then
             export ORBIT_ENGINE_KINDS=firewall.allow,firewall.remove
         fi
@@ -91,6 +99,9 @@ bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
 if [[ ${1:-} == broadcast-* || ${1:-} == database-query-import ]]; then direct_broadcast=true; fi
 cache_config ''
+if [[ $mode == broadcast-project-merge ]]; then
+    source "$root/apps/gateway-rust/swamp/broadcast-parity/project-merge-forge"
+fi
 as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" artisan migrate --force --no-interaction --quiet
 
 getent passwd nats >/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin nats
@@ -126,8 +137,12 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
+    fi
+    if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
+        printf 'Environment=HTTPS_PROXY=http://127.0.0.1:%s NO_PROXY=.orbit,127.0.0.1,localhost,10.45.0.1 SSL_CERT_FILE=%s/forge-ca.pem PHP_INI_SCAN_DIR=:%s/forge-ini\n' \
+            "$forge_port" "$proof" "$proof" >>"$dir/90-orbit-proof.conf"
     fi
 done
 printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1 SWAMP_SERVER_TOKEN=fixture SWAMP_SERVER_TOKEN_FILE=/unused SWAMP_SERVE_URL=wss://unused\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
@@ -187,8 +202,11 @@ assert b"ORBIT_RUST_LISTEN_SOCKET" in names
 assert not any(b"SWAMP" in name and b"TOKEN" in name for name in names)
 assert names.isdisjoint({b"SWAMP_SERVE_URL", b"SWAMP_SERVER_URL"})
 PYTHON
-if [[ ${1:-} == broadcast-parity ]]; then
+if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
+    exit
+elif [[ ${1:-} == broadcast-conn-held ]]; then
+    source "$root/apps/gateway-rust/swamp/conn/session_hold/paired"
     exit
 elif [[ ${1:-} == broadcast-recovery ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/recovery"

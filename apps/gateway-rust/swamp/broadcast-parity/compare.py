@@ -109,6 +109,59 @@ def capture(path):
     return orbit, finals, progress
 
 
+
+def project_capture(path):
+    requests, operations, targets = {}, {}, {}
+    for line in (path / "projects").read_text().splitlines():
+        action, attempt, request, identifier, *target = line.split()
+        requests[request] = (action, attempt)
+        operations[int(identifier)] = action
+        if target and target[0] != "-":
+            targets[int(identifier)] = int(target[0])
+    publishers = Counter()
+    for line in (path.parents[2] / "publishers").read_text().splitlines():
+        _, runtime, notice = line.split(" ", 2)
+        publishers[runtime, *json.loads(notice)] += 1
+    frames = []
+    for frame in lines(path / "frames.jsonl"):
+        event = frame["event"]
+        payload = json.loads(frame["data"])
+        identifier = payload["id"]
+        data = payload["data"]
+        if event == "operation.created" and identifier in operations:
+            action, attempt = operations[identifier], "no"
+            data["id"] = payload["id"] = action
+            if identifier in targets:
+                assert data["target_id"] == targets[identifier] and data["target_type"] == "conn_pairing"
+                data["target_id"] = "pairing"
+        elif event.startswith("activity.") and data["request_id"] in requests:
+            action, attempt = requests[data["request_id"]]
+            data["request_id"] = f"{action}-{attempt}"
+            data["id"] = payload["id"] = f"activity-{action}-{attempt}"
+            data["occurred_at"] = "timestamp"
+            if data["duration_ms"] is not None:
+                assert type(data["duration_ms"]) is int
+                data["duration_ms"] = 0
+        else:
+            continue
+        assert frame["channel"] == "private-orbit", frame
+        publisher = frame["channel"].removeprefix("private-"), event, identifier, data.get("sequence")
+        assert publishers[path.name, *publisher] == 1, (path, publisher)
+        other = "php" if path.name == "rust" else "rust"
+        assert not publishers[other, *publisher], (path, "two publishers", publisher)
+        payload["at"] = "timestamp"
+        frames.append((action, attempt, event, payload))
+
+    for action in project_actions:
+        for attempt in ("no", "yes"):
+            names = [event for name, replay, event, _ in frames if (name, replay) == (action, attempt)]
+            expected = ["activity.created", "activity.updated"]
+            if attempt == "no":
+                expected.insert(1, "operation.created")
+            assert names == expected, (path, action, attempt, names)
+    return frames
+
+
 def transitions(updates):
     return [transition for transition, _ in groupby(
         (row["data"]["status"], row["data"]["current_step"]) for row in updates
@@ -120,20 +173,49 @@ def canonical(value):
 
 
 base = Path(sys.argv[1])
-samples = [(capture(path / "php"), capture(path / "rust")) for path in sorted(base.glob("[0-9]*"))]
-assert len(samples) >= 3, "The comparison requires at least three paired captures"
-for stock, routed in samples:
-    assert canonical(stock[0]) == canonical(routed[0]), ("Orbit frames differ", stock[0], routed[0])
-    assert canonical(stock[1]) == canonical(routed[1]), ("Final Operation state differs", stock[1], routed[1])
-    for index, actual in enumerate(routed[2]):
-        php_samples = [php[2][index] for php, _ in samples]
-        assert transitions(actual) in [transitions(expected) for expected in php_samples], (
-            "Visible progress differs", [transitions(expected) for expected in php_samples], transitions(actual)
-        )
-        permitted = {canonical(row) for sample in php_samples for row in sample}
-        sequences = [row["data"]["sequence"] for row in actual]
-        assert all(type(sequence) is int for sequence in sequences)
-        assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
-        for row in actual:
-            assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
-print("broadcast-parity=matched replay=matched unauthorized=denied")
+if len(sys.argv) == 2:
+    samples = [(capture(path / "php"), capture(path / "rust")) for path in sorted(base.glob("[0-9]*"))]
+    assert len(samples) >= 3, "The comparison requires at least three paired captures"
+    for stock, routed in samples:
+        assert canonical(stock[0]) == canonical(routed[0]), ("Orbit frames differ", stock[0], routed[0])
+        assert canonical(stock[1]) == canonical(routed[1]), ("Final Operation state differs", stock[1], routed[1])
+        for index, actual in enumerate(routed[2]):
+            php_samples = [php[2][index] for php, _ in samples]
+            assert transitions(actual) in [transitions(expected) for expected in php_samples], (
+                "Visible progress differs", [transitions(expected) for expected in php_samples], transitions(actual)
+            )
+            permitted = {canonical(row) for sample in php_samples for row in sample}
+            sequences = [row["data"]["sequence"] for row in actual]
+            assert all(type(sequence) is int for sequence in sequences)
+            assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
+            for row in actual:
+                assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
+merge_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-project-merge"
+cleanup_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-cleanup"
+pairing_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-pairing-create"
+revocation_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-pairing-revoke"
+project_actions = ("inspect", "routine")
+if cleanup_only:
+    project_actions = ("cleanup",)
+elif pairing_only:
+    project_actions = ("pairing-create",)
+elif revocation_only:
+    project_actions = ("pairing-revoke",)
+elif merge_only:
+    project_actions = ("merge",)
+project_samples = sorted((base / "project").glob("[0-9]*"))
+assert len(project_samples) >= 3, "The comparison requires at least three Project captures"
+for path in project_samples:
+    php_project = project_capture(path / "php")
+    rust_project = project_capture(path / "rust")
+    assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
+if cleanup_only:
+    print("conn-cleanup-broadcast-parity=matched")
+elif pairing_only:
+    print("conn-pairing-create-broadcast-parity=matched")
+elif revocation_only:
+    print("conn-pairing-revoke-broadcast-parity=matched")
+else:
+    print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
+if len(sys.argv) == 2:
+    print("broadcast-parity=matched replay=matched unauthorized=denied")

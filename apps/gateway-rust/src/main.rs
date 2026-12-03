@@ -446,6 +446,9 @@ struct EngineConsume;
 #[laravel::console::command]
 impl EngineConsume {
     async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        if broadcast_stage::enabled() {
+            laravel::task::spawn(record_broadcast::drain());
+        }
         engine::consume().await
     }
 }
@@ -749,15 +752,23 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
-                    route.post(swamp_schedule::CONTROL, swamp_schedule::control);
+                    route
+                        .post(swamp_schedule::CONTROL, swamp_schedule::control)
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(182),
+                        ));
                     route.post(
                         schedule_admission::disable_target::PATH,
                         schedule_admission::disable_target::qualify,
                     );
-                    route.post(
-                        swamp_schedule::REMOVE_TRIGGER,
-                        swamp_schedule::remove_trigger,
-                    );
+                    route
+                        .post(
+                            swamp_schedule::REMOVE_TRIGGER,
+                            swamp_schedule::remove_trigger,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(46),
+                        ));
                     route.post(
                         "/engine/metrics/packages",
                         families::core_ops::metrics_packages::qualify,
@@ -791,6 +802,7 @@ fn main() -> ExitCode {
                 });
                 families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
+                families::conn_tasks::register_conn_worker(routing);
                 return;
             }
             if managed_gateway {

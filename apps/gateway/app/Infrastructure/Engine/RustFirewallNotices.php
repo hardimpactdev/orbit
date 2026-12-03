@@ -47,7 +47,7 @@ final readonly class RustFirewallNotices
         $notice = ValidatedData::object(json_decode($payload, true, flags: JSON_THROW_ON_ERROR));
         $id = ValidatedData::integer($notice['id']);
         $at = Carbon::parse($createdAt, 'UTC');
-        if ($type === RecordEventType::DatabaseCreated) {
+        if (in_array($type, [RecordEventType::DatabaseCreated, RecordEventType::DatabaseUpdated], true)) {
             $connection = DatabaseConnection::query()->find($id);
             if ($connection === null) {
                 return;

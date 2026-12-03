@@ -7,12 +7,14 @@ use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStatus;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Http;
+use Orbit\Extensions\Conn\Domain\ConnProviderStarts;
 use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
@@ -94,6 +96,10 @@ try {
         $admitted = $call($method, $route, 202, $payload, $key);
         $operation = Operation::query()->findOrFail($admitted['id']);
         check($operation->kind === $kind && ($operation->state['engine']['owner'] ?? null) === ($rust ? 'rust' : null), $kind.' owner');
+        if ($rust && in_array($kind, ['conn.gateway_sessions_revoke', 'conn.pairing_create', 'conn.pairing_revoke'], true) && getenv('CONN_PROOF_PUBLIC_CLEANUP') === '1') {
+            check(($operation->state['engine']['conn_public_admission'] ?? false) === true, $kind.' public ingress');
+            app(ConnProviderStarts::class)->dispatch();
+        }
         $direct = app(DirectOperation::class);
         $until = microtime(true) + 35;
         do {
@@ -193,6 +199,42 @@ try {
     $environment->forceFill(['cleanup_version' => 1])->save();
     $cleanup = $run('conn.gateway_sessions_revoke', $path.'/sessions/cleanup');
     check($cleanup->result['revoked_sessions'] === 1 && $environment->refresh()->cleanup_completed_version === 1, 'cleanup revision');
+    if (! $live && is_file(resource_path('mcp/tools.json'))) {
+        $mcpReplay = static function (string $base) use ($environment, $cleanup): void {
+            $before = Activity::query()->where('command', 'conn:environment:cleanup')->count();
+            $response = Http::acceptJson()->withoutRedirecting()->connectTimeout(2)->timeout(12)
+                ->withOptions(['proxy' => '', 'curl' => [CURLOPT_INTERFACE => '127.0.0.2']])
+                ->post($base.'/mcp', [
+                    'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+                    'params' => [
+                        'name' => 'conn-environment-cleanup',
+                        'arguments' => [
+                            'environment' => $environment->environment_id,
+                            'Idempotency-Key' => 'conn.gateway_sessions_revoke',
+                        ],
+                    ],
+                ]);
+            check($response->status() === 200 && $response->json('result.isError') === false, 'cleanup MCP status');
+            $payload = json_decode($response->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR);
+            check(($payload['operation']['id'] ?? null) === $cleanup->id, 'cleanup MCP operation');
+            check(Activity::query()->where('command', 'conn:environment:cleanup')->count() === $before + 1, 'cleanup MCP Activity');
+        };
+        $mcpReplay($gateway);
+        $switchback = getenv('CONN_PROOF_SWITCHBACK_URL');
+        if (is_string($switchback)) {
+            $publicSocket = getenv('ORBIT_RUST_SOCKET');
+            check(is_string($publicSocket) && rename($publicSocket, $publicSocket.'.paused'), 'cleanup socket unavailable');
+            try {
+                $before = Activity::query()->where('command', 'conn:environment:cleanup')->count();
+                $call('POST', $path.'/sessions/cleanup', 503, key: 'cleanup-down');
+                check(Activity::query()->where('command', 'conn:environment:cleanup')->count() === $before + 1, 'cleanup outage Activity');
+            } finally {
+                rename($publicSocket.'.paused', $publicSocket);
+            }
+            $mcpReplay($switchback);
+        }
+    }
+
     if ($live) {
         $old = json_decode(file_get_contents($leg.'/old.json'), true, flags: JSON_THROW_ON_ERROR)['token'];
         check(! $authenticated($device->json('access_token')), 'live device revoked');
@@ -241,12 +283,15 @@ try {
 
         $unmatchedEnvironment->forceFill(['admin_session' => $admin, 'url' => 'http://127.0.0.1:'.trim(file_get_contents($leg.'/drop-redeem-port'))])->save();
         $lostHold = $run('conn.session_hold', $unmatchedPath.'/session', 'GET', scenario: 'session_hold_reply_lost', failure: 'conn.session_outcome_unknown');
-        $withdrawn = ConnPairing::query()->findOrFail($lostHold->target_id);
-        check($withdrawn->session === null && $withdrawn->withdrawn_at !== null, 'uncertain redemption withdrew the hold');
-        $revokeOwed = Operation::query()->where('kind', 'conn.pairing_revoke')
+        $pairing = ConnPairing::query()->findOrFail($lostHold->target_id);
+        $revokes = Operation::query()->where('kind', 'conn.pairing_revoke')
             ->where('input->conn_environment_id', $unmatchedEnvironment->id)
-            ->whereJsonContains('input->pairing_ids', $withdrawn->id)->count();
-        check($revokeOwed === 1, 'uncertain redemption admitted exactly one owed revoke');
+            ->whereJsonContains('input->pairing_ids', $pairing->id)->get(['status']);
+        check($revokes->count() === 1, 'uncertain redemption admitted exactly one owed revoke');
+        // Settlement clears withdrawn_at when the worker finishes the owed revoke.
+        $revokeCompleted = $pairing->revoked_at !== null && $revokes->sole()->status === OperationStatus::Succeeded;
+        check($pairing->session === null && ($pairing->withdrawn_at !== null || $revokeCompleted),
+            'uncertain redemption withdrew the hold or completed its owed revoke');
         $redeemReplies = file($leg.'/dropped-redeem', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         check(is_array($redeemReplies) && count($redeemReplies) === 1 && preg_match('/^2[0-9]{2}$/D', $redeemReplies[0]) === 1, 'one successful Conn redemption despite reply loss');
 

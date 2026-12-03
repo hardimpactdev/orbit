@@ -8,12 +8,14 @@ use App\Infrastructure\AgentView\WebSocketEndpoint;
 require getcwd().'/vendor/autoload.php';
 
 [$script, $capture, $gateway, $peer, $reverbAddress, $ca] = $argv;
+$unauthorizedPeer = $argv[6] ?? '127.0.0.1';
 
-function gatewayRequest(string $base, string $peer, string $path, ?array $payload = null, int $status = 200): array
+function gatewayRequest(string $base, string $peer, string $path, string $ca, ?array $payload = null, int $status = 200): array
 {
     $curl = curl_init($base.'/api/v1/'.$path);
     curl_setopt_array($curl, [
         CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CAINFO => $ca,
         CURLOPT_PROXY => '',
         CURLOPT_INTERFACE => $peer,
         CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json'],
@@ -30,7 +32,7 @@ function gatewayRequest(string $base, string $peer, string $path, ?array $payloa
     return json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
 }
 
-$realtime = gatewayRequest($gateway, $peer, 'realtime')['data'];
+$realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
 $host = parse_url($realtime['url'], PHP_URL_HOST);
 $ws = new StreamWebSocketClient;
 $ws->connect(new WebSocketEndpoint($reverbAddress, 443, $host, '/app/'.rawurlencode($realtime['key']).'?protocol=7&client=orbit-parity&version=1', $ca), 5);
@@ -42,7 +44,7 @@ while ($ws->isConnected()) {
         if ($event === 'pusher:connection_established') {
             $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
             if (($argv[6] ?? null) !== '--wireguard-only') {
-                gatewayRequest($gateway, '127.0.0.1', 'broadcasting/auth', ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
+                gatewayRequest($gateway, $unauthorizedPeer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
                 touch($capture.'/unauthorized-denied');
             }
         } elseif ($event === 'pusher_internal:subscription_succeeded') {
@@ -67,7 +69,7 @@ while ($ws->isConnected()) {
         if ($socket === null || isset($joined[$channel])) {
             continue;
         }
-        $reply = gatewayRequest($gateway, $peer, 'broadcasting/auth', ['channel_name' => $channel, 'socket_id' => $socket]);
+        $reply = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
         $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $reply['auth']]]);
         $joined[$channel] = true;
     }

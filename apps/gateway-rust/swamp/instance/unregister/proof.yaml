@@ -31,6 +31,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"public_operation_correct":true') &&
         steps.observe.outputs.stdout.contains('"public_instance_missing":true') &&
         steps.observe.outputs.stdout.contains('"removed_instance":true') &&
+        steps.observe.outputs.stdout.contains('"instance_record_reverb_parity":true') &&
         steps.observe.outputs.stdout.contains('"three_hibernation_files_absent":true') &&
         steps.observe.outputs.stdout.contains('"checkout_retained":true') &&
         steps.observe.outputs.stdout.contains('"head_unchanged":true') &&

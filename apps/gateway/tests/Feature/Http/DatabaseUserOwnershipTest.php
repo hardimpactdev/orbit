@@ -128,34 +128,15 @@ it('creates a new user behind the server guard, without the password in the Oper
         ->and($intent->payload['commands']['database-apply']['redactions'])->toBe(['caller-secret-sentinel']);
 })->with(['mysql', 'pgsql']);
 
-it('lets the selected handler decline eligibility before admitting through PHP', function (): void {
-    config(['orbit.rust_families' => 'database_user_create', 'orbit.rust_socket' => '/test/database.sock']);
-    Http::fake(['http://127.0.0.1/api/v1/database-connections/shop-pgsql/users' => Http::response([
-        'error' => ['code' => 'database.candidate_scope_unavailable', 'message' => 'Unavailable scope'],
-    ], 409)]);
-
-    $response = $this->postJson('/api/v1/database-connections/shop-pgsql/users', [
-        'username' => 'reporting', 'password' => 'caller-secret-sentinel', 'read_only' => true,
-    ])->assertAccepted();
-
-    Http::assertSentCount(1);
-    $operation = Operation::query()->findOrFail($response->json('data.id'));
-    expect($operation->kind)->toBe('database_user.create')
-        ->and($operation->state['engine'] ?? null)->toBeNull()
-        ->and($response->getContent())->not->toContain('caller-secret-sentinel');
-});
-
-it('keeps writers and replication on PHP while the reader handler is selected', function (bool $replication): void {
-    config(['orbit.rust_families' => 'database_user_create', 'orbit.rust_socket' => '/test/database.sock']);
+it('keeps database user reads on PHP when Rust owns admission', function (): void {
+    config(['orbit.rust_families' => 'database_user', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake();
 
-    $this->postJson('/api/v1/database-connections/shop-pgsql/users', [
-        'username' => 'reporting', 'password' => 'caller-secret-sentinel',
-        'read_only' => $replication, 'replication' => $replication,
-    ])->assertAccepted();
+    $this->getJson('/api/v1/database-connections/shop-pgsql/users')
+        ->assertOk()->assertJsonPath('data.0.username', 'shop_move');
 
     Http::assertNothingSent();
-})->with([false, true]);
+});
 
 it('updates a user this connection recorded', function (string $driver) use ($create): void {
     $response = $create($driver, 'shop_move')->assertAccepted();
