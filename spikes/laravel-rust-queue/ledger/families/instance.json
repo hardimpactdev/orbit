@@ -45,11 +45,7 @@
       ]
     },
     "instance.complete": {
-      "blockers": [
-        "Composed R1 still excludes other stable commands; captured managed Process environment files; existing, changed or stale Process units and environment files; recovery of inactive enabled units; legacy app-account migration; and paths beyond the bounded workspace inventory.",
-        "Composed R1 still excludes partially populated private stores, version-entry symlinks, alternate or shadowed pins, environment overrides, and wrapped or other Node consumers. The single admitted failure pair covers a captured Process exiting 42.",
-        "Broader stock Complete still has PHP runtime and CLI configuration, multiple Process units, storage, Routes and inline Fleet work."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -57,23 +53,23 @@
         "brief_path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5-review.md",
         "path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5.mmd",
         "revision": "R5 and composed R1",
-        "scope_notes": "R5 public owning-Node POST on a retained, seeded and running clone with original T3 environment and no work or Fleet debt. Composed R1 covers create handover with one running Process and no Route, storage or Fleet work. The composed approval refers to instance-create-register/complete.mmd and its companion complete-review.md. Verified composed admission is a non-default non-web app-dev clone, current app account, one fresh desired-running Process, optional workspace .env only, bounded workspace repair, and a prepared, absent or inherited-symlink Node store. Paired coverage uses /usr/bin/sleep infinity and direct workspace Node with one .node-version pin; the Rust graph also accepts a default pin under the same guards.",
+        "scope_notes": "R5 covers the ordinary owning-Node retry on a running non-default app-dev clone with seed services, original T3 identity, no Route, no database or Valkey work, no Processes and no Fleet debt. Composed R1 covers the actual Create handover on a non-web app-dev clone with the current app account and bounded workspace reconciliation. One fresh desired-running Process is admitted: /usr/bin/sleep infinity with a complete private store, or direct Node in /srv/workspace with the inherited store and a sole regular .node-version pin. The Node cases cover recipe reuse, fresh fetch and an inactive captured member with definition-change recovery. Other commands, managed environments, existing or stale Process files, enabled-unit recovery, legacy account migration, partial or absent stores, alternate pins or environment overrides, PHP runtime or CLI configuration, multiple Processes, storage, Routes and inline Fleet use stock PHP/Swamp.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
-        "commit": "9ad6dc91f7",
+        "commit": "05c1ae6076",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs",
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_complete_runtime.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.complete",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "instance-complete-no-work-stock",
@@ -421,8 +417,7 @@
     },
     "instance.fleet": {
       "blockers": [
-        "Build the disposable clone_fleet driver and run the paired public create and background Fleet proof.",
-        "The current app-dev proof Node has a Btrfs-only instance pool, no ZFS device, no nested-fleet Incus project or image, and no ready managed-tunnel default. The paired fixture needs a qualified hosting placement and its genuine nested seed."
+        "The current app-dev proof Node has a Btrfs-only instance pool, no ZFS device, no nested-fleet Incus project or image, and no ready managed-tunnel default. The paired fixture needs a qualified hosting placement and its genuine nested seed. The Btrfs-only Shark placement cannot run the paired nested-ZFS proof. Rust Fleet requires explicit receipt-plan opt-in."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -436,18 +431,18 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "9ab1a4e0b0",
+        "commit": "05c1ae6076",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_fleet_worker.rs",
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_readiness.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.fleet",
-      "stage": "in_progress",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "instance-fleet-stock",
