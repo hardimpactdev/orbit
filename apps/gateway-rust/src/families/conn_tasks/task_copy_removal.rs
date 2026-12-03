@@ -42,7 +42,7 @@ pub struct RuntimeRemoval {
     pub teardown: Value,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct DatabaseRemoval {
     pub connection_ids: Vec<i64>,
     pub servers: Vec<Value>,
@@ -59,6 +59,23 @@ impl DatabaseRemoval {
     }
 }
 
+/// Run after workspace and removal policy checks while the caller owns the
+/// Task execution lock. Database refusal precedes every Schedule effect.
+pub async fn prepare_teardown(
+    container: &ContainerRemoval,
+) -> laravel::Result<Result<DatabaseRemoval, crate::activity_http::Answer>> {
+    let mut tx = crate::activity_http::gateway_db()?.begin().await?;
+    let databases = capture_databases(&mut tx, container).await?;
+    tx.commit().await?;
+    if let Some(refusal) = databases.check_replication_slots().await? {
+        return Ok(Err(refusal));
+    }
+    if let Some(refusal) = super::task_copy_schedules::cleanup(container.instance_id).await? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(databases))
+}
+
 /// Store the credential-free snapshot in the protected intent format consumed
 /// by the native workflow. Called by the credential worker after preflight.
 pub async fn record_databases(
@@ -66,6 +83,9 @@ pub async fn record_databases(
     container: &ContainerRemoval,
     snapshot: &DatabaseRemoval,
 ) -> laravel::Result<Value> {
+    if capture_databases(tx, container).await? != *snapshot {
+        return Err(laravel::abort_with(409, "database.removal_conflict"));
+    }
     let payload = json!({
         "commands": [], "projection": [],
         "admission": {"kind":"instance.destroy","input":snapshot},

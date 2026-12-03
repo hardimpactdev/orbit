@@ -53,6 +53,7 @@ pub mod route_publication;
 mod route_update;
 mod sanitizer;
 mod swamp_execution_copies;
+mod swamp_schedule;
 mod task_cancel;
 mod unix_descriptor;
 mod writable_gateway;

@@ -1,6 +1,4 @@
 //! Disable a Node-owned native Schedule through the existing Swamp trigger owner.
-use std::{process::Stdio, time::Duration};
-
 use laravel::axum::{
     Extension, Json,
     extract::Path,
@@ -185,7 +183,7 @@ async fn admit(
         };
         command_hash
     } else {
-        if !remove_trigger(&id).await {
+        if !crate::swamp_schedule::remove_trigger(&id).await {
             return Ok(Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "swamp.schedule_publish_unavailable",
@@ -264,36 +262,6 @@ async fn remove_native_trigger(
     Ok(digest)
 }
 
-async fn remove_trigger(id: &str) -> bool {
-    // Serve takes the same workflow.trigger.remove control request as the stock Gateway.
-    // Require explicit server transport so a missing configuration cannot edit a local checkout.
-    let (Some(server), Some(token)) = (
-        std::env::var_os("SWAMP_SERVE_URL").filter(|value| !value.is_empty()),
-        std::env::var_os("SWAMP_SERVER_TOKEN_FILE").filter(|value| !value.is_empty()),
-    ) else {
-        return false;
-    };
-    let mut command = tokio::process::Command::new("swamp");
-    command
-        .args([
-            "workflow",
-            "trigger",
-            "remove",
-            &format!("schedule-{id}"),
-            "--quiet",
-            "--no-telemetry",
-            "--server",
-        ])
-        .arg(server)
-        .arg("--token-file")
-        .arg(token)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    matches!(tokio::time::timeout(Duration::from_secs(10), command.status()).await,
-        Ok(Ok(status)) if status.success())
-}
 
 #[cfg(test)]
 mod tests {
