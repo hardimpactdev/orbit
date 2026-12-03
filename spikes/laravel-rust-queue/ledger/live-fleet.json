@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:31:06Z",
+  "updated_at": "2026-12-03T04:41:10Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -9,7 +9,7 @@
     "proven_operations": 122,
     "passed_swamp_baselines": 125,
     "active_instances": 2,
-    "running_subagents": 2,
+    "running_subagents": 1,
     "in_progress_families_count": 1,
     "in_progress_operations_count": 5,
     "reviewed_families_approved": 24
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "05d68feee8",
+      "head_sha": "5c278fe98f",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "21%",
-      "inner_pool_pct": "66%",
+      "root_disk_pct": "20%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
         "route",
@@ -40,13 +40,6 @@
       "active_operations": [],
       "running_subagents": [
         {
-          "id": "node:provider:codex:native-item:call_4959ed8ac8034c3399601e47cee7c506%3A01a239ee-66a9-78b2-8cbc-6808145720d5",
-          "title": "/root/ai_host",
-          "status": "running",
-          "families": [],
-          "operations": []
-        },
-        {
           "id": "node:provider:codex:native-item:call_f84ebb6202ca444e840a524e76354197%3A01a239ee-792a-77d2-84e4-81ed486a20ab",
           "title": "/root/ai_settlement",
           "status": "running",
@@ -54,8 +47,8 @@
           "operations": []
         }
       ],
-      "completed_subagents_count": 8,
-      "summary": "he Router\u2019s non-loopback source address. I reproduced that in a disposable namespace and changed the probe to use `127.0.0.1` while keeping the device restriction. The stock fixture\u2019s systemd credential directory remains a separate failure under investigation."
+      "completed_subagents_count": 9,
+      "summary": "The first forwarder pairing stopped before either leg created an Operation. Both failed while starting the third isolated systemd Node, and teardown verified zero leftovers. I\u2019ll diagnose that startup path before rerunning parity."
     },
     {
       "name": "mig-tasks-sabre",
@@ -108,7 +101,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "e70cfc17da",
+      "head_sha": "504f2c9ff1",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -125,7 +118,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "eal Create handover. It recorded eight engine steps and five signed mutations, verified the running unit and workspace rights, and preserved the original T3 identity and checkout. Cleanup found zero leftovers. The matching PHP leg is running from the same pin."
+      "summary": "rom the Wave 6 checkpoints using the `migrate-gateway-operation` skill. Complete still needs live coverage of the inherited Vite+ store and Node demand paths, and Finalize needs the isolated Conn AI-router guard. I\u2019ll keep live proofs serial and Fleet on hold."
     },
     {
       "name": "mig-instance-deploy",
@@ -245,7 +238,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T04:31:06Z"
+      "updated_at": "2026-12-03T04:41:10Z"
     }
   },
   "in_progress_operations": {

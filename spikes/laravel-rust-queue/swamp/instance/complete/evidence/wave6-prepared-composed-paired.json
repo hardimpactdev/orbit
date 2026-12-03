@@ -1,0 +1,105 @@
+{
+  "case_id": "instance-complete-prepared-services",
+  "revision": "68db9d79486e578e47b51301e779ecac03c1fc8c",
+  "proof": "proof-composed-paired.yaml",
+  "scope": {
+    "admission": "ordinary signed Create handover on a non-default non-web app-dev clone",
+    "node_store": "both disposable defaults ran the tracked stock prepare command as www-data before Deploy",
+    "process": "one new Process running /usr/bin/sleep infinity with its stock optional workspace .env directive",
+    "workspace": "checked by the launcher against the ordinary stock workspace ownership and mode rules",
+    "identity": "each clone retained its starting checkout commit and its original live T3 environment"
+  },
+  "parity": {
+    "ready": true,
+    "instance_active": true,
+    "captured_process_active": true,
+    "matching_unit_bytes": true,
+    "unit_enabled_and_running": true,
+    "workspace_rights": true,
+    "prepared_store": true,
+    "checkout_and_t3_retained": true
+  },
+  "post_run_cleanup": {
+    "transient_node_workers_required_manual_stop": 2,
+    "cause": "the proof launcher reused the transient worker variable for the guest Process unit",
+    "node_worker_load_state": "not-found",
+    "shared_instance_state": "RUNNING"
+  },
+  "php": {
+    "revision": "68db9d79486e578e47b51301e779ecac03c1fc8c",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "leftovers": 0,
+    "default_create": {
+      "status": "succeeded",
+      "run_id": "99129bad-cf7c-4449-ad23-244a116ec6bc",
+      "instance_id": 1286718820,
+      "operation_id": 1
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "run_id": "cb212e50-296e-45d2-b662-f733aa0b98f3",
+      "instance_id": 1286718820,
+      "operation_id": 2
+    },
+    "completion": {
+      "clone_id": 1286718821,
+      "completion_id": 4,
+      "unit": "orbit-process-1-complete-proof.service",
+      "unit_sha256": "4926cc4fcd4cb3a2718745ea6b56a191e092ae66254a91e5ebc34da7442f0187",
+      "run_id": "0b71b437-e928-4996-88ba-0b24ffd7ee5b",
+      "owner": "php",
+      "engine_steps": 0,
+      "signed_steps": 0,
+      "create_handover": true,
+      "ready": true,
+      "instance_active": true,
+      "captured_member_projected": true,
+      "used_signed_services": false,
+      "proof_run_id": "94ac6010-4dcc-4fb2-ba21-dcfef919800d",
+      "unit_matches_and_runs": true,
+      "original_t3_live": true,
+      "workspace_rights": true,
+      "prepared_store": true
+    }
+  },
+  "rust": {
+    "revision": "68db9d79486e578e47b51301e779ecac03c1fc8c",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "leftovers": 0,
+    "default_create": {
+      "status": "succeeded",
+      "run_id": "76bcdae9-fa76-4bd4-bd99-a22f306b04d0",
+      "instance_id": 1532961678,
+      "operation_id": 1
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "run_id": "2264f395-7f8b-4cd2-a448-adf2faffd927",
+      "instance_id": 1532961678,
+      "operation_id": 2
+    },
+    "completion": {
+      "clone_id": 1532961679,
+      "completion_id": 4,
+      "unit": "orbit-process-1-complete-proof.service",
+      "unit_sha256": "4926cc4fcd4cb3a2718745ea6b56a191e092ae66254a91e5ebc34da7442f0187",
+      "run_id": "engine-4",
+      "owner": "rust",
+      "engine_steps": 8,
+      "signed_steps": 5,
+      "create_handover": true,
+      "ready": true,
+      "instance_active": true,
+      "captured_member_projected": true,
+      "used_signed_services": true,
+      "proof_run_id": "f9ae8e9c-f6b8-41a4-8da2-d9e7c52bde21",
+      "unit_matches_and_runs": true,
+      "original_t3_live": true,
+      "workspace_rights": true,
+      "prepared_store": true
+    }
+  },
+  "leftovers": 0
+}
