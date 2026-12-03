@@ -35,6 +35,10 @@ fi
 if [[ $action == inspect ]]; then
     [[ -f $scratch/owns-guest ]]
     router sh -ec '
+        [ ! -d /etc/orbit/ai-router-guard ] || printf "%s\n" "Guard directory present."
+        if [ -f /etc/orbit/ai-router-guard/task.key ] && [ -f /etc/orbit/ai-router-guard/anchor.key ]; then
+            printf "%s\n" "Both guard credentials installed."
+        fi
         [ ! -f /etc/orbit/ai-router-guard/Caddyfile ] || printf "%s\n" "Guard Caddyfile present."
         systemctl show orbit-ai-router-guard.service -p LoadState -p ActiveState -p SubState -p ExecMainStatus
         ufw status numbered | grep -oE "orbit:ai-router-[a-z-]+" | sort -u || :
