@@ -7,7 +7,7 @@ covers:
   - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
   - apps/gateway/database/migrations/2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts}.php
   - apps/gateway/app/Http/Middleware/RouteRustFamily.php
-  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/run_steps/fixture.php,database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
+  - spikes/laravel-rust-queue/{src/families/{core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,instance_php_index,instance_php_index_policy,power,run_steps,unregister}.rs,conn_tasks/project/settlement.rs,node_tool/worker_known_hosts_runtime.rs,receipt_plan.rs,tool/**,cluster/**},src/{engine,engine_worker,engine_receipt_bound}.rs,swamp/{instance/{run_steps/fixture.php,complete/default-fixture.php},database/{destroy/{fixture.py,evidence/signed-managed-pair.json},import/evidence/signed-managed-pair.json}}}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -787,6 +787,8 @@ With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker f
 With the Instance Rust socket configured, host registration can bind a Rust worker for a request that only needs to protect a shared `.env`. The Node must advertise metadata-only `file.ensure`. The PHP consumer projects the checked result before acknowledging the delivery.
 
 With `ORBIT_RUST_INSTANCE_SOCKET` set, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Start the private Instance listener with `SPIKE_INSTANCE_SOCKET` set to the same path. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker.
+
+With `instance.php_index` selected in `ORBIT_RUST_RECEIPT_PLANS`, the worker checks the retained seed before the Gateway binds the refresh. It records progress through the fingerprint reads, signed build and snapshot steps. PHP applies the seed result through the existing index refresh settlement.
 
 To retry completion for a prepared clone without a Route, the worker must advertise the R5 plan and open the Gateway's SQLite file. PHP commits the pending start and Instance lock together. Rust commits the checked zero-step outcome, then PHP projects it under the Operation lock and acknowledges delivery after settlement or a scheduled projection retry.
 

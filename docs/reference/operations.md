@@ -186,6 +186,7 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 Two special rules protect data integrity:
 
+- **PHP Index before worker claim:** The Gateway can cancel an admitted Rust refresh before any orders are sent. Once claimed, the worker settles in-flight orders and resumes the admitted units before releasing the Instance hold.
 - **Database fill (`server-database-fill`):** Cancellation waits until the fill step finishes (up to its 600-second limit plus 60-second grace) before forwarding cancel so an orphaned dump cannot keep running on the database server.
 - **Started `tasks.publish` push:** Cancellation keeps the task group held until the push records success or failure.
 
