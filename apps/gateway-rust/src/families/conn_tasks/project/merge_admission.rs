@@ -1,5 +1,6 @@
 //! Public Project merge admission. GitHub evidence is read on the key-holding worker.
 use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use laravel::axum::{
     body::Bytes,
@@ -9,6 +10,7 @@ use laravel::axum::{
 };
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
 
 use crate::activity_http::{
     Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
@@ -21,6 +23,23 @@ use crate::public_http::{
 
 const KIND: &str = "project.pr_merge";
 const COMMAND: &str = "project:pr-merge";
+
+// PHP supplies its absolute cutoff, including time spent waiting on the socket.
+fn admission_deadline(headers: &HeaderMap) -> Instant {
+    let now = Instant::now();
+    let limit = Duration::from_secs(15);
+    let Some(header) = headers.get("x-orbit-merge-deadline-ms") else {
+        return now + limit;
+    };
+    let remaining = header
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+        .and_then(|end| end.duration_since(SystemTime::now()).ok())
+        .unwrap_or_default();
+    now + remaining.min(limit)
+}
 
 #[derive(laravel::db::FromRow)]
 struct Project {
@@ -40,6 +59,7 @@ pub(super) async fn merge(
 ) -> Response {
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
+    let deadline = admission_deadline(&headers);
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, bytes);
         let audit = CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await;
@@ -52,6 +72,7 @@ pub(super) async fn merge(
                 &input.bytes,
                 &request_id,
                 &mut subject,
+                deadline,
             )
             .await
             .unwrap_or_else(|_| {
@@ -89,6 +110,7 @@ async fn admit(
     body: &[u8],
     request_id: &str,
     subject: &mut Option<i64>,
+    deadline: Instant,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
@@ -155,7 +177,7 @@ async fn admit(
     }
     tx.commit().await?;
 
-    let Some(evidence) = credential_admission::send(&credential_admission::Request {
+    let evidence_request = credential_admission::Request {
         request_id: request_id.to_owned(),
         caller: caller.id,
         replay: None,
@@ -164,8 +186,12 @@ async fn admit(
             number,
             head: head.clone(),
         },
-    })
-    .await
+    };
+    if Instant::now() >= deadline {
+        return Ok(unavailable());
+    }
+    let Ok(Some(evidence)) =
+        timeout_at(deadline, credential_admission::send(&evidence_request)).await
     else {
         return Ok(unavailable());
     };
@@ -284,6 +310,11 @@ async fn admit(
         .await?;
     stage_native_start(&mut tx, operation, &state).await?;
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
+    // A worker response or the write lock can arrive after the relay has given up.
+    // Dropping this transaction rolls the Operation and native start back together.
+    if Instant::now() >= deadline {
+        return Ok(unavailable());
+    }
     tx.commit().await?;
     Ok(answer)
 }

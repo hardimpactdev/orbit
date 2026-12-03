@@ -2,13 +2,20 @@
 
 use laravel::db::AnyTransaction;
 
-use super::{caddy::RouteSite, checkout, discover_route_ids};
+use super::{
+    caddy::{RouteSite, WebSocketAttachment},
+    checkout, discover_route_ids,
+};
 use crate::route_engine::invalid;
+
+pub(super) const ELIGIBLE_INSTANCE: &str = "(i.status in ('active','source_resolved') or (i.clone_candidate_id is not null and i.clone_completed_at is null)
+               or (i.status='reserved' and exists (select 1 from instance_runtimes runtime
+                    where runtime.instance_id=i.id and runtime.clone_source_instance_id is not null)))";
 
 #[derive(laravel::db::FromRow)]
 struct CheckoutTarget {
     instance_id: i64,
-    status: String,
+    eligible: i64,
 }
 
 /// Qualify every stored Route before a whole-Node publication. A Node with a Route
@@ -56,7 +63,8 @@ pub(crate) async fn capture_tagged(
                 );
                 continue;
             }
-            _ => {}
+            Some("app") => {}
+            _ => return Err(invalid("caddy.route_catalog_unavailable")),
         }
         let standalone = tx
             .query(
@@ -70,29 +78,51 @@ pub(crate) async fn capture_tagged(
             .bind(node_id)
             .scalar::<i64>()
             .await?;
-        if standalone.is_none() {
-            sites.extend(
-                super::catalog_app::capture(tx, route, node_id)
-                    .await?
-                    .into_iter()
-                    .map(|site| (route, site)),
-            );
-            continue;
-        }
-        let targets = tx.query(
-            "select t.instance_id,i.status from route_targets t join instances i on i.id=t.instance_id
-             where t.route_id=? order by t.position,t.id",
-        ).bind(route).select_as::<CheckoutTarget>().await?;
-        let [target] = targets.as_slice() else {
-            return Err(invalid("caddy.route_catalog_unavailable"));
+        let mut projected = if standalone.is_some() {
+            vec![standalone_site(tx, route).await?]
+        } else {
+            super::catalog_app::capture(tx, route, node_id).await?
         };
-        if !matches!(target.status.as_str(), "active" | "source_resolved") {
-            return Err(invalid("caddy.route_catalog_unavailable"));
+        let binding = websocket(tx, route).await?;
+        for site in &mut projected {
+            site.websocket = binding.clone();
         }
-        let site = checkout::placed(tx, route, target.instance_id)
-            .await?
-            .ok_or_else(|| invalid("caddy.route_catalog_unavailable"))?;
-        sites.push((route, site));
+        sites.extend(projected.into_iter().map(|site| (route, site)));
     }
     Ok(sites)
+}
+
+pub(super) async fn websocket(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+) -> laravel::Result<Option<WebSocketAttachment>> {
+    tx.query("select app.key,app.app_id from websocket_app_targets t join websocket_apps app on app.id=t.websocket_app_id
+        where t.route_id=? order by t.id limit 1")
+        .bind(route).select_one_as::<WebSocketAttachment>().await
+}
+
+async fn standalone_site(tx: &mut AnyTransaction<'_>, route: i64) -> laravel::Result<RouteSite> {
+    let sql = format!(
+            "select t.instance_id,case when {ELIGIBLE_INSTANCE} then 1 else 0 end as eligible from route_targets t join instances i on i.id=t.instance_id
+             where t.route_id=? order by t.position,t.id",
+        );
+    let targets = tx
+        .query(laravel::db::sqlx::AssertSqlSafe(sql))
+        .bind(route)
+        .select_as::<CheckoutTarget>()
+        .await?;
+    let [target] = targets.as_slice() else {
+        return Err(invalid("caddy.route_catalog_unavailable"));
+    };
+    if target.eligible == 0 {
+        return Err(invalid("caddy.route_catalog_unavailable"));
+    }
+    checkout::placed(
+        tx,
+        route,
+        target.instance_id,
+        checkout::WorkloadSite::Instance,
+    )
+    .await?
+    .ok_or_else(|| invalid("caddy.route_catalog_unavailable"))
 }
