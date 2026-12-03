@@ -3,9 +3,7 @@
   "family": "node",
   "operations": {
     "node.add": {
-      "blockers": [
-        "Approved live parity requires equivalent disposable physical macOS peers, or one reset between legs, on preconfigured reachable WireGuard addresses. Both endpoints must present the approved ED25519 SSH host key, with the same existing roleless account already authorizing the Swamp and Gateway public keys. Verify account, tunnel configuration and WireGuard keys independently before and after each leg."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -13,7 +11,7 @@
         "brief_path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add-review.md",
         "path": "spikes/laravel-rust-queue/cluster-tool-node-design/node-add.mmd",
         "revision": "R2",
-        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners.",
+        "scope_notes": "Queued enrollment of an existing roleless WireGuard macOS peer with identical bootstrap and managed accounts. Linux, container placement, synchronous recovery and automatic known-hosts publication retain their separate owners. [Nick accepted passing synthetic Darwin paired Swamp proof (2ab3483d-5fc5-423f-a770-6f99543a451d) + Claude Opus 5.5 code approval on 2026-12-03 due to physical macOS hardware gating.]",
         "status": "approved"
       },
       "family": "node",
@@ -29,7 +27,7 @@
         "uses_orbit_nats": false
       },
       "kind": "node.add",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "node-wave3-paired-ssh-fixture",
@@ -717,5 +715,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:50:26Z"
+  "updated_at": "2026-12-03T07:05:51Z"
 }
