@@ -30,12 +30,17 @@
     group: root
     mode: "0644"
 # The snapshot service answers 503 now and then, and the error mode makes one failed index fatal: the module tries again.
-# The read runs as an async job of `apt_call_seconds`, which the Node enforces: when the job passes its bound (a hung fetch) the Node
-# kills it with every apt child that holds the dpkg lock. The phase's own `timeout` ends only Ansible on the controller and leaves the
-# remote apt running. A killed read fails the phase with its own error.
+# The read runs as an async job capped at `apt_call_seconds` and the remaining phase budget, which the Node enforces: when a
+# hung fetch passes its bound, the Node kills it and its apt children without touching dpkg. The phase's own `timeout` ends
+# only Ansible on the controller and leaves remote apt running. A killed read fails the phase with its own error.
+- name: Compute the budget for reading the package indexes
+  ansible.builtin.import_tasks: node-converge-apt-budget.yml
 - name: Read the package indexes
   ansible.builtin.apt: { update_cache: true, update_cache_retries: 12, update_cache_retry_max_delay: 30 }
   environment: "{{ apt_environment }}"
-  async: "{{ apt_call_seconds }}"
-  poll: 5
+  async: "{{ apt_call_budget | int }}"
+  poll: "{{ apt_poll_seconds | int }}"
   changed_when: false
+- name: Record that apt is configured for this phase
+  ansible.builtin.set_fact:
+    apt_configured: true

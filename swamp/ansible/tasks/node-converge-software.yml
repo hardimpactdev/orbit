@@ -1,5 +1,9 @@
 ---
 # Each phase is a separate invocation; input's facts are not an implicit cache for software.
+- name: Record the software phase apt deadline
+  when: apt_phase_deadline is not defined
+  ansible.builtin.set_fact:
+    apt_phase_deadline: "{{ now().timestamp() + (software_phase_seconds | int) - (apt_phase_reserve_seconds | int) }}"
 - name: Read the package platform
   ansible.builtin.setup: { gather_subset: [min], filter: [ansible_distribution_release] }
 - name: Select only admitted software and manager prerequisites

@@ -37,11 +37,18 @@
     vp_home: /opt/orbit/vite-plus
     vp_runtime_package: "{{ vp_home }}/recipe/vp-runtime-{{ recipe.tools.vp.lock_sha256 }}/node_modules/vite-plus/package.json"
     apt_directory: /var/tmp/orbit-converge-apt
-    # The software phase ends at 900 s (workflow-operation-node-converge-direct.yaml). One apt call is bounded on the Node at
-    # `apt_call_seconds`, and a failed call waits `apt_delay` for its next of `apt_retries`: 3 x (200 + 30) s leaves the phase its end.
-    apt_retries: 3
+    dpkg_updates_directory: /var/lib/dpkg/updates
+    # The software phase ends at 900 s (workflow-operation-node-converge-direct.yaml). Bounded apt retrieval shares one
+    # deadline (`software_phase_seconds - apt_phase_reserve_seconds` from phase start): each async retrieval call is capped
+    # at `apt_call_seconds` and the remaining budget, and `apt_retries` (2 retries = 3 attempts in Ansible) stops early when
+    # another `apt_delay + apt_call_budget + apt_poll_seconds` would cross that deadline. Local unpack and configuration run
+    # with `--no-download` outside the retrieval timeout.
+    software_phase_seconds: 900
+    apt_phase_reserve_seconds: 100
+    apt_retries: 2
     apt_delay: 30
     apt_call_seconds: 200
+    apt_poll_seconds: 5
     apt_environment: { APT_CONFIG: /var/tmp/orbit-converge-apt/apt.conf, DEBIAN_FRONTEND: noninteractive, NEEDRESTART_MODE: l }
   handlers:
     - name: Reload units

@@ -1,0 +1,17 @@
+---
+# Compute how many seconds this bounded apt retrieval call may run without crossing `apt_phase_deadline`, leaving room for async polling.
+- name: Record the software phase apt deadline if absent
+  when: apt_phase_deadline is not defined
+  ansible.builtin.set_fact:
+    apt_phase_deadline: "{{ now().timestamp() + (software_phase_seconds | int) - (apt_phase_reserve_seconds | int) }}"
+- name: Compute the remaining apt call budget
+  ansible.builtin.set_fact:
+    apt_call_budget: >-
+      {{ [apt_call_seconds | int, ((apt_phase_deadline | float) - now().timestamp() - (apt_poll_seconds | int)) | int] | min }}
+- name: Require remaining software phase budget before starting apt
+  ansible.builtin.assert:
+    that: apt_call_budget | int > 0
+    fail_msg: >-
+      Software phase apt budget exhausted ({{ ((apt_phase_deadline | float) - now().timestamp()) | round(1) }} s left before the
+      {{ software_phase_seconds }} s phase bound with {{ apt_phase_reserve_seconds }} s reserve).
+    quiet: true

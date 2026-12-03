@@ -41,9 +41,11 @@ cases = [
   "the executor plan check rejects an invalid plan with its error code without writes",
   "an automatic converge leaves a newer selected CLI to fleet delivery",
   "a hand converge selects the recorded CLI release",
+  "bounded apt downloads cap attempts and async time to the remaining software phase budget",
+  "an interrupted dpkg configuration is recovered before apt runs so the next converge succeeds",
 ]
 file = "swamp/tests/node_converge_ansible_test.ts"
-cost = 135 # ESTIMATE: 3s for the Homebrew prefix rule case (about 1s locally x 2.1), previous 132s: previous 106s plus 17s for the privileged refresh case and the added literal round-trip and eligibility cases (about 8s locally x 2.1), plus 9s for the binary-key verification case (about 4s locally x 2.1).
+cost = 200 # ESTIMATE: previous 135s plus 65s for the bounded apt download budget and interrupted dpkg recovery cases (about 31s locally x 2.1).
 inputs = [
   "apps/gateway/resources/machine-software/core.yaml",
   "bin/swamp-shape-gate",
@@ -56,6 +58,8 @@ inputs = [
   "swamp/ansible/shape-gate-requirements.txt",
   "swamp/ansible/swamp-worker-renewal.yml",
   "swamp/ansible/tasks/node-converge-apt.yml",
+  "swamp/ansible/tasks/node-converge-apt-budget.yml",
+  "swamp/ansible/tasks/node-converge-apt-config.yml",
   "swamp/ansible/tasks/node-converge-base.yml",
   "swamp/ansible/tasks/node-converge-role.yml",
   "swamp/ansible/tasks/node-converge-software.yml",
