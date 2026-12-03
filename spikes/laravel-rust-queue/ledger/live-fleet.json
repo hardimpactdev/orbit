@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:15:46Z",
+  "updated_at": "2026-12-03T03:21:02Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,24 +8,24 @@
     "implemented_operations": 121,
     "proven_operations": 119,
     "passed_swamp_baselines": 122,
-    "active_instances": 5,
-    "running_subagents": 2,
-    "in_progress_families_count": 3,
-    "in_progress_operations_count": 6,
-    "reviewed_families_approved": 18
+    "active_instances": 4,
+    "running_subagents": 1,
+    "in_progress_families_count": 2,
+    "in_progress_operations_count": 5,
+    "reviewed_families_approved": 19
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "ffa5e28948",
+      "head_sha": "32a57bea8c",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "21%",
+      "root_disk_pct": "19%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "firewall",
@@ -36,27 +36,11 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [
-        "vault"
-      ],
-      "active_operations": [
-        "vault.sync"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:provider-continuation:message:provider-continuation:18ed9fd4dbf24697-0",
-          "title": "Vault settlement and sync remediation re-review",
-          "status": "running",
-          "families": [
-            "vault"
-          ],
-          "operations": [
-            "vault.sync"
-          ]
-        }
-      ],
-      "completed_subagents_count": 5,
-      "summary": "c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f) produced no verdict. When I opened the thread, Conn showed a subsequent run in progress. I left the approval ledger untouched. Vault\u2019s 3/3 paired proof evidence remains committed at `ffa5e28948`."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 6,
+      "summary": "c`. Both blockers are closed, and the ledger retains the two non-blocking follow-ups.  I narrowed the reviewer\u2019s branch-wide claim to Vault code. The AI Router TCP primitive and its executor registration changed before the proof pin. The working tree is clean."
     },
     {
       "name": "mig-tasks-sabre",
@@ -109,13 +93,13 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "fb0365a0bb",
+      "head_sha": "d8f43d8ec9",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "32%",
+      "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
@@ -132,7 +116,7 @@
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "662cbc45d0",
+      "head_sha": "ba4b1c9d57",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
@@ -149,7 +133,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "ream, dispatched Start to the Rust worker, and completed the stopped-guest checks and boot. It then hit a fixture issue at the firewall read: the minimal guest lacked a usable nftables runtime. I\u2019ve staged it and added a pre-admission check for the executable."
+      "summary": "r removal. The absent inner socket exposed a second issue: the planner\u2019s readiness read could outlast NATS\u2019s four-second reply window. I\u2019ve changed Start to use short reads within its existing readiness deadline and will verify that it settles at the boundary."
     },
     {
       "name": "mig-instance-provision",
@@ -161,7 +145,7 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "25%",
+      "root_disk_pct": "24%",
       "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
@@ -172,7 +156,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "letion Operation, and zero leftovers. The revised Rust replay is queued. Migrate\u2019s Gateway settlement now has tests for both cutover and recovery, each requiring the corresponding signed receipts before it updates placement or releases the runtime reservation."
+      "summary": " and completed checkout and environment merge. Its Conn health check was blocked by the guest\u2019s UID-based firewall rule. The agent added a bounded loopback probe that runs as the admitted guest account, verified it in focused tests, and started a fresh replay."
     },
     {
       "name": "mig-conn-shark",
@@ -208,7 +192,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
@@ -262,7 +246,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:15:46Z"
+      "updated_at": "2026-12-03T03:21:02Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -270,15 +254,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:15:46Z"
-    },
-    "vault": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Vault settlement and sync remediation re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T03:15:46Z"
+      "updated_at": "2026-12-03T03:21:02Z"
     }
   },
   "in_progress_operations": {
@@ -316,15 +292,6 @@
       "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "vault.sync": {
-      "instance": "mig-core-ops-sabre",
-      "family": "vault",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Vault settlement and sync remediation re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T03:15:46Z"
     }
   },
   "family_reviews": {
@@ -679,51 +646,23 @@
     "vault": {
       "schema_version": 1,
       "family": "vault",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-02T22:38:36Z",
-      "commit": "5f67d6b8cd83463beb531e522fc75de0b6ab0ae2",
-      "blocking_findings": [
-        {
-          "id": "vault-unsettleable-issued-effect",
-          "operations": [
-            "vault.setup",
-            "vault.sync"
-          ],
-          "path": "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
-          "symbols": [
-            "setup",
-            "sync",
-            "sync_edit",
-            "sync_delete",
-            "Run::finish",
-            "advance_one"
-          ],
-          "defect": "A write issued to Vaultwarden that fails (5xx, or the 8s CLI timeout before send) stays 'issued' forever: readback shows no change, every redelivery returns Pending without re-running or failing it, and finish/cancel/deadline refuse to settle while any write is unconfirmed. The Operation never finishes and holds vault:{gateway}, so all later setup/sync/teardown requests return 409 vault.sync_busy. Stock PHP fails and releases the lock.",
-          "required_fix": "Settle a write as not applied when a fresh scoped readback proves it (create marker absent, or item still at the recorded revision), then retry once or fail with a typed code. After the deadline or a cancel request, return the stock timeout/cancel outcome once every issued write is proven applied or not applied. Add unit tests and a Swamp failure case."
-        },
-        {
-          "id": "vault-sync-adoption-and-recreate-parity",
-          "operations": [
-            "vault.sync"
-          ],
-          "path": "spikes/laravel-rust-queue/src/families/core_ops/vault_worker.rs",
-          "symbols": [
-            "sync_edit",
-            "sync_record"
-          ],
-          "defect": "Breaks the approved R1 chart and stock planSync: a ledger item trashed or purged while still wanted fails with vault.cipher_missing every run, where stock deletes the trashed copy and creates it again; a marker match with no ledger row and different content (keep-items teardown, new setup, credential change), or a trashed marker match, fails with vault.effect_ambiguous, where stock adopts and edits or creates. SyncVaultAction sends these shapes to Rust with no PHP fallback.",
-          "required_fix": "Copy the stock delete-then-create, create-when-missing and unique in-scope marker adoption behaviour, or send these inventory shapes to PHP; add paired Swamp cases for both."
-        }
-      ],
+      "reviewed_at": "2026-12-03T03:16:33Z",
+      "commit": "ffa5e28948cd6f0b13f83c549e49ad657513bd98",
+      "blocking_findings": [],
       "notes": [
-        "Paired setup/sync evidence pins candidate 3d603887; the later 167f707359 SyncVaultAction ledger mapping is harmless (VaultItem has no casts) but the evidence should be re-pinned.",
-        "Teardown evidence (15:28Z) predates later merges into shared Rust routing and notice modules; re-run at the current head.",
-        "Per-command CLI timeout is 8s against 60s per stock step; slow bw sync/login fails more often than in stock.",
-        "LedgerItem::find refuses shared or moved items on the edit path too, where stock refuses only on delete and creates a new item when the cipher left the collection; rare edge case.",
-        "Secrets: no credential, session or token exposure found in code, error responses or committed evidence; keep-items retention admission matches stock status codes, error codes and replay."
+        "vault-unsettleable-issued-effect is closed. A definitive negative readback now writes a durable not_applied phase: no new marker after an issued create, an unchanged revision after an issued edit or delete, or the setup probe still present after delete. The worker treats not_applied as settled. The PHP receipt projection accepts it only for failed or cancelled runs, so the Gateway fence and snapshot are released. A cancel or deadline code takes precedence over vault.setup_failed and vault.sync_failed. A readback that itself fails still stays pending, because the outcome is genuinely unknown.",
+        "vault-sync-adoption-and-recreate-parity is closed. A trashed recorded cipher is permanently deleted and then recreated. A missing recorded cipher is recreated, and same-source copies present before the write are excluded from create detection. With no ledger, a live in-scope marker is adopted and force-edited. This matches the stock planSync tests.",
+        "Vault product code is unchanged from remediation commit 35b3b6870f through the reviewed commit. The branch also added an AI Router TCP primitive and its executor registration before the proof pin. The range 33c517d68e..ffa5e28948 changes only evidence and the ledger.",
+        "Paired Swamp run de1439d8-1764-4880-824e-08dbadc4e405 tested setup and sync, with stock Gateway at e39758c985 and the candidate at 33c517d68e. Both owners passed create, edit, trashed-cipher replacement, kept-marker adoption and delete. In the Rust leg, each injected CLI create refusal settled as not_applied, left the inventory unchanged and released the fence. Cleanup reported zero leftovers.",
+        "Teardown run 64d86795-8074-4077-871b-88e8e766fa62 used the same candidate commit and binary hash and matched stock on admission, replay, key conflict, terminal receipt and notices. Zero leftovers.",
+        "The candidate sha256 c40bf7c67caa1b97840967b316e5109116bb80709abfc555a52278b44cea37b5 matches the worker binary on disk, built 2026-12-03T02:50:30Z. A re-review check found no Vault fixture folders or processes left on nested-gateway.",
+        "Tests: cargo test --locked vault passed 10 of 10. VaultRustSetupCustodyTest passed 3 of 3 (succeeded, failed and cancelled).",
+        "Follow-up, not blocking: with no ledger row, Rust refuses vault.effect_ambiguous for several live markers, vault.item_shared for a marker in another collection, and refuses a non-secure-note marker. Stock adopts the first match in each case. The refusal changes nothing and the scope is one Database item, so it does not block, but it is a parity difference worth recording.",
+        "Follow-up, not blocking: an issued edit or delete whose revision changes for another reason stays pending. This is a rare interleaving, and the Rust unit tests cover the helpers while the Swamp proof covers the end-to-end not_applied path."
       ],
-      "branch": "feat/gateway-rust-migration"
+      "branch": "migration/core-ops"
     },
     "websocket": {
       "schema_version": 1,
