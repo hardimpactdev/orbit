@@ -45,7 +45,9 @@ final readonly class ContainerSchedulePower
             return false;
         }
         if (Operation::query()->where('target_type', 'instance')->where('target_id', $operation->target_id)
-            ->whereIn('kind', ['instance.wake', 'instance.start'])->where('id', '>', $sleep->id)
+            ->where(fn ($query) => $query->whereIn('kind', ['instance.wake', 'instance.start'])
+                ->orWhere(fn ($deploy) => $deploy->where('kind', 'instance.deploy')->whereNotNull('state->container_schedule_rearm')))
+            ->where('id', '>', $sleep->id)
             ->where('status', OperationStatus::Succeeded)->exists()) {
             return false;
         }

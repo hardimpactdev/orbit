@@ -13,11 +13,13 @@ use App\Domain\Instances\VpEnvironment\InstanceVpEnvironmentMaterial;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Operations\DirectOperationTimeout;
 use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\NativeOperationProjection;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Tools\VpEnvironment;
 use App\Infrastructure\Swamp\SwampLockTimeout;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
@@ -28,7 +30,7 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Records bounded native facts. All sequencing, runtime checks and effects belong to Swamp. */
-final readonly class InstanceDeployProjection implements DirectOperationProjection, DirectOperationStartRefusal, DirectOperationTimeout, DirectOperationWorkflowChoice, DirectOperationWorkflowInput, NativeOperationProjection
+final readonly class InstanceDeployProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationStartRefusal, DirectOperationTimeout, DirectOperationWorkflowChoice, DirectOperationWorkflowInput, NativeOperationProjection
 {
     public const string LockTimeoutCode = 'instance.deploy_lock_timeout';
 
@@ -85,6 +87,10 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
 
         return DB::transaction(function () use ($operation, $data): Operation {
             $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (isset($locked->state['container_schedule_rearm'])) {
+                return $locked;
+            }
+            $this->direct->assertRun($locked, ValidatedData::string($data['run_id']));
             $instance = Instance::query()->with(['node', 'project'])->findOrFail($locked->target_id);
             $terminal = $locked->status->terminal();
             $status = ValidatedData::string($data['status']);
@@ -165,7 +171,10 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
                     $facts['processes_removed'] = $locked->result['processes_removed'];
                 }
             }
-            $projected = $this->direct->project($locked, $data, $status === 'running' ? [] : $facts);
+            $rearming = $status === 'succeeded' && ($payload['started'] ?? false) === true
+                && ValidatedData::object($locked->input['deployment'])['variant'] === 'container'
+                && app(ContainerSchedulePower::class)->continueBoot($locked, $facts);
+            $projected = $rearming ? $locked : $this->direct->project($locked, $data, $status === 'running' ? [] : $facts);
             if ($terminal || $status === 'running') {
                 return $projected;
             }
@@ -230,9 +239,34 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
             [$steps, $run] = $variant === 'container' && $projected->started_at !== null && $projected->finished_at !== null
                 ? [ContainerDeployOutcome::stepEvents($data, is_array($admitted['steps'] ?? null) ? $admitted['steps'] : []), [$projected->started_at, $projected->finished_at]]
                 : [[], null];
-            $this->history->recordNative($row, $status, ValidatedData::nullableString($data['error_code'] ?? null), $facts, $steps, $run);
+            if ($rearming) {
+                $locked->update(['state' => [...($locked->state ?? []), 'container_schedule_deploy_steps' => ContainerDeployOutcome::stepEvents($data, is_array($admitted['steps'] ?? null) ? $admitted['steps'] : [])]]);
+            } else {
+                $this->history->recordNative($row, $status, ValidatedData::nullableString($data['error_code'] ?? null), $facts, $steps, $run);
+            }
 
             return $projected;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $ended = app(ContainerSchedulePower::class)->settleBoot($operation);
+            if ($ended === null) {
+                return;
+            }
+            $facts = ValidatedData::object($ended->result);
+            $row = InstanceDeployment::query()->where('instance_id', $ended->target_id)->findOrFail(ValidatedData::integer($facts['deployment_id']));
+            $steps = [];
+            $events = $ended->state['container_schedule_deploy_steps'] ?? [];
+            foreach (is_array($events) ? $events : [] as $event) {
+                $event = ValidatedData::object($event);
+                $steps[] = ['name' => ValidatedData::string($event['name']),
+                    'phase' => DeploymentProgressPhase::from(ValidatedData::string($event['phase'])),
+                    'status' => ValidatedData::string($event['status'])];
+            }
+            $this->history->recordNative($row, $ended->status->value, $ended->error_code, $facts, $steps);
         });
     }
 

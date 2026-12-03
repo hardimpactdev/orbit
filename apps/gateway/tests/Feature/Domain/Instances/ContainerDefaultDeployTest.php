@@ -40,6 +40,7 @@ use App\Domain\SourceControl\GitRepositoryIdentity;
 use App\Infrastructure\Activity\CommandActivityInputSanitizer;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Executor\ExecutorReply;
 use App\Infrastructure\Executor\ExecutorResultQueue;
@@ -64,6 +65,7 @@ use App\Models\ProcessDefinition;
 use App\Models\Project;
 use App\Models\ProjectDevelopmentDeployStep;
 use App\Models\Route;
+use App\Models\Schedule;
 use App\Support\ValidatedData;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -452,6 +454,36 @@ it('records on each retake whether the seed is composable, as the seed writer re
         ->and($retake(['seed_manifest' => false, 'app_account_converted' => true]))->toBeFalse()
         // A retake whose writer reports nothing leaves the new seed unknown, not the old seed's fact.
         ->and($retake([]))->toBeNull();
+});
+
+it('re-arms enabled container timers when deployment starts a quiesced guest', function (): void {
+    $instance = deployDefault(container: true);
+    Schedule::query()->create([
+        'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+        'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60, 'status' => 'active',
+        'trigger' => 'container', 'name' => 'timer', 'desired_timer_state' => 'enabled',
+    ]);
+    Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+        'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'stopped']]);
+    $deploy = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id,
+        'input' => ['deployment' => app(InstanceDeploymentIntent::class)->snapshot($instance)], 'state' => ['swamp_run_id' => 'run-1']]);
+    $result = app(InstanceDeployProjection::class)->apply($deploy, [
+        'status' => 'succeeded', 'run_id' => 'run-1', 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['steps' => ['Read the container result' => ['stdout' => json_encode(['commit' => str_repeat('c', 40)], JSON_THROW_ON_ERROR)]],
+            'summary' => ['failed_steps' => []]],
+    ]);
+    $state = $result->state;
+    expect($result->status)->toBe(OperationStatus::Running)
+        ->and(array_keys($state['engine']['receipt_plan']['steps']))->toBe(['check-running', 'timer-0']);
+    $state['engine']['finished_ms'] = now()->getTimestampMs();
+    $state['engine']['receipt_outcome'] = ['status' => 'failed'];
+    $result->update(['state' => $state]);
+    app(RustReceiptSettlement::class)->apply($result->id);
+    expect($result->refresh()->error_code)->toBe('schedule.activation_failed')
+        ->and($result->lock_key)->toBeNull()
+        ->and($instance->deployments()->latest('id')->firstOrFail()->status)->toBe('failed');
 });
 
 it('records the seed commit and a running container after a deployment passes, and leaves the checkout seed alone', function (): void {

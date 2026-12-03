@@ -98,7 +98,7 @@ pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_jso
 }
 
 pub(crate) fn container_schedule_rearm_plan(kind: &str, state: &serde_json::Value) -> bool {
-    matches!(kind, "instance.wake" | "instance.start")
+    matches!(kind, "instance.wake" | "instance.start" | "instance.deploy")
         && state["container_schedule_rearm"].is_object()
         && state["engine"]["receipt_plan"]["kind"] == kind
 }
@@ -139,7 +139,7 @@ mod container_schedule_dispatch_tests {
 
     #[test]
     fn a_completed_native_boot_routes_only_its_bound_rearm_to_the_container_handler() {
-        for kind in ["instance.wake", "instance.start"] {
+        for kind in ["instance.wake", "instance.start", "instance.deploy"] {
             let mut state = json!({"engine": {"receipt_plan": {"kind": kind}}});
             assert!(!container_schedule_rearm_plan(kind, &state));
             state["container_schedule_rearm"] = json!({"power_state":"running"});
