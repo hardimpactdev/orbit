@@ -22,6 +22,9 @@ if [[ $phase == hold ]]; then
     chmod 644 "$base/hosts"
     mount --bind "$base/hosts" /etc/hosts
     /usr/bin/python3 "$base/ssh-relay.py" inner "$base" 22 >"$base/ssh-inner.log" 2>&1 &
+    if [[ -f $base/bus-port ]]; then
+        runuser -u orbit -- /usr/bin/python3 "$base/node-bus" inner "$base" 4222 >"$base/bus-inner.log" 2>&1 &
+    fi
     exec runuser -u orbit -- "$base/default-runtime" "$base" services
 fi
 
@@ -60,12 +63,37 @@ ORBIT_SWAMP_READ_TOKEN=$ORBIT_SWAMP_RUN_TOKEN
 cd "$base/source/apps/gateway"
 fixture_php() { php "$base/default-fixture.php" "$base" "$@"; }
 api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "$@"; }
+if [[ -f $base/bus-port ]]; then
+    if [[ $phase == services ]]; then
+        touch "$base/gateway.sqlite"
+        fixture_php bus-keys
+    fi
+    export ORBIT_ENGINE_KINDS=instance.create
+    export ORBIT_NATS_SEED ORBIT_EXECUTOR_SIGNING_KEY
+    ORBIT_NATS_SEED=$(cat "$base/nats-seed")
+    ORBIT_EXECUTOR_SIGNING_KEY=$(cat "$base/signing")
+fi
 
 if [[ $phase == services ]]; then
     echo database >"$base/stage"
     touch "$base/gateway.sqlite"
     php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
     fixture_php seed >"$base/seed.log" 2>&1
+    if [[ -f $base/bus-port ]]; then
+        fixture_php bus-config
+        "$base/nats-server" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+        for _ in {1..100}; do
+            if grep -Fq 'Server is ready' "$base/nats.log"; then break; fi
+            sleep .25
+        done
+        grep -Fq 'Server is ready' "$base/nats.log"
+        php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+        for _ in {1..100}; do
+            if grep -Fq 'consuming receipts and engine events' "$base/consumer.log"; then break; fi
+            sleep .25
+        done
+        grep -Fq 'consuming receipts and engine events' "$base/consumer.log"
+    fi
     echo source >"$base/stage"
     "$base/git-origin" serve "$placement/origin" --port "$(cat "$base/origin-port")" >"$base/origin.log" 2>&1 &
     php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
@@ -125,6 +153,7 @@ elif [[ $phase == deploy ]]; then
         "http://127.0.0.1:18431/api/v1/instances/$iid/deploy" >"$base/deploy-admitted.json"
     ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.deploy"; print(d["id"])' <"$base/deploy-admitted.json")
 else
+    fixture_php capabilities
     project=$(field project_id <"$base/admitted.json")
     iid=$(( $(cat "$base/high-id") + 1 ))
     [[ $project =~ ^[1-9][0-9]*$ ]]

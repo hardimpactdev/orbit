@@ -19,6 +19,27 @@ install -d -m 755 /etc/orbit/agent
 install -m 644 "$base/gateway-ca.pem" /etc/orbit/agent/ca.pem
 printf '%s\n' "${base##*worker-}" > /var/lib/orbit/complete-worker
 test -d /run/sshd
+if [[ -f $base/bus-port ]]; then
+    read -r bus_port <"$base/bus-port"
+    [[ $bus_port =~ ^[0-9]{5}$ ]]
+    mkdir "$base/run"
+    mount --bind "$base/run" /run
+    mkdir /run/sshd
+    install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
+    printf '2\n' > /etc/orbit/executor/node
+    printf 'host\nincus\ninstance\n' > /etc/orbit/executor/enabled
+    printf '{"url":"nats://10.45.0.1:%s"}\n' "$bus_port" > /etc/orbit/executor/nats.json
+    (
+        for _ in {1..600}; do
+            if [[ -s $base/signing.pub ]]; then
+                install -m 644 "$base/signing.pub" /etc/orbit/executor/gateway.pub
+                exec /usr/local/bin/orbit-agent execute serve
+            fi
+            sleep .25
+        done
+        exit 1
+    ) >"$base/executor.log" 2>&1 &
+fi
 if [[ -f $base/origin-port ]]; then
     read -r origin_port <"$base/origin-port"
     [[ $origin_port =~ ^[0-9]{5}$ ]]

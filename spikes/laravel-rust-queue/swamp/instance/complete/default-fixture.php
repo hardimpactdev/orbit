@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Infrastructure\Engine\EngineBus;
+use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
@@ -60,6 +63,30 @@ if ($action === 'state') {
     echo json_encode(['status' => $operation->status->value, 'error_code' => $operation->error_code,
         'run_id' => $operation->state['swamp_run_id'] ?? null, 'failed_step' => $operation->failed_step], JSON_THROW_ON_ERROR);
     exit;
+}
+
+if ($action === 'bus-keys') {
+    $keys = sodium_crypto_sign_keypair();
+    file_put_contents($base.'/signing', base64_encode(sodium_crypto_sign_secretkey($keys)));
+    file_put_contents($base.'/signing.pub', base64_encode(sodium_crypto_sign_publickey($keys))."\n");
+    file_put_contents($base.'/nats-seed', NatsCredentials::newSeed());
+    exit;
+}
+
+if ($action === 'bus-config') {
+    $config = GatewayBus::config();
+    if ($config === null) {
+        exit(3);
+    }
+    file_put_contents($base.'/nats.conf', str_replace('/var/lib/nats', $base.'/jetstream', $config));
+    file_put_contents($base.'/nats-worker', GatewayBus::gatewaySeed());
+    exit;
+}
+
+if ($action === 'capabilities') {
+    $required = ['instance.clone', 'instance.fetch_branch', 'instance.prepare', 'instance.start',
+        'instance.checkout', 'instance.t3', 'instance.stop'];
+    exit(array_diff($required, app(EngineBus::class)->nodeActions(2)) === [] ? 0 : 3);
 }
 
 if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {
