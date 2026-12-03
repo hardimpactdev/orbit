@@ -145,10 +145,10 @@ case "$phase" in
                     else .name == "Build the release" or .status != "failed" end))' "$base/native-history.json" >/dev/null
         fi
         rollback="/gateway/releases/${live:0:12}/rollback"
-        probe 03 127.0.0.5 403 peer.identity_unknown gateway:release:deploy /gateway/releases '{}'
-        probe 04 127.0.0.2 403 peer.identity_unknown gateway:release:deploy /gateway/releases '{}'
-        probe 05 127.0.0.3 403 node_access.required gateway:release:deploy /gateway/releases '{}'
-        probe 06 192.0.2.1 422 validation.failed gateway:release:deploy /gateway/releases '{}'
+        probe 03 127.0.0.5 403 peer.identity_unknown gateway:release:rollback "$rollback" '{}'
+        probe 04 127.0.0.2 403 peer.identity_unknown gateway:release:rollback "$rollback" '{}'
+        probe 05 127.0.0.3 403 node_access.required gateway:release:rollback "$rollback" '{}'
+        probe 06 192.0.2.1 422 validation.failed gateway:release:rollback "$rollback" '{"unexpected":true}'
         probe 07 192.0.2.1 422 gateway.release_already_current gateway:release:rollback "$rollback" '{}'
         probe 08 192.0.2.1 422 gateway.release_already_current gateway:release:rollback "$rollback" '{}'
         if [[ $owner == rust ]]; then

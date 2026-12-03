@@ -28,7 +28,7 @@ Watch the age of queued and running rows by recorded owner, lock release, pendin
 
 ### Gateway release admission
 
-The `gateway` switch selects release deploy and rollback. Rust checks the caller and release intent. The private Rust worker invokes the Gateway PHP provider for agent delivery and GitHub Actions facts. The public listener receives the resulting release facts over the worker socket. Both routes use the release fence to admit one active release and evaluate repeated requests against current release state.
+The `gateway` switch selects release rollback. Deploy remains on PHP pending a successful paired deploy on the staging ZFS Gateway with a prepared candidate and release bridge. Both routes use the release fence to admit one active release and evaluate repeated requests against current release state.
 
 ### Bodyless executor proof
 

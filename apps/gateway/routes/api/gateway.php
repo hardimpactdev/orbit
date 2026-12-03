@@ -31,7 +31,6 @@ Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class])
     ->prefix('gateway')->group(function (): void {
         Route::get('releases', [GatewayReleasesController::class, 'index'])->name('gateway:release:list');
         Route::post('releases', [GatewayReleasesController::class, 'store'])
-            ->middleware(RouteRustFamily::class.':gateway')
             ->name('gateway:release:deploy');
         Route::get('releases/{release}', [GatewayReleasesController::class, 'show'])
             ->where('release', '[0-9a-f]{1,40}')

@@ -59,7 +59,6 @@ final readonly class RouteRustFamily
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
 
-            'gateway:release:deploy' => ['gateway', 'gateway.release'],
             'gateway:release:rollback' => ['gateway', 'gateway.release'],
 
             'fleet:peer-dns:reconcile' => ['fleet', 'fleet.peer_dns'],

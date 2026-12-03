@@ -224,8 +224,8 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/gateway/releases` | gateway | Forward configured; ordinary PHP orchestration | Pinned artifact, role, release inventory and topology | Rust release worker slices. No public admission | L |
-| `POST /api/v1/gateway/releases/{release}/rollback` | gateway | Forward configured; PHP retained-release opt-in | Retained SHA, release inventory, rollback and health policy | Rust retained rollback plan | L |
+| `POST /api/v1/gateway/releases` | gateway | PHP admission | Pinned artifact, role, release inventory and topology | Rust handler staged. Switch after successful paired deploy on the staging ZFS Gateway with a prepared candidate and release bridge | L |
+| `POST /api/v1/gateway/releases/{release}/rollback` | gateway | Public pass-through when gateway is enabled | Retained SHA, release inventory, rollback and health policy | Paired HTTP and MCP retained rollback proof | L |
 
 ### Fleet worker-backed endpoints
 
