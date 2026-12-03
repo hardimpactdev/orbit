@@ -25,7 +25,7 @@ Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
 ])->group(function (): void {
-    Route::get('tasks/status', [TasksController::class, 'status'])->middleware(RouteRustFamily::class.':tasks')->name('task:status');
+    Route::get('tasks/status', [TasksController::class, 'status'])->name('task:status');
     Route::middleware(RequireEnabledExtension::class.':tasks')->group(function (): void {
         Route::get('tasks/{task}/swamp-runs', [TaskSwampRunsController::class, 'show'])
             ->whereNumber('task')->withoutMiddleware(RecordCommandActivity::class)->middleware(RequireTaskLevel::class.':parent')->name('task:swamp-runs');
@@ -37,19 +37,19 @@ Route::middleware([
             ->whereNumber('task')->whereNumber('session')->middleware(RequireTaskLevel::class.':parent')->name('task:agent:show');
         Route::get('tasks/{task}/agents/{session}/stream', [AgentThreadsController::class, 'stream'])
             ->whereNumber('task')->whereNumber('session')->withoutMiddleware(RecordCommandActivity::class)->middleware(RequireTaskLevel::class.':parent')->name('task:agent:stream');
-        Route::get('tasks', [TaskGroupsController::class, 'index'])->middleware(RouteRustFamily::class.':tasks')->name('task:list');
+        Route::get('tasks', [TaskGroupsController::class, 'index'])->name('task:list');
         Route::get('task-insights', [TaskInsightsController::class, 'show'])->name('task:insights');
         Route::get('task-questions', [TaskQuestionsController::class, 'index'])->name('task:question:list');
         Route::post('task-questions/{question}/close', [TaskQuestionsController::class, 'close'])
             ->whereNumber('question')
             ->name('task:question:close');
-        Route::post('tasks', [TaskGroupsController::class, 'store'])->middleware(RouteRustFamily::class.':tasks')->name('task:create');
+        Route::post('tasks', [TaskGroupsController::class, 'store'])->name('task:create');
         Route::get('tasks/{task}', [TaskGroupsController::class, 'show'])
             ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:show');
+            ->name('task:show');
         Route::patch('tasks/{task}', [TaskGroupsController::class, 'update'])
             ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:update');
+            ->name('task:update');
         Route::delete('tasks/{task}', [TaskGroupsController::class, 'destroyTask'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':child')->name('task:destroy');
         Route::post('tasks/{task}/check/cancel', [TaskGroupsController::class, 'cancelCheck'])

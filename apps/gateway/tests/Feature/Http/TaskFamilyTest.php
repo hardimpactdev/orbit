@@ -52,6 +52,18 @@ it('creates either level through the collection and inherits the parent project'
     expect(Operation::query()->count())->toBe(0);
 });
 
+it('serves task reads and metadata writes in PHP with Rust Tasks enabled', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/backend.sock']);
+
+    $this->getJson('/api/v1/tasks/status')->assertOk();
+    $this->getJson('/api/v1/tasks')->assertOk();
+    $this->getJson('/api/v1/tasks/'.$this->parent->id)->assertOk()->assertJsonPath('data.id', $this->parent->id);
+    $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'New task', 'brief' => 'Brief'])->assertCreated();
+    $this->patchJson('/api/v1/tasks/'.$this->parent->id, ['title' => 'Edited parent'])->assertOk()->assertJsonPath('data.title', 'Edited parent');
+
+    expect(Operation::query()->count())->toBe(0);
+});
+
 it('filters children through their parent project', function (): void {
     $otherProject = Project::query()->create(['name' => 'other', 'slug' => 'other', 'repository_url' => 'https://github.com/hardimpactdev/other.git', 'default_branch' => 'main', 'root' => 'public']);
 
