@@ -760,6 +760,10 @@ With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: tru
 
 With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
 
+With `file.ensure.guest_directory_copy`, send `at`, `state: "copy_directory"`, and `copy: {source, path, uid, gid}`. The source must be a real canonical directory and the destination must be absent in a directory owned by the guest account. The copy preserves interior symlinks. The caller owns cleanup of incomplete staging.
+
+With `file.ensure.guest_directory_publish`, send `at`, `state: "publish_directory"`, and `publication: {path, staged, from_revision, uid}`. The executor publishes the staged sibling directory at an absent name or atomically exchanges it with the symlink identified by `replacing`. The old symlink remains at the staging name for cleanup.
+
 `php.version.read` takes `at`, an absolute `php` path with that basename, an absolute `home`, and non-root numeric `uid` and `gid`. It initializes supplementary groups and returns only `{"version": "8.5.0"}` from the PHP CLI banner. A failed command, stale guest, or malformed banner returns `php.version_unavailable`.
 
 `vite.node.select` takes `at`, non-root numeric `uid` and `gid`, absolute `home`, `store`, `cache`, `directory`, and `vite` paths, and an optional `version_hint`. The executor runs the nominated `vp env current node --json` in the guest account. It returns the numeric version, private store binary path, and the source of the selection. Invalid selections and unavailable executables return `vite.node_unavailable`.
