@@ -46,7 +46,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Provide a qualified isolated app-dev placement and fixture-owned stock worker. The private Incus probe imported the stock image and initialized a guest, but Shark's surrounding app-dev container denied child AppArmor confinement and cgroup device BPF during boot.",
+        "The existing app-dev Incus daemon passed isolated stock Create and Deploy and produced a physical seed manifest with services and agent digests. Build the fixture's genuine PHP-engine clone and enroll its executor on the isolated bus.",
         "Prove R5 through the ordinary owning-Node POST with the original T3 environment, no Fleet debt, and correlated zero orders, receipts, and product Swamp calls.",
         "Composed completion still requires the guest primitives recorded below and its own paired proof."
       ],
@@ -79,7 +79,7 @@
         {
           "case_id": "instance-complete-no-work-stock",
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave4-preflight.json",
-          "notes": "Native workflow validation and scoped Gateway and Rust checks passed. Live execution awaits a fixture-owned worker and isolated app-dev placement with a genuine retaken seed.",
+          "notes": "Native workflow validation passed. A run-owned non-web default completed stock Create and Deploy on the existing app-dev daemon with zero leftovers. The R5 clone and paired proof remain pending.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
