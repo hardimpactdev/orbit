@@ -285,7 +285,13 @@ if [[ $case_name == peer_dns ]]; then
         $mcp = json_decode(file_get_contents($argv[2]), true, flags: JSON_THROW_ON_ERROR);
         $tool = json_decode($mcp["result"]["content"][0]["text"] ?? "null", true, flags: JSON_THROW_ON_ERROR);
         if (($mcp["result"]["isError"] ?? false) || ($tool["data"]["id"] ?? null) !== ($public["data"]["id"] ?? null)) {
-            echo "MCP replay code=", $tool["error"]["code"] ?? $mcp["error"]["code"] ?? "missing", PHP_EOL;
+            echo "MCP replay observed=", json_encode([
+                "code" => $tool["error"]["code"] ?? $mcp["error"]["code"] ?? null,
+                "result" => is_array($mcp["result"] ?? null),
+                "is_error" => $mcp["result"]["isError"] ?? null,
+                "http_id" => is_numeric($public["data"]["id"] ?? null) ? (int) $public["data"]["id"] : null,
+                "mcp_id" => is_numeric($tool["data"]["id"] ?? null) ? (int) $tool["data"]["id"] : null,
+            ], JSON_THROW_ON_ERROR), PHP_EOL;
             exit(1);
         }
     ' "$state/data/replay.json" "$state/data/mcp.json" >>"$base/progress"
