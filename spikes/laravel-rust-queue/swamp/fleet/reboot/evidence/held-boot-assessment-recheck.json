@@ -1,0 +1,30 @@
+{
+  "scenario_id": "held-boot-assessment",
+  "stock_revision": "aeabf1f6fa",
+  "candidate_revision": "488307c699",
+  "verified_at": "2026-12-03T02:38:11Z",
+  "legs": [
+    {
+      "owner": "php",
+      "proof_run_id": "d92eef23-a130-4a00-95f5-64d2fedcd38f",
+      "operation_id": 1,
+      "product_run_id": "d66a3a67-6b0a-4a82-b9fb-ccade282b751",
+      "ordered_results_match": true,
+      "due_since_utc": "2026-12-01T04:05:06Z",
+      "identities_unchanged": true,
+      "mutating_orders": 0,
+      "leftovers": 0
+    },
+    {
+      "owner": "rust",
+      "proof_run_id": "e0795a8b-14f3-4bd3-b52e-b4e2a510d5b2",
+      "operation_id": 1,
+      "product_run_id": "engine-1",
+      "ordered_results_match": true,
+      "due_since_utc": "2026-12-01T04:05:06Z",
+      "identities_unchanged": true,
+      "mutating_orders": 0,
+      "leftovers": 0
+    }
+  ]
+}
