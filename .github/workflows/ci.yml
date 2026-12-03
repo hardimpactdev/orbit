@@ -410,10 +410,26 @@ jobs:
           bun-version: 1.4.2
       - name: Install Docs dependencies
         run: composer install --working-dir=apps/docs --no-interaction --prefer-dist
+      - name: Cache Web API type generator packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: docs-api-types-bun-1.4.2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/web/bun.lock') }}
+      - name: Install Web API type generator
+        working-directory: apps/web
+        run: |
+          for attempt in 1 2 3; do
+            if timeout --kill-after=5s 20s bun install --frozen-lockfile --filter @orbit/api-types; then
+              exit 0
+            else
+              status=$?
+            fi
+            echo "::warning::Bun install attempt $attempt failed with exit $status"
+          done
+          exit "$status"
       - name: Prepare generated contracts for Docs tests
         run: |
           composer install --working-dir=apps/gateway --no-interaction --prefer-dist --no-dev --no-scripts
-          bun install --cwd apps/web --frozen-lockfile --filter @orbit/api-types
           bin/build-api
           bun run --cwd apps/web types
       - name: Build and check the documentation index

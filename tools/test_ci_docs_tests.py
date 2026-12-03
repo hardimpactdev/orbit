@@ -1,6 +1,9 @@
 """Docs contracts run in the selected build, with real generated inputs and dev tools."""
 import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -21,9 +24,11 @@ class DocsTestsPolicyTest(unittest.TestCase):
         self.assertEqual('composer install --working-dir=apps/docs --no-interaction --prefer-dist', steps[install]['run'])
         prepare = next(i for i, step in enumerate(steps) if step.get('name') == 'Prepare generated contracts for Docs tests')
         for command in ('composer install --working-dir=apps/gateway --no-interaction --prefer-dist --no-dev --no-scripts',
-                        'bun install --cwd apps/web --frozen-lockfile --filter @orbit/api-types',
                         'bin/build-api', 'bun run --cwd apps/web types'):
             self.assertIn(command, steps[prepare]['run'].splitlines())
+        generator = next(i for i, step in enumerate(steps) if step.get('name') == 'Install Web API type generator')
+        self.assertEqual('apps/web', steps[generator]['working-directory'])
+        self.assertLess(generator, prepare)
         build = next(i for i, step in enumerate(steps) if step.get('name') == 'Build and check the documentation index')
         test = next(i for i, step in enumerate(steps) if step.get('working-directory') == 'apps/docs')
         self.assertLess(install, prepare)
@@ -38,6 +43,32 @@ class DocsTestsPolicyTest(unittest.TestCase):
         for selection in ('--filter', '--group', '--exclude-group', '--testsuite'):
             self.assertNotIn(selection, script)
         self.assertIn('bin/check-flows', steps[-1]['run'])
+
+    def test_docs_bun_install_retries_timeouts_and_propagates_exhaustion(self):
+        step = next(step for step in JOB['steps'] if step.get('name') == 'Install Web API type generator')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeout = root / 'timeout'
+            timeout.write_text("""#!/bin/bash
+set -eu
+[[ "$*" == '--kill-after=5s 20s bun install --frozen-lockfile --filter @orbit/api-types' ]]
+attempt=$(wc -l < attempts)
+printf '%s\\n' "$attempt" >> attempts
+if [[ "$attempt" -eq "$SUCCESS_ON" ]]; then exit 0; fi
+exit 124
+""")
+            timeout.chmod(0o755)
+            for success_on, expected_status, expected_attempts in ((1, 0, 2), (3, 124, 3)):
+                with self.subTest(success_on=success_on):
+                    attempts = root / 'attempts'
+                    attempts.write_text('')
+                    result = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', step['run']], cwd=root,
+                        env=os.environ | {'PATH': f"{root}:{os.environ['PATH']}", 'SUCCESS_ON': str(success_on)},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(expected_status, result.returncode, result.stderr)
+                    self.assertEqual(expected_attempts, len(attempts.read_text().splitlines()))
 
     def test_docs_impact_gate_can_replay_cli_contracts(self):
         # The gate runs bin/cli-contract --changed, which needs the CLI's vendor/bin/pest.
