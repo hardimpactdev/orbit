@@ -11,6 +11,7 @@
 //! reads may have named another process's namespace, so that answer is a miss.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd as _;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -82,6 +83,8 @@ struct Request {
     prefix: Option<String>,
     /// The Incus instance whose network namespace the read runs in.
     at: Option<At>,
+    /// A named private network namespace pinned to its admitted owner and identity.
+    namespace: Option<crate::netns::NamespacePin>,
     method: Option<Method>,
     /// What a `POST` sends, on curl's standard input.
     body: Option<String>,
@@ -204,7 +207,7 @@ fn admitted(url: &str, budget_ms: u64, texts: &[&String]) -> bool {
 /// and each header is an object. serde's derive also fills a struct from a positional array, reads `null` as an omitted
 /// option, and an enum from a one-key object.
 fn shaped(input: &Value) -> bool {
-    crate::at::objects(input, &[&["at"], &["at", "instance"]])
+    crate::at::objects(input, &[&["at"], &["at", "instance"], &["namespace"]])
         && TEXTS
             .iter()
             .all(|key| input.get(key).is_none_or(Value::is_string))
@@ -237,6 +240,10 @@ impl Request {
             .chain(&self.prefix)
             .collect();
         admitted(&self.url, self.budget_ms, &texts)
+            && self
+                .namespace
+                .as_ref()
+                .is_none_or(|pin| self.at.is_none() && pin.valid())
             && self.at.as_ref().is_none_or(|at| {
                 crate::at::instance_name(&at.instance.name)
                     && crate::at::project_name(&at.instance.project)
@@ -481,6 +488,11 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         }
         None => None,
     };
+    let namespace = request
+        .namespace
+        .as_ref()
+        .map(|pin| pin.open(system))
+        .transpose()?;
     let left = deadline.saturating_duration_since(system.now());
     if left.as_millis() == 0 {
         return Err(unmet("the budget ended before the read"));
@@ -491,8 +503,23 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         .saturating_add(2);
     let stdin = (request.method == Some(Method::Post))
         .then(|| request.body.as_deref().unwrap_or_default().as_bytes());
+    let mut argv = request.argv(pid, &seconds);
+    if let Some(namespace) = &namespace {
+        argv.splice(
+            0..0,
+            [
+                NSENTER.to_owned(),
+                format!(
+                    "--net=/proc/{}/fd/{}",
+                    std::process::id(),
+                    namespace.as_raw_fd()
+                ),
+                "--".to_owned(),
+            ],
+        );
+    }
     let (code, mut out) = system
-        .status_input(outer, &request.argv(pid, &seconds), stdin)
+        .status_input(outer, &argv, stdin)
         .map_err(|_| unmet("no successful answer"))?;
     // curl's exit 63: `--max-filesize` stopped the body, with or without a `Content-Length`.
     if code == Some(CURL_FILESIZE_EXCEEDED) {
@@ -523,6 +550,9 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         if init_pid(system, at, deadline) != pid {
             return Err(unmet("the instance's process changed during the read"));
         }
+    }
+    if let Some(pin) = &request.namespace {
+        pin.still(system)?;
     }
     // An answer whose checks end after the budget meets nothing: the wait is bounded by the budget.
     if system.now() > deadline {

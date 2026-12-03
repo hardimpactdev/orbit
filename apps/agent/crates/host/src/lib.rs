@@ -76,6 +76,7 @@ mod hostname;
 mod json;
 mod machine;
 mod netns;
+mod veth;
 mod line;
 mod lock;
 mod nft;
@@ -159,6 +160,7 @@ pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
 pub use tcp_connect::{tcp_connect_read, TcpConnect};
 pub use bridge::{bridge_link_read, BridgeIdentity};
 pub use netns::{netns_ensure, Namespace};
+pub use veth::{veth_pair_ensure, PairIdentity, VethPair};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
@@ -780,8 +782,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
-        (5, "http.probe", &["http.probe.at"]),
-        (5, "tcp.connect.read", &["tcp.connect.read_at"]),
+        (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
+        (5, "tcp.connect.read", &["tcp.connect.read_at", "tcp.connect.read_namespace"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),

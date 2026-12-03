@@ -248,6 +248,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
+| `veth.pair.ensure` | One owned veth pair across an admitted bridge and pinned network namespace | Built | Attach a private namespace for a bridge path observation |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
@@ -542,10 +543,13 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
 | `tcp.connect.read` | A literal source IP, destination socket address and budget of 1–15000 ms | Reports `connected`, `refused` or `timed_out`. The source must bind locally. No application bytes are sent. |
 | `bridge.link.read` | Interface name, local IPv4 `address` and optional positive `ifindex` | Returns `interface`, `address` and `ifindex` if the Linux bridge matches. An unreadable link fails with `bridge.link_read_failed`. A different link kind, address or index fails with `bridge.link_mismatch`. |
+| `veth.pair.ensure` | `host` and `peer` interface names, `bridge` with `interface`, IPv4 `address` and `ifindex`, `namespace` with `path`, `owner`, `device` and `inode`, `state` and optional `from` with `host_ifindex` and `peer_ifindex` | Returns `state` and both endpoint indexes when present. Requires reciprocal veth indexes and ownership aliases, then verifies host bridge membership and both endpoints' administrative state. Removes the pair by its host endpoint while the namespace pin is still held. |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
+
+`veth.pair.ensure` creates both endpoint names, ownership aliases and namespace placement in one kernel request. A later order can resume a pair created before an interruption by checking both aliases and the reciprocal endpoint indexes before attachment. A foreign endpoint or a mismatched `from` yields `veth.pair_conflict`. Attachment and bringing each endpoint up are separate writes. Confirmed absence permits repeat cleanup while the namespace pin still exists. Keep the namespace pinned until pair cleanup settles. Removing the namespace first prevents this action from proving the peer's identity.
 
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
 
@@ -1650,6 +1654,8 @@ An object with any other member is a request. curl keeps `--fail`, and adds `--m
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
 `at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
+
+Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
 
 The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 

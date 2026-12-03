@@ -455,6 +455,8 @@ actions! {
     ValkeyConfigRead = "valkey.config.read", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
+    /// Converge one owned veth pair across a qualified bridge and pinned namespace.
+    VethPairEnsure = "veth.pair.ensure", Host, Node, fenced;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Replace the managed split-DNS hook of a local peer under the peer writer lock.

@@ -150,6 +150,7 @@ final readonly class ExecutorOrderSigner
         'valkey.acl_user.ensure',
         'valkey.config.read',
         'valkey.endpoint.read',
+        'veth.pair.ensure',
         'wake',
         'wireguard.dns_hook.ensure',
         'wireguard.key.read',

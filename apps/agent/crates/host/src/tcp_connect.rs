@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpSocket;
 
-use crate::{at::At, invalid, parse, Failure, System};
+use crate::{at::At, invalid, netns::NamespacePin, parse, Failure, System};
 
 const MAX_BUDGET_MS: u64 = 15_000;
 
@@ -21,6 +21,7 @@ struct Input {
     destination: SocketAddr,
     budget_ms: u64,
     at: Option<At>,
+    namespace: Option<NamespacePin>,
     connect_ms: Option<u64>,
 }
 
@@ -52,10 +53,15 @@ pub fn tcp_connect_read(
         || !unicast(input.destination.ip())
         || input.destination.port() == 0
         || !(1..=MAX_BUDGET_MS).contains(&input.budget_ms)
-        || match (&input.at, input.connect_ms) {
-            (None, None) => false,
-            (Some(at), Some(connect_ms)) => {
+        || match (&input.at, &input.namespace, input.connect_ms) {
+            (None, None, None) => false,
+            (Some(at), None, Some(connect_ms)) => {
                 !at.valid() || connect_ms == 0 || input.budget_ms.saturating_sub(connect_ms) < 2_000
+            }
+            (None, Some(pin), Some(connect_ms)) => {
+                !pin.valid()
+                    || connect_ms == 0
+                    || input.budget_ms.saturating_sub(connect_ms) < 2_000
             }
             _ => true,
         }
@@ -64,6 +70,15 @@ pub fn tcp_connect_read(
     }
 
     let deadline = Instant::now() + Duration::from_millis(input.budget_ms);
+    if let (Some(pin), Some(connect_ms)) = (&input.namespace, input.connect_ms) {
+        let namespace = pin.open(system)?;
+        let answer = observe_in_namespace(&input, namespace.as_fd(), connect_ms, deadline)?;
+        pin.still(system)?;
+        if Instant::now() > deadline {
+            return Err(failed());
+        }
+        return Ok(answer);
+    }
     let (Some(at), Some(connect_ms)) = (&input.at, input.connect_ms) else {
         return observe(&input, deadline);
     };
@@ -77,11 +92,28 @@ pub fn tcp_connect_read(
     };
     let guest = at.guest_with(system, query).map_err(|_| failed())?;
     let namespace = guest.network(system).map_err(|_| failed())?;
-    let answer = std::thread::scope(|scope| {
+    let answer = observe_in_namespace(&input, namespace.as_fd(), connect_ms, deadline)?;
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    let after = guest.network(system).map_err(|_| failed())?;
+    let before = rustix::fs::fstat(&namespace).map_err(|_| failed())?;
+    let after = rustix::fs::fstat(&after).map_err(|_| failed())?;
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) || Instant::now() > deadline {
+        return Err(failed());
+    }
+    Ok(answer)
+}
+
+fn observe_in_namespace(
+    input: &Input,
+    namespace: std::os::fd::BorrowedFd<'_>,
+    connect_ms: u64,
+    deadline: Instant,
+) -> Result<TcpConnect, Failure> {
+    std::thread::scope(|scope| {
         std::thread::Builder::new()
             .spawn_scoped(scope, || {
                 rustix::thread::move_into_link_name_space(
-                    namespace.as_fd(),
+                    namespace,
                     Some(rustix::thread::LinkNameSpaceType::Network),
                 )
                 .map_err(|_| failed())?;
@@ -94,15 +126,7 @@ pub fn tcp_connect_read(
             .map_err(|_| failed())?
             .join()
             .map_err(|_| failed())?
-    })?;
-    at.still_with(&guest, query).map_err(|_| failed())?;
-    let after = guest.network(system).map_err(|_| failed())?;
-    let before = rustix::fs::fstat(&namespace).map_err(|_| failed())?;
-    let after = rustix::fs::fstat(&after).map_err(|_| failed())?;
-    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) || Instant::now() > deadline {
-        return Err(failed());
-    }
-    Ok(answer)
+    })
 }
 
 fn observe(input: &Input, deadline: Instant) -> Result<TcpConnect, Failure> {
@@ -197,6 +221,21 @@ mod tests {
         assert_eq!(
             read("192.0.2.1").unwrap_err().code,
             "tcp.connect.source_unavailable"
+        );
+    }
+
+    #[test]
+    fn rejects_an_unowned_namespace_before_opening_a_socket() {
+        let input = json!({
+            "source":"127.0.0.1", "destination":"127.0.0.1:55",
+            "budget_ms":5000, "connect_ms":100,
+            "namespace":{"path":"/run/witness/slot/net","owner":"a".repeat(64),"device":4,"inode":10}
+        });
+        assert_eq!(
+            tcp_connect_read(&NodeSystem::new("."), &input)
+                .unwrap_err()
+                .code,
+            "netns.conflict"
         );
     }
 

@@ -36,6 +36,51 @@ struct Identity {
     inode: u64,
 }
 
+/// The bound identity of a private executor namespace pin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamespacePin {
+    path: String,
+    owner: String,
+    device: u64,
+    inode: u64,
+}
+
+impl NamespacePin {
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        admitted(&self.path, &self.owner) && self.inode != 0
+    }
+
+    pub(crate) fn open(&self, system: &impl System) -> Result<File, Failure> {
+        if !self.valid() {
+            return Err(invalid("namespace pin"));
+        }
+        let path = system.path(&self.path);
+        let slot = path.parent().ok_or_else(failed)?;
+        let parent = slot.parent().ok_or_else(failed)?;
+        let uid = system.root_ids().0;
+        protected_parent(system, parent, uid)?;
+        check_owner(&directory(slot).map_err(|_| conflict())?, &self.owner, uid)?;
+        let file = open_file(&path).map_err(|_| conflict())?;
+        match observe_file(&file, uid)? {
+            Pin::Mounted(identity)
+                if (identity.device, identity.inode) == (self.device, self.inode) =>
+            {
+                Ok(file)
+            }
+            _ => Err(conflict()),
+        }
+    }
+
+    pub(crate) fn still(&self, system: &impl System) -> Result<(), Failure> {
+        self.open(system).map(|_| ())
+    }
+}
+
 /// Observed state of a network namespace pin.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -72,15 +117,7 @@ pub fn netns_ensure(system: &impl System, input: &serde_json::Value) -> Result<N
         state,
         from,
     } = object(input)?;
-    if path.len() > 512
-        || !path.starts_with('/')
-        || path.split('/').skip(1).count() < 3
-        || !path.split('/').skip(1).all(valid_component)
-        || owner.len() != 64
-        || !owner
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !admitted(&path, &owner) {
         return Err(invalid("namespace path or owner"));
     }
     let file = system.path(&path);
@@ -91,21 +128,7 @@ pub fn netns_ensure(system: &impl System, input: &serde_json::Value) -> Result<N
     let uid = system.root_ids().0;
 
     // Writers synchronize on the protected parent without leaving a lock file behind.
-    let mut ancestors: Vec<_> = parent
-        .ancestors()
-        .take_while(|path| *path != system.root())
-        .collect();
-    ancestors.reverse();
-    let mut parent_fd = None;
-    for ancestor in ancestors {
-        let directory = directory(ancestor).map_err(|_| conflict())?;
-        let meta = directory.metadata().map_err(|_| failed())?;
-        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
-            return Err(conflict());
-        }
-        parent_fd = Some(directory);
-    }
-    let parent_fd = parent_fd.ok_or_else(failed)?;
+    let parent_fd = protected_parent(system, parent, uid)?;
     parent_fd
         .try_lock()
         .map_err(|_| Failure::new("netns.busy", "namespace parent is locked"))?;
@@ -175,6 +198,35 @@ pub fn netns_ensure(system: &impl System, input: &serde_json::Value) -> Result<N
             Ok(Namespace::Absent)
         }
     }
+}
+
+fn admitted(path: &str, owner: &str) -> bool {
+    path.len() <= 512
+        && path.starts_with('/')
+        && path.split('/').skip(1).count() >= 3
+        && path.split('/').skip(1).all(valid_component)
+        && owner.len() == 64
+        && owner
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn protected_parent(system: &impl System, parent: &Path, uid: u32) -> Result<File, Failure> {
+    let mut ancestors: Vec<_> = parent
+        .ancestors()
+        .take_while(|path| *path != system.root())
+        .collect();
+    ancestors.reverse();
+    let mut parent_fd = None;
+    for ancestor in ancestors {
+        let directory = directory(ancestor).map_err(|_| conflict())?;
+        let meta = directory.metadata().map_err(|_| failed())?;
+        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return Err(conflict());
+        }
+        parent_fd = Some(directory);
+    }
+    parent_fd.ok_or_else(failed)
 }
 
 fn valid_component(component: &str) -> bool {
@@ -249,18 +301,24 @@ enum Pin {
     Mounted(Identity),
 }
 
-fn observe(path: &Path, uid: u32) -> Result<Pin, Failure> {
-    let file = match File::options()
+fn open_file(path: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Pin::Missing),
-        Err(_) => return Err(conflict()),
-    };
+}
+
+fn observe(path: &Path, uid: u32) -> Result<Pin, Failure> {
+    match open_file(path) {
+        Ok(file) => observe_file(&file, uid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Pin::Missing),
+        Err(_) => Err(conflict()),
+    }
+}
+
+fn observe_file(file: &File, uid: u32) -> Result<Pin, Failure> {
     let meta = file.metadata().map_err(|_| failed())?;
-    let filesystem = sys::fstatfs(&file).map_err(|_| failed())?;
+    let filesystem = sys::fstatfs(file).map_err(|_| failed())?;
     if filesystem.f_type == 0x6e73_6673 {
         // SAFETY: NS_GET_NSTYPE reads the type of the namespace held by this open file and takes no argument.
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::NS_GET_NSTYPE) } != libc::CLONE_NEWNET {
