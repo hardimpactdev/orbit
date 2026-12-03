@@ -110,11 +110,9 @@ The `instance.create` receipt plan covers a new non-web, same-Node development c
 
 ## Receipt-bound database operations in the development spike
 
-Include `database` in `ORBIT_RUST_FAMILIES` to route the managed PostgreSQL table list or the managed Valkey index update, to Rust. The `database_server` entry also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
+Include `database` in `ORBIT_RUST_FAMILIES` to route managed Valkey index updates and guarded PostgreSQL connection removal to Rust. Table inspection uses PHP. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
 
-The Node must report journaled Docker inspection and the operation's database action. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` to the enrolled executor X25519 public key for the Node. PostgreSQL table listing also requires `SPIKE_DATABASE_CATALOG_PUBLIC` and `SPIKE_DATABASE_CATALOG_KEY_FILE` for the Gateway's own X25519 pair. The file holds the standard-base64 private key. Use separate pairs for these two directions and keep the private key files at mode `0600`. The Gateway uses its Laravel application key to read the stored credentials and seals each credential to the action, step, Node, nonce and public input of its signed order.
-
-The worker starts with a journaled Docker inspection and binds the remaining steps to the returned container ID and start time. Closing the Valkey default user additionally requires a fresh PING on that run's published endpoint to return NOAUTH before the Gateway records the server as closed. [Database executor contracts](/reference/executor#database-actions-bound-to-a-container-run)
+Add `database_server` to route Valkey default-user closure and Database Server removal through the public Rust listener. The listener authorizes the caller and records Activity. A private worker reads or seals credentials and writes the Operation and native Swamp start together. For a server without a Process, removal deletes the record and settles in the same transaction. The Node retains the data volume.
 
 ## Fresh Valkey provisioning in the development spike
 
@@ -158,9 +156,7 @@ The development receipt plan for `conn.environment_restart` binds to the admitte
 
 ## PostgreSQL reader creation in the development spike
 
-The `database_user_create` entry in `ORBIT_RUST_FAMILIES` selects Rust admission for a fresh read-only, non-replication PostgreSQL user. PHP validates the request and runs stock admission when the candidate declines eligibility. The worker keeps the Server's user-creation hold and binds the Connection, Process, Docker run, and PostgreSQL resource identities. It records one signed order per role, credential, and ACL effect. It checks the table and sequence inventory again and projects the user and successful Operation in one transaction after a fresh SCRAM login attests the result.
-
-The reader plan requires a standalone database, quiescent DDL, exclusive administrative writers, and an enrolled Node recipient. A partial failure after role creation retains the Server's user-creation hold. Keep receipt delivery available for admitted work when changing the enabled families. [PostgreSQL executor actions](/reference/executor#database-actions-bound-to-a-container-run)
+The `database_user` entry in `ORBIT_RUST_FAMILIES` selects the public Database User create route. The Rust listener validates MySQL and PostgreSQL requests and calls the private worker to seal the password and commit the Operation. The existing Swamp workflow applies the user permissions and projects the result. Keep the worker available until its admitted Operations drain when switching the route back to PHP.
 
 ## Which kinds run on the engine
 
