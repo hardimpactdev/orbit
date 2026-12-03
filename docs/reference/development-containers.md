@@ -9,7 +9,7 @@ covers:
   - swamp/{tests/instance_github_token_test.py,ansible/{files/instance-github-token.py,instance-container.yml,instance_php_index.py,instance-container-destroy.yml,instance_node_runtime.py,instance_fleet_shrink.py,instance_fleet_runtime.py,tasks/instance-fleet-runtime.yml,instance_migrate_git.py,tasks/instance-node-runtime.yml,tasks/instance-container-phase.yml,tasks/instance-container-run-phase.yml},scripts/instance_clone{,_guest}.py,ansible/instance_{bridge,network,node_services}.py,extensions/behaviors/operations/instance-dev-command/result.ts,ansible/task-copy-turn.yml,workflows/workflow-operation-{task-copy-turn,instance-php-index}.yaml,extensions/behaviors/operations/task-copy-turn/*}
   - apps/gateway/{config/instances.php,database/migrations/{2027_02_03_000000_create_instance_runtimes,2027_02_11_000001_add_workspace_baseline_to_instance_runtimes,2027_02_12_000000_add_idle_watch_started_at_to_instance_runtimes,2027_02_15_000000_add_t3_port_last_to_nodes,2027_02_16_000000_add_idmap_size_to_instance_runtimes,2027_02_16_000001_add_id_ranges_to_nodes}.php,resources/instances/{notes/**,frankenphp.Caddyfile,workspace-git-read.py,id-map-read.py},app/Infrastructure/Instances/{ContainerWorkspaceRead,NodeIdMapRead}.php,app/Http/{Controllers/Api/InstanceGitHubTokenController,Middleware/RequireInstanceGitHubKey}.php,routes/api/github-token.php,database/migrations/2027_04_01_000000_add_github_key_to_instance_runtimes.php}
   - swamp/ansible/tasks/{instance-host,instance-folder,instance-image,instance-egress,instance-network-check,instance-network-nic-check,instance-network-move,instance-network-move-nic,instance-bridge-rules,instance-bridge-refresh,instance-mail}.yml
-  - '{bin/conn-release-pin,apps/gateway/app/{Domain/ConnServer/**,Models/ConnServerNode.php,Http/Requests/Fleet/AdmitConnServerRolloutRequest.php,Infrastructure/MachineSoftware/ConnServerRelease*.php},apps/gateway/resources/machine-software/conn-server-releases.yaml,apps/gateway/database/migrations/{2027_03_25_000000_create_conn_server_nodes_table,2027_03_26_000000_rename_node_8_conn_server_service,2027_03_27_000001_add_conn_server_withdrawal}.php,swamp/{workflows/workflow-operation-fleet-conn-server-rollout.yaml,ansible/{t3_copy_rpc.mjs,conn-server-rollout.yml,files/conn-server-probe.py,tasks/conn-server-*.yml},tests/workflow_conn_server_rollout_test.ts}}'
+  - '{bin/{conn-release-pin,install-build-toolchain},tools/{check_rust_pins,test_ci_rust_pins}.py,apps/gateway/app/{Domain/ConnServer/**,Models/ConnServerNode.php,Http/Requests/Fleet/AdmitConnServerRolloutRequest.php,Infrastructure/MachineSoftware/ConnServerRelease*.php},apps/gateway/resources/machine-software/conn-server-releases.yaml,apps/gateway/database/migrations/{2027_03_25_000000_create_conn_server_nodes_table,2027_03_26_000000_rename_node_8_conn_server_service,2027_03_27_000001_add_conn_server_withdrawal}.php,swamp/{workflows/workflow-operation-fleet-conn-server-rollout.yaml,ansible/{t3_copy_rpc.mjs,conn-server-rollout.yml,files/conn-server-probe.py,tasks/conn-server-*.yml},tests/workflow_conn_server_rollout_test.ts}}'
 ---
 
 # Instance containers
@@ -53,7 +53,7 @@ Each unprivileged container receives 4 CPUs, 4,096 processes, 40 GiB root disk (
 
 ### Image packages
 
-The container image adds `acl`, `git`, `nftables`, `sudo`, and `bind9-dnsutils` (`dig`, which the Swamp fixtures run, as CI runners have it) to the stock Ubuntu image. A nested-fleet image adds `wireguard-tools`, `sqlite3`, `zstd`, and `btrfs-progs`. A change to the list is a new image alias that a Node converge builds.
+The container image adds `acl`, `git`, `nftables`, `sudo`, and `bind9-dnsutils` (`dig`, which the Swamp fixtures run, as CI runners have it) to the stock Ubuntu image. It also adds the C toolchain that the [pinned Rust](#the-rust-toolchain) links with: `gcc` (the `cc` that `rustc` calls, and that C build scripts compile with), `libc6-dev` and `binutils` (`InstanceImage::BuildPackages`). It adds no `pkg-config`: the Rust Gateway builds without it. A nested-fleet image adds `wireguard-tools`, `sqlite3`, `zstd`, and `btrfs-progs`. A change to the list is a new image alias that a Node converge builds.
 
 ### Isolated ID ranges
 
@@ -76,7 +76,33 @@ Incus mounts two recipe folders built on the host read-only into every container
 
 ### The pinned shape tools
 
-The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.
+The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, Rust (`rustc`, `cargo`, Clippy, `rustfmt`), `cargo-nextest`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.
+
+#### The Rust toolchain
+
+An agent that starts in a new Instance installs no toolchain. The runtime folder carries the standalone Rust release `1.100.1` (`rustc`, `cargo`, `rustdoc`, `rustfmt`, `cargo-fmt`, `cargo-clippy`, `clippy-driver`, with the `x86_64-unknown-linux-gnu` standard library) and `cargo-nextest` `0.9.105` as the `dev_only` parts `rust` and `cargo-nextest`, so their programs are on every container's `PATH` and an `app-prod` Node's [production runtime folder](/reference/production-containers#the-pinned-runtime) has neither. The release is the standalone `rust-<version>-x86_64-unknown-linux-gnu.tar.xz` from `static.rust-lang.org`, pinned by its SHA-256 at the dated URL of its release, not `rustup`: `rustup` needs a writable home and the network, and the folder is read-only. `rustc` finds its standard library from the real path of its own binary, so the links in `current/bin` work.
+
+The toolchain links with the container's `cc`, from the [image packages](#image-packages). Its Cargo home and `target` folder are the project's own, in a writable place such as `$HOME/.cargo` or the workspace; nothing writes into the runtime folder. Crates download through the [egress proxy](#egress-and-dns).
+
+CI pins the same compiler and the same nextest. `tools/check_rust_pins.py`, in the CI policy tests (`tools/test_ci_rust_pins.py`), fails when the exact Rust or nextest version in `.github/actions/rust-gateway-cargo`, `.github/workflows/rust-gateway.yml`, `.github/actions/agent-cargo-cache` or `.github/actions/nextest` differs from the recipe's. A channel such as `stable` pins nothing, and a CI file that does not exist is not read. To move Rust, change the recipe pin and every CI pin in one change.
+
+#### Parts that ship an installer
+
+A part with an `install` command (`FolderPin::$install`) pins an archive whose programs only its own installer places, as the Rust release's `install.sh` does. Its value is an argument vector: a program name from the host's `PATH` first, then arguments. `{part}` is the only placeholder, and the vector must use it. The recipe loader refuses a vector without `{part}`, with a space, quote or `..`, with another placeholder, with an argument that starts at `/`, or for a part that is not a tarball or ZIP.
+
+The host unpacks the archive into a scratch folder under the staging version (`.<version>.stage/.install/<part>`) and runs the vector there, with `{part}` the part's own folder in the staging version. The scratch folder goes before the version is made whole, so the components that the installer left out, 1.9 GiB for the Rust release, never reach the shared volume. A part's `bin` paths are relative to the part's folder, so Rust's `rust/bin/cargo` is what `--prefix={part}/rust` wrote. A failing installer fails the run with the staging version unfinished, and `current` stays where it was. The command is part of the folder version's digest.
+
+#### A default that already runs
+
+A Node converge builds the runtime folder, so every container sees the Rust toolchain once the Node converges. The `gcc` packages come with the image, and an image is built once per alias: a default that runs an older alias does not get them. It also refreshes in place and never gets a new image. Run one development deploy step in that Project to install them:
+
+```bash
+orbit project:dev-deploy-step:create build-toolchain --project=<project-id> --command="bin/install-build-toolchain" --required=false --timeout=300
+```
+
+`bin/install-build-toolchain` returns at once when `dpkg -s` finds every package of `InstanceImage::BuildPackages` installed, and otherwise installs them with `sudo apt-get`: a deploy step runs as `agent`, whose passwordless sudo is the one root path.
+
+The step is best-effort (`required=false`), so a failed install never stops a deployment, and it has no `inputs` because the `dpkg` check is the guard. The step runs at the default's next deployment (`orbit instance:deploy <default-instance-id>` starts one). The default takes its seed after the deploy steps, and clones are ZFS clones of that seed, so the clones made after that deployment carry the packages. A container made from the new image has them already and the step does nothing.
 
 #### Laravel language server
 
