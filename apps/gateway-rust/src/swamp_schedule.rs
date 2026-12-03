@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
 use uuid::Uuid;
 
+// Swamp can take 15 seconds to connect and 30 seconds to answer each request.
+const CLI_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const REMOVE_TRIGGER_TIMEOUT: Duration = Duration::from_secs(47);
+
 pub(crate) const REMOVE_TRIGGER: &str = "/engine/schedule/remove-trigger";
 
 pub(crate) const CONTROL: &str = "/engine/schedule/workflow-control";
@@ -42,39 +46,34 @@ pub(crate) async fn control(
     let worker = laravel::resolve::<Worker>()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        match control {
-            Control::Publish {
-                schedule,
-                workflow,
-                content,
-                command,
-                calendar,
-            } => {
-                let workflow = worker
-                    .publish(schedule, workflow, content, &command, calendar.as_deref())
-                    .await?;
-                Some(json!({"workflow": workflow}))
-            }
-            Control::SetTrigger { schedule, calendar } => worker
-                .set_trigger(schedule, &calendar)
-                .await
-                .then(|| json!({"ready": true})),
-            Control::Destroy {
-                schedule,
-                published,
-            } => {
-                let schedule = schedule.to_string();
-                (worker.remove_trigger(&schedule).await
-                    && (!published || worker.delete_workflow(&schedule).await)
-                    && worker.delete_command(&schedule).await)
-                    .then(|| json!({"ready": true}))
-            }
+    let result = match control {
+        Control::Publish {
+            schedule,
+            workflow,
+            content,
+            command,
+            calendar,
+        } => {
+            let workflow = worker
+                .publish(schedule, workflow, content, &command, calendar.as_deref())
+                .await;
+            workflow.map(|workflow| json!({"workflow": workflow}))
         }
-    })
-    .await
-    .ok()
-    .flatten()
+        Control::SetTrigger { schedule, calendar } => worker
+            .set_trigger(schedule, &calendar)
+            .await
+            .then(|| json!({"ready": true})),
+        Control::Destroy {
+            schedule,
+            published,
+        } => {
+            let schedule = schedule.to_string();
+            (worker.remove_trigger(&schedule).await
+                && (!published || worker.delete_workflow(&schedule).await)
+                && worker.delete_command(&schedule).await)
+                .then(|| json!({"ready": true}))
+        }
+    }
     .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(laravel::axum::Json(result))
 }
@@ -220,7 +219,7 @@ async fn run(args: &[&str], input: Option<&[u8]>, absent: Option<Option<&str>>) 
         .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(CLI_TIMEOUT, async {
         let (reply, diagnostic) =
             tokio::try_join!(read(stdout, 65_536), read(stderr, 8192)).ok()?;
         if child.wait().await.ok()?.success() {

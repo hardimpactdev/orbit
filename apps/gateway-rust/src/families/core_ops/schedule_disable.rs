@@ -185,7 +185,7 @@ async fn admit(
         let response = crate::credential_admission::post(
             crate::swamp_schedule::REMOVE_TRIGGER,
             &id,
-            std::time::Duration::from_secs(12),
+            crate::swamp_schedule::REMOVE_TRIGGER_TIMEOUT,
         )
         .await;
         let removed = match response {

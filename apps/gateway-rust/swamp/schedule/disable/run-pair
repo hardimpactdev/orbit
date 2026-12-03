@@ -69,9 +69,11 @@ for owner in php rust; do
       printf 'subjectAltName=DNS:swamp.orbit,IP:%s\nbasicConstraints=critical,CA:FALSE\n' "$addr" >cert.ext
       openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
     ) >tls.log 2>&1
-    /usr/local/lib/orbit-swamp/swamp-env swamp serve --repo-dir serve --host "$addr" --port 443 --trusted-hosts swamp.orbit \
-      --cert-file "$PWD/cert.pem" --key-file "$PWD/key.pem" --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
+    /usr/local/lib/orbit-swamp/swamp-env swamp serve --repo-dir serve --host "$addr" --port 14443 --trusted-hosts swamp.orbit \
+      --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
     echo $! >serve.pid
+    python3 "$base/delayed-swamp.py" >proxy.log 2>&1 &
+    echo $! >proxy.pid
     export SWAMP_SERVE_URL="wss://$addr"
     for _ in {1..80}; do
       curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null && break
@@ -141,8 +143,10 @@ JSON
       python3 -c 'import json,sys; assert json.load(sys.stdin)["ready"] is True' <destroy.json
     fi
 
+    touch delay-trigger-removal
     started=$(date +%s%N)
     php "$base/gateway.php" "$checkout" exercise >"$base/$owner.json"
+    test -f delayed-acknowledgement
     echo "$owner gateway_ms=$(( ($(date +%s%N) - started) / 1000000 ))"
     if [[ $owner == rust ]]; then
       test "$(grep -c 'family-ingress.*202' rust.log)" = 1
@@ -152,9 +156,11 @@ JSON
     swamp workflow trigger get "schedule-$uuid" --server "$SWAMP_SERVE_URL" --json --no-telemetry >after.json
     python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["override"] is None and d["effective"]["schedule"] is None' <after.json
     swamp workflow get "schedule-$uuid" --repo-dir serve --no-telemetry >workflow.log 2>&1
-    kill "$(cat serve.pid)"
-    wait "$(cat serve.pid)" || true
-    rm serve.pid
+    for service in proxy serve; do
+      kill "$(cat "$service.pid")"
+      wait "$(cat "$service.pid")" || true
+      rm "$service.pid"
+    done
   )
 done
 python3 - <<'PY'

@@ -116,6 +116,17 @@ final readonly class RouteRustFamily
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
     }
 
+    private function forwardTimeout(Request $request): float
+    {
+        // Each Swamp CLI call can spend 15 seconds connecting and 30 waiting for a response.
+        return $this->deadline->cap(match ($request->route()?->getName()) {
+            'schedule:create', 'schedule:enable', 'schedule:run' => 195,
+            'schedule:destroy' => 150,
+            'schedule:disable' => 50,
+            default => 15,
+        });
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
         RustRecordOutbox::deferUntilResponse();
@@ -130,7 +141,7 @@ final readonly class RouteRustFamily
         $connectionError = null;
         $target = $request->getRequestUri();
         try {
-            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
+            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->forwardTimeout($request))
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
                 ->withOptions([
                     'expect' => false,
@@ -378,7 +389,7 @@ final readonly class RouteRustFamily
         }
 
         try {
-            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
+            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->forwardTimeout($request))
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
                 ->withHeaders($headers)->acceptJson()->withBody($body, $contentType)->send($request->method(), $url);
         } catch (ConnectionException) {
