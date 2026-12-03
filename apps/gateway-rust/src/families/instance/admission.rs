@@ -150,7 +150,6 @@ pub(crate) async fn record_native_destroy(
     input: &Value,
     caller: &str,
     request_id: Option<&str>,
-    reserve: impl AsyncFnOnce(&mut AnyTransaction<'_>, i64) -> laravel::Result<()>,
 ) -> laravel::Result<i64> {
     let invalid = || crate::engine::fail("engine.instance_plan_mismatch");
     let instance = input["instance_id"].as_i64().ok_or_else(invalid)?;
@@ -174,7 +173,6 @@ pub(crate) async fn record_native_destroy(
         .insert_returning_id()
         .await?
         .ok_or_else(invalid)?;
-    reserve(&mut child, operation).await?;
     bind_prepared(&mut child, operation, PreparedPlan::NativeDestroy, budget).await?;
     crate::firewall_notices::operation(&mut child, operation, true, true).await?;
     child.commit().await?;
@@ -253,6 +251,8 @@ pub(crate) async fn bind_prepared(
                 || input["instance_id"] != row.target_id
                 || input["node_id"] != row.node_id
                 || !input["rust_destroy"].is_null()
+                || !(input["route_engine"].is_null()
+                    || input["route_engine"].as_array().is_some_and(Vec::is_empty))
                 || !input["native_destroy"]["ssh_execution"].is_object()
                 || !input["direct_destroy"]["database"]["intent_id"].is_i64()
                 || input["run_budget_seconds"] != budget_seconds
@@ -260,23 +260,9 @@ pub(crate) async fn bind_prepared(
                 return Err(invalid());
             }
             // Inventory and the durable start commit with the Task Operation.
-            // The caller acquires the native publication/placement holds first.
+            // The native binder takes shared publication holds or records the wait.
             let mut start = tx.begin().await?;
-            super::removal_inventory::record(&mut start, &input).await?;
-            crate::firewall_swamp::start(
-                &mut start,
-                operation,
-                row.node_id,
-                Some("operation-instance-destroy"),
-            )
-            .await?;
-            if crate::broadcast_stage::enabled() {
-                start
-                    .query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
-                    .bind(operation)
-                    .statement()
-                    .await?;
-            }
+            super::native_destroy::bind(&mut start, operation, row.node_id, &input).await?;
             return start.commit().await;
         }
         PreparedPlan::Create { steps } => {

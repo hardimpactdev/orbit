@@ -7,6 +7,7 @@ pub(crate) mod create;
 mod default_readiness;
 pub(crate) mod environment;
 pub(crate) mod migrate;
+pub(crate) mod native_destroy;
 pub(crate) mod registration_route;
 mod removal_inventory;
 pub(crate) mod restore;

@@ -121,7 +121,7 @@ pub(crate) async fn bind_completion(
         .await
 }
 
-fn publishing_nodes(value: &Value, nodes: &mut BTreeSet<i64>) -> laravel::Result<()> {
+pub(super) fn publishing_nodes(value: &Value, nodes: &mut BTreeSet<i64>) -> laravel::Result<()> {
     match value {
         Value::Object(fields) => {
             if let Some(publications) = fields.get("publications").and_then(Value::as_array) {
