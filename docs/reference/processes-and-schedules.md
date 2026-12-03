@@ -8,8 +8,7 @@ covers:
   - apps/gateway/{app/Infrastructure/Processes/{RemoteProcessRuntimeManager,SystemdProcessRenderer,DockerProcessRenderer,NativeProcessAdmissionLock,NativeProcessRuntimeLease,SshProcessUserResolver,ContainerProcessInspection}.php,resources/processes/container-process-read.py}
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
   - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
-  - apps/gateway/app/Console/Commands/EngineProcessRemovalGuardCommand.php
-  - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
+  - apps/gateway/app/{Console/Commands/EngineProcessRemovalGuardCommand.php,Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php}
   - apps/gateway-rust/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
 
