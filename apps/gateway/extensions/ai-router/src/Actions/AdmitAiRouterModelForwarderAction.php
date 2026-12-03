@@ -12,6 +12,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Node;
 use App\Models\Operation;
+use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\AiRouter\Domain\AiRouterModelForwarder;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
@@ -27,6 +28,41 @@ final readonly class AdmitAiRouterModelForwarderAction
         private SwampSshExecutionInput $ssh, private StartOperationAction $start, private NodeAccessAuthorizer $access) {}
 
     public function execute(Node $node, ?string $bridge, ?string $address, bool $remove = false, ?string $triggeredBy = null, ?string $requestId = null): Operation
+    {
+        return $this->apply($node, $bridge, $address, $remove, $triggeredBy, $requestId);
+    }
+
+    /** Reapply one installed forwarder whose Gateway routes changed. */
+    public function ifChanged(Node $router, string $triggeredBy): ?Operation
+    {
+        if ($this->changed($router) === null) {
+            return null;
+        }
+        $secrets = $this->guard->executionSecrets($router);
+
+        // Recheck the applied state in the writer that takes the guard's lock, after the vault copies are ready.
+        return DB::transaction(function () use ($router, $triggeredBy, $secrets): ?Operation {
+            $changed = $this->changed($router);
+
+            return $changed === null ? null : $this->apply($changed['node'], $changed['bridge'], $changed['address'], false, $triggeredBy, null, $secrets);
+        });
+    }
+
+    /** @return array{node: Node, bridge: string, address: string, caddyfile: string}|null */
+    private function changed(Node $router): ?array
+    {
+        $present = $this->guard->applied($router) ? $this->forwarder->present($router) : [];
+        if ($present === []) {
+            return null;
+        }
+        $gateway = $this->gatewayAddress();
+        $guard = $this->guard->origin($router);
+
+        return array_find($present, fn (array $forwarder): bool => $forwarder['caddyfile'] !== $this->forwarder->caddyfile($forwarder['address'], $guard, $gateway));
+    }
+
+    /** @param array<string, mixed>|null $secrets */
+    private function apply(Node $node, ?string $bridge, ?string $address, bool $remove, ?string $triggeredBy, ?string $requestId, ?array $secrets = null): Operation
     {
         $this->state->assertEnabled();
         $router = $this->guard->node() ?? throw new ResourceOperationException('ai_router.disabled', 'The ai-router has no Node.', 409);
@@ -53,11 +89,7 @@ final readonly class AdmitAiRouterModelForwarderAction
             || ! is_string($address) || filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
             throw new ResourceOperationException('validation.failed', 'The forwarder needs the bridge name and its IPv4 address.', 422);
         }
-        // The forwarder's Orbit routes go to the active Gateway's WireGuard address (/reference/ai-router#orbit-routes-for-task-copies).
-        $gateway = Node::query()->whereKey($this->access->activeGatewayId())->value('wireguard_ip');
-        if (! is_string($gateway) || filter_var($gateway, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-            throw new ResourceOperationException('ai_router.gateway_unaddressed', 'The active Gateway has no WireGuard address for the forwarder\'s Orbit routes.', 409);
-        }
+        $gateway = $this->gatewayAddress();
         $others = array_values(array_filter($this->guard->forwarders($router), static fn (Node $other): bool => $other->id !== $node->id));
         $rule = $this->forwarder->rule($bridge, $address);
         $applied = [...$this->guard->intent($router, $remove ? $others : $this->byId([...$others, $node]), false), 'state' => $guard ? 'present' : 'absent'];
@@ -85,9 +117,20 @@ final readonly class AdmitAiRouterModelForwarderAction
                     ],
                 ],
             ],
-            'execution_secrets' => $this->guard->executionSecrets($router),
+            'execution_secrets' => $secrets ?? $this->guard->executionSecrets($router),
             'guard_digest' => $this->guard->digest($applied),
         ], $triggeredBy, $requestId, lockKey: $this->guard->lock($router));
+    }
+
+    /** The forwarder's Orbit routes go to the active Gateway's WireGuard address (/reference/ai-router#orbit-routes-for-task-copies). */
+    private function gatewayAddress(): string
+    {
+        $gateway = Node::query()->whereKey($this->access->activeGatewayId())->value('wireguard_ip');
+        if (! is_string($gateway) || filter_var($gateway, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            throw new ResourceOperationException('ai_router.gateway_unaddressed', 'The active Gateway has no WireGuard address for the forwarder\'s Orbit routes.', 409);
+        }
+
+        return $gateway;
     }
 
     /**
