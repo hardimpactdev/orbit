@@ -3113,3 +3113,38 @@ mod staged_caddy {
         assert!(!candidate(&fake).exists());
     }
 }
+
+#[test]
+fn config_apply_guarded_link_restores_with_the_configuration_and_replays() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/conf/site.conf", b"before\n");
+    let selector = fake.path("/conf/live");
+    std::os::unix::fs::symlink("old-release", &selector).unwrap();
+    let (uid, gid) = me();
+    let content = fake.put(b"after\n");
+    let mut order = json!({
+        "lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery",
+        "files": [{"path": "/conf/site.conf", "content": content, "from_sha256": sha256(b"before\n"), "owner": owner()}],
+        "guarded_link": {"path": "/conf/live", "target": "new-release",
+            "from_link_sha256": sha256(b"unrelated-release"), "uid": uid, "gid": gid},
+        "validators": [{"kind": "caddy", "config": "/conf/site.conf", "user": "web"}],
+        "units": [{"unit": "web.service", "load": "reload"}],
+    });
+    let selected = || fs::read_link(&selector).unwrap();
+    assert_eq!(config_apply(&fake, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(fake.read("/conf/site.conf"), b"before\n");
+    assert_eq!(selected(), std::path::Path::new("old-release"));
+
+    order["guarded_link"]["from_link_sha256"] = json!(sha256(b"old-release"));
+    fake.fail.borrow_mut().push("web.service");
+    assert_eq!(config_apply(&fake, &order).unwrap_err().code, "config.restore_failed");
+    assert_eq!(fake.read("/conf/site.conf"), b"before\n");
+    assert_eq!(selected(), std::path::Path::new("old-release"));
+
+    fake.fail.borrow_mut().clear();
+    assert_eq!(config_apply(&fake, &order), Ok(2));
+    assert_eq!(fake.read("/conf/site.conf"), b"after\n");
+    assert_eq!(selected(), std::path::Path::new("new-release"));
+    assert_eq!(config_apply(&fake, &order), Ok(0));
+}

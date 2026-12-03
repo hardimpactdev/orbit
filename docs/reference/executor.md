@@ -1594,6 +1594,8 @@ A failed write, read-back or validation puts every file back to its recorded pri
 
 #### Staged Caddy publication
 
+A Node that reports `config.apply_guarded_link` accepts one `guarded_link` in the configuration set. Supply its absolute `path`, desired `target`, the prior link-text digest `from_link_sha256`, and the numeric owner `uid` and `gid`. The executor checks the existing link under the configuration lock. After the files validate, it replaces the link before loading the units. The recovery record keeps the prior link target with the prior file bytes, so a failed load or replay restores both before reloading the previous configuration.
+
 A Node that reports `config.caddy_staged_publication` accepts a `config.apply` order with a single member, `caddy_publication`. This form manages one Caddyfile. The order supplies the absolute live `path`, an absolute sibling `lock`, a `content` blob, an `owner` with mode `0640`, a `validator_user`, a service `unit` and a `replace` policy. The containing folder must belong to the requested file owner and allow writes only by its owner.
 
 The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. Send `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.

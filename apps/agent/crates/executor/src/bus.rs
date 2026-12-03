@@ -758,6 +758,7 @@ mod tests {
             "posix.acl.tree_hard_links",
             "config.apply_sudoers",
             "config.caddy_staged_publication",
+            "config.apply_guarded_link",
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",

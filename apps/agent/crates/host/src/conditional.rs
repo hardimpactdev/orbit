@@ -63,19 +63,41 @@ pub(crate) fn replace_link(
     {
         return Err(invalid("guarded link"));
     }
+    let _lock = crate::lock::checked(system, &guard.lock)?;
+    replace_link_locked(system, path, target, uid, gid, &guard.link_sha256)
+}
+
+pub(crate) fn guarded_link_target(
+    system: &impl System,
+    path: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<String, Failure> {
+    let entry = Entry::open(system, path).map_err(|_| conflict())?;
+    let (target, _) = link_state(&entry, uid, gid)?;
+    target.into_os_string().into_string().map_err(|_| conflict())
+}
+
+pub(crate) fn replace_link_locked(
+    system: &impl System,
+    path: &str,
+    target: &str,
+    uid: u32,
+    gid: u32,
+    previous: &str,
+) -> Result<u32, Failure> {
     let failed = || {
         Failure::new(
             "symlink.publish_failed",
             "guarded symlink publication failed",
         )
     };
-    let _lock = crate::lock::checked(system, &guard.lock)?;
     let entry = Entry::open(system, path).map_err(|_| failed())?;
     let (before, metadata) = link_state(&entry, uid, gid)?;
     if before.as_os_str() == target {
         return Ok(0);
     }
-    if crate::sha256(before.as_os_str().as_bytes()) != guard.link_sha256 {
+    if crate::sha256(before.as_os_str().as_bytes()) != previous {
         return Err(conflict());
     }
 
