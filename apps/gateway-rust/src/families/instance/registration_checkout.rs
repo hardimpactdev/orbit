@@ -151,6 +151,144 @@ pub(super) fn check_report<'a>(
     })
 }
 
+impl<'a> CheckoutEvidence<'a> {
+    /// Apply the source profile to the agent-verified checkout facts.
+    #[allow(
+        dead_code,
+        reason = "The public registration handler freezes these facts"
+    )]
+    pub(super) fn registration_facts(&self, project_type: &str) -> Result<Facts<'a>, Answer> {
+        let profile = classify(self.composer, self.artisan, project_type)?;
+        let repository = self
+            .origin
+            .trim_end_matches('/')
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or_default();
+        let lower_name = repository.to_lowercase();
+        let name = lower_name.strip_suffix(".git").unwrap_or(&lower_name);
+        let mut slug = String::new();
+        let mut separated = false;
+        for character in name.chars() {
+            if character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-' {
+                if separated {
+                    slug.push('-');
+                    separated = false;
+                }
+                slug.push(character);
+            } else {
+                separated = true;
+            }
+        }
+        if separated {
+            slug.push('-');
+        }
+        let slug = slug.strip_prefix('-').unwrap_or(&slug);
+        let slug = slug.strip_suffix('-').unwrap_or(slug).to_owned();
+        Ok(Facts {
+            registered: true,
+            branch: self.branch,
+            commit: self.commit,
+            detached: self.branch.is_none(),
+            digest: None,
+            common: self.common,
+            default_branch: self.default_branch,
+            inferred_slug: slug,
+            php_version: profile.php,
+            laravel: profile.laravel,
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct SourceProfile {
+    php: Option<&'static str>,
+    laravel: bool,
+}
+
+fn classify(
+    composer: Option<&str>,
+    entry: &str,
+    project_type: &str,
+) -> Result<SourceProfile, Answer> {
+    let empty = SourceProfile {
+        php: None,
+        laravel: false,
+    };
+    let Some(composer) = composer.filter(|source| {
+        !source
+            .trim_matches([' ', '\t', '\n', '\r', '\0', '\u{b}'])
+            .is_empty()
+    }) else {
+        return Ok(empty);
+    };
+    if project_type == "monorepo" {
+        return Ok(empty);
+    }
+    if composer.len() > 1_048_576 {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "app-dev.source_metadata_unsafe",
+            "The checkout metadata is unsafe.",
+            json!({}),
+        ));
+    }
+    let invalid = |code| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            "The development source metadata is invalid or unsupported.",
+            json!({}),
+        )
+    };
+    let version_invalid = || invalid("app-dev.php_version_unsupported");
+    let source = serde_json::from_str::<Value>(composer)
+        .ok()
+        .filter(|value| value.is_object() || value.is_array())
+        .ok_or_else(version_invalid)?;
+    let require = &source["require"];
+    let constraint = match &require["php"] {
+        Value::Null => None,
+        Value::String(constraint) => Some(constraint.as_str()),
+        _ => return Err(version_invalid()),
+    };
+    let php = Some(crate::composer_constraint::select(constraint).map_err(|_| version_invalid())?);
+
+    if project_type == "symfony-app" {
+        let framework = require.get("symfony/framework-bundle");
+        if entry == "unsafe"
+            || (entry == "regular") != framework.is_some()
+            || framework.is_some_and(|version| !version.is_string())
+        {
+            return Err(invalid("app-dev.symfony_source_invalid"));
+        }
+        return Ok(SourceProfile {
+            php,
+            laravel: false,
+        });
+    }
+
+    let declarations: Vec<_> = [
+        &require["laravel/framework"],
+        &source["require-dev"]["laravel/framework"],
+    ]
+    .into_iter()
+    .filter(|value| !value.is_null())
+    .collect();
+    let is_package = project_type == "laravel-package";
+    if (!is_package && (entry == "unsafe" || (entry == "regular") != (declarations.len() == 1)))
+        || declarations
+            .first()
+            .is_some_and(|version| !version.is_string())
+    {
+        return Err(invalid("app-dev.laravel_source_invalid"));
+    }
+    Ok(SourceProfile {
+        php,
+        laravel: !is_package && entry == "regular",
+    })
+}
+
 fn conflict(code: &'static str, message: &str) -> Answer {
     error(StatusCode::CONFLICT, code, message, json!({}))
 }
@@ -218,7 +356,7 @@ pub(super) struct Facts<'a> {
     pub(super) digest: Option<&'a str>,
     pub(super) common: &'a str,
     pub(super) default_branch: Option<&'a str>,
-    pub(super) inferred_slug: &'a str,
+    pub(super) inferred_slug: String,
     pub(super) php_version: Option<&'a str>,
     pub(super) laravel: bool,
 }
@@ -264,6 +402,60 @@ pub(super) async fn activate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn classifies_composer_source_with_the_shared_php_constraint_matcher() {
+        let laravel = r#"{"require":{"php":"~8.4.0","laravel/framework":"^13.0"}}"#;
+        assert_eq!(
+            classify(Some(laravel), "regular", "laravel-app").unwrap(),
+            SourceProfile {
+                php: Some("8.4"),
+                laravel: true
+            },
+        );
+        assert_eq!(
+            classify(Some(laravel), "regular", "laravel-package").unwrap(),
+            SourceProfile {
+                php: Some("8.4"),
+                laravel: false
+            },
+        );
+        assert_eq!(
+            classify(Some(laravel), "unsafe", "monorepo").unwrap(),
+            SourceProfile {
+                php: None,
+                laravel: false
+            },
+        );
+        assert_eq!(
+            classify(Some(laravel), "unsafe", "laravel-app")
+                .unwrap_err()
+                .2,
+            Some("app-dev.laravel_source_invalid"),
+        );
+        assert_eq!(
+            classify(
+                Some(r#"{"require":{"php":"^7.4"}}"#),
+                "absent",
+                "laravel-package"
+            )
+            .unwrap_err()
+            .2,
+            Some("app-dev.php_version_unsupported"),
+        );
+        assert_eq!(
+            classify(
+                Some(r#"{"require":{"php":"^8.4","symfony/framework-bundle":"^8"}}"#),
+                "regular",
+                "symfony-app"
+            )
+            .unwrap(),
+            SourceProfile {
+                php: Some("8.5"),
+                laravel: false
+            },
+        );
+    }
+
     #[tokio::test]
     async fn activation_requires_the_same_reservation_and_uses_the_callers_transaction()
     -> laravel::Result<()> {
@@ -294,7 +486,7 @@ mod tests {
             let facts = Facts {
                 registered: true, branch: Some("main"), commit: "abc", detached: false,
                 digest: None, common: "/checkout/.git", default_branch: Some("main"),
-                inferred_slug: "app", php_version: Some("8.5"), laravel: true,
+                inferred_slug: "app".to_owned(), php_version: Some("8.5"), laravel: true,
             };
             let mut tx = db.begin().await?;
             assert!(activate(&mut tx, 2, 3, "/checkout", "stale", &facts).await.is_err());
