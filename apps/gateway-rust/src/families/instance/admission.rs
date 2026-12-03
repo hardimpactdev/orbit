@@ -25,14 +25,26 @@ pub(crate) async fn signed_power_available(node: i64, action: &str) -> laravel::
 }
 
 pub(crate) async fn registration_protection_available(node: i64) -> laravel::Result<bool> {
+    node_supports(node, "file.ensure_metadata", &["file.ensure"]).await
+}
+
+pub(crate) async fn environment_import_available(node: i64) -> laravel::Result<bool> {
+    node_supports(
+        node,
+        "file.read_sealed_guard",
+        &["account.read", "file.read"],
+    )
+    .await
+}
+
+async fn node_supports(node: i64, feature: &str, actions: &[&str]) -> laravel::Result<bool> {
     let report = serde_json::from_value::<NodeCapabilities>(node_report(node).await?)
         .map_err(|_| laravel::abort_with(503, "engine.instance_plan_mismatch"))?;
-    Ok(report.actions.iter().any(|name| name == "file.ensure")
-        && report.node_targets.iter().any(|name| name == "file.ensure")
-        && report
-            .features
-            .iter()
-            .any(|name| name == "file.ensure_metadata"))
+    Ok(report.features.iter().any(|name| name == feature)
+        && actions.iter().all(|action| {
+            report.actions.iter().any(|name| name == action)
+                && report.node_targets.iter().any(|name| name == action)
+        }))
 }
 
 pub(crate) fn registration_protection_order(input: &Value) -> Option<Value> {
