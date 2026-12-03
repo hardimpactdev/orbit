@@ -10,14 +10,13 @@ use laravel::axum::{
 use laravel::{db::AnyTransaction, routing::Routing};
 use orbit_executor_core::action::Action;
 use orbit_nats::machine::NodeCapabilities;
-use serde::Deserializer as _;
-use serde::de::{MapAccess, Visitor};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_access, gateway_db, request_id, respond},
     engine as bus,
     firewall_ingress::PhpIngress,
+    public_http::strict_object,
 };
 
 pub(super) mod worker;
@@ -52,7 +51,7 @@ async fn create(
             Ok(tx) => tx,
             Err(answer) => return Ok(answer),
         };
-        let input = match object(&body, &["slug", "driver", "node_id", "host", "port", "database", "path",
+        let input = match strict_object(&body, &["slug", "driver", "node_id", "host", "port", "database", "path",
             "username", "password", "server", "instance_id", "patterns", "allow", "locale", "test_processes"]) {
             Ok(input) => input,
             Err(message) => return Ok(invalid("body", message)),
@@ -359,47 +358,6 @@ pub(super) async fn admission(
     Ok(Ok(tx))
 }
 
-pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>, &'static str> {
-    const MALFORMED: &str = "The request body must be a valid JSON object.";
-    const DUPLICATE: &str = "The request body contains duplicate top-level keys.";
-    const UNKNOWN: &str = "The request body contains unsupported top-level keys.";
-
-    struct ObjectVisitor;
-
-    impl<'de> Visitor<'de> for ObjectVisitor {
-        type Value = (Map<String, Value>, bool);
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
-            let mut fields = Map::new();
-            let mut duplicate = false;
-            while let Some((key, value)) = source.next_entry()? {
-                duplicate |= fields.insert(key, value).is_some();
-            }
-            Ok((fields, duplicate))
-        }
-    }
-
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Map::new());
-    }
-    let mut decoder = serde_json::Deserializer::from_slice(body);
-    let (fields, duplicate) = decoder
-        .deserialize_map(ObjectVisitor)
-        .map_err(|_| MALFORMED)?;
-    decoder.end().map_err(|_| MALFORMED)?;
-    if duplicate {
-        return Err(DUPLICATE);
-    }
-    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(UNKNOWN);
-    }
-    Ok(fields)
-}
-
 // Match PHP MysqlNames for the database and owner collision checks.
 fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
     let extra = if escape_grant {
@@ -592,11 +550,11 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_request_objects() {
-        assert!(object(br#"{"slug":"fixture"}"#, &["slug"]).is_ok());
-        assert!(object(br#"{"slug":"first","slu\u0067":"second"}"#, &["slug"]).is_err());
-        assert!(object(br#"{"extra":true}"#, &["slug"]).is_err());
-        assert!(object(br#"[] "#, &["slug"]).is_err());
-        assert!(object(br#"{}{}"#, &["slug"]).is_err());
+        assert!(strict_object(br#"{"slug":"fixture"}"#, &["slug"]).is_ok());
+        assert!(strict_object(br#"{"slug":"first","slu\u0067":"second"}"#, &["slug"]).is_err());
+        assert!(strict_object(br#"{"extra":true}"#, &["slug"]).is_err());
+        assert!(strict_object(br#"[] "#, &["slug"]).is_err());
+        assert!(strict_object(br#"{}{}"#, &["slug"]).is_err());
     }
 
     #[test]

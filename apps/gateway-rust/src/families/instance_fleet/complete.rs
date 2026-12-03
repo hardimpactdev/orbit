@@ -117,6 +117,37 @@ fn create_id(input: &Value, target: i64) -> Option<i64> {
     .then_some(id)
 }
 
+pub(crate) async fn matches_prepared(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    input: &Value,
+    instance: i64,
+    node: i64,
+    operation: i64,
+) -> laravel::Result<bool> {
+    let create = create_id(input, instance).ok_or_else(incompatible)?;
+    let checked = tx.query("select count(*) from operations c where c.id = ?
+        and c.kind = 'instance.create' and c.target_type = 'instance' and c.target_id = ?
+        and c.node_id = ? and c.status in ('succeeded','failed','cancelled','interrupted')
+        and json_extract(c.result, '$.services') = 'seed'
+        and json_type(c.input, '$.direct_provisioning.container') = 'object'
+        and not exists (select 1 from operations newer where newer.kind = c.kind
+            and newer.target_type = c.target_type and newer.target_id = c.target_id and newer.id > c.id)
+        and exists (select 1 from instances i join instance_runtimes r on r.instance_id = i.id
+            where i.id = c.target_id and i.node_id = c.node_id and r.node_id = c.node_id
+            and i.name <> 'default'
+            and (i.status = 'source_resolved' or i.status = 'removing')
+            and i.starting_commit is not null and r.clone_source_instance_id is not null
+            and r.power_state = 'running' and r.incus_project = 'orbit-instances'
+            and r.fleet_start_pending = 0)
+        and not exists (select 1 from operations f where f.kind = 'instance.fleet'
+            and f.target_type = 'instance' and f.target_id = c.target_id
+            and f.status in ('queued','running'))
+        and not exists (select 1 from route_targets where instance_id = c.target_id)
+        and not exists (select 1 from operation_engine_steps where operation_id = ?)")
+        .bind(create).bind(instance).bind(node).bind(operation).scalar::<i64>().await?;
+    Ok(checked == Some(1))
+}
+
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     if runtime::bound(id).await? {
         return runtime::advance(id, deadline).await;
@@ -137,28 +168,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     {
         return Err(incompatible());
     }
-    let create = create_id(&input, row.target_id).ok_or_else(incompatible)?;
-    let checked = tx.query("select count(*) from operations c where c.id = ?
-        and c.kind = 'instance.create' and c.target_type = 'instance' and c.target_id = ?
-        and c.node_id = ? and c.status in ('succeeded','failed','cancelled','interrupted')
-        and json_extract(c.result, '$.services') = 'seed'
-        and json_type(c.input, '$.direct_provisioning.container') = 'object'
-        and not exists (select 1 from operations newer where newer.kind = c.kind
-            and newer.target_type = c.target_type and newer.target_id = c.target_id and newer.id > c.id)
-        and exists (select 1 from instances i join instance_runtimes r on r.instance_id = i.id
-            where i.id = c.target_id and i.node_id = c.node_id and r.node_id = c.node_id
-            and i.name <> 'default'
-            and (i.status = 'source_resolved' or i.status = 'removing')
-            and i.starting_commit is not null and r.clone_source_instance_id is not null
-            and r.power_state = 'running' and r.incus_project = 'orbit-instances'
-            and r.fleet_start_pending = 0)
-        and not exists (select 1 from operations f where f.kind = 'instance.fleet'
-            and f.target_type = 'instance' and f.target_id = c.target_id
-            and f.status in ('queued','running'))
-        and not exists (select 1 from route_targets where instance_id = c.target_id)
-        and not exists (select 1 from operation_engine_steps where operation_id = ?)")
-        .bind(create).bind(row.target_id).bind(row.node_id).bind(id).scalar::<i64>().await?;
-    if checked != Some(1) {
+    if !matches_prepared(&mut tx, &input, row.target_id, row.node_id, id).await? {
         return Err(incompatible());
     }
     claim(&mut tx, id, &row, &mut state).await?;

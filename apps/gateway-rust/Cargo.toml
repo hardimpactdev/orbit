@@ -27,7 +27,7 @@ hmac = { version = "0.13", default-features = false }
 jiff = { version = "=1.0.3", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth", "float_roundtrip"] }
+serde_json = { version = "1", features = ["raw_value", "unbounded_depth", "float_roundtrip"] }
 sha2 = { version = "0.11", default-features = false }
 tempfile = "3"
 tracing = "0.1"

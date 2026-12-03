@@ -1,7 +1,11 @@
+pub(crate) mod admission;
 pub(crate) mod clone;
+mod completion;
 pub(crate) mod create;
+mod default_readiness;
 pub(crate) mod environment;
 pub(crate) mod migrate;
+pub(crate) mod registration_route;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
 pub(crate) mod transfer;
