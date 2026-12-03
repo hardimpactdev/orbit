@@ -174,6 +174,8 @@ Use these endpoints (requiring access to the target's serving Node, or Gateway a
 | `GET /api/v1/operations` | Filtered, paginated list without `input`, `result`, or `steps` |
 | `POST /api/v1/operations/{operation}/cancel` | Requests cancellation and returns the record |
 
+`GET /api/v1/operations/{operation}` also admits the Node that requested the Operation, with node access to any Node and without access to the Node that serves it. It covers the Operations that [Conn](/reference/conn#cancel-a-create-or-a-completion) callers follow: a Conn Operation (`conn.pairing_create`, `conn.pairing_revoke`, `conn.gateway_sessions_revoke`, `conn.environment_renew`, `conn.session_hold`) whose `caller_node_id` is the caller, an `instance.create` or `instance.finalize` the caller admitted, an `instance.destroy` it started through Conn, and an `instance.complete` it admitted or of a clone whose create it admitted. Every other caller needs access to the serving Node and gets `403 node_access.required` without it; a launch Operation is `404` for all.
+
 `GET /api/v1/operations` supports optional `status`, `kind`, `target_type`, and `target_id` filters.
 
 ### Page the list

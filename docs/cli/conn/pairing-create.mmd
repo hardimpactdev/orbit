@@ -100,9 +100,9 @@ sequenceDiagram
     %%> - after `pairing_outcome_unknown`, ask again; it is a new task with a new label
   end
   loop until terminal
-    CLI->>GW: Read Operation #5170<br/>GET conn/operations/5170
+    CLI->>GW: Read Operation #5170<br/>GET operations/5170
     %%> What it does:
-    %%> - the requester polls `GET /api/v1/conn/operations/5170` for status and public results
+    %%> - the requester polls `GET /api/v1/operations/5170` for status and public results
     GW-->>CLI: status + public result
     %%> Returns:
     %%> - status and public pairing metadata; never the pairing URL

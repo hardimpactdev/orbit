@@ -95,7 +95,6 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
 | `GET /api/v1/conn/me` | conn | Forward configured | Peer identity and extension policy | Managed router has no matching public handler | M |
-| `GET /api/v1/conn/operations/{operation}` | conn | Forward configured | Conn operation ownership/visibility and polling envelope | Managed router has no matching public handler | M |
 | `POST /api/v1/conn/operations/{operation}/cancel` | conn | Forward configured | Conn ownership and cancellability, lock and cancellation | Managed router has no matching public handler | L |
 | `POST /api/v1/conn/launches` | conn | PHP admission + private provider/job | Profile, project, caller-scoped key, prompt and durable launch intent | Rust dispatch/inspect worker and private settlement. Public creation missing | L |
 | `GET /api/v1/conn/launches/{operation_id}` | conn | PHP read and settlement | Caller launch visibility and projection of private provider state | Rust launch inspection/settlement worker, no public GET | M |
@@ -126,7 +125,6 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | `POST /api/v1/conn/projects/{project}/instances` | conn | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |
 | `POST /api/v1/conn/reservations/{reservation}/finalize` | conn | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |
 | `POST /api/v1/conn/instances/{instance_id}/destroy` | conn | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |
-| `POST /api/v1/conn/instances/{instance_id}/complete` | conn | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |
 | `POST /api/v1/instances/{instance}/deploy` | instance | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |
 | `POST /api/v1/instances/{instance}/deploy/automatic` | instance | PHP admission | Caller-bound key, deploy policy, source and signed runtime intent | Rust engine slices. Verify automatic and manual admission separately | L |
 | `POST /api/v1/instances/{instance}/rollback` | instance | PHP admission → worker/provider | Instance resolution, placement/runtime and held operation/child state | Rust selected instance worker slice | L |

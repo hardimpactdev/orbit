@@ -151,7 +151,7 @@ final class InstancesController extends Controller
     }
 
     #[RequiresNodeAccess(ServingNode::InstanceOwning)]
-    #[StartsOperation('instance.complete')]
+    #[StartsOperation('instance.complete', bindCaller: true)]
     public function complete(Request $request, Instance $instance, StartInstanceCompleteAction $action): JsonResponse
     {
         if ($request->all() !== []) {

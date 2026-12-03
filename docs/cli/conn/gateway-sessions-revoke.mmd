@@ -45,7 +45,7 @@ sequenceDiagram
   %%> What you get:
   %%> - the task number, at once
   %%> Next:
-  %%> - the requester follows `GET /api/v1/conn/operations/5181`
+  %%> - the requester follows `GET /api/v1/operations/5181`
   SW->>T3: Revoke old sessions
   %%> How:
   %%> - reads the sessions with subscribeAuthAccess, then POSTs …/revoke
@@ -85,7 +85,7 @@ sequenceDiagram
     %%> - safe: call cleanup again, or register again; it lists the sessions again and skips those already gone
   end
   loop every 2 s until terminal
-    CLI->>GW: Read Operation #5181<br/>GET conn/operations/5181
+    CLI->>GW: Read Operation #5181<br/>GET operations/5181
     %%> What it does:
     %%> - asks for the requester's task status every 2 seconds until it has ended
     GW-->>CLI: status + result

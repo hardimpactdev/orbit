@@ -234,7 +234,7 @@ function connRemovalCall(int $id, array $body, string $key = 'fixture-remove'): 
 function connRemovalRead(Operation $operation): TestResponse
 {
     return test()->withServerVariables(['REMOTE_ADDR' => test()->phone->wireguard_ip])
-        ->getJson('/api/v1/conn/operations/'.$operation->id);
+        ->getJson('/api/v1/operations/'.$operation->id);
 }
 
 function connRemovalSucceed(Operation $operation): void
@@ -756,12 +756,21 @@ it('keeps a migrated Instances retired Git fact in the result after deletion', f
     expect($instance->fresh())->toBeNull();
 });
 
-it('does not expose another callers destroy Operation', function (): void {
+it('shows another callers destroy Operation only to a Node with access to its Node', function (): void {
     $instance = connRemovalClone();
     $response = connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted();
     $operation = Operation::query()->findOrFail($response->json('data.id'));
     $operation->update(['triggered_by' => 'node:'.$this->node->id]);
-    connRemovalRead($operation)->assertNotFound();
+    connRemovalRead($operation)->assertOk();
+
+    $elsewhere = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'elsewhere', 'status' => 'active',
+        'platform' => 'linux', 'wireguard_ip' => '10.44.0.88', 'public_ssh_host' => '10.44.0.88', 'user' => 'orbit']));
+    $this->phone->accessibleNodes()->sync([$elsewhere->id]);
+    connRemovalRead($operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    // The Node that started the removal follows it with access to any Node, and never cancels it.
+    $operation->update(['triggered_by' => 'node:'.$this->phone->id]);
+    connRemovalRead($operation)->assertOk();
+    expect(connCancelCall($operation)->status())->toBe(404);
 });
 
 it('requires a key and a strict JSON acknowledgement', function (): void {

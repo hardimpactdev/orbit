@@ -36,7 +36,7 @@ sequenceDiagram
   SW-->>GW: Run succeeded<br/>terminal event
   Note over GW: Record Instance, T3 server
   loop every 2 s until terminal
-    CONN->>GW: conn:operation:show TASK
+    CONN->>GW: operation:show TASK
     GW-->>CONN: status
   end
   CONN->>GW: Find the server<br/>conn:environment:list
@@ -46,7 +46,7 @@ sequenceDiagram
   %%> - waking it on open with instance/wake.mmd comes with sleep and wake
   CONN->>GW: Pair with the server<br/>conn pairing create
   %%> What it does:
-  %%> - the pairing of docs/cli/conn/pairing-create.mmd: Conn follows its task with conn:operation:show and reads the link once with conn:pairing:show
+  %%> - the pairing of docs/cli/conn/pairing-create.mmd: Conn follows its task with operation:show and reads the link once with conn:pairing:show
   %%> - Conn pairs once: the device's own server sync joins this pairing instead of starting a second one
   GW->>SW: Start run, full intent<br/>operation-conn-pairing-create
   SW->>T3: Mint a pairing link<br/>POST api/auth/pairing-token

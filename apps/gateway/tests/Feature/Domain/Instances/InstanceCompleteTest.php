@@ -804,19 +804,19 @@ it('counts a clone as registered from its Conn row, also while Conn is off', fun
 });
 
 describe('Conn\'s Retry', function (): void {
-    it('admits the same completion over the Conn endpoint, replays its key, and refuses what the core admission refuses', function (): void {
+    it('admits the completion over the core endpoint for a device, replays its key, and refuses what the core admission refuses', function (): void {
         [$instance] = clonePendingCompletion();
         $phone = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'phone', 'status' => 'active',
             'platform' => 'linux', 'wireguard_ip' => '10.44.0.77', 'public_ssh_host' => '10.44.0.77', 'user' => 'orbit']));
         $phone->accessibleNodes()->attach($instance->node_id);
         $call = fn (string $key, array $body = []) => $this->withServerVariables(['REMOTE_ADDR' => $phone->wireguard_ip])
-            ->postJson('/api/v1/conn/instances/'.$instance->id.'/complete', $body, ['Idempotency-Key' => $key]);
+            ->postJson('/api/v1/instances/'.$instance->id.'/complete', $body, ['Idempotency-Key' => $key]);
 
         $first = $call('retry-1')->assertAccepted()->assertJsonPath('data.kind', 'instance.complete')->assertJsonPath('data.target_id', $instance->id);
         $call('retry-1')->assertAccepted()->assertJsonPath('data.id', $first->json('data.id'));
         $call('retry-2')->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
         $call('retry-3', ['force' => true])->assertStatus(422)->assertJsonPath('error.code', 'validation.failed');
-        $this->withServerVariables(['REMOTE_ADDR' => $phone->wireguard_ip])->postJson('/api/v1/conn/instances/'.$instance->id.'/complete')
+        $this->withServerVariables(['REMOTE_ADDR' => $phone->wireguard_ip])->postJson('/api/v1/instances/'.$instance->id.'/complete', ['force' => true])
             ->assertStatus(422)->assertJsonPath('error.code', 'validation.failed');
         expect(Operation::query()->where('kind', 'instance.complete')->count())->toBe(1)
             ->and(Operation::query()->findOrFail($first->json('data.id'))->triggered_by)->toBe('node:'.$phone->id);
@@ -824,5 +824,23 @@ describe('Conn\'s Retry', function (): void {
         Operation::query()->whereKey($first->json('data.id'))->update(['status' => 'failed', 'lock_key' => null, 'finished_at' => now()]);
         completedClone($instance);
         $call('retry-4')->assertConflict()->assertJsonPath('error.code', 'instance.complete_unavailable');
+    });
+
+    it('binds a key to its caller and refuses a Node with no access to the clone\'s Node', function (): void {
+        [$instance] = clonePendingCompletion();
+        $node = fn (string $name, string $ip): Node => Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active',
+            'platform' => 'linux', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit']));
+        $phone = $node('phone', '10.44.0.77');
+        $phone->accessibleNodes()->attach($instance->node_id);
+        $tablet = $node('tablet', '10.44.0.78');
+        $tablet->accessibleNodes()->attach($instance->node_id);
+        $stranger = $node('stranger', '10.44.0.79');
+        $call = fn (Node $caller, string $key) => $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])
+            ->postJson('/api/v1/instances/'.$instance->id.'/complete', [], ['Idempotency-Key' => $key]);
+
+        $call($phone, 'shared-key')->assertAccepted();
+        $call($tablet, 'shared-key')->assertStatus(409)->assertJsonPath('error.code', 'operation.idempotency_conflict');
+        $call($stranger, 'stranger-key')->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        expect(Operation::query()->where('kind', 'instance.complete')->count())->toBe(1);
     });
 });

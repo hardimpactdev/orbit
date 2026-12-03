@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace App\Http\Middleware;
 
 use App\Domain\Nodes\NodeAccessAuthorizer;
+use App\Domain\Operations\OperationRequester;
 use App\Http\Authorization\ActiveGatewayMissing;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Authorization\ServingNodeResolver;
 use App\Models\Node;
+use App\Models\Operation;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -101,9 +103,22 @@ final readonly class RequireNodeAccess
             }
         }
 
+        if ($this->requestsOperation($request, $scope, $consumer) && $this->authorizer->hasAnyAccess($consumer)) {
+            return $next($request);
+        }
+
         $request->attributes->set('orbit.error_code', 'node_access.required');
 
         return $this->required($consumer, $servingNodes[0]);
+    }
+
+    /** The Node that requested an Operation follows it with access to any Node, without access to the Node that serves it. */
+    private function requestsOperation(Request $request, ServingNode $scope, Node $consumer): bool
+    {
+        $operation = $request->route('operation');
+
+        return $scope === ServingNode::OperationOwning && $request->routeIs('operation:show')
+            && $operation instanceof Operation && OperationRequester::follows($consumer, $operation);
     }
 
     private function isPublicProcessRoute(Request $request): bool

@@ -90,7 +90,9 @@ beforeEach(function (): void {
  */
 function threadCall(Node $caller, string $method, string $path, array $body = [], array $headers = []): TestResponse
 {
-    return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->withHeaders($headers)->json($method, '/api/v1/conn/'.$path, $body);
+    // A path from the root, such as `/instances/9/complete`, is a core route: the Operation read and the completion retry are core's.
+    return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->withHeaders($headers)
+        ->json($method, str_starts_with($path, '/') ? '/api/v1'.$path : '/api/v1/conn/'.$path, $body);
 }
 
 function threadNode(string $name, string $ip): Node
@@ -169,17 +171,24 @@ describe("a thread's clone", function (): void {
             ->and($operation->triggered_by)->toBe('node:'.$this->phone->id)
             ->and($clone->name)->toBe('fix-login-k3j9')
             ->and(InstanceRuntime::query()->where('instance_id', $clone->id)->value('clone_source_instance_id'))->toBe($default->id);
-        threadCall($this->phone, 'GET', "operations/{$operation->id}")->assertOk()
+        threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk()
             ->assertJsonPath('data.id', $operation->id)->assertJsonPath('data.target_id', $clone->id);
     });
 
-    it('shows and cancels the create only for the Node that started it', function (): void {
+    it('shows the create to its requester and to a Node with access to its Node, and cancels it only for the requester', function (): void {
         $default = threadDefault($this->beast, 'tool');
         $operation = threadCreate($this->phone, $default->project, 'fix-login-k3j9');
         $laptop = threadNode('laptop', '10.44.0.78');
         $laptop->accessibleNodes()->attach($this->beast->id);
+        $stranger = threadNode('stranger', '10.44.0.79');
+        $stranger->accessibleNodes()->attach($this->mini->id);
 
-        threadCall($laptop, 'GET', "operations/{$operation->id}")->assertNotFound();
+        threadCall($laptop, 'GET', "/operations/{$operation->id}")->assertOk()->assertJsonPath('data.id', $operation->id);
+        threadCall($stranger, 'GET', "/operations/{$operation->id}")->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        // The requester follows it with access to any Node, whether or not it keeps access to the Node that serves it.
+        $this->phone->accessibleNodes()->sync([$this->mini->id]);
+        threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk()->assertJsonPath('data.id', $operation->id);
+        $this->phone->accessibleNodes()->sync([$this->beast->id]);
         foreach ([[$laptop, 404], [$this->phone, 200]] as [$caller, $status]) {
             test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])
                 ->call('POST', "/api/v1/conn/operations/{$operation->id}/cancel", server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
@@ -260,7 +269,7 @@ describe('clone Operation progress', function (): void {
             'current_step' => $currentStep, 'failed_step' => $failedStep,
         ]);
 
-        threadCall($this->phone, 'GET', "operations/{$operation->id}?after_sequence=8")->assertOk()
+        threadCall($this->phone, 'GET', "/operations/{$operation->id}?after_sequence=8")->assertOk()
             ->assertJsonPath('data.steps', $steps)
             ->assertJsonPath('data.current_step', $currentStep)
             ->assertJsonPath('data.failed_step', $failedStep);
@@ -270,14 +279,15 @@ describe('clone Operation progress', function (): void {
         'failed' => [OperationStatus::Failed, 'failed', null, 'clone-register'],
     ]);
 
-    it('returns 404 for a caller-owned kind outside the Conn allowlist', function (): void {
+    it('does not admit a caller-owned kind outside the requester allowlist without access to its Node', function (): void {
         $operation = Operation::query()->create([
             'kind' => 'instance.destroy', 'target_type' => 'instance', 'target_id' => 1, 'node_id' => $this->beast->id,
             'input' => ['caller_node_id' => $this->phone->id], 'state' => [], 'status' => OperationStatus::Running,
             'sequence' => 1, 'attempts' => 1, 'triggered_by' => 'node:'.$this->phone->id,
         ]);
 
-        threadCall($this->phone, 'GET', "operations/{$operation->id}")->assertNotFound();
+        $this->phone->accessibleNodes()->sync([$this->mini->id]);
+        threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
     });
 });
 
@@ -1159,7 +1169,7 @@ it('projects explicit branch result additions and keeps failed Instances for ret
         'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
         'result' => ['instance_id' => $operation->target_id, 'ready' => false, 'failed_step' => 'clone', 'error_code' => 'instance.create_clone_failed'],
     ]);
-    threadCall($this->phone, 'GET', "operations/{$operation->id}")->assertOk()
+    threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk()
         ->assertJsonPath('data.error_code', 'instance.create_clone_failed')
         ->assertJsonPath('data.result.branch', $mode === 'new' ? 'fix-login' : 'feature/login')
         ->assertJsonPath('data.result.base_branch', $base)->assertJsonPath('data.result.instance_id', $operation->target_id);
@@ -1358,7 +1368,7 @@ it('adds explicit branch fields to a successful clone receipt without replacing 
         'base_branch' => $branch['mode'] === 'new' ? 'release' : null];
     $completion = Operation::query()->where('kind', 'instance.complete')->where('target_id', $operation->target_id)->sole();
     expect($operation->refresh()->result)->toBe([...$native, 'model_route' => ['ready' => true], ...$additions, 'mail_keys_set' => [], 'processes_stopped' => [], 'completion_operation_id' => $completion->id]);
-    threadCall($this->phone, 'GET', "operations/{$operation->id}")->assertOk()->assertJsonPath('data.status', 'succeeded');
+    threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk()->assertJsonPath('data.status', 'succeeded');
 })->with([
     'legacy' => [null], 'legacy mail warning' => [null, true], 'new' => [['mode' => 'new', 'from' => 'release']], 'existing' => [['mode' => 'existing', 'name' => 'feature/login']],
 ]);
@@ -1612,8 +1622,8 @@ describe('the Conn read of a clone\'s completion', function (): void {
     it('names the completion in the create read and serves it to the Node that created the clone', function (): void {
         [$create, $completion] = threadCreatedClone($this->phone);
 
-        threadCall($this->phone, 'GET', "operations/{$create->id}")->assertOk()->assertJsonPath('data.result.completion_operation_id', $completion->id);
-        threadCall($this->phone, 'GET', "operations/{$completion->id}")->assertOk()
+        threadCall($this->phone, 'GET', "/operations/{$create->id}")->assertOk()->assertJsonPath('data.result.completion_operation_id', $completion->id);
+        threadCall($this->phone, 'GET', "/operations/{$completion->id}")->assertOk()
             ->assertJsonPath('data.kind', 'instance.complete')->assertJsonPath('data.target_id', $create->target_id)
             ->assertJsonPath('data.status', $completion->status->value)->assertJsonPath('data.cancel_requested', false)
             ->assertJsonStructure(['data' => ['steps', 'poll_after_seconds', 'error_code', 'failed_step', 'result']]);
@@ -1623,7 +1633,7 @@ describe('the Conn read of a clone\'s completion', function (): void {
         [, $completion] = threadCreatedClone($this->phone);
         threadCompletionEnds($completion, $status, $result);
 
-        $read = threadCall($this->phone, 'GET', "operations/{$completion->id}")->assertOk()->assertJsonPath('data.status', $status);
+        $read = threadCall($this->phone, 'GET', "/operations/{$completion->id}")->assertOk()->assertJsonPath('data.status', $status);
         expect($read->json('data.result.recovery.retry.command'))->toBe($command);
         if ($status === 'failed') {
             $read->assertJsonPath('data.error_code', 'instance.container_process_inactive')->assertJsonPath('data.result.failed_step', 'check');
@@ -1634,23 +1644,36 @@ describe('the Conn read of a clone\'s completion', function (): void {
         'cancelled' => ['cancelled', ['ready' => false], 'instance:complete'],
     ]);
 
-    it('answers 404 to another Node, as for a foreign create, and serves a Retry to both its Node and the clone\'s creator', function (): void {
+    it('shows a create and its completion to their requester and a Node served as theirs, and refuses a Node with no access to theirs', function (): void {
         [$create, $completion] = threadCreatedClone($this->phone);
         $tablet = threadNode('tablet', '10.44.0.78');
         $tablet->accessibleNodes()->attach($this->beast->id);
         $stranger = threadNode('stranger', '10.44.0.79');
         $stranger->accessibleNodes()->attach($this->mini->id);
 
-        threadCall($tablet, 'GET', "operations/{$create->id}")->assertNotFound();
-        threadCall($tablet, 'GET', "operations/{$completion->id}")->assertNotFound();
-        threadCall($stranger, 'GET', "operations/{$completion->id}")->assertNotFound();
+        threadCall($tablet, 'GET', "/operations/{$create->id}")->assertOk();
+        threadCall($tablet, 'GET', "/operations/{$completion->id}")->assertOk();
+        foreach ([$create, $completion] as $operation) {
+            threadCall($stranger, 'GET', "/operations/{$operation->id}")->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        }
+
+        // The creator keeps following both with access to a Node other than the clone's.
+        $this->phone->accessibleNodes()->sync([$this->mini->id]);
+        foreach ([$create, $completion] as $operation) {
+            threadCall($this->phone, 'GET', "/operations/{$operation->id}")->assertOk();
+        }
+        $this->phone->accessibleNodes()->sync([$this->beast->id]);
 
         threadCompletionEnds($completion, 'failed', ['ready' => false, 'failed_step' => 'check', 'error_code' => 'instance.complete_check_failed']);
-        $retry = Operation::query()->findOrFail(threadCall($tablet, 'POST', "instances/{$create->target_id}/complete", [], ['Idempotency-Key' => 'retry-1'])
+        $retry = Operation::query()->findOrFail(threadCall($tablet, 'POST', "/instances/{$create->target_id}/complete", [], ['Idempotency-Key' => 'retry-1'])
             ->assertAccepted()->json('data.id'));
-        threadCall($tablet, 'GET', "operations/{$retry->id}")->assertOk()->assertJsonPath('data.kind', 'instance.complete');
-        threadCall($this->phone, 'GET', "operations/{$retry->id}")->assertOk();
-        threadCall($stranger, 'GET', "operations/{$retry->id}")->assertNotFound();
+        threadCall($stranger, 'POST', "/instances/{$create->target_id}/complete", [], ['Idempotency-Key' => 'retry-2'])->assertForbidden();
+        threadCall($tablet, 'GET', "/operations/{$retry->id}")->assertOk()->assertJsonPath('data.kind', 'instance.complete');
+        threadCall($this->phone, 'GET', "/operations/{$retry->id}")->assertOk();
+        threadCall($stranger, 'GET', "/operations/{$retry->id}")->assertForbidden();
+        // The creator follows the retry of a Node it never asked, as it follows the first completion its create admitted.
+        $this->phone->accessibleNodes()->sync([$this->mini->id]);
+        threadCall($this->phone, 'GET', "/operations/{$retry->id}")->assertOk();
     });
 
     it('lets the creator cancel the completion of a create that ended succeeded after its cancel was requested', function (): void {
@@ -1677,7 +1700,7 @@ describe('the Conn read of a clone\'s completion', function (): void {
             ->assertJsonPath('data.status', 'cancelled')->assertJsonPath('data.result.recovery.retry.command', 'instance:complete');
 
         expect(Instance::query()->findOrFail($create->target_id)->status)->toBe(InstanceState::SourceResolved);
-        threadCall($this->phone, 'POST', "instances/{$create->target_id}/complete", [], ['Idempotency-Key' => 'retry-1'])
+        threadCall($this->phone, 'POST', "/instances/{$create->target_id}/complete", [], ['Idempotency-Key' => 'retry-1'])
             ->assertAccepted()->assertJsonPath('data.kind', 'instance.complete');
     });
 });

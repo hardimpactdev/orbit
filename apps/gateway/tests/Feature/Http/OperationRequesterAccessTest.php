@@ -1,0 +1,109 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domain\Operations\OperationStatus;
+use App\Models\Node;
+use App\Models\Operation;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Testing\TestResponse;
+
+uses(LazilyRefreshDatabase::class);
+
+/* Who reads an Operation (docs/reference/operations.md#read-an-operation): access to its Node, or being the Node that requested it. */
+
+function requesterNode(string $name, string $ip): Node
+{
+    return Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active',
+        'platform' => 'linux', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit']));
+}
+
+function requesterRead(Node $caller, Operation $operation): TestResponse
+{
+    return test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->getJson('/api/v1/operations/'.$operation->id);
+}
+
+/** @param array<string, mixed> $attributes */
+function requesterOperation(string $kind, string $targetType, Node $serving, array $attributes = []): Operation
+{
+    return Operation::query()->forceCreate(['kind' => $kind, 'target_type' => $targetType, 'target_id' => 7, 'node_id' => $serving->id,
+        'input' => [], 'state' => [], 'status' => OperationStatus::Running, 'sequence' => 1, 'attempts' => 1, ...$attributes]);
+}
+
+beforeEach(function (): void {
+    $this->serving = requesterNode('serving', '10.44.0.7');
+    $this->elsewhere = requesterNode('elsewhere', '10.44.0.9');
+    $this->requester = requesterNode('requester', '10.44.0.21');
+    $this->sibling = requesterNode('sibling', '10.44.0.22');
+    $this->isolated = requesterNode('isolated', '10.44.0.23');
+    $this->requester->accessibleNodes()->attach($this->elsewhere->id);
+    $this->sibling->accessibleNodes()->attach($this->serving->id);
+});
+
+describe('a Conn Operation', function (): void {
+    it('reads for a Node with access to its Node, its requester with access to any Node, and no other caller', function (string $kind, string $targetType): void {
+        $operation = requesterOperation($kind, $targetType, $this->serving, ['input' => ['caller_node_id' => $this->requester->id]]);
+
+        requesterRead($this->sibling, $operation)->assertOk()->assertJsonPath('data.id', $operation->id);
+        requesterRead($this->requester, $operation)->assertOk()->assertJsonPath('data.id', $operation->id);
+        requesterRead($this->isolated, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        // A caller with access elsewhere that did not request it is refused as any other caller.
+        $this->isolated->accessibleNodes()->attach($this->elsewhere->id);
+        requesterRead($this->isolated, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+        // Its requester without any access edge is refused.
+        $this->requester->accessibleNodes()->detach();
+        requesterRead($this->requester, $operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    })->with([
+        'pairing create' => ['conn.pairing_create', 'conn_pairing'],
+        'pairing revoke' => ['conn.pairing_revoke', 'conn_pairing_node'],
+        'gateway sessions revoke' => ['conn.gateway_sessions_revoke', 'conn_environment'],
+        'environment renew' => ['conn.environment_renew', 'conn_environment'],
+        'session hold' => ['conn.session_hold', 'conn_pairing'],
+    ]);
+
+    it('does not read for its requester when the target type is not the kind\'s', function (): void {
+        $operation = requesterOperation('conn.pairing_create', 'instance', $this->serving, ['input' => ['caller_node_id' => $this->requester->id]]);
+
+        requesterRead($this->requester, $operation)->assertForbidden();
+    });
+});
+
+describe('an instance lifecycle Operation', function (): void {
+    it('reads for the Node that admitted it with access to any Node', function (string $kind): void {
+        $operation = requesterOperation($kind, 'instance', $this->serving, ['triggered_by' => 'node:'.$this->requester->id]);
+
+        requesterRead($this->requester, $operation)->assertOk();
+        requesterRead($this->sibling, $operation)->assertOk();
+        requesterRead($this->isolated, $operation)->assertForbidden();
+        $this->isolated->accessibleNodes()->attach($this->elsewhere->id);
+        requesterRead($this->isolated, $operation)->assertForbidden();
+        $this->requester->accessibleNodes()->detach();
+        requesterRead($this->requester, $operation)->assertForbidden();
+    })->with(['create' => ['instance.create'], 'finalize' => ['instance.finalize'], 'complete' => ['instance.complete']]);
+
+    it('reads a completion for the Node that created the clone, which admitted the first completion', function (): void {
+        requesterOperation('instance.create', 'instance', $this->serving, ['triggered_by' => 'node:'.$this->requester->id]);
+        $completion = requesterOperation('instance.complete', 'instance', $this->serving, ['triggered_by' => 'node:'.$this->sibling->id]);
+
+        requesterRead($this->requester, $completion)->assertOk();
+        requesterRead($this->isolated, $completion)->assertForbidden();
+    });
+
+    it('reads a removal for the Node that started it through Conn only', function (): void {
+        $started = requesterOperation('instance.destroy', 'instance', $this->serving,
+            ['triggered_by' => 'node:'.$this->requester->id, 'state' => ['conn_destroy_caller_node_id' => $this->requester->id]]);
+        $other = requesterOperation('instance.destroy', 'instance', $this->serving, ['triggered_by' => 'node:'.$this->requester->id]);
+
+        requesterRead($this->requester, $started)->assertOk();
+        requesterRead($this->requester, $other)->assertForbidden();
+        requesterRead($this->sibling, $started)->assertOk();
+    });
+
+    it('does not widen to a kind outside the requester allowlist', function (): void {
+        $operation = requesterOperation('database.create', 'database', $this->serving,
+            ['triggered_by' => 'node:'.$this->requester->id, 'input' => ['caller_node_id' => $this->requester->id]]);
+
+        requesterRead($this->requester, $operation)->assertForbidden();
+        requesterRead($this->sibling, $operation)->assertOk();
+    });
+});

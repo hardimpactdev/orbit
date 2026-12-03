@@ -234,9 +234,17 @@ describe('servers', function (): void {
         'pairings' => ['GET', 'environments/env-beast/pairings'],
         'pair' => ['POST', 'environments/env-beast/pairings'],
         'revoke' => ['POST', 'environments/env-beast/pairings/revoke'],
-        'operation' => ['GET', 'operations/1'],
         'cancel' => ['POST', 'operations/1/cancel'],
     ]);
+
+    it('refuses the core Operation read to a requester without access edges, such as a task VM', function (): void {
+        $operation = Operation::query()->forceCreate(['kind' => 'conn.pairing_revoke', 'target_type' => 'conn_pairing_node', 'target_id' => $this->taskVm->id,
+            'node_id' => $this->beast->id, 'input' => ['caller_node_id' => $this->taskVm->id], 'state' => [], 'status' => OperationStatus::Queued,
+            'sequence' => 1, 'attempts' => 0]);
+
+        test()->withServerVariables(['REMOTE_ADDR' => $this->taskVm->wireguard_ip])->getJson('/api/v1/operations/'.$operation->id)
+            ->assertStatus(403)->assertJsonPath('error.code', 'node_access.required');
+    });
 });
 
 describe('profiles', function (): void {

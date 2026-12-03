@@ -345,14 +345,22 @@ describe('the session handle refusals and polling', function (): void {
         expect(Operation::query()->where('kind', 'conn.session_hold')->exists())->toBeFalse();
     });
 
-    it('lets its Node follow the hold on the Conn Operation read, and no other Node', function (): void {
+    it('lets its Node follow the hold on the Operation read, also without access to the Node that serves it, and a Node with no access to it not', function (): void {
         $id = readHeld($this->phone, $this->environment)->assertStatus(202)->json('data.id');
-        test()->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->getJson("/api/v1/conn/operations/{$id}")
+        test()->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->getJson("/api/v1/operations/{$id}")
             ->assertOk()->assertJsonPath('data.kind', 'conn.session_hold')->assertJsonPath('data.id', $id);
 
+        $elsewhere = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'elsewhere', 'status' => 'active',
+            'platform' => 'linux', 'wireguard_ip' => '10.44.0.79', 'public_ssh_host' => '10.44.0.79', 'user' => 'orbit']));
+        NodeAccess::query()->create(['consumer_node_id' => $this->phone->id, 'serving_node_id' => $elsewhere->id]);
+        NodeAccess::query()->where('consumer_node_id', $this->phone->id)->where('serving_node_id', $this->host->id)->delete();
+        test()->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])->getJson("/api/v1/operations/{$id}")
+            ->assertOk()->assertJsonPath('data.id', $id);
+
         $other = heldNode('laptop', '10.44.0.78');
-        NodeAccess::query()->create(['consumer_node_id' => $other->id, 'serving_node_id' => $this->host->id]);
-        test()->withServerVariables(['REMOTE_ADDR' => $other->wireguard_ip])->getJson("/api/v1/conn/operations/{$id}")->assertNotFound();
+        NodeAccess::query()->create(['consumer_node_id' => $other->id, 'serving_node_id' => $elsewhere->id]);
+        test()->withServerVariables(['REMOTE_ADDR' => $other->wireguard_ip])->getJson("/api/v1/operations/{$id}")
+            ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
     });
 });
 
