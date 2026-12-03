@@ -7,6 +7,7 @@ pub(crate) mod executor;
 pub mod instance_admission;
 pub(crate) mod project;
 pub(crate) mod proof;
+pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
 mod tasks_maintenance_finish;
@@ -15,7 +16,9 @@ pub(crate) mod tasks_pull_request;
 mod tasks_sync;
 mod tasks_sync_plan;
 
-pub(super) fn register(_routing: &mut Routing) {}
+pub(super) fn register(routing: &mut Routing) {
+    task_sync_admission::register(routing);
+}
 
 pub(super) fn register_conn_provider(routing: &mut Routing) {
     conn::register(routing);

@@ -469,6 +469,19 @@ it('keeps excluded database writes in PHP while forwarding reads to Rust', funct
     Http::assertSentCount(1);
 });
 
+it('forwards Tasks sync as raw input to the public Rust route', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    $url = '/api/v1/tasks/61/sync';
+    Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
+
+    $this->call('POST', $url, server: ['CONTENT_TYPE' => 'application/json', 'HTTP_IDEMPOTENCY_KEY' => 'sync:61'], content: ' [ ] ')
+        ->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
+        && $request->body() === ' [ ] '
+        && $request->hasHeader('Idempotency-Key', 'sync:61'));
+    Http::assertSentCount(1);
+});
+
 it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
     config([
         'orbit.rust_families' => 'database_server_create', 'orbit.rust_socket' => '/test/valkey.sock',

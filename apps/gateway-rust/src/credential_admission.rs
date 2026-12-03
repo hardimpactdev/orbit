@@ -9,7 +9,8 @@ use laravel::axum::{
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
@@ -86,6 +87,9 @@ pub(crate) enum Operation {
     },
     WebsocketAppRotate {
         name: String,
+    },
+    TaskSync {
+        group: i64,
     },
     DatabaseSql {
         slug: String,
@@ -172,6 +176,16 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await,
             ),
+    },
+            Operation::TaskSync { group } => {
+                crate::families::conn_tasks::task_sync_admission::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                )
+                .await
+            }
             Operation::DatabaseSql {
                 slug,
                 connection,
@@ -226,6 +240,39 @@ fn unavailable() -> Answer {
         "The Gateway could not reach the handler for this family.",
         json!({}),
     )
+}
+
+pub(crate) fn fingerprint(target: &str, id: i64, body: &[u8], secret: Option<&str>) -> String {
+    let input = match crate::public_http::unique_json(body) {
+        Some(mut value) => {
+            if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
+                fields.remove(secret);
+            }
+            crate::php_json::encode(&canonical(value))
+        }
+        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
+    };
+    let outer = json!({"target": {(target): id}, "input": input});
+    let target = crate::php_json::encode(&outer["target"]);
+    let input = crate::php_json::encode(&outer["input"]);
+    hex::encode(Sha256::digest(format!(
+        r#"{{"target":{target},"input":{input}}}"#
+    )))
+}
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let sorted: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
+            Value::Object(
+                sorted
+                    .into_iter()
+                    .map(|(key, value)| (key, canonical(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        value => value,
+    }
 }
 
 #[cfg(test)]

@@ -9,7 +9,6 @@ use laravel::axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::{
     server_create::{accepted, invalid, missing, reject, replay},
@@ -21,7 +20,7 @@ use crate::{
     engine,
     firewall::operation_data,
     firewall_ingress::PhpIngress,
-    public_http::{CommandAudit, PublicInput, unique_json},
+    public_http::{CommandAudit, PublicInput},
 };
 
 const COMMAND: &str = "database:user:create";
@@ -131,7 +130,7 @@ async fn prepare(
     }))
 }
 
-pub(super) async fn replay_kind(
+pub(crate) async fn replay_kind(
     kind: &str,
     tx: &mut laravel::db::AnyTransaction<'_>,
     identity: &Replay,
@@ -209,36 +208,7 @@ fn fingerprint(connection: i64, body: &[u8]) -> String {
 }
 
 pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&str>) -> String {
-    let input = match unique_json(body) {
-        Some(mut value) => {
-            if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
-                fields.remove(secret);
-            }
-            crate::php_json::encode(&canonical(value))
-        }
-        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
-    };
-    let outer = format!(
-        "{{\"target\":{{\"database_connection\":{connection}}},\"input\":{}}}",
-        crate::php_json::encode(&json!(input))
-    );
-    hex::encode(Sha256::digest(outer))
-}
-
-fn canonical(value: Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let sorted: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
-            Value::Object(
-                sorted
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical(value)))
-                    .collect(),
-            )
-        }
-        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-        value => value,
-    }
+    credential_admission::fingerprint("database_connection", connection, body, secret)
 }
 
 #[derive(laravel::db::FromRow)]

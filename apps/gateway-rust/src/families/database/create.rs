@@ -359,7 +359,7 @@ pub(super) async fn admission(
     Ok(Ok(tx))
 }
 
-pub(super) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>, &'static str> {
+pub(crate) fn object(body: &[u8], allowed: &[&str]) -> Result<Map<String, Value>, &'static str> {
     const MALFORMED: &str = "The request body must be a valid JSON object.";
     const DUPLICATE: &str = "The request body contains duplicate top-level keys.";
     const UNKNOWN: &str = "The request body contains unsupported top-level keys.";

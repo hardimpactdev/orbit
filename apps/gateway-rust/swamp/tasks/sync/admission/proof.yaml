@@ -1,0 +1,23 @@
+id: f3054ece-f9ce-4b79-bc84-29606952ee0c
+name: gateway-task-sync-admission
+version: 1
+description: Compare Tasks sync admission between PHP and the managed Rust worker.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-task-sync-admission
+      methodName: execute
+      inputs:
+        timeout: 175000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe tasks-sync-admission
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("sync-admission=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("sync-reverb=matched")'
+      message: Sync admission and committed broadcasts must match.
+      severity: high

@@ -1,6 +1,6 @@
 use laravel::routing::Routing;
 
-mod create;
+pub(crate) mod create;
 pub(super) mod credentials;
 mod destroy;
 mod engine;
@@ -13,7 +13,7 @@ mod server_destroy;
 mod sql_validation;
 mod update;
 pub(crate) mod user_create;
-mod user_public;
+pub(crate) mod user_public;
 mod write;
 
 pub(super) fn register(routing: &mut Routing) {
