@@ -12,6 +12,9 @@ project=orbit-releases
 root=/var/lib/orbit/production/$instance
 domain=$fixture.test
 phase=${1:?}
+site="# orbit: app-prod app-instance-$instance"
+cert_dir="$root/.fixture-tls"
+trust="/usr/local/share/ca-certificates/mig-rollback-$fixture.crt"
 stage=entry
 trap 'printf "Rollback Node fixture %s failed at %s (line %s)\n" "$phase" "$stage" "$LINENO" >&2' ERR
 trap 'printf "Rollback fixture phase %s ended at %s\n" "$phase" "$stage" >&2' EXIT
@@ -54,6 +57,20 @@ cleanup() {
         printf '{"leftovers":0}\n'
         return
     fi
+    if [[ -f $base/owns-route ]]; then
+        route remove || return 1
+        python3 -c '
+from pathlib import Path
+import sys
+p = Path("/etc/hosts")
+rows = p.read_text().splitlines(keepends=True)
+suffix = " # " + sys.argv[1]
+p.write_text("".join(row for row in rows if not row.rstrip("\n").endswith(suffix)))
+' "$fixture" || return 1
+        rm -f -- "$trust" || return 1
+        update-ca-certificates >/dev/null || return 1
+        rm -f -- "$base/owns-route" || return 1
+    fi
     while IFS= read -r machine; do
         [[ -z $machine ]] || inc delete "$machine" --force >/dev/null || return 1
     done <<< "$entries"
@@ -62,8 +79,95 @@ cleanup() {
         inc storage volume delete "$project" "$target-shared" >/dev/null || return 1
     fi
     rm -rf -- "$root" || return 1
-    [[ -z $(inventory) ]] && [[ ! -e $root ]] && ! query "$volume_path" >/dev/null 2>&1 || return 1
+    [[ -z $(inventory) && ! -e $root && ! -e $trust ]] && ! query "$volume_path" >/dev/null 2>&1 || return 1
     printf '{"leftovers":0}\n'
+}
+
+route() {
+    python3 - "$1" "$instance" "$domain" "$cert_dir" "$site" <<'PY'
+import fcntl
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+action, instance, domain, cert_dir, marker = sys.argv[1:]
+caddyfile = pathlib.Path("/etc/caddy/Caddyfile")
+begin = marker + "\n"
+end = "# end fixture " + domain + "\n"
+block = (
+    begin + "https://" + domain + " {\n"
+    "    bind 127.0.0.1\n"
+    f"    tls {cert_dir}/cert.pem {cert_dir}/key.pem\n"
+    f"    import /var/lib/orbit/production/{instance}/selected/*.caddy\n"
+    "}\n" + end
+)
+
+def install(content, original):
+    with tempfile.NamedTemporaryFile(dir=caddyfile.parent, mode="w", delete=False) as file:
+        temporary = pathlib.Path(file.name)
+        try:
+            file.write(content)
+            os.fchown(file.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(file.fileno(), stat.S_IMODE(original.st_mode))
+            file.flush()
+            os.fsync(file.fileno())
+            command = ["caddy", "validate", "--config", str(temporary), "--adapter", "caddyfile"]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            os.replace(temporary, caddyfile)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+def lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    held = os.fdopen(fd, "rb")
+    meta = os.fstat(fd)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022 or meta.st_nlink != 1:
+        held.close()
+        raise RuntimeError("foreign publication lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return held
+
+with lock("/var/lib/orbit/production/.routing.lock"), lock("/etc/caddy/.orbit-publish.lock"):
+    info = caddyfile.stat()
+    before = caddyfile.read_text()
+    if action == "add":
+        if begin in before or domain in before:
+            raise RuntimeError("fixture site already exists")
+        after = before + "\n\n" + block
+    else:
+        pattern = r"\n\n" + re.escape(begin) + r".*?" + re.escape(end)
+        after = re.sub(pattern, "", before, count=1, flags=re.DOTALL)
+        if begin in after or domain in after:
+            raise RuntimeError("fixture site ownership changed")
+    if before != after:
+        install(after, info)
+        result = subprocess.run(["systemctl", "reload", "caddy"], timeout=30, check=False)
+        if result.returncode:
+            install(before, info)
+            subprocess.run(["systemctl", "reload", "caddy"], timeout=30, check=True)
+            raise RuntimeError("fixture Caddy reload failed")
+PY
+}
+
+prepare_route() {
+    [[ ! -e $trust ]] && ! getent hosts "$domain" >/dev/null
+    touch "$base/owns-route"
+    install -d -o root -g caddy -m 0750 "$cert_dir"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj "/CN=$domain" -addext "subjectAltName=DNS:$domain" \
+        -keyout "$cert_dir/key.pem" -out "$cert_dir/cert.pem" >/dev/null 2>&1
+    chgrp caddy "$cert_dir/key.pem" "$cert_dir/cert.pem"
+    chmod 0640 "$cert_dir/key.pem" "$cert_dir/cert.pem"
+    chmod 0755 "$root"
+    install -m 0644 "$cert_dir/cert.pem" "$trust"
+    update-ca-certificates >/dev/null
+    printf '127.0.0.1 %s # %s\n' "$domain" "$fixture" >>/etc/hosts
+    route add
+    [[ $(curl -fsS --noproxy '*' --max-time 5 "https://$domain/") == live-b ]]
 }
 
 seed() {
@@ -84,7 +188,7 @@ seed() {
     release candidate "$target" "$selected_operation" "$commit" "$artifact" >/dev/null
     name=$target-${commit:0:12}
     wait_manager "$name"
-    python3 -c 'import json,sys; print(json.dumps(dict(commit=sys.argv[1],name=sys.argv[2],artifact=sys.argv[3],php_version=sys.argv[4],units=[{"name":"orbit-process-1.service","desired":"running"}])))' \
+    python3 -c 'import json,sys; print(json.dumps(dict(commit=sys.argv[1],name=sys.argv[2],artifact=sys.argv[3],php_version=sys.argv[4],units=[{"name":"orbit-process-1-worker.service","desired":"running"}])))' \
         "$commit" "$name" "$artifact" "$php" >"$base/$marker.json"
     install -m 0600 "$base/$marker.json" "$root/.release/$name.json"
     printf '%s\n' "$name"
@@ -170,7 +274,7 @@ http://$domain:8080 {
   php_server
 }
 WEB
-    guest "$preparer" -- sh -ec 'cat >/etc/systemd/system/orbit-process-1.service; systemctl daemon-reload' <<'UNIT'
+    guest "$preparer" -- sh -ec 'cat >/etc/systemd/system/orbit-process-1-worker.service; systemctl daemon-reload' <<'UNIT'
 [Unit]
 Description=Rollback fixture worker
 [Service]
@@ -188,7 +292,7 @@ UNIT
     stage=enable-web
     guest "$live" -- systemctl enable --now orbit-frankenphp.service >/dev/null
     stage=enable-worker
-    guest "$live" -- systemctl enable --now orbit-process-1.service >/dev/null
+    guest "$live" -- systemctl enable --now orbit-process-1-worker.service >/dev/null
     inc config set "$live" boot.autostart=true
     stage=check-live
     address=$(release address "$target" "${live##*-}")
@@ -197,20 +301,22 @@ UNIT
         printf 'The fixture web server did not return the live release marker.\n' >&2
         return 1
     fi
-    guest "$live" -- systemctl is-active --quiet orbit-process-1.service
+    guest "$live" -- systemctl is-active --quiet orbit-process-1-worker.service
     ln -s "$live" "$root/live"
     printf 'reverse_proxy %s:8080\n' "$address" >"$root/upstream.caddy"
     chmod 0644 "$root/upstream.caddy"
     install -d -m 0755 "$root/selected"
     ln -s ../upstream.caddy "$root/selected/upstream.caddy"
+    stage=public-route
+    prepare_route
     python3 -c '
 import json, pathlib, sys
 base, root = map(pathlib.Path, sys.argv[1:3])
-old, live = (json.loads((base / name).read_bytes())["commit"] for name in ("retained-a.json", "live-b.json"))
-inventory = dict(live=live, old=old)
+old, live = (json.loads((base / name).read_bytes()) for name in ("retained-a.json", "live-b.json"))
+inventory = dict(live=live["commit"], old=old["commit"])
 (root / ".release" / "inventory.json").write_text(json.dumps(inventory))
 node = json.loads(pathlib.Path("/etc/orbit/production-release.json").read_bytes())["node_id"]
-print(json.dumps(dict(**inventory, id=int(sys.argv[3]), node_id=int(node), domain=sys.argv[4])))
+print(json.dumps(dict(**inventory, id=int(sys.argv[3]), node_id=int(node), domain=sys.argv[4], live_artifact=live["artifact"])))
 ' "$base" "$root" "$instance" "$domain"
 }
 
@@ -230,11 +336,12 @@ assert inventory["live"] == a and inventory["old"] == b
     [[ $(inc config get "$retained" boot.autostart) == true ]]
     [[ $(inc config get "$live" boot.autostart) == false ]]
     [[ $(query "$(instance_path "$live")" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])') == Stopped ]]
-    guest "$retained" -- systemctl is-active --quiet orbit-process-1.service
-    guest "$retained" -- systemctl is-enabled --quiet orbit-process-1.service
+    guest "$retained" -- systemctl is-active --quiet orbit-process-1-worker.service
+    guest "$retained" -- systemctl is-enabled --quiet orbit-process-1-worker.service
     address=$(release address "$target" "${retained##*-}")
     [[ $(cat "$root/upstream.caddy") == "reverse_proxy $address:8080" ]]
     [[ $(curl -fsS --noproxy '*' --max-time 5 -H "Host: $domain" "http://$address:8080/") == retained-a ]]
+    [[ $(curl -fsS --noproxy '*' --max-time 5 "https://$domain/") == retained-a ]]
     printf '{"selector_and_inventory_verified":true,"retained_a_worker_active":true,"former_live_parked":true,"upstream_verified":true}\n'
 }
 

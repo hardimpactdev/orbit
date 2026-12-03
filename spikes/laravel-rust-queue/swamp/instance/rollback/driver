@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base=$(dirname "$(realpath "$0")")
+[[ $# == 3 && $1 == rollback && $3 =~ ^p1-[a-f0-9]{16}$ && $base == "/home/orbit/mig-rollback/$3" ]]
+case "$2" in
+    setup|act|observe|cleanup) exec "$base/runtime" "$2" ;;
+    *) exit 2 ;;
+esac
