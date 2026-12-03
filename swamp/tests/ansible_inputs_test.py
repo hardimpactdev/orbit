@@ -181,6 +181,29 @@ class RoleAddPhasesTest(unittest.TestCase):
         self.assertIn('analytics == null', self.jobs['analytics_cleanup']['steps'][0]['guard'])
         self.assertIn('node.role_converge', self.jobs['analytics_cleanup']['steps'][0]['guard'])
 
+    def test_loopback_uri_probes_disable_http_proxy(self):
+        def walk(items):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if 'ansible.builtin.uri' in item:
+                    yield item
+                for key in ('tasks', 'block', 'rescue', 'always'):
+                    if isinstance(item.get(key), list):
+                        yield from walk(item[key])
+
+        expected = {
+            'operation-node-role-add.yml': {'Check Prometheus and every exporter endpoint', 'Check runtime endpoints'},
+            'tasks/node-role-runtime.yml': {'Wait for Metrics', 'Wait for Reverb'},
+            'tasks/node-converge-role-check.yml': {'Check selected role endpoints'},
+            'tasks/instance-container-power.yml': {"Read Caddy's loaded configuration"},
+        }
+        for relative, names in expected.items():
+            tasks = {task['name']: task['ansible.builtin.uri'] for task in walk(yaml.safe_load((ANSIBLE / relative).read_text()))}
+            for name in names:
+                self.assertIn(name, tasks, f'{relative}: {name}')
+                self.assertIs(tasks[name].get('use_proxy'), False, f'{relative}: {name}')
+
     def test_composed_observations_keep_literal_jinja_and_private_modes(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

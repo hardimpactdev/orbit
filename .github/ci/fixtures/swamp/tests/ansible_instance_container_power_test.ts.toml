@@ -6,6 +6,7 @@ cases = [
   "a start's result adds the fleet's seconds when the fleet step ran, and is the phases' result as it is when it did not",
   "the start's fleet step writes its milliseconds and keeps the exit code of the phase that failed",
   "a sleep refuses before it changes anything when Caddy's loaded site lacks the asleep check",
+  "a sleep reads Caddy's loopback admin directly even when HTTP_PROXY is set without 127.0.0.1 in NO_PROXY",
   "a sleep is one phase: the marker, the helper's install, its prepare through the Instance's unit, and counter reads until RAM holds nothing",
   "a sleep of an Instance without a published Route or a web unit checks no Caddy site and sends the helper no web target",
   "a sleep intent without `route` fails before it checks or writes anything",
@@ -20,7 +21,7 @@ cases = [
   "the role probes the helper's primitives through the helper's own unit properties, which hold no CAP_KILL",
 ]
 file = "swamp/tests/ansible_instance_container_power_test.ts"
-cost = 146
+cost = 152
 # Local Deno case times on a task copy rounded up by one second; not CI measurements.
 slices = 1
 inputs = [
@@ -50,6 +51,7 @@ inputs = [
   "a start's result adds the fleet's seconds when the fleet step ran, and is the phases' result as it is when it did not" = 1
   "the start's fleet step writes its milliseconds and keeps the exit code of the phase that failed" = 1
   "a sleep refuses before it changes anything when Caddy's loaded site lacks the asleep check" = 4
+  "a sleep reads Caddy's loopback admin directly even when HTTP_PROXY is set without 127.0.0.1 in NO_PROXY" = 6
   "a sleep is one phase: the marker, the helper's install, its prepare through the Instance's unit, and counter reads until RAM holds nothing" = 11
   "a sleep of an Instance without a published Route or a web unit checks no Caddy site and sends the helper no web target" = 5
   "a sleep intent without `route` fails before it checks or writes anything" = 2

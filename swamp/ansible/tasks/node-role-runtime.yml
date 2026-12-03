@@ -141,7 +141,7 @@
   vars: { metrics_check_only: false, metrics_config_changed: "{{ runtime_files is changed or private_files is changed }}" }
 - name: Wait for Metrics
   when: rt.metrics is not none
-  ansible.builtin.uri: { url: "{{ item.url }}" }
+  ansible.builtin.uri: { url: "{{ item.url }}", use_proxy: false }
   loop: "{{ rt.probes }}"
   register: metrics_ready
   until: metrics_ready is succeeded
@@ -167,7 +167,7 @@
   changed_when: true
 - name: Wait for Reverb
   when: rt.websocket is not none
-  ansible.builtin.uri: { url: "{{ rt.websocket.health_url }}", status_code: "{{ range(100, 600) | list }}" }
+  ansible.builtin.uri: { url: "{{ rt.websocket.health_url }}", use_proxy: false, status_code: "{{ range(100, 600) | list }}" }
   register: reverb_health
   until: reverb_health is succeeded
   retries: 60
