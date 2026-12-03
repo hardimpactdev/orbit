@@ -130,10 +130,10 @@ Deno.test({
             const result = await install("666666666661", "fake-pin.tar.gz", sha);
             assert(result.ok, result.output);
             const part = `${f.folder}/opt/orbit-runtime/666666666661/fake`;
-            const listing = new Deno.Command("find", { args: [part, "-mindepth", "1", "-printf", "%y %P %l\n"] }).outputSync();
+            const listing = new Deno.Command("find", { args: [part, "-mindepth", "1", "-printf", "%y %m %P %l\n"] }).outputSync();
             assertEquals(
                 text(listing.stdout).replace(/\n$/, "").split("\n").sort(),
-                ["d out ", "d out/bin ", "f out/bin/fake-tool ", "l out/bin/alias fake-tool"].sort(),
+                ["d 755 out ", "d 755 out/bin ", "f 755 out/bin/fake-tool ", "l 777 out/bin/alias fake-tool"].sort(),
             );
             assertEquals(Deno.readTextFileSync(`${part}/out/bin/fake-tool`), "#!/bin/sh\necho fake-tool installed\n");
         } finally {
@@ -183,11 +183,14 @@ Deno.test({
     async fn() {
         const { f, archive, install } = await installerFixture();
         try {
+            Deno.mkdirSync(`${f.folder}/opt/orbit-runtime/555555555551`, { recursive: true });
+            Deno.symlinkSync("555555555551", `${f.folder}/opt/orbit-runtime/current`);
             const sha = await archive("fake-missing.tar.gz", installer());
             const result = await install("666666666664", "fake-missing.tar.gz", sha, [...RECORDS, "out/uninstall.sh"]);
             assert(!result.ok);
             assertStringIncludes(result.output, "wrote no out/uninstall.sh");
             assert(!f.has("opt/orbit-runtime/666666666664"));
+            assertEquals(Deno.readLinkSync(`${f.folder}/opt/orbit-runtime/current`), "555555555551");
         } finally {
             f.cleanup();
         }
