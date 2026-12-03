@@ -989,6 +989,7 @@ Both actions validate the typed input before the first `nft` command. Invalid in
 | `nft.ensure_failed` | `nft` or `getent` fails, or the check refuses the script |
 | `nft.not_converged` | The table read back is not the one asked for, or a deleted table is still there |
 | `nft.table_absent` | `nft.counter.read` names a table that is not there |
+| `nft.chain_read_failed` | The executor could not read a complete numeric listing of the named guest chain |
 | `nft.counter_read_failed` | The counter read fails, or the table has more than 256 counters |
 
 The commands are fixed in Rust. The order carries no script, no `nft` argument and no ruleset text. Each `nft` command runs within 10 seconds on `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.

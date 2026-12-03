@@ -10,6 +10,8 @@ Use a unique `ifp-start-<12 hex>` per invocation. Run inside the approved nested
 
 The installed app-dev host has 1,000,000 mapped UIDs and GIDs. The kept-fleet guest requires 2,000,000 for a fresh runtime or 1,165,536 for a converted runtime. The host cgroup limits memory and swap to 5 GiB each, and the stock kept-fleet intent specifies 12 GiB guest memory and swap. The Conn-owned proof needs an enclosing fleet that can provide those resources and a tunnel-ready seed.
 
+The gated Rust admission checks the stopped guest's complete nftables config for the current guard. Old images continue through the existing stock path, which upgrades their guard. After boot, the Rust planner checks the live output chain and the guard's position before granting supplementary groups. It uses Incus's last start time and change counts from the proxy file and manager environment writes when deciding whether to restart T3.
+
 ## Ordinary stopped boot
 
 `run-ordinary-pair` runs the stock Ansible start phase and signed executor boot and postboot actions in [ordinary-proof.yaml](ordinary-proof.yaml). It uses disposable ordinary guests with an enabled Process, a disabled Process, and a stale PHP runtime INI file. The harness delivers a signed discard through the executor relay and passes its correlated receipt into the stock phase. Independent observations check the server drop-in, enabled units with empty jobs, the PHP link and settings, exactly one replacement of the enabled Process after boot, preservation of an unmanaged hosts line, and marker removal. The signed leg also checks the Btrfs root, egress configuration and stopped-only write guard.
