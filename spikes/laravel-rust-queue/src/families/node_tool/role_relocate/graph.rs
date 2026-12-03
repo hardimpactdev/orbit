@@ -203,6 +203,7 @@ pub(super) fn features(step: &Step) -> &'static [&'static str] {
         "file.read" if step.name.ends_with("-guard") => &["file.read_content"],
         "file.download.ensure" => &["file.download.ensure_expected_digest"],
         "apt.apply" => &["apt.apply_local_archive"],
+        "systemd.unit.ensure" if step.name == "target-caddy-start" => &["systemd.unit.strict"],
         "systemd.unit.read" if step.name.starts_with("dns-") => &["systemd.unit.read_runtime"],
         "systemd.manager.ensure" => &["systemd.manager.ensure_force"],
         "config.apply" if step.name.contains("-caddy-") => &["config.caddy_staged_publication"],

@@ -4,6 +4,8 @@ umask 077
 bundle=$1 base=$2 owner=$3
 if [[ $(id -u) == 0 ]]; then
     mount -t tmpfs -o mode=0755 tmpfs /etc/orbit
+    install -d -o orbit -g orbit -m 0700 "$base/ssh"
+    mount --bind "$base/ssh" /home/orbit/.ssh
     install -d -m 0755 /etc/orbit/swamp-role-worker
     install -o orbit -g orbit -m 0600 "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
     exec runuser -u orbit -- bash "$0" "$@"
@@ -87,6 +89,7 @@ checkpoint members-ssh
 for node in 2 3 4; do
     printf '10.77.0.%s %s\n' "$node" "$(cat "$base/node-$node.pub")" >>"$base/known_hosts"
 done
+install -m 0600 "$base/known_hosts" /home/orbit/.ssh/known_hosts
 export SSH_CONFIG="$base/ssh-config"
 cat >"$SSH_CONFIG" <<SSH
 Host 10.77.0.*

@@ -606,7 +606,10 @@ pub(super) fn target_service(intent: &Value, after: Vec<String>) -> laravel::Res
 pub(super) fn target_service_input(step: &Step) -> laravel::Result<Value> {
     match step.name.as_str() {
         "target-caddy-start" => {
-            Ok(json!({"unit":"caddy.service","enabled":true,"state":"running","budget_ms":60_000}))
+            // Match stock's blocking systemd start. A queued job may still report inactive while a dependency starts.
+            Ok(
+                json!({"unit":"caddy.service","enabled":true,"state":"running","strict":true,"budget_ms":60_000}),
+            )
         }
         "target-caddy-active" => Ok(json!({"unit":"caddy.service","budget_ms":10_000})),
         _ => Err(invalid("node.relocation_manifest_invalid")),
@@ -1145,6 +1148,8 @@ mod tests {
         assert_eq!(start.node_id, 2);
         assert_eq!(read.after, vec![start.name.clone()]);
         assert_eq!(target_service_input(&start).unwrap()["state"], "running");
+        assert_eq!(target_service_input(&start).unwrap()["strict"], true);
+        assert!(graph::features(&start).contains(&"systemd.unit.strict"));
         assert_eq!(
             target_service_input(&read).unwrap()["unit"],
             "caddy.service"

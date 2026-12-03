@@ -34,7 +34,9 @@ patterns = re.compile(
     r"No space left on device|extension_not_found|Authorization Violation|"
     r"no matching worker|no ready worker|Address already in use|Host key verification failed|Permission denied|"
     r"Module not found|was not shipped|Network is unreachable|operation[.][a-z_]+|node[.]relocation_[a-z_]+|"
-    r"observe[.]py.{0,3}line [0-9]+"
+    r"observe[.]py.{0,3}line [0-9]+|read-back|not loaded|still activating|"
+    r"(?:ActiveState|SubState|LoadState|UnitFileState)=[a-z-]+"
+
 )
 diagnostics = {}
 for path in sorted(base.glob("*.log")):

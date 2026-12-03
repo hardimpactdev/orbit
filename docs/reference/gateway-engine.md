@@ -823,7 +823,9 @@ In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a
 
 With `node.role_relocate` in `ORBIT_RUST_RECEIPT_PLANS`, the Gateway can bind the Rust worker for a dedicated Ingress moving between managed Linux Nodes in one Cluster. PHP takes the Cluster and private DNS publication holds before moving the assignment and capturing intent. The worker describes the graph from that capture. PHP checks each serving Node's reported actions and features before storing the worker owner and graph.
 
-The worker probes the captured backends, prepares the target and checks its Router hops and public TLS before publishing private DNS. It checks both published files and the DNS socket on each publisher. The 31-second grace starts at the last publisher's verification. Source Caddy withdrawal and firewall cleanup run after that deadline. The Gateway keeps the publication holds through cancellation or timeout until every possible published order has settled. The journal check uses the Node that owned that order. PHP applies the stock terminal projection after the worker saves its outcome.
+The worker probes the captured backends, prepares the target and checks its Router hops and public TLS before publishing private DNS. On the target, the worker waits for the Caddy start job to finish, then checks that the unit is enabled and active.
+
+The worker checks both published files and the DNS socket on each publisher. The 31-second grace starts at the last publisher's verification. Source Caddy withdrawal and firewall cleanup run after that deadline. The Gateway keeps the publication holds through cancellation or timeout until every possible published order has settled. The journal check uses the Node that owned that order. PHP applies the stock terminal projection after the worker saves its outcome.
 
 | Code | Meaning |
 | --- | --- |

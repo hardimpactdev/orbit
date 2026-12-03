@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -182,9 +183,19 @@ while time.monotonic() - started < 380:
     time.sleep(.5)
 
 checkpoint("relocation-terminal")
+if result["status"] == "failed" and owner == "rust":
+    details = db.execute(
+        "select error_detail from operation_engine_steps where operation_id=? and status='failed'", (operation,)
+    )
+    for detail, in details:
+        markers = re.findall(r"read-back|not loaded|still activating|Permission denied|Operation not permitted|"
+                             r"Read-only file system|File exists|No such file or directory", detail or "")
+        print(json.dumps({"engine_failure_indicators": markers}), file=sys.stderr)
+    print(ssh(3, "systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState",
+              "-p", "UnitFileState", "caddy.service"), file=sys.stderr)
 assert result["status"] == "succeeded", (result["status"], result.get("error_code"))
 assert ready_before_dns, "target readiness was not observed before DNS restarted"
-assert dns_at is not None and last_source is not None and last_source - dns_at >= 30
+assert dns_at is not None and last_source is not None and last_source - dns_at >= 30, "source grace not observed"
 assert hold_through_withdrawal and not source_serves()
 assert all(rule not in ssh(2, "ufw", "status", "numbered") for rule in ("orbit:ingress-http", "orbit:ingress-https"))
 assert not list(db.execute("select 1 from route_publication_holds where operation_id=?", (operation,)))
