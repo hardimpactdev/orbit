@@ -63,20 +63,28 @@ pub(super) async fn public_destroy(
             json!({}),
         )
     };
-    let audit =
-        match CommandAudit::start("schedule:destroy", &request, peer, &uri, &json!([])).await {
-            Ok(audit) => audit,
-            Err(failure) => {
-                public_http::report_failure(
-                    &request,
-                    "schedule:destroy",
-                    status,
-                    Some("gateway.unhandled"),
-                    Some(&failure),
-                );
-                return respond(status, &request, internal().1);
-            }
-        };
+    let audit = match CommandAudit::start_for(
+        "schedule:destroy",
+        &request,
+        peer,
+        &laravel::axum::http::Method::DELETE,
+        &uri,
+        &json!([]),
+    )
+    .await
+    {
+        Ok(audit) => audit,
+        Err(failure) => {
+            public_http::report_failure(
+                &request,
+                "schedule:destroy",
+                status,
+                Some("gateway.unhandled"),
+                Some(&failure),
+            );
+            return respond(status, &request, internal().1);
+        }
+    };
     let (status, body, _) = match public_admit(peer, &id, &headers, &bytes, &request).await {
         Ok(answer) => answer,
         Err(failure) => {

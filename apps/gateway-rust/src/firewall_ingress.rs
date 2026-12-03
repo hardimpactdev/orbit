@@ -294,6 +294,9 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
+    let public_process = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == laravel::axum::http::Method::POST
+        && path == "/api/v1/processes";
     let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && ((request.method() == laravel::axum::http::Method::POST
             && (path == "/api/v1/schedules"
@@ -356,6 +359,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_database_server
         && !public_vault
         && !public_database_connection
+        && !public_process
         && !public_schedule
     {
         let ingress = PhpIngress::from_headers(request.headers())?;

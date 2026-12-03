@@ -1,10 +1,12 @@
 //! Process placement, unit projection and Instance registration admission.
 
+pub mod create_target;
 pub mod instance_layout;
 pub mod node;
 pub mod owner;
 pub mod removal_guard;
 pub mod request;
+pub mod stage;
 pub mod stop;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;

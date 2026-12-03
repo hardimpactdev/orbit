@@ -73,6 +73,11 @@ SWAMP_CADDY
             if [[ ${4:-websocket} == schedule || ${4:-websocket} == schedule-swamp ]]; then
                 export ORBIT_RUST_FAMILIES=schedule
                 export ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
+            elif [[ ${4:-websocket} == process ]]; then
+                export ORBIT_RUST_FAMILIES=process
+                export ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
+                export ORBIT_RUST_CADDY_PROVIDER="$bundle/projector.php"
+                export ORBIT_RUST_CADDY_PHP="$(command -v php)"
             fi
             export SPIKE_NATIVE_DB="$dir/native.sqlite" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET"
             export SPIKE_NATS_URL="nats://10.232.0.1:$ORBIT_NATS_PORT" SPIKE_NATS_SEED_FILE="$dir/rust-worker.seed"
@@ -87,7 +92,7 @@ SWAMP_CADDY
             php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
             launch rust-worker env -u ORBIT_RUST_LISTEN_SOCKET HOME=/home/orbit "$bundle/rust-gateway" engine:worker
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
-            launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP -u SWAMP_API_KEY_FILE "$bundle/rust-gateway" serve
+            launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP -u ORBIT_RUST_CADDY_PROVIDER -u ORBIT_RUST_CADDY_PHP -u SWAMP_API_KEY_FILE "$bundle/rust-gateway" serve
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
         else
             php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
@@ -173,6 +178,8 @@ CADDY
             php "$bundle/schedule-run-record.php" "$dir" "$backend"
         elif [[ $4 == schedule_destroy_record ]]; then
             php "$bundle/schedule-destroy-record.php" "$dir" "$backend"
+        elif [[ $4 == process_create_record ]]; then
+            php "$bundle/process-create-record.php" "$dir" "$backend"
         else
             php "$bundle/probe.php" "$dir" "$backend" "$4"
         fi

@@ -49,6 +49,38 @@ it('serves Process reads in PHP with the Process family enabled', function (): v
     Http::assertNothingSent();
 });
 
+it('forwards public Process create unchanged while keeping Process start and restart on PHP', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 95, 'kind' => 'process.create']], 202));
+    $body = json_encode([
+        'target_type' => 'node',
+        'target_id' => $this->target->id,
+        'name' => 'worker',
+        'runtime' => 'systemd',
+        'command' => ['/bin/true'],
+    ], JSON_THROW_ON_ERROR);
+
+    $this->call('POST', '/api/v1/processes', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-create-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 95);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-create-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:create')->count())->toBe(0);
+
+    // Start and restart stay on PHP in phase 1 (404 from Laravel model binding, zero HTTP calls).
+    $this->postJson('/api/v1/processes/999999/start')->assertNotFound();
+    $this->postJson('/api/v1/processes/999999/restart')->assertNotFound();
+    Http::assertSentCount(1);
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
