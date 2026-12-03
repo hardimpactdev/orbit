@@ -233,6 +233,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T23:54:28Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-rust-reload-nonce",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-rust-reload-nonce.json",
+          "notes": "The Rust enable ran 29 host steps before the executor rejected the Metrics unit reload nonce. The Gateway now encodes both reload nonces as 32 lowercase hexadecimal digits. Cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "d1e23352-0493-403e-962c-81528dadc60e",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T00:03:02Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
