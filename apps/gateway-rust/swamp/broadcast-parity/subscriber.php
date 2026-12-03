@@ -41,8 +41,10 @@ while ($ws->isConnected()) {
         $event = $frame['event'];
         if ($event === 'pusher:connection_established') {
             $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
-            gatewayRequest($gateway, '127.0.0.1', 'broadcasting/auth', ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
-            touch($capture.'/unauthorized-denied');
+            if (($argv[6] ?? null) !== '--wireguard-only') {
+                gatewayRequest($gateway, '127.0.0.1', 'broadcasting/auth', ['channel_name' => 'private-orbit', 'socket_id' => $socket], 403);
+                touch($capture.'/unauthorized-denied');
+            }
         } elseif ($event === 'pusher_internal:subscription_succeeded') {
             touch($capture.'/subscribed-'.$frame['channel']);
         } elseif ($event === 'pusher:ping') {
