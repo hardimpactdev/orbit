@@ -15,7 +15,7 @@ respond "Orbit Route unavailable" 503"#;
 
 /// Qualified workload, Router, Ingress or service site from the caller's current or prospective topology.
 /// The caller resolves the effective PHP socket with the workload's pool and production release state.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RouteSite {
     pub node_id: i64,
@@ -46,7 +46,7 @@ pub struct RouteSite {
 }
 
 /// The two public identifiers used by Caddy's Reverb request matchers.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct WebSocketAttachment {
     pub key: String,
     pub app_id: String,

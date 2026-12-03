@@ -1,7 +1,15 @@
 //! Compact the rendered withdrawal snapshots for the native Route workflow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
 
+use crate::route_publication::{
+    caddy::RouteSite,
+    catalog::{Config, StoredCatalog},
+};
+use laravel::db::AnyTransaction;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -10,6 +18,147 @@ const KINDS: [&str; 3] = ["caddy", "php", "dns"];
 
 fn invalid() -> laravel::Error {
     laravel::abort_with(409, "route.withdrawal_failed")
+}
+
+/// Render Caddy and stage network policy from the same stored Route snapshot.
+/// The caller supplies the participating Nodes from the removal inventory.
+#[allow(dead_code, reason = "Used by native Instance removal capture")]
+pub(crate) async fn capture_caddy_and_policy(
+    tx: &mut AnyTransaction<'_>,
+    capture: &mut Capture,
+    config: Config<'_>,
+    removing: &BTreeSet<i64>,
+) -> laravel::Result<()> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut nodes = BTreeMap::new();
+    for publication in &mut capture.publications {
+        let id = publication["node_id"].as_i64().ok_or_else(invalid)?;
+        let address = tx
+            .query("select lan_ip from nodes where id=?")
+            .bind(id)
+            .scalar::<Option<String>>()
+            .await?
+            .ok_or_else(invalid)?;
+        let address = address
+            .as_deref()
+            .filter(|address| !address.is_empty())
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| invalid())?;
+        nodes.insert(id, address);
+        let catalog = StoredCatalog::capture_withdrawal(tx, id, config, removing).await?;
+        publication["before"]["caddy"] = catalog.before_caddy;
+        for phase in ["prepared", "withdrawn", "after"] {
+            publication[phase]["caddy"] = catalog.after_caddy.clone();
+        }
+        before.extend(catalog.before);
+        after.extend(catalog.after);
+    }
+    stage_policy(capture, &nodes, &before, &after)
+}
+
+/// Compute Node-wide policy from both catalogs. Other Routes can own the same
+/// LAN rule or public listener, so deleting a Route alone is insufficient.
+pub(crate) fn stage_policy(
+    capture: &mut Capture,
+    nodes: &BTreeMap<i64, Option<Ipv4Addr>>,
+    before: &[RouteSite],
+    after: &[RouteSite],
+) -> laravel::Result<()> {
+    let mut lan = Vec::new();
+    let mut forward_retire_lan = Vec::new();
+    let mut restore_retire_lan = Vec::new();
+    let mut ingress = Vec::new();
+    let mut forward_retire_ingress = Vec::new();
+    let mut restore_retire_ingress = Vec::new();
+    for (&node, &address) in nodes {
+        let prior = lan_sources(nodes, before, node, address)?;
+        let desired = lan_sources(nodes, after, node, address)?;
+        let combined = prior.union(&desired).cloned().collect::<BTreeSet<_>>();
+        if !combined.is_empty() {
+            lan.push(json!({"node_id":node,"rules":lan_rules(&BTreeSet::new(),&combined)}));
+            forward_retire_lan.push(json!({"node_id":node,"rules":lan_rules(&combined,&desired)}));
+            restore_retire_lan.push(json!({"node_id":node,"rules":lan_rules(&combined,&prior)}));
+        }
+        let opens = |sites: &[RouteSite]| {
+            sites
+                .iter()
+                .any(|site| site.node_id == node && site.public_listener)
+        };
+        let was_open = opens(before);
+        let stays_open = opens(after);
+        if was_open != stays_open {
+            ingress.push(ingress_rules(node, true));
+            forward_retire_ingress.push(ingress_rules(node, stays_open));
+            restore_retire_ingress.push(ingress_rules(node, was_open));
+        }
+    }
+    for (stage, retire_lan, retire_ingress) in [
+        (
+            &mut capture.forward,
+            forward_retire_lan,
+            forward_retire_ingress,
+        ),
+        (
+            &mut capture.restore,
+            restore_retire_lan,
+            restore_retire_ingress,
+        ),
+    ] {
+        stage.insert("lan".into(), json!(lan));
+        stage.insert("retire_lan".into(), json!(retire_lan));
+        stage.insert("ingress".into(), json!(ingress));
+        stage.insert("retire_ingress".into(), json!(retire_ingress));
+    }
+    Ok(())
+}
+
+fn lan_sources(
+    nodes: &BTreeMap<i64, Option<Ipv4Addr>>,
+    sites: &[RouteSite],
+    node: i64,
+    address: Option<Ipv4Addr>,
+) -> laravel::Result<BTreeSet<String>> {
+    let Some(address) = address.map(|address| address.to_string()) else {
+        return Ok(BTreeSet::new());
+    };
+    let local = sites
+        .iter()
+        .filter(|site| site.node_id == node)
+        .map(|site| site.domain.as_str())
+        .collect::<BTreeSet<_>>();
+    sites
+        .iter()
+        .filter(|site| {
+            site.node_id != node
+                && local.contains(site.domain.as_str())
+                && site.upstreams.contains(&address)
+        })
+        .map(|site| {
+            nodes
+                .get(&site.node_id)
+                .copied()
+                .flatten()
+                .map(|ip| ip.to_string())
+                .ok_or_else(|| laravel::abort_with(409, "route.lan_unreachable"))
+        })
+        .collect()
+}
+
+fn lan_rules(before: &BTreeSet<String>, desired: &BTreeSet<String>) -> Vec<Value> {
+    desired.iter().map(|source| (source, "present"))
+        .chain(before.difference(desired).map(|source| (source, "absent")))
+        .map(|(source, ensure)| {
+            let digest = hex::encode(Sha256::digest(format!("443/tcp/{source}").as_bytes()));
+            json!({"port":443,"protocol":"tcp","source":source,"ensure":ensure,"model_name":&digest[..16]})
+        }).collect()
+}
+
+fn ingress_rules(node: i64, open: bool) -> Value {
+    let ensure = if open { "present" } else { "absent" };
+    let rules = [80, 443].map(|port| json!({"port":port,"protocol":"tcp","ensure":ensure}));
+    json!({"node_id":node,"rules":rules})
 }
 
 /// Rendered Nodes and the route-specific parts of the two workflow directions.
@@ -313,6 +462,60 @@ fn scope_dns(states: &[Value; 4]) -> laravel::Result<[Value; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_keeps_shared_network_policy_and_restores_the_original_rules() {
+        let nodes = BTreeMap::from([
+            (3, Some("192.168.10.3".parse().unwrap())),
+            (5, Some("192.168.10.5".parse().unwrap())),
+        ]);
+        let sites = |domain: &str| {
+            [
+                RouteSite {
+                    node_id: 3,
+                    domain: domain.into(),
+                    ..RouteSite::default()
+                },
+                RouteSite {
+                    node_id: 5,
+                    domain: domain.into(),
+                    upstreams: vec!["192.168.10.3".into()],
+                    public_listener: true,
+                    ..RouteSite::default()
+                },
+            ]
+        };
+        let before = [sites("one.orbit"), sites("two.orbit")].concat();
+        let after = sites("two.orbit");
+        let mut capture = Capture {
+            publications: vec![],
+            forward: Map::new(),
+            restore: Map::new(),
+        };
+        stage_policy(&mut capture, &nodes, &before, &after).unwrap();
+        assert_eq!(
+            capture.forward["retire_lan"][0]["rules"][0]["ensure"],
+            "present"
+        );
+        assert_eq!(capture.forward["retire_ingress"], json!([]));
+        stage_policy(&mut capture, &nodes, &before, &[]).unwrap();
+        assert_eq!(
+            capture.forward["retire_lan"][0]["rules"][0]["ensure"],
+            "absent"
+        );
+        assert_eq!(
+            capture.restore["retire_lan"][0]["rules"][0]["ensure"],
+            "present"
+        );
+        assert_eq!(
+            capture.forward["retire_ingress"][0]["rules"][0]["ensure"],
+            "absent"
+        );
+        assert_eq!(
+            capture.restore["retire_ingress"][0]["rules"][0]["ensure"],
+            "present"
+        );
+    }
 
     #[test]
     fn native_withdrawal_shares_equal_artifacts_without_touching_other_routes() {
