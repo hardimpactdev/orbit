@@ -15,7 +15,9 @@ Run the idempotent cleanup again on interruption. Remove the driver directory af
 
 Run `./run-empty php` and `./run-empty rust /path/to/locked-gateway-build /path/to/nats-server` from the outer Instance. Use the same committed source for the PHP fixture and the Rust build. Both use [proof-empty.yaml](proof-empty.yaml) as `orbit` on `nested-gateway`. The launcher starts each leg with a unique private repository, database, network namespace and identity, holds the outer fleet lock, and verifies teardown.
 
-Both legs admit through the ordinary PHP setup endpoint and poll the public Operation. The Rust leg starts an authenticated JetStream server, the production PHP engine subscriber and a Rust worker on a private Unix socket. Family routing selects Rust ownership during the normal setup admission. The subscriber relays the admitted Operation's start event, and the proof waits for public terminal state.
+Both legs use the ordinary Gateway setup endpoint and poll the public Operation. The Rust leg starts the managed Unix listener and an authenticated private engine worker. The public listener admits empty setup in Rust and records one Activity per request. The fixture also exercises MCP replay, forbidden peers, a missing Instance, a stopped listener and switchback to PHP.
+
+Set `MIG_INSTANCE_NATIVE=1` with `run-empty` to seed a nonempty setup list. Rust records the list’s digest and the existing Swamp worker runs its admitted step. Set `MIG_INSTANCE_REVERB=1` on both legs to capture the admitted Operation and request Activity through an authorized subscriber. Pass the stock and candidate JSON summaries to `../env_import/compare-reverb.py`.
 
 The workflow checks the exact successful no-op result, cleared setup failure and pending state, unchanged checkout, zero machine steps, zero setup members and the worker owner that settled the Operation. The nonempty case above requires an approved runner.
 
