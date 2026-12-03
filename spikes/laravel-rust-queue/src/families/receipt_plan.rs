@@ -131,6 +131,44 @@ fn local_resource(
     serde_json::from_str(source).map_err(|_| engine::fail("engine.evidence_invalid"))
 }
 
+fn published_resource(plan: &Value, spec: &Value, step: &StepRow, steps: &[StepRow]) -> bool {
+    let Some(parent) = spec["cleanup_if_published"].as_str() else {
+        return false;
+    };
+    let order = &plan["steps"][parent];
+    let create = &order["input"];
+    let remove = &spec["input"];
+    let same_resource = match step.action.as_str() {
+        "netns.ensure" => {
+            spec["namespace_from"] == parent
+                && remove["path"].is_string()
+                && create["path"] == remove["path"]
+        }
+        "ipv4.route.ensure" => {
+            remove["target"]["kind"] == "bridge"
+                && create["target"] == remove["target"]
+                && spec["bridge_from"].is_string()
+                && order["bridge_from"] == spec["bridge_from"]
+                && remove["destination"].is_string()
+                && create["destination"] == remove["destination"]
+        }
+        _ => false,
+    };
+    same_resource
+        && create["state"] == "present"
+        && remove["state"] == "absent"
+        && remove["owner"].is_string()
+        && create["owner"] == remove["owner"]
+        && steps.iter().any(|other| {
+            other.id < step.id
+                && other.name == parent
+                && other.node_id == step.node_id
+                && other.action == step.action
+                && other.first_order_expires_ms.is_some()
+                && matches!(other.status.as_str(), "done" | "failed")
+        })
+}
+
 fn bind_network_resources(
     spec: &mut Value,
     step: &StepRow,
@@ -336,15 +374,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
-                spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
-                    steps
-                        .iter()
-                        .any(|other| other.name == parent && other.status == "done")
-                }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
-                    steps
-                        .iter()
-                        .any(|other| other.name == guard && other.first_order_expires_ms.is_none())
-                })
+                (published_resource(&plan, spec(step), step, &steps)
+                    || spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
+                        steps
+                            .iter()
+                            .any(|other| other.name == parent && other.status == "done")
+                    }))
+                    && spec(step)["only_before"].as_str().is_none_or(|guard| {
+                        steps.iter().any(|other| {
+                            other.name == guard && other.first_order_expires_ms.is_none()
+                        })
+                    })
             };
             let waiting = steps.iter().find(|step| {
                 step.status == "sent"
@@ -392,7 +432,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         continue;
                     }
                 }
-                let prepared = prepare(spec, step, &steps)?;
+                let mut order = spec.clone();
+                if !spec["cleanup_if_published"].is_null() {
+                    if !published_resource(&plan, spec, step, &steps) {
+                        return Err(engine::fail("engine.order_invalid"));
+                    }
+                    if steps.iter().any(|other| {
+                        spec["namespace_from"] == other.name && other.status == "failed"
+                    }) {
+                        order["namespace_from"] = Value::Null;
+                    }
+                }
+                let prepared = prepare(&order, step, &steps)?;
                 let prepared = if analytics && !local {
                     match analytics_enable::prepare_host(&row, step, &steps, prepared) {
                         Err(_) if step.first_order_expires_ms.is_none() => {
@@ -771,6 +822,65 @@ mod tests {
         );
         namespace.node_id = 2;
         assert!(prepare(&request, &witness, &[namespace]).is_err());
+    }
+
+    #[test]
+    fn failed_namespace_create_only_allows_cleanup_of_the_published_owner() {
+        let mut create = step(1, "make-witness", None);
+        create.action = "netns.ensure".into();
+        create.status = "failed".into();
+        let mut remove = step(2, "remove-witness", None);
+        remove.action = create.action.clone();
+        let plan = json!({"steps":{"make-witness":{"input":{
+            "path":"/run/proof/witness/net","owner":"fixed","state":"present"
+        }}}});
+        let mut spec = json!({
+            "namespace_from":"make-witness","cleanup_if_published":"make-witness",
+            "input":{"path":"/run/proof/witness/net","owner":"fixed","state":"absent"}
+        });
+        assert!(!published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        create.first_order_expires_ms = Some(100);
+        assert!(published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        spec["input"]["owner"] = json!("foreign");
+        assert!(!published_resource(&plan, &spec, &remove, &[create]));
+    }
+
+    #[test]
+    fn failed_bridge_route_create_only_allows_cleanup_of_the_same_route() {
+        let mut create = step(1, "add-return", None);
+        create.action = "ipv4.route.ensure".into();
+        create.status = "failed".into();
+        create.first_order_expires_ms = Some(100);
+        let mut remove = step(2, "remove-return", None);
+        remove.action = create.action.clone();
+        let spec = json!({
+            "bridge_from":"bridge","cleanup_if_published":"add-return",
+            "input":{
+                "target":{"kind":"bridge","interface":"incusbr0","address":"10.12.0.1"},
+                "destination":"10.13.0.2","owner":"fixed","state":"absent"
+            }
+        });
+        let mut before = spec["input"].clone();
+        before["state"] = json!("present");
+        let mut plan = json!({"steps":{"add-return":{"bridge_from":"bridge","input":before}}});
+        assert!(published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        plan["steps"]["add-return"]["input"]["destination"] = json!("10.13.0.3");
+        assert!(!published_resource(&plan, &spec, &remove, &[create]));
     }
 
     #[test]
