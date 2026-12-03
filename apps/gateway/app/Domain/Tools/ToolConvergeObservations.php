@@ -79,10 +79,10 @@ final readonly class ToolConvergeObservations
             // A failure is an update's when the Tool was installed: a version Orbit observed, or the status it had at admission. A Tool
             // that never was installed fails its install, whatever an earlier failure was called.
             $repair = $tool->installed_version !== null || ($plan['tool_status'] ?? null) === ToolStatus::Installed->value;
-            // The failure names the helper's refusal; one that names none, such as a package manager command, is the generic install or update failure.
+            // The failure names the helper's refusal; one that names none falls back to manager_unavailable from the plan (pre-deployment reports), then the generic install or update failure.
             $state = ['status' => $installed ? ToolStatus::Installed : ToolStatus::Failed,
                 'failed_operation' => $installed ? null : ($repair ? ToolOperation::Update : ToolOperation::Install),
-                'error_code' => $installed ? null : ($observation['error_code'] ?? ($repair ? 'tool.update_failed' : 'tool.install_failed'))];
+                'error_code' => $installed ? null : ($observation['error_code'] ?? (($plan['manager_unavailable'] ?? false) ? 'tool.manager_unsupported' : ($repair ? 'tool.update_failed' : 'tool.install_failed')))];
             // An observation never changes the Tool's repository: only an admission sets it.
             $tool->receive($operation->id, $state, owned: $installed && array_key_exists('owned', $plan) ? true : null,
                 version: ValidatedData::nullableString($observation['installed_version']), observed: is_string($observation['installed_version']));

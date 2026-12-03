@@ -564,8 +564,8 @@ it('keeps an unavailable cask local and a failed existing Tool repair eligible f
     $results = app(ToolConvergeObservations::class);
     $failed = $results->validate([
         ['id' => $tree->id, 'status' => 'failed', 'installed_version' => '1.0-1', 'error_code' => null],
-        // The helper refuses a manager the Node cannot run before any command, and the observation names that refusal.
-        ['id' => $cask->id, 'status' => 'failed', 'installed_version' => null, 'error_code' => 'tool.manager_unsupported'],
+        // A pre-deployment report omits error_code; the plan's manager_unavailable flag still records tool.manager_unsupported.
+        ['id' => $cask->id, 'status' => 'failed', 'installed_version' => null],
     ], $plans, true);
     $results->record(policyConvergence($node), $plans, $failed);
     expect($cask->refresh()->installed_version)->toBe('1.5.13,600')->and($cask->error_code)->toBe('tool.manager_unsupported')
