@@ -47,6 +47,9 @@ pub(crate) enum Operation {
         version: String,
     },
     MetricsCredentialReset {},
+    NodeWorkWaits {
+        nodes: Vec<i64>,
+    },
     WebsocketAppCreate {
         name: String,
     },
@@ -167,6 +170,18 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             Operation::AnalyticsUpdate { .. } => Ok(invalid()),
             Operation::MetricsCredentialReset {} => {
                 metrics_credential_admission::commit(&request.request_id, request.replay).await
+            }
+            Operation::NodeWorkWaits { nodes } => {
+                if nodes.is_empty()
+                    || nodes.iter().any(|&node| node < 1)
+                    || request.replay.is_some()
+                {
+                    Ok(invalid())
+                } else {
+                    crate::node_work_admission::read_php_waits(&nodes)
+                        .await
+                        .map(|body| (StatusCode::OK, body, None))
+                }
             }
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
