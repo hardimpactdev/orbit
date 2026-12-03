@@ -1,0 +1,49 @@
+{
+  "case_id": "instance-register-stock-sync",
+  "source_commit": "d53c32b2f05871dee3bb131579c61ca4fc171efb",
+  "run_id": "9667c852-816e-4fd2-8ac4-889fbfcfe9f1",
+  "status": "succeeded",
+  "duration_ms": 29694,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 26460
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 11
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 3142
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 17
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 201,
+    "synchronous_activation": true,
+    "instance_id": 1,
+    "operations": 0,
+    "activities": 1
+  },
+  "leftovers": 0
+}

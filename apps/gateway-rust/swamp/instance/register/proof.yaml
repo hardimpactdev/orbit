@@ -1,11 +1,12 @@
 id: c7a163aa-282b-5802-bc33-88bf064a85cf
 name: instance-register-stock
 version: 1
-description: Existing reserved host checkout repair protecting only a regular shared .env.
+description: Register a reserved host checkout with a private or shared .env.
 inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
+    mode: {type: string, enum: [sync]}
   required: [fixture]
 jobs:
 - name: stock
@@ -19,13 +20,19 @@ jobs:
       inputs:
         env:
           FIXTURE: '${{ inputs.fixture }}'
+          SCENARIO: '${{ has(inputs.mode) ? "register-sync" : "register" }}'
         timeout: 440000
-        run: '/home/orbit/"$FIXTURE"/step register run'
+        run: '/home/orbit/"$FIXTURE"/step "$SCENARIO" run'
   - name: check
     dependsOn: [{step: observe, condition: {type: succeeded}}]
     task:
       type: assert
       expr: >-
+        has(inputs.mode) ?
+          steps.observe.outputs.stdout.contains('"http_status":201') &&
+          steps.observe.outputs.stdout.contains('"synchronous_activation":true') &&
+          steps.observe.outputs.stdout.contains('"operations":0') &&
+          steps.observe.outputs.stdout.contains('"activities":1') :
         steps.observe.outputs.stdout.contains('"http_status":202') &&
         steps.observe.outputs.stdout.contains('"succeeded":true') &&
         steps.observe.outputs.stdout.contains('"same_reserved_instance":true') &&
@@ -39,7 +46,7 @@ jobs:
         steps.observe.outputs.stdout.contains('"env_bytes_unchanged":true') &&
         steps.observe.outputs.stdout.contains('"env_group_and_mode_correct":true') &&
         steps.observe.outputs.stdout.contains('"no_route_or_process_created":true')
-      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      message: Stock PHP must activate a private checkout synchronously or settle the environment protection Operation.
       severity: high
 - name: cleanup
   dependsOn: [{job: stock, condition: {type: always}}]

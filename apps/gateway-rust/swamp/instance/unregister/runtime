@@ -110,6 +110,8 @@ ssh_ready
 guest_orbit() { chroot "$guest" runuser -u orbit -- "$@"; }
 guest_orbit git -C "$checkout" init -q -b main
 guest_orbit git -C "$checkout" remote add origin https://github.com/example/fixture.git
+env_mode=0644
+if [[ $case_name == register-sync ]]; then env_mode=0600; fi
 guest_orbit sh -ec '
     cd "$1"
     printf "tracked\n" > dirty.txt
@@ -117,10 +119,10 @@ guest_orbit sh -ec '
     git -c user.email=fixture@example.test -c user.name=Fixture commit -qm fixture
     printf "dirty\n" >> dirty.txt
     printf "APP_NAME=fixture\n" > .env
-    chmod 0644 .env
+    chmod "$2" .env
     ln .env .env-link
     php -r '\''(new SQLite3("app.sqlite"))->exec("create table retained (value text)");'\''
-' _ "$checkout"
+' _ "$checkout" "$env_mode"
 guest_orbit git -C "$checkout" rev-parse HEAD >"$state/data/head"
 chown orbit:orbit "$state/data/head"
 stat -c '%i %u' "$guest$checkout/.env" >"$state/data/env-stat"
@@ -218,7 +220,7 @@ caller=127.0.0.2
 case $case_name in
     peer_dns) caller=127.0.0.1; endpoint=fleet/nodes/1/peer-dns; body='{}' ;;
     unregister) endpoint=instances/1/unregister; body='{}' ;;
-    register)
+    register|register-sync)
         endpoint=instances/register
         body=$(printf '{"project_id":1,"source_path":"%s","setup":false}' "$checkout")
         ;;
@@ -231,9 +233,20 @@ submit() {
 }
 status=$(submit "$state/data/http.json")
 progress "http_status=$status"
-if [[ $status != 202 ]]; then
+expected_status=202
+if [[ $case_name == register-sync ]]; then expected_status=201; fi
+if [[ $status != "$expected_status" ]]; then
     php -r '$x=json_decode(file_get_contents($argv[1]),true); echo $x["error"]["code"] ?? "unknown";' "$state/data/http.json" >>"$base/progress"
     exit 1
+fi
+if [[ $case_name == register-sync ]]; then
+    [[ $(stat -c '%i %u' "$guest$checkout/.env") == "$(cat "$state/data/env-stat")" ]]
+    [[ "$guest$checkout/.env" -ef "$guest$checkout/.env-link" ]]
+    [[ $(stat -c '%a' "$guest$checkout/.env") == 600 ]]
+    sha256sum --quiet -c "$state/data/checkout.sha256"
+    as_orbit php "$base/stock.php" observe >"$base/observed.json"
+    chmod 0644 "$base/observed.json"
+    exit
 fi
 if [[ $case_name == peer_dns ]]; then
     [[ $(submit "$state/data/queued-replay.json") == 202 ]]
