@@ -115,3 +115,68 @@ pub(crate) async fn drain(transport: &VaultTransport) -> laravel::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::crypt::{Cipher, Encrypter};
+
+    #[tokio::test]
+    async fn staged_copies_are_private_and_follow_admission_commit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let database = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(database),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            db.query("create table operations (id integer primary key,state text not null)")
+                .statement()
+                .await
+                .unwrap();
+            db.query("insert into operations values (1,'[]')")
+                .statement()
+                .await
+                .unwrap();
+            let copies =
+                [Copy::new("process-create-operation-1".into(), "fixture-secret").unwrap()];
+            let mut tx = db.begin().await.unwrap();
+            stage(&mut tx, 1, "operation-analytics-update-direct", &copies)
+                .await
+                .unwrap();
+            let uncommitted = db
+                .query("select state from operations where id=1")
+                .scalar::<String>()
+                .await
+                .unwrap();
+            assert_eq!(uncommitted.as_deref(), Some("[]"));
+            tx.commit().await.unwrap();
+
+            let persisted = db
+                .query("select state from operations where id=1")
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!persisted.contains("fixture-secret"));
+            let handoff: Handoff = serde_json::from_str(&persisted).unwrap();
+            assert_eq!(
+                handoff.swamp_execution_copies.workflow,
+                "operation-analytics-update-direct"
+            );
+            let copy = &handoff.swamp_execution_copies.copies[0];
+            assert_eq!(
+                laravel::crypt::decrypt_string(&copy.sealed).unwrap(),
+                "fixture-secret"
+            );
+        })
+        .await;
+    }
+}
