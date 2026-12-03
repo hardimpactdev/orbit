@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T05:52:27Z",
+  "updated_at": "2026-12-03T06:01:09Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -65,7 +65,9 @@
     },
     "instance.complete": {
       "blockers": [
-        "Cover remaining stock private-store layouts and demand contexts. Composed stock account migration, enabled-unit recovery, PHP runtime configuration, service reconciliation, storage, Routes and inline Fleet still lack Rust parity."
+        "Composed R1 still excludes other stable commands; captured managed Process environment files; existing, changed or stale Process units and environment files; recovery of inactive enabled units; legacy app-account migration; and paths beyond the bounded workspace inventory.",
+        "Composed R1 still excludes partially populated private stores, version-entry symlinks, alternate or shadowed pins, environment overrides, and wrapped or other Node consumers. The single admitted failure pair covers a captured Process exiting 42.",
+        "Broader stock Complete still has PHP runtime and CLI configuration, multiple Process units, storage, Routes and inline Fleet work."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -74,12 +76,12 @@
         "brief_path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5-review.md",
         "path": "spikes/laravel-rust-queue/instance-complete-no-work/complete-r5.mmd",
         "revision": "R5 and composed R1",
-        "scope_notes": "R5 public owning-Node POST on a retained, seeded and running clone with original T3 environment and no work or Fleet debt. Composed R1 covers create handover with one running Process and no Route, storage or Fleet work.",
+        "scope_notes": "R5 public owning-Node POST on a retained, seeded and running clone with original T3 environment and no work or Fleet debt. Composed R1 covers create handover with one running Process and no Route, storage or Fleet work. The composed approval refers to instance-create-register/complete.mmd and its companion complete-review.md. Verified composed admission is a non-default non-web app-dev clone, current app account, one fresh desired-running Process, optional workspace .env only, bounded workspace repair, and a prepared, absent or inherited-symlink Node store. Paired coverage uses /usr/bin/sleep infinity and direct workspace Node with one .node-version pin; the Rust graph also accepts a default pin under the same guards.",
         "status": "approved"
       },
       "family": "instance",
       "implementation": {
-        "commit": "09a62431d5",
+        "commit": "9ad6dc91f7",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/complete.rs",
@@ -160,6 +162,16 @@
           "run_id": "3e5c30ae-172d-49d0-b70f-77414df318c8",
           "verdict": "passed",
           "verified_at": "2026-12-03T05:44:30Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed-paired.yaml"
+        },
+        {
+          "case_id": "instance-complete-single-member-failure",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave9-single-member-failure-paired.json",
+          "notes": "At the same revision both legs reported check/instance.container_process_inactive for the captured unit, with identical unit bytes and failed/failed/exit-code/42/0 diagnostics. Both projected the failed member and required a Project Process definition change, retained checkout/T3, and released the Instance lock with zero leftovers. PHP proof 3de603eb-5cff-4de4-8111-baf57bd17e67.",
+          "php_vs_rust_parity": true,
+          "run_id": "0444d2e8-7331-4faa-9412-2c38ef62f188",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:57:15Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed-paired.yaml"
         }
       ]
