@@ -1213,6 +1213,8 @@ The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. I
 
 A repeat with no `files` request is the `0` row. `daemon-reload` takes no unit and never starts a service. The commands are that show and, when a reload is still required, `daemon-reload`.
 
+With `systemd.manager.ensure_force_at`, pass `force: true` and `at` to reload the manager inside one running Incus instance. The executor verifies that the guest is running and requires the fixed reload command to exit successfully. Omit `files` for this explicit reload.
+
 `show '*'` expands names already in memory. A unit file written since the last reload can be absent while every returned unit answers `no`. The Gateway sends `files` for that change. `nonce` is 32 lowercase hex digits, one per file change, and the same value on every delivery of that change. `marker` is one absolute path. `units` names those files, from one to eight.
 
 When any named unit is absent and the marker does not hold that nonce, `daemon-reload` runs once. The read-back must be all `no`, or the result is `manager.state_mismatch` and the nonce is not recorded. The handler then writes the nonce to the marker and syncs the file and its folder. A repeat with the same nonce answers 0 and does not reload, including when the show still omits the unit. A different nonce is a new change. Named units already in the show, with every answer `no`, do not cause a reload. The nonce is recorded then too.
