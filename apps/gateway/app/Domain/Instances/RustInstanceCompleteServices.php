@@ -50,8 +50,8 @@ final readonly class RustInstanceCompleteServices
         $plan = ValidatedData::object($input['direct_provisioning']);
         $container = ValidatedData::object($plan['container']);
         $processes = $container['processes'] ?? [];
-        if ($caller !== 'node:'.$node || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
-            || $create->node_id !== $node || $instance->node_id !== $node || ! $instance->placedOnAppDev()
+        if (! self::admittedCaller($create, $caller) || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
+            || $create->node_id !== $node || $instance->node_id !== $node || $create->target_id !== $instance->id || ! $instance->placedOnAppDev()
             || $runtime->power_state !== InstanceRuntimePowerState::Running || $runtime->incus_project !== 'orbit-instances'
             || $runtime->container_name !== 'instance-'.$instance->id || $runtime->fleet_start_pending || NestedFleetIntent::cloneKeepsFleet($instance, $runtime)
             || $input['route_id'] !== null || isset($input['route_create']) || isset($create->state['conn_launch_owner'])
@@ -145,6 +145,11 @@ final readonly class RustInstanceCompleteServices
         Log::debug('complete.scope.refused.'.$check);
 
         return null;
+    }
+
+    private static function admittedCaller(Operation $create, ?string $caller): bool
+    {
+        return $caller !== null && preg_match('/\Anode:[1-9][0-9]*\z/', $caller) === 1 && $caller === $create->triggered_by;
     }
 
     /** @param array<mixed> $process */

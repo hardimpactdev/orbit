@@ -307,6 +307,11 @@ native_case() {
     ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset"
 }
 create=$(run_phase create)
+if [[ $mode == composed-* ]]; then
+    runtime_prepare=$(git -C "$repo" show "$revision:swamp/ansible/instance_node_runtime.py")
+    node incus exec --project orbit-instances "instance-$high_id" -- +        /usr/bin/runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
+        jq -e '.status == "converted" or .status == "unchanged"' >/dev/null
+fi
 deploy=$(run_phase deploy)
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'

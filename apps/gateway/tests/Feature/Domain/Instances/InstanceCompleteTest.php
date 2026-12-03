@@ -175,6 +175,17 @@ it('plans guarded workspace changes for shared paths and a nested Laravel runtim
         ->and($changes['/workspace/hard']['from_revision']['inode'])->toBe($inode['/workspace/hard']);
 });
 
+it('keeps the original Create caller when its handover targets a different Node', function (): void {
+    $create = new Operation;
+    $create->forceFill(['node_id' => 2, 'triggered_by' => 'node:1']);
+    $binding = new ReflectionMethod(RustInstanceCompleteServices::class, 'admittedCaller');
+
+    expect($binding->invoke(null, $create, 'node:1'))->toBeTrue()
+        ->and($binding->invoke(null, $create, 'node:2'))->toBeFalse()
+        ->and($binding->invoke(null, $create, null))->toBeFalse()
+        ->and($binding->invoke(null, $create, 'node:01'))->toBeFalse();
+});
+
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation
 {
