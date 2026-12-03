@@ -1,0 +1,206 @@
+//! Stored material for a standalone development checkout's Route site.
+
+use laravel::db::AnyTransaction;
+use sha2::{Digest, Sha256};
+
+use super::caddy::{RouteSite, WebSocketAttachment};
+use crate::route_engine::{invalid, valid_domain};
+
+#[derive(laravel::db::FromRow)]
+struct Checkout {
+    route: i64,
+    instance: i64,
+    node: i64,
+    domain: String,
+    path: String,
+    root: Option<String>,
+    web_root: Option<String>,
+    php_version: Option<String>,
+    release_layout: bool,
+    vite_port: Option<i64>,
+    websocket_key: Option<String>,
+    websocket_id: Option<String>,
+}
+
+/// Project a private, standalone app-dev checkout site, including a prospective
+/// site reserved by a caller in the same writer transaction.
+pub async fn project(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    instance: i64,
+) -> laravel::Result<Option<RouteSite>> {
+    let row = tx
+        .query(
+            "select r.id as route, i.id as instance, i.node_id as node, r.domain,
+            i.checkout_path as path, coalesce(i.root,p.root) as root, r.web_root,
+            i.selected_php_version as php_version, i.development_release_layout as release_layout,
+            i.vite_port, app.key as websocket_key, app.app_id as websocket_id
+         from routes r join route_targets t on t.route_id=r.id
+         join instances i on i.id=t.instance_id join projects p on p.id=i.project_id
+         join nodes n on n.id=i.node_id
+         left join websocket_app_targets wa on wa.route_id=r.id
+         left join websocket_apps app on app.id=wa.websocket_app_id
+         where r.id=? and i.id=? and r.kind='app' and r.publication='private'
+           and r.cluster_id is null and r.node_id=n.id and n.cluster_id is null
+           and exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-dev')
+           and not exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-prod')
+           and not exists (select 1 from instance_runtimes runtime where runtime.instance_id=i.id)
+         order by wa.id limit 1",
+        )
+        .bind(route)
+        .bind(instance)
+        .select_one_as::<Checkout>()
+        .await?;
+    row.map(material).transpose()
+}
+
+fn material(row: Checkout) -> laravel::Result<RouteSite> {
+    if !valid_domain(&row.domain)
+        || !row.path.starts_with('/')
+        || row
+            .path
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || b"\"\\{}#".contains(&byte))
+        || row
+            .web_root
+            .as_ref()
+            .or(row.root.as_ref())
+            .is_some_and(|root| {
+                root.starts_with('/')
+                    || root
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || b"\"\\{}#".contains(&byte))
+                    || root.split('/').any(|part| part == "..")
+            })
+    {
+        return Err(invalid("caddy.input_invalid"));
+    }
+    let scope = format!("app-instance-{}", row.instance);
+    let served_root = row
+        .web_root
+        .as_deref()
+        .or(row.root.as_deref())
+        .unwrap_or_default();
+    let pool_suffix = (row.web_root.is_some()
+        && application_directory(served_root)
+            != application_directory(row.root.as_deref().unwrap_or_default()))
+    .then(|| {
+        hex::encode(Sha256::digest(
+            application_directory(served_root).as_bytes(),
+        ))[..8]
+            .to_owned()
+    });
+    let php_socket = row.php_version.map(|_| {
+        let suffix = pool_suffix.map_or_else(String::new, |suffix| format!("-{suffix}"));
+        format!("/run/php/orbit-{scope}{suffix}.sock")
+    });
+    let websocket = row
+        .websocket_key
+        .zip(row.websocket_id)
+        .map(|(key, app_id)| WebSocketAttachment { key, app_id });
+    Ok(RouteSite {
+        node_id: row.node,
+        scope,
+        domain: row.domain,
+        checkout_path: if row.release_layout {
+            format!("{}/current", row.path)
+        } else {
+            row.path
+        },
+        document_root: served_root.to_owned(),
+        certificate_scope: row.web_root.map(|_| format!("route-{}", row.route)),
+        php_socket,
+        vite_port: row
+            .vite_port
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| invalid("caddy.input_invalid"))?,
+        websocket,
+        ..RouteSite::default()
+    })
+}
+
+fn application_directory(root: &str) -> &str {
+    match root {
+        "public" | "." => "",
+        _ => root.strip_suffix("/public").unwrap_or(root),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_publication::{
+        CaddyNode,
+        caddy::{Catalog, render_catalog},
+        certificates::CertificateMarkers,
+    };
+
+    #[tokio::test]
+    async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = crate::activity_http::gateway_db()?;
+            for sql in [
+                "create table routes (id integer primary key,node_id integer,domain text,kind text,publication text,cluster_id integer,web_root text)",
+                "create table route_targets (route_id integer,instance_id integer)",
+                "create table projects (id integer,root text)",
+                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer)",
+                "create table nodes (id integer,cluster_id integer)",
+                "create table node_roles (node_id integer,role text)",
+                "create table instance_runtimes (instance_id integer)",
+                "create table websocket_app_targets (id integer,route_id integer,websocket_app_id integer)",
+                "create table websocket_apps (id integer,key text,app_id text)",
+                "create table settings (key text,scope_type text,scope_id integer,value text)",
+                "insert into routes values (6,2,'secondary.test','app','private',null,'docs/public')",
+                "insert into route_targets values (6,4)",
+                "insert into projects values (1,'public')",
+                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null)",
+                "insert into nodes values (2,null)",
+                "insert into node_roles values (2,'app-dev')",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let mut tx = db.begin().await?;
+            let site = project(&mut tx, 6, 4).await?.expect("checkout site");
+            let socket = site.php_socket.as_ref().unwrap().clone();
+            assert!(socket.starts_with("/run/php/orbit-app-instance-4-"));
+            let catalog = Catalog {
+                routes: &[site],
+                gateway: None,
+                metrics: &[],
+                service_metrics: None,
+                websocket: None,
+                analytics: false,
+                activation: None,
+                contributions: &[],
+            };
+            let node = CaddyNode {
+                wireguard: Some("10.45.0.2".parse().unwrap()),
+                lan: None,
+                bridge: None,
+                vpn_subnet: "10.45.0.0/24",
+                ingress: false,
+                expects_caddy: true,
+            };
+            let certificates = CertificateMarkers::capture(&mut tx, 2).await?;
+            let caddy = render_catalog(&node, &catalog, &certificates)?;
+            let bytes = caddy["content"].as_str().unwrap();
+            assert!(bytes.contains("/etc/caddy/orbit-certificates/route-6/current/cert.pem"));
+            assert!(bytes.contains("root * /srv/checkout/current/docs/public"));
+            assert!(bytes.contains(&format!("php_fastcgi unix/{socket}")));
+            assert!(bytes.contains("resolve_root_symlink"));
+            Ok(())
+        })
+        .await
+    }
+}
