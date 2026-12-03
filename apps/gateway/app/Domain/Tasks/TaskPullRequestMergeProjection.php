@@ -110,6 +110,7 @@ final readonly class TaskPullRequestMergeProjection extends TaskPullRequestProje
     protected function stepCodes(): array
     {
         return [
+            'Enqueue or squash on expected head' => 'tasks_pr.merge_refused',
             'Squash on expected head' => 'tasks_pr.merge_refused',
             'Enqueue on expected head' => 'tasks_pr.merge_refused',
         ];

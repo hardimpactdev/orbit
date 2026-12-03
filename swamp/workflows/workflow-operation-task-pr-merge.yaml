@@ -98,7 +98,7 @@ jobs:
         operation_id: ${{ inputs.operation_id }}
         run_id: ${{ run.id }}
         purpose: pull_request
-  - name: Squash on expected head
+  - name: Enqueue or squash on expected head
     labels:
       role: swamp
     queueTimeout: 30
@@ -117,14 +117,29 @@ jobs:
             enqueue)
               pr_json="$(timeout 60 gh api "repos/${ORBIT_REPOSITORY}/pulls/${ORBIT_PR_NUMBER}")"
               pr_node_id="$(printf '%s' "$pr_json" | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)
+          import json, os, sys
+          try:
+              data = json.load(sys.stdin)
+          except Exception as exc:
+              sys.stderr.write(f"invalid pull request response JSON: {exc}\n")
+              sys.exit(1)
           if not isinstance(data, dict):
               sys.stderr.write("invalid pull request response\n")
+              sys.exit(1)
+          expected_pr = int(os.environ["ORBIT_PR_NUMBER"])
+          number = data.get("number")
+          if type(number) is not int or number != expected_pr:
+              sys.stderr.write(f"pull request number mismatch: {number!r} != {expected_pr}\n")
               sys.exit(1)
           node_id = data.get("node_id")
           if not isinstance(node_id, str) or not node_id.strip():
               sys.stderr.write("missing pull request node_id\n")
+              sys.exit(1)
+          head = data.get("head")
+          head_sha = head.get("sha") if isinstance(head, dict) else None
+          expected_head = os.environ["ORBIT_HEAD"]
+          if not isinstance(head_sha, str) or head_sha != expected_head:
+              sys.stderr.write(f"pull request head mismatch: {head_sha!r} != {expected_head}\n")
               sys.exit(1)
           sys.stdout.write(node_id)
           ')"
@@ -135,7 +150,7 @@ jobs:
                 id
                 state
                 headCommit { oid }
-                pullRequest { id number }
+                pullRequest { id number headRefOid }
               }
             }
           }
@@ -144,6 +159,7 @@ jobs:
               enqueue_json="$(timeout 60 gh api graphql -f query="$query" -f pullRequestId="$pr_node_id" -f expectedHeadOid="$ORBIT_HEAD")"
               printf '%s' "$enqueue_json" | ORBIT_PR_NODE_ID="$pr_node_id" python3 -c '
           import json, os, sys
+          VALID_STATES = {"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "UNMERGEABLE", "LOCKED"}
           raw = sys.stdin.read()
           try:
               payload = json.loads(raw)
@@ -153,10 +169,14 @@ jobs:
           if not isinstance(payload, dict):
               sys.stderr.write("invalid enqueue response object\n")
               sys.exit(1)
-          errors = payload.get("errors")
-          if isinstance(errors, list) and len(errors) > 0:
-              messages = [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors]
-              sys.stderr.write("enqueuePullRequest rejected: " + "; ".join(messages) + "\n")
+          if "errors" in payload and payload["errors"] is not None:
+              errors = payload["errors"]
+              if isinstance(errors, list):
+                  messages = [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors]
+                  detail = "; ".join(messages) if messages else "empty errors list"
+              else:
+                  detail = str(errors)
+              sys.stderr.write("enqueuePullRequest rejected: " + detail + "\n")
               sys.exit(1)
           data = payload.get("data")
           enq = data.get("enqueuePullRequest") if isinstance(data, dict) else None
@@ -169,30 +189,35 @@ jobs:
           if not isinstance(entry_id, str) or not entry_id.strip():
               sys.stderr.write("enqueuePullRequest missing mergeQueueEntry.id\n")
               sys.exit(1)
-          if not isinstance(state, str) or not state.strip():
-              sys.stderr.write("enqueuePullRequest missing mergeQueueEntry.state\n")
+          if not isinstance(state, str) or state not in VALID_STATES:
+              sys.stderr.write(f"enqueuePullRequest invalid mergeQueueEntry.state: {state!r}\n")
               sys.exit(1)
           expected_head = os.environ["ORBIT_HEAD"]
-          head_commit = entry.get("headCommit")
-          if isinstance(head_commit, dict) and isinstance(head_commit.get("oid"), str) and head_commit["oid"]:
-              actual_head = head_commit["oid"]
-              if actual_head != expected_head:
-                  sys.stderr.write(f"enqueuePullRequest head mismatch: {actual_head} != {expected_head}\n")
-                  sys.exit(1)
           expected_pr = int(os.environ["ORBIT_PR_NUMBER"])
+          expected_node_id = os.environ["ORBIT_PR_NODE_ID"]
           pr_obj = entry.get("pullRequest")
-          if isinstance(pr_obj, dict) and pr_obj.get("number") is not None:
-              actual_pr = int(pr_obj["number"])
-              if actual_pr != expected_pr:
-                  sys.stderr.write(f"enqueuePullRequest PR mismatch: {actual_pr} != {expected_pr}\n")
-                  sys.exit(1)
+          if not isinstance(pr_obj, dict):
+              sys.stderr.write("enqueuePullRequest missing mergeQueueEntry.pullRequest\n")
+              sys.exit(1)
+          actual_pr_id = pr_obj.get("id")
+          if not isinstance(actual_pr_id, str) or actual_pr_id != expected_node_id:
+              sys.stderr.write(f"enqueuePullRequest PR node ID mismatch: {actual_pr_id!r} != {expected_node_id}\n")
+              sys.exit(1)
+          actual_pr_num = pr_obj.get("number")
+          if type(actual_pr_num) is not int or actual_pr_num != expected_pr:
+              sys.stderr.write(f"enqueuePullRequest PR mismatch: {actual_pr_num!r} != {expected_pr}\n")
+              sys.exit(1)
+          actual_head_ref_oid = pr_obj.get("headRefOid")
+          if not isinstance(actual_head_ref_oid, str) or actual_head_ref_oid != expected_head:
+              sys.stderr.write(f"enqueuePullRequest PR headRefOid mismatch: {actual_head_ref_oid!r} != {expected_head}\n")
+              sys.exit(1)
           receipt = {
               "queued": True,
               "merged": False,
               "status": "pending",
               "repository": os.environ["ORBIT_REPOSITORY"],
               "pull_request_number": expected_pr,
-              "pull_request_id": os.environ["ORBIT_PR_NODE_ID"],
+              "pull_request_id": expected_node_id,
               "head_sha": expected_head,
               "queue_entry_id": entry_id,
               "queue_state": state,
@@ -249,7 +274,7 @@ jobs:
     queueTimeout: 30
     task:
       type: assert
-      expr: '"Squash on expected head" in steps && steps["Squash on expected head"].status == "succeeded" && steps["Clean up the token"].status == "succeeded"'
+      expr: '"Enqueue or squash on expected head" in steps && steps["Enqueue or squash on expected head"].status == "succeeded" && steps["Clean up the token"].status == "succeeded"'
       message: tasks_pr.merge_refused
       severity: high
     dependsOn:

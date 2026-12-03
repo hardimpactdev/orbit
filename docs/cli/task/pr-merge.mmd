@@ -59,7 +59,7 @@ sequenceDiagram
   %%> Why here and not at admission:
   %%> - an installation token lives one hour; the token is minted when the step that uses it runs
   %%> - no task VM holds a GitHub credential
-  SW->>GH: Squash on expected head
+  SW->>GH: Enqueue or squash<br/>on expected head
   %%> What it does:
   %%> - one squash merge straight into the base branch, with the admitted `sha`; a moved head refuses without merging
   %%> - no read of the PR comes first: admission read the head, and the `sha` of the call is the guard for the seconds in between

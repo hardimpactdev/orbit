@@ -54,7 +54,7 @@ sequenceDiagram
   SW->>GW: Mint the token<br/>operation:direct:github-token
   %%> What it does:
   %%> - the first step posts the run id to the Gateway; the Gateway checks the Operation, the run and the repository, mints a token with only `contents: write` and `pull_requests: write`, and writes it to the vault key that admission named
-  SW->>GH: Squash on expected head
+  SW->>GH: Enqueue or squash<br/>on expected head
   %%> What it does:
   %%> - one squash merge straight into the base branch, with the admitted `sha`; a moved head refuses without merging
   %%> - no merge queue and no GitHub auto-merge
