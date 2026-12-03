@@ -792,6 +792,22 @@ fn main() -> ExitCode {
                         ));
                     route
                         .post(
+                            process_admission::removal_guard::PATH,
+                            process_admission::removal_guard::handle,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(8),
+                        ));
+                    route
+                        .post(
+                            process_admission::destroy_target::PATH,
+                            process_admission::destroy_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
                             schedule_admission::create_target::PATH,
                             schedule_admission::create_target::qualify,
                         )

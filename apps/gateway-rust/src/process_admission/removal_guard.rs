@@ -2,11 +2,18 @@
 
 use std::{process::Stdio, time::Duration};
 
-use laravel::axum::http::StatusCode;
-use serde::Deserialize;
+use laravel::axum::{Json, http::StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error};
+
+pub(crate) const PATH: &str = "/engine/process/removal-guard";
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Query {
+    pub(crate) process_id: i64,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +41,33 @@ impl Reply {
             }
             _ => Err(unavailable()),
         }
+    }
+}
+
+/// Keyless public listener calls this over the private worker Unix socket.
+pub(crate) async fn check_via_worker(process: i64) -> Result<(), Answer> {
+    let reply = crate::credential_admission::post(
+        PATH,
+        &Query {
+            process_id: process,
+        },
+        Duration::from_secs(8),
+    )
+    .await
+    .ok_or_else(unavailable)?;
+    let status = reply.status();
+    if status == StatusCode::OK {
+        return Ok(());
+    }
+    let body: Value = reply.json().await.map_err(|_| unavailable())?;
+    Err((status, body, None))
+}
+
+/// Private worker endpoint invoking the installed PHP removal guards.
+pub(crate) async fn handle(Json(query): Json<Query>) -> (StatusCode, Json<Value>) {
+    match check(query.process_id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({"allowed": true}))),
+        Err((status, body, _)) => (status, Json(body)),
     }
 }
 

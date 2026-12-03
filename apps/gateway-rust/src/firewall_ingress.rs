@@ -303,10 +303,12 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     .is_some_and(|(id, action)| {
                         !id.is_empty() && !id.contains('/') && matches!(action, "stop" | "upgrade")
                     })))
-            || (request.method() == laravel::axum::http::Method::PATCH
-                && path
-                    .strip_prefix("/api/v1/processes/")
-                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))));
+            || (matches!(
+                *request.method(),
+                laravel::axum::http::Method::PATCH | laravel::axum::http::Method::DELETE
+            ) && path
+                .strip_prefix("/api/v1/processes/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))));
     let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && ((request.method() == laravel::axum::http::Method::POST
             && (path == "/api/v1/schedules"

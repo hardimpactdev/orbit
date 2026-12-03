@@ -43,6 +43,7 @@ put "$bundle/process-create-record.php" "$swamp/process/public-create/reverb.php
 put "$bundle/process-update-record.php" "$swamp/process/public-update/reverb.php"
 put "$bundle/process-stop-record.php" "$swamp/process/public-stop/reverb.php"
 put "$bundle/process-upgrade-record.php" "$swamp/process/public-upgrade/reverb.php"
+put "$bundle/process-destroy-record.php" "$swamp/process/public-destroy/reverb.php"
 run chmod 700 "$bundle"/{fixture,services,rust-gateway}
 run bash -ec 'cd "$1"; swamp repo init "$1/repo" --no-vault --tool none --json' _ "$bundle"
 for operation in sync app_create app_destroy app_rotate; do
@@ -57,3 +58,4 @@ put "$bundle/repo/workflows/workflow-process-create-record-paired.yaml" "$swamp/
 put "$bundle/repo/workflows/workflow-process-update-record-paired.yaml" "$swamp/process/public-update/reverb.yaml"
 put "$bundle/repo/workflows/workflow-process-stop-record-paired.yaml" "$swamp/process/public-stop/reverb.yaml"
 put "$bundle/repo/workflows/workflow-process-upgrade-record-paired.yaml" "$swamp/process/public-upgrade/reverb.yaml"
+put "$bundle/repo/workflows/workflow-process-destroy-record-paired.yaml" "$swamp/process/public-destroy/reverb.yaml"

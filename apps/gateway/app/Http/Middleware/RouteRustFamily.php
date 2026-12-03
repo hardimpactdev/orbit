@@ -86,6 +86,7 @@ final readonly class RouteRustFamily
         ],
         'DELETE' => [
             'schedule:destroy' => ['schedule', 'schedule.destroy'],
+            'process:destroy' => ['process', 'process.destroy'],
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
             'vault:destroy' => ['vault', 'vault.teardown'],

@@ -142,6 +142,24 @@ it('forwards public Process upgrade unchanged with zero PHP Activities', functio
     expect(Activity::query()->where('command', 'process:upgrade')->count())->toBe(0);
 });
 
+it('forwards public Process destroy unchanged with zero PHP Activities', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 99]], 202)]);
+
+    $this->call('DELETE', '/api/v1/processes/7', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-destroy-1',
+    ])->assertAccepted()->assertJsonPath('data.id', 99);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
+        && $request->hasHeader('Idempotency-Key', 'process-destroy-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:destroy')->count())->toBe(0);
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';

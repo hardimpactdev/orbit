@@ -10,6 +10,7 @@ pub(crate) mod metrics_exporter;
 pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_create_public;
+mod process_destroy_public;
 mod process_lifecycle;
 mod process_stop_public;
 mod process_update_public;
@@ -59,6 +60,10 @@ pub(crate) fn register(routing: &mut Routing) {
                 process_upgrade_public::public_upgrade,
             )
             .middleware(Timeout::after(Duration::from_secs(45)));
+        route.delete(
+            "/v1/processes/{process}",
+            process_destroy_public::public_destroy,
+        );
         route
             .post("/v1/schedules", schedule_create::public_create)
             .middleware(Timeout::after(Duration::from_secs(229)));

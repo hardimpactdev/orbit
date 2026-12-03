@@ -7,6 +7,7 @@ namespace App\Providers\Domains;
 use App\Console\Commands\EngineConsumeCommand;
 use App\Console\Commands\EngineKeysCommand;
 use App\Console\Commands\EngineProcessCreateTargetCommand;
+use App\Console\Commands\EngineProcessDestroyTargetCommand;
 use App\Console\Commands\EngineProcessRemovalGuardCommand;
 use App\Console\Commands\EngineProcessStopTargetCommand;
 use App\Console\Commands\EngineProcessUpdateTargetCommand;
@@ -36,7 +37,7 @@ final class EngineServiceProvider extends ServiceProvider
     public function boot(): void
     {
         if ($this->app->runningInConsole()) {
-            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineProcessCreateTargetCommand::class, EngineProcessRemovalGuardCommand::class, EngineProcessStopTargetCommand::class, EngineProcessUpdateTargetCommand::class, EngineProcessUpgradeTargetCommand::class, EngineScheduleCreateTargetCommand::class, EngineScheduleDestroyTargetCommand::class, EngineScheduleDisableTargetCommand::class, EngineScheduleEnableTargetCommand::class, EngineScheduleRunTargetCommand::class, EngineSetupCommand::class]);
+            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineProcessCreateTargetCommand::class, EngineProcessDestroyTargetCommand::class, EngineProcessRemovalGuardCommand::class, EngineProcessStopTargetCommand::class, EngineProcessUpdateTargetCommand::class, EngineProcessUpgradeTargetCommand::class, EngineScheduleCreateTargetCommand::class, EngineScheduleDestroyTargetCommand::class, EngineScheduleDisableTargetCommand::class, EngineScheduleEnableTargetCommand::class, EngineScheduleRunTargetCommand::class, EngineSetupCommand::class]);
         }
     }
 }
