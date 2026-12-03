@@ -39,7 +39,7 @@ git archive "$stock" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture
 git archive "$candidate" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture/rust"
 tools="$spike/conn-project-tasks-design/tasks/cancel-r2-native"
 git archive "$candidate" "$tools"/{pair,compare.py,observe.php,snapshot.py} |
-    remote tar -xf - --strip-components=4 -C "$fixture/tools"
+    remote tar -xf - --strip-components=5 -C "$fixture/tools"
 remote tee "$fixture/rust-gateway" < "$binary" >/dev/null
 remote chmod 0500 "$fixture/rust-gateway"
 remote chmod 0500 "$fixture/tools/pair"
