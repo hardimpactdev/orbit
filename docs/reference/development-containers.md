@@ -543,6 +543,8 @@ The nested Gateway's Swamp Club key is delivered during the `start` phase of `St
 
 Starting a stopped nested-fleet clone (`instance.start`) boots the outer container, verifies fleet rules, and brings up all three inner Nodes and the operator tunnel.
 
+The boot installs the recorded server drop-in before the container starts. Orbit waits for FrankenPHP and the boot-enabled Processes to be active with no systemd job pending before it removes the asleep marker.
+
 ### Reset
 
 Proof batches reset a nested-fleet copy back to its clean `base` snapshot via `proof-fleet-restore`.

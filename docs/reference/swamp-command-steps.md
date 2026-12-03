@@ -278,6 +278,8 @@ That transaction does only cheap checks: the Route update's Caddyfile recheck is
 
 A retry of an engine-run Route update never starts on Swamp: `StartSwampRun` fails it with `route.update_engine_chain`.
 
+### A host Deploy script
+
 The Rust host `instance.deploy` plan uses `instance-deploy-project-script` for one configured Project step. Its private stdin comes from the existing Operation-scoped vault key. The Gateway claims the script step before submission and binds a distinct Swamp run ID. A lost confirmation can recover only the exact workflow, inputs and runtime tag. The checkout account and flock guard the script, and Rust consumes its bounded exit result before reading the final checkout.
 
 ## Node execution through official SSH

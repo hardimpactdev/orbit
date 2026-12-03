@@ -48,7 +48,7 @@ if stage.exists():
 result = base / "terminal.json"
 if result.exists():
     row = json.loads(result.read_text())["data"]
-    print({key: row.get(key) for key in ("status", "error_code", "failed_step")})
+    print({key: row.get(key) for key in ("status", "error_code")})
 elif (base / "accepted.json").exists():
     print(json.loads((base / "accepted.json").read_text()).get("error", {}).get("code"))
 runtime = base / "runtime.log"
