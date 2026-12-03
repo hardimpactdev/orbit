@@ -754,6 +754,10 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
 
+With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: true` to read the final guest entry without following a symlink. The result adds `metadata` with the guest UID, GID, mode, link count, and a `revision` containing the device, inode, and change time.
+
+With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
+
 `php.version.read` takes `at`, an absolute `php` path with that basename, an absolute `home`, and non-root numeric `uid` and `gid`. It initializes supplementary groups and returns only `{"version": "8.5.0"}` from the PHP CLI banner. A failed command, stale guest, or malformed banner returns `php.version_unavailable`.
 
 #### The machine boot id
