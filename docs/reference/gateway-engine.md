@@ -989,6 +989,8 @@ The subscriber forwards the delivering Node, the receipt line and the JetStream 
 
 Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Removing `project` from `ORBIT_RUST_FAMILIES` restores PHP admission. Keep the engine socket and Rust worker available until the recorded Rust owners settle. [Project worker settings](/reference/gateway-environment#rust-development-sockets)
 
+For Project PR merges, PHP forwards the admission deadline on the private socket. Rust stops waiting for GitHub evidence at that deadline and checks it again before committing the Operation and native start. Conn launch admission validates each original JSON number before it stores or fingerprints the model options. A value that changes when encoded returns HTTP 422.
+
 The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
 
 When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.

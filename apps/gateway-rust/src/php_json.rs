@@ -34,25 +34,55 @@ pub fn encode_preserving_fractions(value: &Value) -> String {
     out
 }
 
+// Compare decimal values, so equivalent exponent and fraction spellings replay together.
+pub(crate) fn decimal_value(token: &str) -> Option<(String, i64)> {
+    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    let magnitude = mantissa.trim_start_matches('-');
+    let (integer, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let digits = format!("{integer}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((String::from("0"), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let exponent = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(fraction.len() as i64)?
+        .checked_add((digits.len() - significant.len()) as i64)?;
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    Some((format!("{sign}{significant}"), exponent))
+}
+
 fn write_fraction(value: f64, out: &mut String) {
     use std::fmt::Write as _;
-    if value != 0.0 && !(0.0001..1e17).contains(&value.abs()) {
-        let scientific = format!("{value:e}");
-        let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
-        out.push_str(mantissa);
-        if !mantissa.contains('.') {
-            out.push_str(".0");
-        }
-        out.push('e');
-        if !exponent.starts_with('-') {
-            out.push('+');
-        }
-        out.push_str(exponent);
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    if value == 0.0 {
+        out.push_str("0.0");
+        return;
+    }
+    // serde_json and PHP choose the nearest even digit when two shortest decimals tie.
+    // Rust's Display can choose the other digit. Keep PHP's decimal/exponent layout.
+    let number = serde_json::Number::from_f64(value.abs()).expect("finite JSON number");
+    let (digits, exponent) = decimal_value(&number.to_string()).expect("finite decimal");
+    let point = digits.len() as i64 + exponent;
+    if !(0.0001..1e17).contains(&value.abs()) {
+        let (first, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() { "0" } else { rest };
+        let _ = write!(out, "{first}.{fraction}e{:+}", point - 1);
+    } else if point <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-point) as usize));
+        out.push_str(&digits);
+    } else if exponent >= 0 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', exponent as usize));
+        out.push_str(".0");
     } else {
-        let _ = write!(out, "{value}");
-        if value.fract() == 0.0 {
-            out.push_str(".0");
-        }
+        let (whole, fraction) = digits.split_at(point as usize);
+        let _ = write!(out, "{whole}.{fraction}");
     }
 }
 
@@ -120,6 +150,16 @@ fn write_str(s: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preserves_php_float_digits_and_exponent_layout() {
+        let values =
+            serde_json::json!([1e-4, 1e-5, 1.25e17, 1e16, -0.0, 1000000000000000.25, 5e-324]);
+        assert_eq!(
+            super::encode_preserving_fractions(&values),
+            "[0.0001,1.0e-5,1.25e+17,10000000000000000.0,-0.0,1000000000000000.2,5.0e-324]"
+        );
+    }
+
     #[test]
     fn encodes_like_php_defaults() {
         // Expected bytes from PHP 8.5: php -r 'echo json_encode(["u"=>"a/b é 😀\x7f"]);'
