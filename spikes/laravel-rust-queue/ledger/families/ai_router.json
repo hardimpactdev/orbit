@@ -3,10 +3,7 @@
   "family": "ai_router",
   "operations": {
     "ai_router.model_forwarder": {
-      "blockers": [
-        "Paired live stock-vs-Rust first-install and guard-off withdrawal are outstanding. First-install planning and settlement are registered behind capability admission.",
-        "A disposable mount/network namespace on nested-app-dev successfully created a bridge, an isolated guest namespace and veth, the guest 169.254.254.2/32 address and a host return route. Both directions were checked and resource removal was verified. No external topology limit has been established."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -28,13 +25,25 @@
           "apps/agent/crates/host/src/ipv4_address.rs",
           "apps/agent/crates/host/src/ipv4_route.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true
+        "uses_orbit_nats": true,
+        "commit": "a68347f1fd9f593c7c007ba4beddb1389703ed1d"
       },
       "kind": "ai_router.model_forwarder",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "model-forwarder-first-install-and-guard-off-withdrawal-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateway owners applied and withdrew the forwarder. The independent namespace observed 401 and the expected nftables counters. Both legs released the shared fence, kept the guard absent on withdrawal, and cleaned all fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "bb6e1865-6514-487f-8a55-5fb93ff8f9fb",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:02:59.020Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/fixture/paired.yaml"
+        }
+      ]
     },
     "ai_router.task_guard": {
       "blockers": [
