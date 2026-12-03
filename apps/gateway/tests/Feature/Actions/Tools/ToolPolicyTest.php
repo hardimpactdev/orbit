@@ -954,7 +954,7 @@ function policySharedSource(Node $node): AptRepository
     return $record;
 }
 
-/** A full Node converge admitted with the Tools and repositories StartNodeConvergeAction plans. */
+/** A Node converge fixture with admitted Tools and repositories and no peer-configuration writer. */
 function policyNodeConverge(Node $node): Operation
 {
     $intent = app(ToolConvergeIntent::class);
@@ -962,7 +962,7 @@ function policyNodeConverge(Node $node): Operation
 
     $repositories = $intent->repositories($plans);
     $operation = Operation::query()->create(['kind' => 'node.converge', 'target_type' => 'node_footprint', 'target_id' => $node->id, 'node_id' => $node->id,
-        'status' => 'queued', 'lock_key' => 'converge-'.uniqid(), 'input' => ['_converge' => ['intent' => ['tools' => $plans, 'repositories' => $repositories]]]]);
+        'status' => 'queued', 'lock_key' => 'converge-'.uniqid(), 'input' => ['peer_configuration_nodes' => [], '_converge' => ['intent' => ['tools' => $plans, 'repositories' => $repositories]]]]);
     AptRepositoryOutcomes::claim(array_column($repositories, 'id'), $operation->id);
 
     return $operation;
