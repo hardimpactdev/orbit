@@ -64,6 +64,7 @@ case 'remove-preflight':
         'enabled' => in_array($kind, config()->array('orbit.rust_receipt_plans'), true),
         'local_plan' => $worker->supportsLocalPlan($kind.'.r1'),
         'missing_actions' => array_values(array_diff($actions, $bus->nodeTargetActions(1))),
+        'template_read' => in_array('systemd.unit.read_template', $bus->nodeFeatures(1), true),
         'path_guard' => in_array('file.ensure.path_guard', $bus->nodeFeatures(1), true),
         'hub_qualified' => $hub !== null,
         'qualified_steps' => count($steps ?? []),

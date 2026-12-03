@@ -66,7 +66,7 @@ jobs:
               assert php["native_step"] == "Confirm Node removal"
               assert php["signed_orders"] == php["signed_receipts"] == php["signed_reads"] == 0
               assert rust["receipt_bindings_verified"] is True
-              assert (rust["signed_orders"], rust["signed_receipts"], rust["signed_reads"]) == (5, 5, 21)
+              assert (rust["signed_orders"], rust["signed_receipts"], rust["signed_reads"]) == (5, 5, 22)
               print("paired observations verified")
               PYTHON
       - name: parity

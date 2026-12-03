@@ -42,7 +42,7 @@ final readonly class RustNodeRemoval
             || ! $this->worker->available(self::Kind, $hub->id, [
                 'wireguard.key.read', 'wireguard.link.read', 'wireguard.peers.read', 'wireguard.peers.ensure',
                 'file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'config.apply', 'dns.private.query',
-            ], ['file.ensure.path_guard'])) {
+            ], ['file.ensure.path_guard', 'systemd.unit.read_template'])) {
             return null;
         }
 
@@ -127,7 +127,8 @@ final readonly class RustNodeRemoval
         $interface = ['interface' => 'orbit'];
         $key = ['public_key' => $hubKey];
         $link = [...$key, 'up' => true, 'listen_port' => $port, 'fwmark' => $port];
-        $unit = ['unit' => 'wg-quick@orbit.service', 'budget_ms' => 30_000];
+        $unit = ['unit' => 'wg-quick@orbit.service', 'budget_ms' => 30_000, 'template' => true];
+        $unitReady = ['active_state' => 'active', 'unit_file_state' => 'enabled'];
         $socket = 'orbit-private-dns.socket';
         $query = ['server' => $hubAddress];
         $file = static fn (string $path): array => ['path' => $path];
@@ -147,6 +148,7 @@ final readonly class RustNodeRemoval
             return null;
         }
         $steps = [
+            'read-hub-unit' => $read('systemd.unit.read', $unit, $unitReady),
             'read-hub-key' => $read('wireguard.key.read', $file(NodeWireGuardHubInput::KeyFile), $key),
             'read-hub-link' => $read('wireguard.link.read', $interface, $link),
             'read-hub-peers' => $read('wireguard.peers.read', $interface, ['peers' => $peers]),
@@ -159,7 +161,7 @@ final readonly class RustNodeRemoval
             'ensure-hub-config' => $write('file.ensure', RouteHostSteps::plain('/etc/wireguard/orbit.conf', $config, 'root', 'root', '0600')),
             'remove-peer-file' => $write('file.ensure', $file($path)),
             'apply-hub-peers' => $write('wireguard.peers.ensure', ['departing_key' => $departingKey]),
-            'verify-hub-unit' => $read('systemd.unit.read', $unit, ['active_state' => 'active']),
+            'verify-hub-unit' => $read('systemd.unit.read', $unit, $unitReady),
             'verify-hub-link' => $read('wireguard.link.read', $interface, $link),
             'verify-hub-peers' => $read('wireguard.peers.read', $interface, ['peers' => $remaining]),
             'verify-peer-file' => $read('file.read', $file($path), ['state' => 'absent']),

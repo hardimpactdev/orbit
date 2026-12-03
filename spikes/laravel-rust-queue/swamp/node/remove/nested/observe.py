@@ -160,9 +160,9 @@ verdict = {
 }
 if owner == "rust":
     assert run_id == f"engine-{op_id}" and state["engine"]["owner"] == "rust"
-    assert len(steps) == 23 and steps[-1][0] == "verify-departing-dns"
+    assert len(steps) == 24 and steps[-1][0] == "verify-departing-dns"
     assert all(node == 1 and status == "done" for _, node, status in steps)
-    assert len(orders) == len(receipts) == 5 and len(reads) == 21
+    assert len(orders) == len(receipts) == 5 and len(reads) == 22
     assert all(event["signature_verified"] for event in orders + reads)
     for order, receipt in zip(orders, receipts, strict=True):
         sent, received = order["body"], receipt["body"]["line"]
