@@ -1,5 +1,7 @@
 //! One closed request envelope for admission on the key-holding worker.
 //! The private worker listener checks the Unix peer UID before this route is reached.
+mod conn;
+
 use std::time::Duration;
 
 use laravel::axum::{
@@ -42,6 +44,9 @@ pub(crate) enum Operation {
         slug: String,
         connection: i64,
         input: public_sql::Sql,
+    },
+    Conn {
+        input: conn::Request,
     },
     DatabaseUserCreate {
         slug: String,
@@ -102,6 +107,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 && value.fingerprint.len() == 64
                 && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
         });
+    let conn = matches!(&request.operation, Operation::Conn { .. });
     let result = if valid {
         match request.operation {
             Operation::WebsocketAppCreate { name } => Ok(
@@ -135,6 +141,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
             Operation::DatabaseUserCreate {
                 slug,
                 connection,
@@ -155,7 +162,14 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
     } else {
         invalid()
     };
-    activity_http::respond(result.0, &request.request_id, result.1)
+    let mut response = activity_http::respond(result.0, &request.request_id, result.1);
+    if conn {
+        response.headers_mut().insert(
+            laravel::axum::http::header::CACHE_CONTROL,
+            laravel::axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 fn invalid() -> Answer {

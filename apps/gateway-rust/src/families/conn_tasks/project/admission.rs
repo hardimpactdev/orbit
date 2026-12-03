@@ -93,7 +93,7 @@ async fn maintenance(
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, content);
-        let audit = CommandAudit::start(
+        let audit = CommandAudit::start_for(
             mode.command(),
             &Method::POST,
             &request_id,
