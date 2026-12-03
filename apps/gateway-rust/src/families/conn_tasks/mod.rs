@@ -14,7 +14,9 @@ pub(crate) mod tasks_pull_request;
 mod tasks_sync;
 mod tasks_sync_plan;
 
-pub(super) fn register(_routing: &mut Routing) {}
+pub(super) fn register(routing: &mut Routing) {
+    project::register(routing);
+}
 
 pub(super) fn register_conn_provider(routing: &mut Routing) {
     conn::register(routing);

@@ -298,6 +298,39 @@ fn fingerprint_input(content: &[u8]) -> String {
     }
 }
 
+pub async fn accepted_operation(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    replayed: bool,
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let data = crate::firewall::operation_data(tx, id, replayed).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    ))
+}
+
+/// Stage a committed native start for the Gateway worker. The existing outbox
+/// dispatches Operation IDs, and the worker resolves the pinned workflow.
+pub async fn stage_native_start(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    state: &Value,
+) -> laravel::Result<()> {
+    tx.query("update operations set state = ? where id = ?")
+        .bind(state.to_string())
+        .bind(id)
+        .statement()
+        .await?;
+    tx.query("insert into rust_firewall_starts (operation_id) values (?)")
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub struct CommandAudit {
     id: i64,
     started: Instant,

@@ -1,5 +1,6 @@
 //! Gateway-local Project operation decisions and SQLite projection.
 
+mod admission;
 mod forge;
 mod observation;
 mod settlement;
@@ -7,6 +8,19 @@ mod settlement;
 use laravel::time::{Timestamp, ToSpan, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+
+pub(super) fn register(routing: &mut laravel::routing::Routing) {
+    routing.api(|route| {
+        route.post(
+            "/v1/projects/{project}/maintenance/inspect",
+            admission::inspect,
+        );
+        route.post(
+            "/v1/projects/{project}/maintenance/routine",
+            admission::routine,
+        );
+    });
+}
 
 pub(crate) const LOCAL_PLANS: &[&str] = &[
     "project.detect",
