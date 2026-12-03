@@ -1,0 +1,69 @@
+{
+  "case_id": "instance-complete-prepared-services",
+  "revision": "9ad6dc91f7e4d7289fdd172fa7bf87f853c3bc81",
+  "proof": "proof-composed-paired.yaml",
+  "outcome": "failed",
+  "fixture": {
+    "admission": "ordinary signed Create handover on a non-default non-web app-dev clone",
+    "process": "one captured direct Node Process that exits with status 42",
+    "selected_version": "24.22.1"
+  },
+  "parity": {
+    "ready": false,
+    "instance_status": "source_resolved",
+    "process_status": "failed",
+    "failed_step": "check",
+    "error_code": "instance.container_process_inactive",
+    "retry_requires": "project_process_definition",
+    "unit_sha256": "d003a6b6cd7bf8a5c2eff85dd9962cfd07d4f105c6455e9fdb448a56a782f02d",
+    "process_failure": {
+      "unit": "orbit-process-1-complete-proof.service",
+      "process_id": 1,
+      "ActiveState": "failed",
+      "SubState": "failed",
+      "Result": "exit-code",
+      "ExecMainStatus": 42,
+      "NRestarts": 0
+    },
+    "unit_enabled_and_inactive": true,
+    "instance_lock_released": true,
+    "workspace_rights": true,
+    "checkout_and_t3_retained": true
+  },
+  "php": {
+    "default_create_run_id": "36dc93f0-35ea-438e-9d86-6de3227f9c34",
+    "default_deploy_run_id": "6e3a1895-f7f1-4f54-87cd-a218277f6a9f",
+    "product_run_id": "50086fcf-fd3c-4051-a133-e58d490a9d7a",
+    "proof_run_id": "3de603eb-5cff-4de4-8111-baf57bd17e67",
+    "default_id": 1399382600,
+    "clone_id": 1399382601,
+    "completion_id": 4,
+    "engine_steps": 0,
+    "signed_steps": 0,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "rust": {
+    "default_create_run_id": "cd16742b-2fd0-4b7b-9982-e28b2b18c03d",
+    "default_deploy_run_id": "359dc70b-f590-42f4-90fd-5541fce9b6e7",
+    "engine_run_id": "engine-4",
+    "proof_run_id": "0444d2e8-7331-4faa-9412-2c38ef62f188",
+    "default_id": 1442688228,
+    "clone_id": 1442688229,
+    "completion_id": 4,
+    "engine_steps": 17,
+    "signed_steps": 12,
+    "node_worker_unloaded": true,
+    "leftovers": 0
+  },
+  "post_run_cleanup": {
+    "shared_instance_state": "RUNNING",
+    "disposable_guests": 0,
+    "disposable_guest_volumes": 0,
+    "disposable_guest_acls": 0,
+    "disposable_t3_firewall_rules": 0,
+    "disposable_egress_devices": 0,
+    "transient_workers": 0,
+    "fixture_directories": 0
+  }
+}
