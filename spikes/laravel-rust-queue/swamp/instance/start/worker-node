@@ -39,6 +39,7 @@ NFT
         inc file push --uid 0 --gid 0 --mode 0755 /usr/sbin/nft "$guest/usr/sbin/nft"
         inc exec "$guest" -- ldconfig
     fi
+    inc exec "$guest" -- /usr/sbin/nft --version >/dev/null
     stage enable-firewall
     inc file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/nftables.service" <<'UNIT'
 [Unit]
