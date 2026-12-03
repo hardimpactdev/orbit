@@ -198,7 +198,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "d718914d7adfda0b4df3cd514a3d8ad309ea4b88",
+        "commit": "645889c9fa60fabf3420288aa701b85b24a04020",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/deploy.rs"
@@ -221,9 +221,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/deploy/evidence/host-pair.json",
           "notes": "Both PHP and Rust legs issued the public Deploy request against independent app-dev host checkouts. Rust used two signed mutations, six reads, and one independently bound native script step.",
           "php_vs_rust_parity": true,
-          "run_id": "63339d2d-54ac-4fcb-81d6-9024e3f93d26",
+          "run_id": "65dff957-abf2-457c-9cda-1853b69aabf7",
           "verdict": "passed",
-          "verified_at": "2026-12-03T01:44:32Z",
+          "verified_at": "2026-12-03T02:15:41Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/deploy/proof.yaml"
         }
       ]
