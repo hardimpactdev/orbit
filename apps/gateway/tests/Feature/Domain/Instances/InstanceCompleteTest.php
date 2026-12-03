@@ -248,6 +248,32 @@ it('revalidates the pre-observed Complete against the live handover binding', fu
     expect($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $observation))->toBeFalse();
 });
 
+it('renders ordered guest service inputs with the required manager and unit fields', function (): void {
+    $at = ['instance' => ['project' => 'orbit-instances', 'name' => 'instance-12']];
+    $git = ['at' => [...$at, 'user' => 'agent'], 'key' => 'user.name'];
+    $unit = 'orbit-process-1-sleep.service';
+    $digest = str_repeat('a', 64);
+    $revision = ['device' => 1, 'inode' => 2, 'ctime_unix_seconds' => 1, 'ctime_nanoseconds' => 0];
+    $workspace = ['workspace-0' => ['action' => 'file.ensure', 'input' => [
+        'at' => $at, 'state' => 'metadata', 'path' => '/srv/workspace', 'from_revision' => $revision, 'mode' => '0775',
+    ]]];
+    $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'steps');
+    $graph = $method->invoke(app(RustInstanceCompleteServices::class), $at, $git, $unit, 'unit bytes', 'helper bytes', $digest, $workspace);
+
+    expect(array_keys($graph))->toBe(['node-helper', 'workspace-0', 'write-unit', 'reload-manager', 'start-unit', 'check-mark', 'check-git', 'check-unit'])
+        ->and($graph['node-helper']['input']['owner'])->toBe(['uid' => 0, 'gid' => 0, 'mode' => '0755'])
+        ->and($graph['workspace-0'])->toBe($workspace['workspace-0'])
+        ->and($graph['write-unit']['input'])->toMatchArray(['state' => 'file', 'path' => '/etc/systemd/system/'.$unit,
+            'content' => ['blob' => ['content' => 'unit bytes']], 'owner' => ['uid' => 0, 'gid' => 0, 'mode' => '0644']])
+        ->and($graph['reload-manager'])->toBe(['action' => 'systemd.manager.ensure',
+            'input' => ['at' => $at, 'reloaded' => true, 'force' => true, 'budget_ms' => 2000]])
+        ->and($graph['start-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'strict' => true, 'enabled' => true, 'state' => 'running'])
+        ->and($graph['check-mark']['expect'])->toBe(['sha256' => $digest])
+        ->and($graph['check-git']['input'])->toBe($git)
+        ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000])
+        ->and($graph['check-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'active']);
+});
+
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation
 {

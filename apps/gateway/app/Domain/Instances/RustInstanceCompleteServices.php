@@ -151,13 +151,13 @@ final readonly class RustInstanceCompleteServices
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
         $unit = ValidatedData::string($process['name']);
         $unitPath = self::UnitRoot.'/'.$unit;
-        $agent = [...$at, 'user' => 'agent'];
+        $git = ['at' => [...$at, 'user' => 'agent'], 'key' => 'user.name'];
         $requests = [
             'mark' => ['file.read', ['at' => $at, 'path' => self::Mark, 'content' => ['offset' => 0, 'length' => 4096]]],
             'agent' => ['account.read', ['at' => $at, 'user' => 'agent']],
             'app' => ['account.read', ['at' => $at, 'user' => InstanceHostIntent::AppUser]],
             'old' => ['account.read', ['at' => $at, 'user' => 'orbit']],
-            'git' => ['git.config.read', ['at' => $agent, 'key' => 'user.name']],
+            'git' => ['git.config.read', $git],
             'groups' => ['file.read', ['at' => $at, 'path' => '/etc/group', 'content' => ['offset' => 0, 'length' => 4096]]],
             'nested' => $this->entries($at, '/etc/orbit/apparmor-off'),
             'units' => $this->entries($at, self::UnitRoot),
@@ -195,6 +195,18 @@ final readonly class RustInstanceCompleteServices
             return $this->refused(hrtime(true) / 1e9 >= $deadline ? 'workspace-deadline' : 'workspace-inventory');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
+
+        return $this->steps($at, $git, $unit, ValidatedData::string($process['content']), $helper, $markDigest, $workspaceChanges);
+    }
+
+    /**
+     * @param  Fields  $at
+     * @param  Fields  $git
+     * @param  array<string, Fields>  $workspaceChanges
+     * @return array<string, Fields>
+     */
+    private function steps(array $at, array $git, string $unit, string $content, string $helper, string $markDigest, array $workspaceChanges): array
+    {
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
         $file = static fn (string $path, string $text, string $mode): array => [
             'action' => 'file.ensure', 'input' => ['at' => $at, 'state' => 'file', 'path' => $path,
@@ -205,11 +217,11 @@ final readonly class RustInstanceCompleteServices
         return [
             'node-helper' => $file('/usr/local/libexec/orbit-instance-node-runtime.py', $helper, '0755'),
             ...$workspaceChanges,
-            'write-unit' => $file($unitPath, ValidatedData::string($process['content']), '0644'),
-            'reload-manager' => ['action' => 'systemd.manager.ensure', 'input' => ['at' => $at, 'force' => true, 'budget_ms' => 2000]],
+            'write-unit' => $file(self::UnitRoot.'/'.$unit, $content, '0644'),
+            'reload-manager' => ['action' => 'systemd.manager.ensure', 'input' => ['at' => $at, 'reloaded' => true, 'force' => true, 'budget_ms' => 2000]],
             'start-unit' => ['action' => 'systemd.unit.ensure', 'input' => [...$unitRequest, 'strict' => true, 'enabled' => true, 'state' => 'running']],
             'check-mark' => ['action' => 'file.read', 'input' => ['at' => $at, 'path' => self::Mark], 'expect' => ['sha256' => $markDigest]],
-            'check-git' => ['action' => 'git.config.read', 'input' => $requests['git'][1], 'expect' => ['present' => true]],
+            'check-git' => ['action' => 'git.config.read', 'input' => $git, 'expect' => ['present' => true]],
             'check-unit' => ['action' => 'systemd.unit.read', 'input' => $unitRequest, 'expect' => ['load_state' => 'loaded', 'active_state' => 'active']],
         ];
     }
