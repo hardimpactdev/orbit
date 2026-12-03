@@ -7,6 +7,7 @@ namespace App\Actions\Operations;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
@@ -56,7 +57,7 @@ final readonly class StartOperationAction
      */
     public function record(string $kind, string $targetType, int $targetId, int $nodeId, array $input, array $result, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Closure $with = null, bool $open = false): Operation
     {
-        app(DirectOperation::class)->writer($kind);
+        OperationKinds::executor($kind);
         if (($existing = $this->idempotency->replay($kind)) !== null) {
             return $existing;
         }

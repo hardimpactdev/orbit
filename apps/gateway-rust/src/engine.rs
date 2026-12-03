@@ -260,18 +260,6 @@ pub(crate) async fn node_report(node: i64) -> laravel::Result<Value> {
     Ok(serde_json::from_slice::<Value>(&reply.payload).unwrap_or(Value::Null))
 }
 
-async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
-    let report = node_report(node).await?;
-    Ok(report["actions"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
 fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     use base64::Engine as _;
@@ -418,15 +406,6 @@ pub fn crash(point: &str) {
         eprintln!("fault: abort at {point}");
         std::process::abort();
     }
-}
-
-/// EngineKinds::routes: the kind is on the engine and the Node's executor reported the primitive.
-pub async fn routed(node: i64, kind: &str) -> laravel::Result<bool> {
-    let listed = std::env::var("ORBIT_ENGINE_KINDS")
-        .unwrap_or_default()
-        .split(',')
-        .any(|k| k.trim() == kind);
-    Ok(listed && node_actions(node).await?.iter().any(|a| a == ACTION))
 }
 
 /// Engine::start inside the admission transaction (chart step "Record step, start event"): the bound run and its one step

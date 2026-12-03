@@ -51,7 +51,7 @@ apps/gateway-rust/swamp/release/**                 skip
 swamp/**                                         none: no case yet
 
 # The firewall commands. Shared code lists every command that uses it.
-swamp/workflows/workflow-operation-firewall-direct.yaml    firewall:allow firewall:deny firewall:remove
+apps/gateway/app/Domain/Firewall/FirewallEngineFlow.php    firewall:allow firewall:deny firewall:remove
 swamp/extensions/behaviors/operations/firewall/**          firewall:allow firewall:deny firewall:remove
 swamp/ansible/tasks/firewall*.yml                          firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/allow.cases.yaml                      firewall:allow

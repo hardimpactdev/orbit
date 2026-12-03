@@ -513,8 +513,7 @@ async fn admit_managed(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+    if let Err(answer) = firewall_swamp::ssh_input(tx, server.node).await? {
         return Ok(Err(answer));
     }
     let existing = stored(tx, input.slug).await?;

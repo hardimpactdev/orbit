@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Target design: docs/cli/firewall/index.mdx; ADR 0244 and ADR 0245 (rules, admission); ADR 0271 and docs/reference/gateway-engine.md (execution).
-  %% Engine flow: the kind runs on the Gateway state machine when ORBIT_ENGINE_KINDS lists it and the target Node's executor reported `ufw.ensure_rule`; otherwise it still runs the Swamp workflow operation-firewall-direct, which goes once every Node reports.
+  %% Engine flow: admission requires a current executor report listing ufw.ensure_rule. Otherwise return 409 firewall.executor_unavailable before recording the rule or Operation.
   %% status: draft
   %% command: firewall:allow
   %% kind: firewall.allow

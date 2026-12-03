@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Actions\Firewall\StoreFirewallRuleAction;
 use App\Data\Firewall\StoreFirewallRuleData;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Firewall\FirewallAction;
 use App\Domain\Firewall\FirewallProtectedPorts;
 use App\Domain\Operations\OperationStatus;
@@ -23,6 +24,8 @@ function store_node(): Node
 
 describe('StoreFirewallRuleAction', function (): void {
     it('records an allow that only repeats SSH access as skipped, with no rule and no run', function (): void {
+        $this->mock(NodeReadBus::class)->shouldReceive('capabilities')
+            ->andReturn(['actions' => ['ufw.ensure_rule'], 'features' => []]);
         $node = store_node();
 
         $operation = app(StoreFirewallRuleAction::class)->execute($node, new StoreFirewallRuleData(

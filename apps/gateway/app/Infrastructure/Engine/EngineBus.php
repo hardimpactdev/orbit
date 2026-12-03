@@ -318,15 +318,18 @@ final class EngineBus implements MachineBus, NodeReadBus
         }, $bodies);
     }
 
-    public function capabilities(int $node, float $deadline): array
+    public function capabilities(int $node, float $deadline): ?array
     {
         try {
             $body = $this->deadlineRequest("\$JS.API.DIRECT.GET.KV_NODES.\$KV.NODES.n{$node}", '', $deadline);
         } catch (Throwable) {
-            return ['actions' => [], 'features' => []];
+            return null;
         }
         $report = json_decode($body ?? '', true);
-        $listed = static fn (string $key): array => is_array($report) && is_array($report[$key] ?? null)
+        if (! is_array($report['actions'] ?? null)) {
+            return null;
+        }
+        $listed = static fn (string $key): array => is_array($report[$key] ?? null)
             ? array_values(array_filter($report[$key], is_string(...))) : [];
 
         return ['actions' => $listed('actions'), 'features' => $listed('features')];

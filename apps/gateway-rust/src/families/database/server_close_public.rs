@@ -432,10 +432,7 @@ pub(crate) async fn destroy(
             .bind(format!("process:{process}")).scalar::<i64>().await?.is_some() {
             return Ok(reject(StatusCode::CONFLICT, "operation.target_busy", "An engine run holds a Process this removal would delete."));
         }
-        let mut unused = json!({});
-        if let Err(answer) =
-            crate::firewall_swamp::plan(&mut tx, false, server.node_id, &mut unused).await?
-        {
+        if let Err(answer) = crate::firewall_swamp::ssh_input(&mut tx, server.node_id).await? {
             return Ok(answer);
         }
         if !super::create::valid_slug(&name) {

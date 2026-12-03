@@ -677,6 +677,22 @@ pub fn now() -> String {
         .to_string()
 }
 
+/// The capability bucket expires reports after five minutes. A failed read cannot authorize a write.
+pub(crate) async fn executor_refusal(node: i64) -> Option<Answer> {
+    let report = engine::node_report(node).await.unwrap_or(Value::Null);
+    let reason = match report["actions"].as_array() {
+        Some(actions) if actions.iter().any(|action| action == "ufw.ensure_rule") => return None,
+        Some(_) => "unsupported",
+        None => "no_report",
+    };
+    Some(error(
+        StatusCode::CONFLICT,
+        "firewall.executor_unavailable",
+        "The Node executor cannot apply firewall rules.",
+        json!({"reason": reason}),
+    ))
+}
+
 /// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
 /// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
 pub async fn store_rule(
@@ -689,8 +705,11 @@ pub async fn store_rule(
     let caller = prelude.consumer;
     let keyed = prelude.keyed.as_ref();
     let action = kind.action();
-    // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
+    let refusal = if node.platform == "linux" {
+        crate::firewall::executor_refusal(node.id).await
+    } else {
+        None
+    };
     let _writer = WRITER.lock().await;
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -749,6 +768,10 @@ pub async fn store_rule(
                 None,
             ));
         }
+    }
+    if let Some(answer) = refusal {
+        tx.rollback().await?;
+        return Ok((answer, None));
     }
     if kind == Kind::Allow
         && entries.iter().any(|entry| {
@@ -867,17 +890,10 @@ pub async fn store_rule(
             .await?
             .unwrap_or_default(),
     };
-    let mut input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
+    let input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node.id, "action": action, "port": data.port, "protocol": data.protocol, "source": data.source,
             "comment": comment(label.as_deref()), "retain": false}, "ensure": "present"}});
-    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, node.id, &mut input).await? {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
     let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id)
         .await?
     {
@@ -891,7 +907,7 @@ pub async fn store_rule(
             return Ok((answer, None));
         }
     };
-    crate::firewall_swamp::start(&mut tx, id, node.id, workflow).await?;
+    engine::record_start(&mut tx, id, node.id).await?;
     let body = operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((
@@ -900,7 +916,7 @@ pub async fn store_rule(
             json!({"data": body, "meta": {"request_id": request_id}}),
             None,
         ),
-        routed.then_some(id),
+        Some(id),
     ))
 }
 

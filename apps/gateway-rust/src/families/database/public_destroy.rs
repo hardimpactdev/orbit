@@ -233,8 +233,7 @@ async fn managed_plan(
         .select_one_as::<Host>()
         .await?
         .ok_or_else(|| std::io::Error::other("database server disappeared during removal"))?;
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, host.node, &mut ssh).await? {
+    if let Err(answer) = firewall_swamp::ssh_input(tx, host.node).await? {
         return Ok(Err(answer));
     }
     let databases = match database_names(target, &host.driver) {

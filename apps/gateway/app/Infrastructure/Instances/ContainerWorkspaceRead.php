@@ -137,7 +137,7 @@ final readonly class ContainerWorkspaceRead
             $baseline = $instance->name === DefaultInstanceName::Name ? null : $baseline;
             // The signed read's whole request budget counts from here: the capability lookup is part of it.
             $deadline = $started / 1e9 + self::RequestSeconds;
-            $reported = $this->reads->capabilities($instance->node_id, min($deadline, hrtime(true) / 1e9 + self::LookupSeconds));
+            $reported = $this->reads->capabilities($instance->node_id, min($deadline, hrtime(true) / 1e9 + self::LookupSeconds)) ?? ['actions' => [], 'features' => []];
             // Temporary fallback: the predating `instance.work_read` wins wherever the Node reports it. On real copies the
             // composed read answered `not_a_repository` (the guest Git refuses a `.git` that `agent` does not own), so it runs
             // only on a Node without the predating read until that is fixed and proven on real copies.

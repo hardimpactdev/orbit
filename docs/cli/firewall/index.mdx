@@ -39,7 +39,7 @@ Task VM ingress rules apply to the Incus guest Nodes. Provider-side cloud firewa
 | [`firewall:list`](/cli/firewall/list) | List the rules of one Node or every Node, with Orbit's own rules and the live comparison on request. |
 | [`firewall:remove`](/cli/firewall/remove) | Remove the one rule that matches a port. |
 
-`firewall:allow`, `firewall:deny` and `firewall:remove` run on the [Gateway engine](/reference/gateway-engine) when the Gateway lists them in `ORBIT_ENGINE_KINDS` and the rule's Node executor supports `ufw.ensure_rule`. Otherwise they run their Swamp workflow. The result is the same either way.
+Firewall writes run on the [Gateway engine](/reference/gateway-engine). Every managed Linux Node can apply them, including a Node without a role. Admission requires a current executor report that lists `ufw.ensure_rule`. Orbit refuses a write before changing a rule or recording an Operation when the report is missing or lacks the action.
 
 The `ci-runner` role owns the routed allowance on `orbitci0`, with the comment `orbit-ci-runners`. This is the same comment used by the former host setup step, so adding the role adopts that rule through the managed catalog. Role removal closes it with `ufw route delete`; direct host rules use `ufw delete`. The Incus ACL enforces the runner egress boundary.
 
@@ -180,6 +180,7 @@ The CLI validates the port, source, and protocol before it sends a request. Orbi
 | Error code | Meaning |
 | --- | --- |
 | `input.cancelled` | Ctrl-C or end of input at a prompt. The command exits 1 and sends no request. |
+| `firewall.executor_unavailable` | HTTP 409. `details.reason` is `no_report` for a missing or expired report, or `unsupported` when the report lacks `ufw.ensure_rule`. |
 | `firewall.node_id_invalid` | `--node` is not a positive integer. |
 | `firewall.source_invalid` | The source is not `any`, an IP address, or a valid CIDR. |
 | `firewall.protocol_invalid` | The protocol is not `tcp` or `udp`. |

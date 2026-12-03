@@ -97,9 +97,11 @@ async fn admit(
         }
     };
     let target = &prelude.target;
-    // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed =
-        target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
+    let refusal = if target.platform == "linux" {
+        crate::firewall::executor_refusal(target.id).await
+    } else {
+        None
+    };
     let _writer = WRITER.lock().await;
     let db = crate::activity_http::gateway_db()?;
     let mut tx = db.begin().await?;
@@ -136,6 +138,10 @@ async fn admit(
             None,
         ));
     }
+    if let Some(answer) = refusal {
+        tx.rollback().await?;
+        return Ok((answer, None));
+    }
     let retain = match retained(&mut tx, target.id, &rule).await {
         Ok(retain) => retain,
         Err(answer) => {
@@ -143,15 +149,7 @@ async fn admit(
             return Ok((answer, None));
         }
     };
-    let mut input = intent(&rule, target.id, prelude.consumer, retain);
-    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, target.id, &mut input).await?
-    {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
+    let input = intent(&rule, target.id, prelude.consumer, retain);
     let lock_key = format!("node_firewall:{}", target.id);
     let id = match firewall::create_operation(
         &mut tx,
@@ -187,7 +185,7 @@ async fn admit(
         .bind(rule.id)
         .statement()
         .await?;
-    crate::firewall_swamp::start(&mut tx, id, target.id, workflow).await?;
+    engine::record_start(&mut tx, id, target.id).await?;
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((
@@ -196,7 +194,7 @@ async fn admit(
             json!({"data": body, "meta": {"request_id": request_id}}),
             None,
         ),
-        routed.then_some(id),
+        Some(id),
     ))
 }
 
