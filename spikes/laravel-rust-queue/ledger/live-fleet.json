@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:01:09Z",
+  "updated_at": "2026-12-03T06:05:04Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,9 +8,9 @@
     "implemented_operations": 127,
     "proven_operations": 124,
     "passed_swamp_baselines": 127,
-    "active_instances": 0,
+    "active_instances": 1,
     "running_subagents": 0,
-    "in_progress_families_count": 0,
+    "in_progress_families_count": 1,
     "in_progress_operations_count": 2,
     "reviewed_families_approved": 25
   },
@@ -97,18 +97,20 @@
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [],
+      "active_families": [
+        "instance"
+      ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "sable fixtures are gone, and `instance-2` is still running. Disk usage is 34% on `/` and 60% on `/srv/inner-pool`. Focused checks passed. `bin/task-check` failed its docs-impact gate on identifier ownership and documentation pages outside the authorized paths."
+      "summary": "I\u2019ll check Complete\u2019s admission against the five paired proofs and add Fleet\u2019s explicit opt-in. Once the gates and focused tests pass, I\u2019ll send the committed revision for the read-only Opus review."
     },
     {
       "name": "mig-instance-deploy",
@@ -221,7 +223,16 @@
       "summary": ""
     }
   ],
-  "in_progress_families": {},
+  "in_progress_families": {
+    "instance": {
+      "instance": "mig-instance-shark",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Coordinator active on migration/instance",
+      "status": "running",
+      "updated_at": "2026-12-03T06:05:04Z"
+    }
+  },
   "in_progress_operations": {
     "instance.complete": {
       "instance": "mig-instance-shark",
