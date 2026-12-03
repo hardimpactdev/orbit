@@ -217,6 +217,10 @@ fn validate_encoding(headers: &HeaderMap, bytes: &[u8]) -> Result<(), Answer> {
     let Some(value) = headers.get("content-type") else {
         return Ok(());
     };
+    // PHP-FPM can supply an empty CONTENT_TYPE parameter for an untyped DELETE.
+    if value.as_bytes().iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
     let media = value
         .to_str()
         .unwrap_or_default()

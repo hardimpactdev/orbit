@@ -6,6 +6,8 @@ use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Http\Mcp\ApiDispatcher;
+use App\Http\Mcp\ToolManifest;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
@@ -276,6 +278,20 @@ it('records a declared oversized publication request rejected before a handler c
     expect(Activity::query()->where('status', 'failed')->count())->toBe(1)
         ->and(Operation::query()->count())->toBe(0);
 })->with('publication writes');
+
+it('dispatches a bodyless MCP publication without declaring JSON', function (string $name, array $arguments): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $tool = collect(ToolManifest::default()->definitions())->firstWhere('name', $name);
+    $caller = Illuminate\Http\Request::create('/mcp', server: ['REMOTE_ADDR' => $this->caller->wireguard_ip]);
+
+    expect(app(ApiDispatcher::class)->dispatch($tool, $arguments, $caller)->status)->toBe(202);
+    Http::assertSent(fn (Request $request) => $request->body() === '' && ! $request->hasHeader('Content-Type'));
+})->with([
+    ['instance-analytics-disable', ['instance' => 1]],
+    ['metrics-disable', []],
+    ['metrics-exporter-disable', ['node' => 1]],
+]);
 
 it('sets the Analytics and Metrics admission cutoff from the remaining relay budget', function (string $method, string $path): void {
     config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);

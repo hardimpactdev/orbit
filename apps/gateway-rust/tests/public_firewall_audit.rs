@@ -106,6 +106,24 @@ impl Gateway {
 }
 
 #[tokio::test]
+async fn a_bodyless_delete_with_an_empty_fpm_media_type_reaches_peer_validation() {
+    let gateway = Gateway::start().await;
+    for content_type in ["", "Content-Type: \r\n"] {
+        let mut client = gateway.connect().await;
+        let request = format!(
+            "DELETE /api/v1/metrics/exporters/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 192.0.2.1\r\n{content_type}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 403 ") && response.contains("peer.identity_unknown"),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn analytics_and_metrics_refuse_multipart_before_admission() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(

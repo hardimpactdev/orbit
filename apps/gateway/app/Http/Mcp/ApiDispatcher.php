@@ -65,6 +65,11 @@ final readonly class ApiDispatcher
             // Null content makes Symfony read php://input, which under PHP-FPM is the caller's JSON-RPC body.
             content: $sendsBody ? json_encode((object) $arguments, JSON_THROW_ON_ERROR) : '',
         );
+        if (! $sendsBody) {
+            // Request::create also supplies a form content type for an untyped DELETE.
+            $request->headers->remove('Content-Type');
+            $request->server->remove('CONTENT_TYPE');
+        }
         $request->headers->add($headers);
 
         try {
