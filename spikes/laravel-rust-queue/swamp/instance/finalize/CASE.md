@@ -4,6 +4,10 @@ The [persistent stock workflow](proof.yaml) runs through the [shared Instance pr
 
 Before Finalize, reserve through ordinary Conn ingress and wait for the real deferred Create to succeed. Record the guest identity, draft branch and commit, Conn environment identity, and original connected session. Submit the final name with a fresh caller-bound key and omit the branch. Verify the reservation's operation link, guest names and unchanged commit, the reloaded label on the same environment, continuity of the original session, and the ordinary completion child. Retire the reservation and every isolated guest, process and authority created by the run.
 
+The [Complete fixture](../complete/README.md) already creates a non-web Project and deploys a real seed on app-dev through an isolated Gateway, Swamp worker and executor. Reuse that setup through default Deploy. Enable Conn in the disposable Gateway, bind a fixture profile to a separate caller Node, and grant that caller access to the fixture app-dev Node. Select the Conn server for the Project before reserve. Replace the ordinary clone POST in the Complete fixture with `POST /api/v1/conn/projects/{project}/reservations` from the device address. Let the signed Create settle before issuing Finalize. A reserved Create defers ordinary completion until Finalize.
+
+Read the reservation as the reserving device and profile. Consume the returned pairing credential using the fixture Conn client, and retain its resulting session only inside the fixture. The observation must reuse that session after Finalize to verify continuity. Compare the draft and final branch against the same checkout commit from the guest. Keep raw pairing and session responses out of runner output, and use the run-owned guest ID to verify the teardown.
+
 ## Bound Git mutation
 
 The default rename needs to compare both the symbolic source branch and its commit at mutation time. An unrelated branch at the same commit also has to refuse. Replay can accept the destination only at the expected commit.
