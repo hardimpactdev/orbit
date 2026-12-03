@@ -10,6 +10,54 @@ use crate::activity_http::{Answer, error};
 
 use super::instance_admission::{CopyOwner, InstanceAdmission, destroy_copy};
 
+/// Capture the work evidence before acquiring the Task execution lock.
+pub async fn workspace(group: i64, instance: i64) -> laravel::Result<Value> {
+    let store = crate::activity_http::gateway_db()?;
+    let published = store.query(
+        "select json_extract(result,'$.commit') from operations
+         where kind='tasks.publish' and target_type='task_group' and target_id=? and status='succeeded'
+           and json_type(result,'$.commit')='text'
+         group by json_extract(result,'$.commit') order by min(id)")
+        .bind(group).select_as::<(String,)>().await?
+        .into_iter().map(|(commit,)| commit).collect::<Vec<_>>();
+    let read = super::super::instance::workspace_read::read(instance, &published).await?;
+    let head_count = read["commits"]["head"].as_i64().unwrap_or_default();
+    let mut work = None;
+    if head_count > 0 {
+        let last = store
+            .query("select json_extract(result,'$.work') from operations where kind='tasks.sync'
+                    and target_type='task_group' and target_id=? and status='succeeded' order by id desc limit 1")
+            .bind(group).scalar::<Option<String>>().await?.flatten()
+            .and_then(|value| serde_json::from_str::<Value>(&value).ok()).unwrap_or_default();
+        work = match last["paths"]["count"].as_i64() {
+            Some(count)
+                if read["head_commit"].is_string()
+                    && last["head"] == read["head_commit"]
+                    && last["empty"].is_boolean() =>
+            {
+                (count > 0).then_some("work_not_on_default")
+            }
+            _ => Some("work_unread"),
+        };
+    }
+    let unpushed = read["unpushed"]
+        .as_i64()
+        .map(|total| total - if work.is_none() { head_count } else { 0 });
+    let clean = read["state"] == "dirty"
+        && unpushed.unwrap_or_default()
+            + read["uncommitted"].as_i64().unwrap_or_default()
+            + read["stashes"]["count"].as_i64().unwrap_or_default()
+            == 0;
+    Ok(json!({
+        "state":if clean {json!("clean")} else {read["state"].clone()},
+        "reason":read["reason"],"read_at":read["read_at"],"head":read["head"],
+        "commits":read["unpushed"],"unpushed":unpushed,
+        "work":(head_count > 0).then_some(work.unwrap_or("on_default")),
+        "uncommitted":read["uncommitted"],"modified":read["modified"]["count"],
+        "untracked":read["untracked"]["count"],"stashes":read["stashes"]["count"],
+    }))
+}
+
 pub fn discard_requested(body: &[u8]) -> Result<bool, Answer> {
     let fields = crate::public_http::strict_body(body, &["discard"], true)?;
     match fields.get("discard") {
