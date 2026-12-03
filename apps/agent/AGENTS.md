@@ -14,7 +14,6 @@ From this directory, run:
 cargo fmt --all -- --check
 scripts/check-crates clippy --locked --all-targets -- -D warnings
 scripts/check-crates test --locked
-cargo build --release --locked
 ```
 
-Run `cargo test` as a normal user, not as root. The agent refuses to tail a log file that root owns, and one log stream test fails when root creates its fixture. CI additionally builds the static `x86_64-unknown-linux-musl` release target with `scripts/build-delivery`, which needs `musl-tools`. Orbit builds no Linux ARM agent. Commit `Cargo.lock` with dependency changes.
+Run `cargo test` as a normal user, not as root. The agent refuses to tail a log file that root owns, and one log stream test fails when root creates its fixture. CI builds the static `x86_64-unknown-linux-musl` release target with `scripts/build-delivery`, which needs `musl-tools`. Orbit builds no Linux ARM agent. Commit `Cargo.lock` with dependency changes.
