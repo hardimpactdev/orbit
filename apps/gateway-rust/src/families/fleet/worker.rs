@@ -108,6 +108,14 @@ pub(crate) async fn admit(
         Ok(capture) => capture,
         Err(answer) => return Ok(answer),
     };
+    admit_captured(request_id, replay, capture).await
+}
+
+async fn admit_captured(
+    request_id: &str,
+    replay: Option<&Replay>,
+    capture: CaptureReply,
+) -> laravel::Result<Answer> {
     let kind = capture
         .kind
         .as_deref()
@@ -144,15 +152,13 @@ pub(crate) async fn admit(
         if let Some(replay) = replay {
             tx.query(
                 "insert or ignore into operation_idempotency_aliases
-                 (operation_id, kind, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-                 values (?, ?, ?, ?, ?, ?)",
+                 (kind, key, fingerprint, operation_id)
+                 values (?, ?, ?, ?)",
             )
-            .bind(existing_id)
             .bind(kind)
             .bind(&replay.key)
             .bind(&replay.fingerprint)
-            .bind(&at)
-            .bind(&at)
+            .bind(existing_id)
             .statement()
             .await?;
         }
@@ -248,15 +254,13 @@ pub(crate) async fn admit(
     {
         tx.query(
             "insert or ignore into operation_idempotency_aliases
-             (operation_id, kind, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?)",
+             (kind, key, fingerprint, operation_id)
+             values (?, ?, ?, ?)",
         )
-        .bind(op_id)
         .bind(kind)
         .bind(&replay.key)
         .bind(&replay.fingerprint)
-        .bind(&at)
-        .bind(&at)
+        .bind(op_id)
         .statement()
         .await?;
     }
@@ -428,4 +432,233 @@ async fn dispatch_continue_release(release_id: i64) -> laravel::Result<()> {
     }
     let _ = tokio::time::timeout(Duration::from_secs(10), command.status()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::{
+        Application,
+        config::{Env, database::ConnectionConfig},
+        db::sqlx::{self, Connection as _, sqlite::SqliteConnectOptions},
+    };
+
+    async fn worker_test_app() -> (tempfile::TempDir, std::path::PathBuf, Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.sqlite");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+        // Matches 2027_03_27_000000_create_operation_idempotency_aliases_table.php strictly:
+        // only (kind, key, fingerprint, operation_id).
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE nodes (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 wireguard_ip TEXT,
+                 status TEXT,
+                 user TEXT,
+                 ssh_host_key_type TEXT,
+                 ssh_host_key TEXT
+             );
+             CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+             CREATE TABLE deprecated_operation_versions (kind TEXT, version INTEGER);
+             CREATE TABLE operations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 operation_version INTEGER NOT NULL,
+                 child_versions TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 target_type TEXT NOT NULL,
+                 target_id INTEGER NOT NULL,
+                 node_id INTEGER NOT NULL,
+                 lock_key TEXT,
+                 input TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 result TEXT,
+                 status TEXT NOT NULL,
+                 sequence INTEGER NOT NULL,
+                 current_step TEXT,
+                 failed_step TEXT,
+                 error_code TEXT,
+                 attempts INTEGER NOT NULL,
+                 triggered_by TEXT NOT NULL,
+                 request_id TEXT,
+                 idempotency_key TEXT,
+                 idempotency_fingerprint TEXT,
+                 cancel_requested_at TEXT,
+                 started_at TEXT,
+                 finished_at TEXT,
+                 created_at TEXT,
+                 updated_at TEXT
+             );
+             CREATE TABLE operation_idempotency_aliases (
+                 kind TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+                 PRIMARY KEY (kind, key)
+             );
+             CREATE INDEX operation_idempotency_aliases_operation_id_index
+                 ON operation_idempotency_aliases (operation_id);
+             CREATE TABLE rust_firewall_notices (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 type TEXT,
+                 fleet INTEGER,
+                 notice TEXT
+             );
+             CREATE TABLE rust_firewall_starts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 operation_id INTEGER NOT NULL
+             );
+             INSERT INTO nodes VALUES (1, 'gateway', '10.44.0.1', 'active', 'orbit', 'ssh-ed25519', 'key');
+             INSERT INTO node_roles VALUES (1, 'swamp', 'active');",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let db_path = path.clone();
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    ConnectionConfig::sqlite(SqliteConnectOptions::new().filename(db_path)),
+                );
+                config.database.default = "gateway".into();
+            })
+            .create();
+        (dir, path, app)
+    }
+
+    #[tokio::test]
+    async fn keyed_conn_server_release_stage_and_existing_operation_alias_writes_match_real_schema()
+    {
+        let (_dir, path, app) = worker_test_app().await;
+        app.scope(async || {
+            let client_replay = Replay {
+                key: "client-stage-key-1".to_owned(),
+                fingerprint: "fp-client-1".to_owned(),
+            };
+            let stage_capture = CaptureReply {
+                ok: Some(true),
+                error: None,
+                kind: Some("fleet.conn_server_rollout".to_owned()),
+                target_type: Some("fleet".to_owned()),
+                target_id: Some(1),
+                node_id: Some(1),
+                lock_node_id: Some(1),
+                lock_key: None,
+                triggered_by: Some("operator".to_owned()),
+                swamp_workflow: Some("operation-fleet-conn-server-rollout".to_owned()),
+                input: Some(json!({"scope": "canary", "release_stage": "canary"})),
+                rust_plan: None,
+                instance_plan: None,
+                record_result: Some(json!({"outcome": "dry_run"})),
+                existing_operation_id: None,
+                stage_key: Some("conn-server-release:stage:canary".to_owned()),
+                stage_fingerprint: Some("fp-stage-canary".to_owned()),
+                continue_release_id: None,
+            };
+
+            // Site 2: new release-stage admission inserts client key alias into operation_idempotency_aliases.
+            let (status, body, _) = admit_captured(
+                "11111111-2222-4333-8444-555555555551",
+                Some(&client_replay),
+                stage_capture,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op_id = body["data"]["id"].as_i64().unwrap();
+
+            // Replaying with the client key resolves through operation_idempotency_aliases.
+            let mut tx = gateway_db().unwrap().begin().await.unwrap();
+            let replayed = operation_replay(
+                &mut tx,
+                "fleet.conn_server_rollout",
+                "client-stage-key-1",
+                "fp-client-1",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(replayed, Some(op_id));
+            let conflict = operation_replay(
+                &mut tx,
+                "fleet.conn_server_rollout",
+                "client-stage-key-1",
+                "fp-other",
+            )
+            .await
+            .unwrap();
+            assert!(conflict.is_err());
+            tx.commit().await.unwrap();
+
+            // Site 1: reusing an existing release-stage operation with another client key inserts alias too.
+            let second_replay = Replay {
+                key: "client-stage-key-2".to_owned(),
+                fingerprint: "fp-client-2".to_owned(),
+            };
+            let existing_capture = CaptureReply {
+                ok: Some(true),
+                error: None,
+                kind: Some("fleet.conn_server_rollout".to_owned()),
+                target_type: Some("fleet".to_owned()),
+                target_id: Some(1),
+                node_id: Some(1),
+                lock_node_id: Some(1),
+                lock_key: None,
+                triggered_by: Some("operator".to_owned()),
+                swamp_workflow: Some("operation-fleet-conn-server-rollout".to_owned()),
+                input: Some(json!({"scope": "canary", "release_stage": "canary"})),
+                rust_plan: None,
+                instance_plan: None,
+                record_result: None,
+                existing_operation_id: Some(op_id),
+                stage_key: None,
+                stage_fingerprint: None,
+                continue_release_id: None,
+            };
+            let (status2, body2, _) = admit_captured(
+                "11111111-2222-4333-8444-555555555552",
+                Some(&second_replay),
+                existing_capture,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status2, StatusCode::ACCEPTED);
+            assert_eq!(body2["data"]["id"].as_i64(), Some(op_id));
+        })
+        .await;
+
+        let mut conn =
+            sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+        let aliases: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT kind, key, fingerprint, operation_id FROM operation_idempotency_aliases ORDER BY key",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            aliases,
+            vec![
+                (
+                    "fleet.conn_server_rollout".to_owned(),
+                    "client-stage-key-1".to_owned(),
+                    "fp-client-1".to_owned(),
+                    1,
+                ),
+                (
+                    "fleet.conn_server_rollout".to_owned(),
+                    "client-stage-key-2".to_owned(),
+                    "fp-client-2".to_owned(),
+                    1,
+                ),
+            ]
+        );
+    }
 }

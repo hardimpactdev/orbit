@@ -99,6 +99,40 @@ fn assign(map: &mut Map<String, Value>, key: String, segments: &[String], value:
     assign(child, next, rest, value);
 }
 
+/// Inserts one PHP bracketed field name (`foo`, `node_ids[]`, `a[k]`) into `input`, enforcing
+/// `MAX_INPUT_NESTING`.
+pub(crate) fn insert_php_field(
+    input: &mut Map<String, Value>,
+    raw_name: &str,
+    value: Value,
+) -> Result<(), String> {
+    let name = raw_name.trim_start_matches(' ');
+    let (root, mut rest) = match name.find('[') {
+        Some(i) if name[i..].contains(']') => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let root: String = root
+        .chars()
+        .map(|c| if matches!(c, '.' | ' ' | '[') { '_' } else { c })
+        .collect();
+    if root.is_empty() {
+        return Ok(());
+    }
+    let mut segments = Vec::new();
+    while let Some(inner) = rest.strip_prefix('[') {
+        let Some(end) = inner.find(']') else { break };
+        if segments.len() == MAX_INPUT_NESTING {
+            return Err(format!(
+                "A query parameter is nested deeper than {MAX_INPUT_NESTING} levels (max_input_nesting_level)."
+            ));
+        }
+        segments.push(inner[..end].to_owned());
+        rest = &inner[end + 1..];
+    }
+    assign(input, root, &segments, value);
+    Ok(())
+}
+
 /// `$request->query()` for a GET, after TrimStrings and ConvertEmptyStringsToNull, with PHP's `parse_str` rules: in
 /// the root name `.` and space become `_` (a `[` without a closing `]` becomes `_` too); `a[]=` appends and `a[k]=`
 /// sets a key, at any depth; the last assignment wins, including over a value of another type.
@@ -120,7 +154,6 @@ pub fn query_values(query: Option<&str>) -> Result<Value, String> {
         }
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let name = percent_decode(name);
-        let name = name.trim_start_matches(' ');
         let value = percent_decode(value);
         let trimmed = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
         let value = if trimmed.is_empty() {
@@ -128,29 +161,7 @@ pub fn query_values(query: Option<&str>) -> Result<Value, String> {
         } else {
             Value::String(trimmed.to_owned())
         };
-        let (root, mut rest) = match name.find('[') {
-            Some(i) if name[i..].contains(']') => (&name[..i], &name[i..]),
-            _ => (name, ""),
-        };
-        let root: String = root
-            .chars()
-            .map(|c| if matches!(c, '.' | ' ' | '[') { '_' } else { c })
-            .collect();
-        if root.is_empty() {
-            continue;
-        }
-        let mut segments = Vec::new();
-        while let Some(inner) = rest.strip_prefix('[') {
-            let Some(end) = inner.find(']') else { break };
-            if segments.len() == MAX_INPUT_NESTING {
-                return Err(format!(
-                    "A query parameter is nested deeper than {MAX_INPUT_NESTING} levels (max_input_nesting_level)."
-                ));
-            }
-            segments.push(inner[..end].to_owned());
-            rest = &inner[end + 1..];
-        }
-        assign(&mut input, root, &segments, value);
+        insert_php_field(&mut input, &name, value)?;
     }
     Ok(Value::Object(input))
 }

@@ -48,6 +48,18 @@ pub(crate) enum Request {
     },
 }
 
+impl Request {
+    fn requested_kind(&self) -> &'static str {
+        match self {
+            Self::AptRepositoryAdd { .. } => "tool.apt_repository_add",
+            Self::Install { .. } => "tool.install",
+            Self::Update { .. } => "tool.update",
+            Self::Remove { .. } => "tool.remove",
+            Self::Converge { .. } => "tool.converge",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct CaptureError {
     status: u16,
@@ -119,7 +131,7 @@ struct AdmitDesired {
 }
 
 #[derive(Deserialize, Default)]
-struct CaptureMutations {
+pub(super) struct CaptureMutations {
     upsert_apt_repo: Option<UpsertAptRepo>,
     #[serde(default)]
     ensure_apt_repos: Vec<EnsureAptRepo>,
@@ -137,21 +149,21 @@ struct CaptureMutations {
 }
 
 #[derive(Deserialize)]
-struct CapturePlan {
-    kind: String,
-    target_type: String,
-    target_id: i64,
-    node_id: i64,
-    lock_key: Option<String>,
-    triggered_by: String,
-    swamp_workflow: Option<String>,
-    input: Value,
-    rust_plan: Option<Map<String, Value>>,
+pub(super) struct CapturePlan {
+    pub(super) kind: String,
+    pub(super) target_type: String,
+    pub(super) target_id: i64,
+    pub(super) node_id: i64,
+    pub(super) lock_key: Option<String>,
+    pub(super) triggered_by: String,
+    pub(super) swamp_workflow: Option<String>,
+    pub(super) input: Value,
+    pub(super) rust_plan: Option<Map<String, Value>>,
     #[serde(default = "default_budget")]
-    budget_seconds: i64,
-    record_result: Option<Value>,
+    pub(super) budget_seconds: i64,
+    pub(super) record_result: Option<Value>,
     #[serde(default)]
-    mutations: CaptureMutations,
+    pub(super) mutations: CaptureMutations,
 }
 
 fn default_budget() -> i64 {
@@ -171,12 +183,21 @@ pub(crate) async fn admit(
     replay: Option<&Replay>,
     request: Request,
 ) -> laravel::Result<Answer> {
+    let requested_kind = request.requested_kind();
     let payload = serde_json::to_value(&request)?;
     let capture = match run_capture(&payload).await? {
         Ok(capture) => capture,
         Err(answer) => return Ok(answer),
     };
+    admit_captured(requested_kind, request_id, replay, capture).await
+}
 
+pub(super) async fn admit_captured(
+    requested_kind: &str,
+    request_id: &str,
+    replay: Option<&Replay>,
+    capture: CapturePlan,
+) -> laravel::Result<Answer> {
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update nodes set id = id where id = ?")
         .bind(capture.node_id)
@@ -184,7 +205,7 @@ pub(crate) async fn admit(
         .await?;
 
     if let Some(replay) = replay {
-        match operation_replay(&mut tx, &capture.kind, &replay.key, &replay.fingerprint).await? {
+        match operation_replay(&mut tx, requested_kind, &replay.key, &replay.fingerprint).await? {
             Ok(Some(id)) => {
                 let data = operation_data(&mut tx, id, true).await?;
                 tx.commit().await?;
@@ -197,6 +218,34 @@ pub(crate) async fn admit(
             Ok(None) => {}
             Err(answer) => return Ok(answer),
         }
+        if requested_kind != capture.kind {
+            let scoped_key = format!("{requested_kind}:{}", replay.key);
+            match operation_replay(&mut tx, &capture.kind, &scoped_key, &replay.fingerprint).await?
+            {
+                Ok(Some(id)) => {
+                    tx.query(
+                        "insert or ignore into operation_idempotency_aliases
+                         (kind, key, fingerprint, operation_id)
+                         values (?, ?, ?, ?)",
+                    )
+                    .bind(requested_kind)
+                    .bind(&replay.key)
+                    .bind(&replay.fingerprint)
+                    .bind(id)
+                    .statement()
+                    .await?;
+                    let data = operation_data(&mut tx, id, true).await?;
+                    tx.commit().await?;
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        json!({"data": data, "meta": {"request_id": request_id}}),
+                        None,
+                    ));
+                }
+                Ok(None) => {}
+                Err(answer) => return Ok(answer),
+            }
+        }
     }
 
     let mut publish_engine_ids = Vec::new();
@@ -204,6 +253,7 @@ pub(crate) async fn admit(
         &mut tx,
         capture,
         request_id,
+        Some(requested_kind),
         replay,
         &mut publish_engine_ids,
     )
@@ -233,6 +283,7 @@ async fn commit_plan(
     tx: &mut AnyTransaction<'_>,
     mut plan: CapturePlan,
     request_id: &str,
+    requested_kind: Option<&str>,
     replay: Option<&Replay>,
     publish_engine_ids: &mut Vec<i64>,
 ) -> laravel::Result<Result<i64, Answer>> {
@@ -404,7 +455,16 @@ async fn commit_plan(
     let child_releases = std::mem::take(&mut plan.mutations.child_releases);
     let mut child_release_ids = Vec::new();
     for child in child_releases {
-        match Box::pin(commit_plan(tx, child, request_id, None, publish_engine_ids)).await? {
+        match Box::pin(commit_plan(
+            tx,
+            child,
+            request_id,
+            None,
+            None,
+            publish_engine_ids,
+        ))
+        .await?
+        {
             Ok(id) => child_release_ids.push(id),
             Err(answer) => return Ok(Err(answer)),
         }
@@ -421,6 +481,12 @@ async fn commit_plan(
         }
     }
 
+    let aliased_kind = requested_kind.filter(|&requested| requested != plan.kind);
+    let stored_key = replay.map(|r| match aliased_kind {
+        Some(requested) => format!("{requested}:{}", r.key),
+        None => r.key.clone(),
+    });
+
     let op_id = tx
         .query(
             "insert into operations
@@ -436,13 +502,27 @@ async fn commit_plan(
         .bind(crate::php_json::encode(&plan.input))
         .bind(&plan.triggered_by)
         .bind(request_id)
-        .bind(replay.map(|r| r.key.as_str()))
+        .bind(stored_key.as_deref())
         .bind(replay.map(|r| r.fingerprint.as_str()))
         .bind(&at)
         .bind(&at)
         .insert_returning_id()
         .await?
         .ok_or_else(|| engine::fail("tool operation insert returned no ID"))?;
+
+    if let (Some(requested), Some(replay)) = (aliased_kind, replay) {
+        tx.query(
+            "insert or ignore into operation_idempotency_aliases
+             (kind, key, fingerprint, operation_id)
+             values (?, ?, ?, ?)",
+        )
+        .bind(requested)
+        .bind(&replay.key)
+        .bind(&replay.fingerprint)
+        .bind(op_id)
+        .statement()
+        .await?;
+    }
 
     if let Some(tool) = &plan.mutations.update_tool {
         let repo_id = tool

@@ -171,6 +171,15 @@ async fn admit(
         tx.commit().await?;
     }
 
+    if input.has_unparsed_multipart(headers) {
+        let mut errors = Map::new();
+        errors.insert(
+            "body".into(),
+            json!(["The multipart request body could not be parsed."]),
+        );
+        return Ok(validation_failed(errors));
+    }
+
     let worker_req = match endpoint {
         Endpoint::Rollout | Endpoint::Reboot | Endpoint::Cli => {
             let node_ids = match validate_release_nodes(&input.fields).await? {
@@ -513,4 +522,128 @@ fn validation_failed(details: Map<String, Value>) -> Answer {
         "The request data is invalid.",
         Value::Object(details),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::{
+        Application,
+        config::{Env, database::ConnectionConfig},
+        db::sqlx::{self, Connection as _, sqlite::SqliteConnectOptions},
+    };
+
+    async fn fleet_test_app() -> (tempfile::TempDir, Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.sqlite");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT, wireguard_ip TEXT, status TEXT);
+             CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+             CREATE TABLE settings (scope_type TEXT, scope_id INTEGER, key TEXT, value TEXT);
+             INSERT INTO nodes VALUES (1, 'gateway', '10.44.0.1', 'active');
+             INSERT INTO nodes VALUES (7, 'node-a', '10.44.0.7', 'active');
+             INSERT INTO nodes VALUES (8, 'node-b', '10.44.0.8', 'active');
+             INSERT INTO node_roles VALUES (1, 'gateway', 'active');",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    ConnectionConfig::sqlite(SqliteConnectOptions::new().filename(path)),
+                );
+                config.database.default = "gateway".into();
+            })
+            .create();
+        (dir, app)
+    }
+
+    #[tokio::test]
+    async fn multipart_single_node_reboot_preserves_target_and_never_becomes_fleet_wide() {
+        let (_dir, app) = fleet_test_app().await;
+        app.scope(async || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "content-type",
+                "multipart/form-data; boundary=orbit-test-boundary"
+                    .parse()
+                    .unwrap(),
+            );
+            let body = concat!(
+                "--orbit-test-boundary\r\n",
+                "Content-Disposition: form-data; name=\"node_ids[]\"\r\n",
+                "\r\n",
+                "7\r\n",
+                "--orbit-test-boundary--\r\n",
+            );
+            let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+            let input = PublicInput::from_http(&headers, &uri, Bytes::from_static(body.as_bytes()));
+            assert!(!input.has_unparsed_multipart(&headers));
+
+            let parsed = validate_release_nodes(&input.fields)
+                .await
+                .unwrap()
+                .expect("multipart node_ids[] must validate cleanly");
+            assert_eq!(parsed, Some(vec![7]));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unparsed_or_consumed_multipart_body_is_rejected_before_fleet_admission() {
+        let (_dir, app) = fleet_test_app().await;
+        app.scope(async || {
+            let peer: SocketAddr = "10.44.0.1:4000".parse().unwrap();
+            let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+
+            // Case 1: malformed multipart body (missing boundary parameter).
+            let mut bad_headers = HeaderMap::new();
+            bad_headers.insert("content-type", "multipart/form-data".parse().unwrap());
+            let bad_input = PublicInput::from_http(
+                &bad_headers,
+                &uri,
+                Bytes::from_static(b"--x\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n7\r\n--x--\r\n"),
+            );
+            let (status, body, code) = admit(
+                Endpoint::Reboot,
+                peer,
+                &bad_headers,
+                &bad_input,
+                "11111111-2222-4333-8444-555555555555",
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(code, Some("validation.failed"));
+            assert_eq!(body["error"]["code"], "validation.failed");
+
+            // Case 2: multipart body consumed by PHP ingress before pass-through.
+            let mut consumed_headers = HeaderMap::new();
+            consumed_headers.insert(
+                "content-type",
+                "multipart/form-data; boundary=orbit".parse().unwrap(),
+            );
+            let consumed_input = PublicInput::from_http(&consumed_headers, &uri, Bytes::new());
+            let (status, body, code) = admit(
+                Endpoint::Reboot,
+                peer,
+                &consumed_headers,
+                &consumed_input,
+                "11111111-2222-4333-8444-555555555556",
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(code, Some("validation.failed"));
+            assert_eq!(body["error"]["code"], "validation.failed");
+        })
+        .await;
+    }
 }

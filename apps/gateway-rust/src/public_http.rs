@@ -91,6 +91,7 @@ pub fn has_request_body(
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
+    pub multipart_invalid: bool,
 }
 
 impl PublicInput {
@@ -100,22 +101,318 @@ impl PublicInput {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let mut multipart_invalid = false;
         let body = if media.contains("/json") || media.contains("+json") {
             serde_json::from_slice(&bytes).unwrap_or_default()
-        } else if media.split(';').next() == Some("application/x-www-form-urlencoded") {
-            crate::read_audit::query_values(std::str::from_utf8(&bytes).ok()).unwrap_or_default()
+        } else if media.split(';').next().map(str::trim)
+            == Some("application/x-www-form-urlencoded")
+        {
+            match crate::read_audit::query_values(std::str::from_utf8(&bytes).ok()) {
+                Ok(mut value) => {
+                    collapse_php_lists_nested(&mut value);
+                    value
+                }
+                Err(_) => Value::Null,
+            }
+        } else if is_multipart(headers) {
+            if bytes.is_empty() {
+                Value::Null
+            } else {
+                match multipart_fields(headers, &bytes) {
+                    Ok(mut value) => {
+                        collapse_php_lists_nested(&mut value);
+                        value
+                    }
+                    Err(_) => {
+                        multipart_invalid = true;
+                        Value::Null
+                    }
+                }
+            }
         } else {
             Value::Null
         };
         let mut fields = body.as_object().cloned().unwrap_or_default();
-        if let Ok(Value::Object(query)) = crate::read_audit::query_values(uri.query()) {
-            for (name, value) in query {
-                fields.entry(name).or_insert(value);
+        if let Ok(mut query_value) = crate::read_audit::query_values(uri.query()) {
+            collapse_php_lists_nested(&mut query_value);
+            if let Value::Object(query) = query_value {
+                for (name, value) in query {
+                    fields.entry(name).or_insert(value);
+                }
             }
         }
         let mut fields = Value::Object(fields);
         clean(&mut fields);
-        Self { bytes, fields }
+        Self {
+            bytes,
+            fields,
+            multipart_invalid,
+        }
+    }
+
+    pub fn has_unparsed_multipart(&self, headers: &HeaderMap) -> bool {
+        is_multipart(headers) && (self.multipart_invalid || self.bytes.is_empty())
+    }
+}
+
+/// Converts nested PHP list-maps (`{"0": a, "1": b}`) built by `parse_str` / multipart decoding
+/// into JSON arrays while leaving the top-level field object intact.
+fn collapse_php_lists_nested(value: &mut Value) {
+    if let Value::Object(root) = value {
+        for child in root.values_mut() {
+            collapse_php_lists(child);
+        }
+    }
+}
+
+fn collapse_php_lists(value: &mut Value) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    for child in map.values_mut() {
+        collapse_php_lists(child);
+    }
+    if !map.is_empty()
+        && map
+            .keys()
+            .enumerate()
+            .all(|(index, key)| key == &index.to_string())
+    {
+        let items: Vec<Value> = std::mem::take(map).into_values().collect();
+        *value = Value::Array(items);
+    }
+}
+
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    let (_, params) = content_type.split_once(';')?;
+    for param in params.split(';') {
+        let Some((name, raw)) = param.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let raw = raw.trim();
+        let boundary = if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            unescape_quoted(inner)
+        } else {
+            raw.to_owned()
+        };
+        if !boundary.is_empty() && !boundary.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Some(boundary);
+        }
+        return None;
+    }
+    None
+}
+
+fn unescape_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn parse_disposition(header_value: &str) -> Option<(Option<String>, bool)> {
+    let mut segments = header_value.split(';');
+    let kind = segments.next()?.trim();
+    if !kind.eq_ignore_ascii_case("form-data") {
+        return None;
+    }
+    let mut name = None;
+    let mut has_filename = false;
+    let rest = header_value.split_once(';').map_or("", |(_, tail)| tail);
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b';') {
+            i += 1;
+        }
+        let key = rest[key_start..i].trim();
+        if i >= bytes.len() || bytes[i] == b';' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut val = Vec::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    val.push(bytes[i]);
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    val.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            String::from_utf8_lossy(&val).into_owned()
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            rest[val_start..i].trim().to_owned()
+        };
+        if key.eq_ignore_ascii_case("name") {
+            name = Some(value);
+        } else if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*") {
+            has_filename = true;
+        }
+    }
+    Some((name, has_filename))
+}
+
+fn is_valid_delimiter_tail(tail: &[u8]) -> bool {
+    if tail.starts_with(b"--") {
+        return true;
+    }
+    let trimmed = tail
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(&tail[tail.len()..], |i| &tail[i..]);
+    trimmed.starts_with(b"\r\n") || trimmed.starts_with(b"\n")
+}
+
+fn multipart_fields(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, String> {
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "Missing Content-Type header.".to_owned())?;
+    let boundary =
+        multipart_boundary(content_type).ok_or_else(|| "Missing multipart boundary.".to_owned())?;
+    let delimiter = format!("--{boundary}");
+    let delim = delimiter.as_bytes();
+
+    // Locate the first delimiter at the start of the body or after a newline (preamble).
+    let mut pos = {
+        let mut cursor = 0;
+        loop {
+            let rel = find_bytes(&bytes[cursor..], delim)
+                .ok_or_else(|| "Multipart opening boundary not found.".to_owned())?;
+            let idx = cursor + rel;
+            let end = idx + delim.len();
+            if (idx == 0 || bytes[idx - 1] == b'\n') && is_valid_delimiter_tail(&bytes[end..]) {
+                break end;
+            }
+            cursor = idx + 1;
+        }
+    };
+
+    let mut fields = Map::new();
+    let mut count = 0usize;
+    loop {
+        if bytes[pos..].starts_with(b"--") {
+            return Ok(Value::Object(fields));
+        }
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if bytes[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if bytes[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return Err("Malformed multipart delimiter line ending.".to_owned());
+        }
+
+        // Find the next `\r\n--boundary` or `\n--boundary`.
+        let (part_end, next_pos) = {
+            let mut search = pos;
+            loop {
+                let rel = find_bytes(&bytes[search..], delim)
+                    .ok_or_else(|| "Multipart closing boundary not found.".to_owned())?;
+                let idx = search + rel;
+                let end = idx + delim.len();
+                if is_valid_delimiter_tail(&bytes[end..]) {
+                    if idx >= pos + 2 && &bytes[idx - 2..idx] == b"\r\n" {
+                        break (idx - 2, end);
+                    }
+                    if idx > pos && bytes[idx - 1] == b'\n' {
+                        break (idx - 1, end);
+                    }
+                }
+                search = idx + 1;
+            }
+        };
+
+        let part = &bytes[pos..part_end];
+        let (header_bytes, body_bytes) = if let Some(sep) = find_bytes(part, b"\r\n\r\n") {
+            (&part[..sep], &part[sep + 4..])
+        } else if let Some(sep) = find_bytes(part, b"\n\n") {
+            (&part[..sep], &part[sep + 2..])
+        } else {
+            return Err("Malformed multipart part headers.".to_owned());
+        };
+
+        let header_text = String::from_utf8_lossy(header_bytes);
+        let mut disposition = None;
+        for line in header_text.lines() {
+            if let Some((header_name, header_val)) = line.split_once(':')
+                && header_name
+                    .trim()
+                    .eq_ignore_ascii_case("content-disposition")
+            {
+                disposition = parse_disposition(header_val.trim());
+                break;
+            }
+        }
+        if let Some((Some(field_name), has_filename)) = disposition {
+            if count == crate::read_audit::MAX_INPUT_VARS {
+                return Err(format!(
+                    "The multipart body has more than {} parameters (max_input_vars).",
+                    crate::read_audit::MAX_INPUT_VARS
+                ));
+            }
+            count += 1;
+            let value = if has_filename {
+                Value::Null
+            } else {
+                let text = String::from_utf8_lossy(body_bytes);
+                let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+                if trimmed.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(trimmed.to_owned())
+                }
+            };
+            crate::read_audit::insert_php_field(&mut fields, &field_name, value)?;
+        }
+        pos = next_pos;
     }
 }
 
@@ -665,5 +962,53 @@ mod tests {
             strict_body(br#"{"name":"web"}"#, &["name"], false).unwrap()["name"],
             "web"
         );
+    }
+
+    #[test]
+    fn multipart_form_decodes_bracketed_node_ids_and_detects_malformed_bodies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            r#"multipart/form-data; boundary="----OrbitBoundary42""#
+                .parse()
+                .unwrap(),
+        );
+        let body = concat!(
+            "------OrbitBoundary42\r\n",
+            "Content-Disposition: form-data; name=\"node_ids[]\"\r\n",
+            "\r\n",
+            "7\r\n",
+            "------OrbitBoundary42\r\n",
+            "Content-Disposition: form-data; name=\"node_ids[]\"\r\n",
+            "\r\n",
+            "11\r\n",
+            "------OrbitBoundary42--\r\n",
+        );
+        let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+        let input = PublicInput::from_http(&headers, &uri, Bytes::from_static(body.as_bytes()));
+        assert!(!input.multipart_invalid);
+        assert!(!input.has_unparsed_multipart(&headers));
+        assert_eq!(input.fields["node_ids"], json!(["7", "11"]));
+
+        // Truncated multipart body (missing closing boundary) must be flagged invalid.
+        let truncated = "------OrbitBoundary42\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n7\r\n";
+        let bad = PublicInput::from_http(&headers, &uri, Bytes::from_static(truncated.as_bytes()));
+        assert!(bad.multipart_invalid);
+        assert!(bad.has_unparsed_multipart(&headers));
+
+        // Consumed multipart body (empty bytes from PHP ingress, with or without Content-Length)
+        // must also be flagged unparsed so optional target lists never become None.
+        let consumed = PublicInput::from_http(&headers, &uri, Bytes::new());
+        assert!(!consumed.multipart_invalid);
+        assert!(consumed.has_unparsed_multipart(&headers));
+
+        // URL-encoded form arrays also collapse to JSON arrays for validation.
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let form = PublicInput::from_http(&form_headers, &uri, Bytes::from_static(b"node_ids[]=7"));
+        assert_eq!(form.fields["node_ids"], json!(["7"]));
     }
 }
