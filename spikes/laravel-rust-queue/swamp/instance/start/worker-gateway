@@ -31,7 +31,7 @@ cleanup() {
     local status=$?
     trap - EXIT
     if ((status != 0)); then
-        fixture diagnostics >>"$base/gateway-stage" 2>/dev/null || :
+        if [[ -f $base/gateway.sqlite ]]; then fixture diagnostics >>"$base/gateway-stage" 2>/dev/null || :; fi
         for name in migrate nats rust consumer; do
             if [[ -f $base/$name.log ]]; then
                 grep -oEi 'permission denied|authorization violation|address already in use|connection refused|database is locked|engine\.[a-z_]+|no such file|not found' "$base/$name.log" | sort -u >>"$base/gateway-stage" || :
@@ -54,7 +54,10 @@ wait_for() {
     return 1
 }
 stage prepare
-node "$remote/worker-node" prepare >guest.json
+node "$remote/worker-node" prepare >guest.json 2>prepare.log || {
+    grep -oEi "permission denied|not found|does not exist|already exists|failed to|no such file" prepare.log | sort -u >>"$base/gateway-stage" || :
+    exit 1
+}
 mkdir -p keys cache home storage/{logs,framework/{cache/data,views,sessions}}
 touch gateway.sqlite
 (cd source/apps/gateway && php artisan migrate --force --no-interaction) >migrate.log 2>&1

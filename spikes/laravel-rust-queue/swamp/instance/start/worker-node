@@ -4,11 +4,13 @@ umask 077
 here=$(dirname "$(realpath "$0")")
 tag=${here##*/}
 [[ $EUID == 0 && $tag =~ ^ifp-start-[a-f0-9]{12}$ && $here == "/var/lib/orbit-start-proof/$tag" ]]
+stage() { printf "worker node %s\n" "$1" >>"$here/phase"; }
 inc() { incus --force-local --project orbit-instances "$@"; }
 case "${1:?}" in
 prepare)
     guest=$("$here/ordinary-node" prepare signed)
     printf '%s\n' "$guest" >"$here/worker-guest"
+    stage stage-firewall
     inc file push --create-dirs --uid 0 --gid 0 --mode 0644 - "$guest/etc/nftables.conf" <<'NFT'
 destroy table inet orbit_agent_guard
 table inet orbit_agent_guard {
@@ -18,8 +20,15 @@ table inet orbit_agent_guard {
     }
 }
 NFT
+    stage boot-for-group-fixture
     inc start "$guest"
+    for attempt in {1..30}; do
+        if inc exec "$guest" -- systemctl show -p SystemState --value >/dev/null 2>&1; then break; fi
+        sleep .25
+    done
+    stage workspace-group
     inc exec "$guest" -- groupadd -g 2760 work
+    stage enable-firewall
     inc exec "$guest" -- systemctl enable nftables.service
     inc exec "$guest" -- test -x /usr/sbin/nft
     inc exec "$guest" -- rm -f /var/lib/orbit-proof-php-restarts
