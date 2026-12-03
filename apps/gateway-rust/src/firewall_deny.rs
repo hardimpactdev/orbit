@@ -14,9 +14,8 @@
 
 use std::net::SocketAddr;
 
-use laravel::axum::body::Bytes;
-use laravel::axum::extract::{ConnectInfo, Path};
-use laravel::axum::http::{HeaderMap, StatusCode};
+use laravel::axum::extract::{ConnectInfo, Path, Request};
+use laravel::axum::http::StatusCode;
 use laravel::axum::response::Response;
 use serde_json::Value;
 
@@ -26,11 +25,9 @@ use crate::firewall::{self, Admission, Kind};
 pub async fn deny(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    uri: laravel::axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    firewall::http(Kind::Deny, peer, node, uri, headers, body).await
+    firewall::http(Kind::Deny, peer, node, request).await
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.

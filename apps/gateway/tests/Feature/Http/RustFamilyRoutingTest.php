@@ -206,23 +206,44 @@ it('announces the cached desired CLI version after a firewall write passes Rust 
 
 it('answers an offline selected family without admitting the write through PHP', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
-    $this->postJson($this->allow, ['port' => '9001'])->assertServiceUnavailable()
+    $id = '11111111-2222-4333-8444-555555555555';
+    $this->postJson($this->allow, ['port' => '9001'], ['X-Orbit-Request-Id' => $id])->assertServiceUnavailable()
+        ->assertHeader('X-Orbit-Request-Id', $id)
         ->assertJsonPath('error.code', 'firewall.gateway_unavailable');
     $activity = Activity::query()->where('command', 'firewall:allow')->sole();
     expect(Operation::query()->count())->toBe(0)
         ->and(FirewallRule::query()->count())->toBe(0)
+        ->and($activity->request_id)->toBe($id)
+        ->and($activity->status)->toBe('failed')
         ->and($activity->error_code)->toBe('firewall.gateway_unavailable')
         ->and($activity->target_node_id)->toBe($this->target->id);
 });
 
-it('leaves outcome and Activity ownership to Rust when the response is lost after dispatch', function (): void {
+it('settles the one Activity Rust committed before losing the response after dispatch', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
-    Http::fake(fn () => throw new ConnectionException('upstream response timed out'));
-    $this->postJson($this->allow, ['port' => '9001'], ['Idempotency-Key' => 'ambiguous-outcome'])
-        ->assertServiceUnavailable()->assertJsonPath('error.code', 'firewall.gateway_unavailable');
+    $id = '11111111-2222-4333-8444-555555555555';
+    Http::fake(static function () use ($id): never {
+        DB::table('activity_log')->insert([
+            'log_name' => 'commands', 'event' => 'command', 'description' => 'firewall:allow', 'command' => 'firewall:allow',
+            'request_id' => $id, 'status' => 'running', 'created_at' => now(), 'updated_at' => now(),
+        ]);
 
-    expect(Operation::query()->count())->toBe(0)
-        ->and(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
+        throw new ConnectionException('upstream response timed out');
+    });
+    $this->postJson($this->allow, ['port' => '9001'], ['Idempotency-Key' => 'ambiguous-outcome', 'X-Orbit-Request-Id' => $id])
+        ->assertServiceUnavailable()->assertHeader('X-Orbit-Request-Id', $id)->assertJsonPath('error.code', 'firewall.gateway_unavailable');
+
+    $this->artisan('orbit:activity-finalize-interrupted')->assertSuccessful();
+    $activity = Activity::query()->where('command', 'firewall:allow')->sole();
+    expect($activity->status)->toBe('running');
+
+    $this->travel(config()->integer('orbit.activity_interrupted_after') + 1)->seconds();
+    $this->artisan('orbit:activity-finalize-interrupted')->assertSuccessful();
+    expect(Activity::query()->where('request_id', $id)->sole()->id)->toBe($activity->id)
+        ->and($activity->refresh()->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('activity.interrupted')
+        ->and(Operation::query()->count())->toBe(0)
+        ->and(FirewallRule::query()->count())->toBe(0);
 });
 
 it('serves an excluded operation through PHP inside an enabled family', function (): void {

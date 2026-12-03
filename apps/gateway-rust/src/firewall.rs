@@ -22,8 +22,8 @@
 use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::extract::{ConnectInfo, Path};
-use laravel::axum::http::{HeaderMap, StatusCode};
+use laravel::axum::extract::{ConnectInfo, FromRequest, Path, Request};
+use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
@@ -140,55 +140,60 @@ impl IdempotencyKey {
 pub async fn allow(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    uri: laravel::axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    http(Kind::Allow, peer, node, uri, headers, body).await
+    http(Kind::Allow, peer, node, request).await
 }
 
-pub async fn http(
-    kind: Kind,
-    peer: SocketAddr,
-    node: String,
-    uri: laravel::axum::http::Uri,
-    mut headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn http(kind: Kind, peer: SocketAddr, node: String, mut request: Request) -> Response {
     // The Unix ingress has already consumed its relay header. A TCP copy stays outside the public handler.
-    headers.remove("x-orbit-ingress-peer");
+    request.headers_mut().remove("x-orbit-ingress-peer");
     // A disconnected PHP relay must not cancel an admission or leave its Activity running.
-    let response = laravel::task::spawn(http_command(kind, peer, node, uri, headers, body)).await;
+    let response = laravel::task::spawn(http_command(kind, peer, node, request)).await;
     response.unwrap_or_else(|error| {
         tracing::error!(%error, "Firewall request task failed");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })
 }
 
-async fn http_command(
-    kind: Kind,
-    peer: SocketAddr,
-    node: String,
-    uri: laravel::axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn http_command(kind: Kind, peer: SocketAddr, node: String, request: Request) -> Response {
     use crate::public_http::{CommandAudit, PublicInput};
 
-    let request_id = request_id(&headers);
-    let input = PublicInput::from_http(&headers, &uri, body);
+    let request_id = request_id(request.headers());
     let command = match kind {
         Kind::Allow => "firewall:allow",
         Kind::Deny => "firewall:deny",
         Kind::Remove => "firewall:remove",
     };
-    let audit = match CommandAudit::start(command, &request_id, peer, &uri, &input.fields).await {
-        Ok(audit) => audit,
+    // Commit the running Activity before waiting for the body or starting admission.
+    let mut audit =
+        match CommandAudit::start(command, &request_id, peer, request.uri(), &json!({})).await {
+            Ok(audit) => audit,
+            Err(error) => {
+                let (status, body) = started(Err(error), kind.name()).await;
+                return respond(status, &request_id, body);
+            }
+        };
+    let headers = request.headers().clone();
+    let uri = request.uri().clone();
+    let bytes = match Bytes::from_request(request, &()).await {
+        Ok(bytes) => bytes,
         Err(error) => {
-            let (status, body) = started(Err(error), kind.name()).await;
-            return respond(status, &request_id, body);
+            let mut response = error.into_response();
+            if let Err(error) = audit
+                .finish(None, response.status().as_u16(), &Value::Null)
+                .await
+            {
+                tracing::error!(%error, "Activity completion failed");
+            }
+            if let Ok(value) = HeaderValue::from_str(&request_id) {
+                response.headers_mut().insert("x-orbit-request-id", value);
+            }
+            return response;
         }
     };
+    let input = PublicInput::from_http(&headers, &uri, bytes);
+    audit.record_input(&input.fields);
     let key = IdempotencyKey::from_http(&headers, input.fields);
     let (status, body) = match kind {
         Kind::Allow => admitted(peer, &node, &input.bytes, key, &request_id).await,

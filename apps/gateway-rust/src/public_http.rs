@@ -99,6 +99,15 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
 pub struct CommandAudit {
     id: i64,
     started: Instant,
+    properties: Value,
+}
+
+fn audit_input(fields: &Value) -> Value {
+    // Some PHP command policies redact the entire input to an empty list.
+    match fields {
+        Value::Array(values) if values.is_empty() => fields.clone(),
+        _ => crate::sanitizer::sanitize_properties(fields.as_object().cloned().unwrap_or_default()),
+    }
 }
 
 impl CommandAudit {
@@ -111,17 +120,10 @@ impl CommandAudit {
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
-        let input = match fields {
-            // Some PHP command policies redact the entire input to an empty list.
-            Value::Array(values) if values.is_empty() => fields.clone(),
-            _ => crate::sanitizer::sanitize_properties(
-                fields.as_object().cloned().unwrap_or_default(),
-            ),
-        };
         let properties = json!({
             "method": "POST",
             "path": uri.path().trim_matches('/'),
-            "input": input
+            "input": audit_input(fields)
         });
         let id = gateway_db()?
             .query("insert into activity_log (log_name, description, event, properties, request_id, command,
@@ -136,7 +138,15 @@ impl CommandAudit {
             .insert_returning_id()
             .await?
             .ok_or_else(|| std::io::Error::other("Activity insert returned no ID"))?;
-        Ok(Self { id, started })
+        Ok(Self {
+            id,
+            started,
+            properties,
+        })
+    }
+
+    pub fn record_input(&mut self, fields: &Value) {
+        self.properties["input"] = audit_input(fields);
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
@@ -151,13 +161,14 @@ impl CommandAudit {
         };
         gateway_db()?
             .query(
-                "update activity_log set status = ?, duration_ms = ?, error_code = ?,
+                "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
                 subject_type = case when ? is null then null else 'App\\Models\\Node' end,
-                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ?",
+                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
             )
             .bind(if status >= 400 { "failed" } else { "succeeded" })
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
+            .bind(crate::php_json::encode(&self.properties))
             .bind(node)
             .bind(node)
             .bind(node)

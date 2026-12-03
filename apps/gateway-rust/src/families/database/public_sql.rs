@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 use laravel::{
     axum::{
         body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
+        extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest},
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
     },
     db::AnyTransaction,
     routing::Routing,
@@ -68,47 +68,56 @@ pub(super) fn register(routing: &mut Routing) {
 async fn query(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    dispatch(peer, slug, uri, headers, body, false).await
+    dispatch(peer, slug, request, false).await
 }
 
 async fn import(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    dispatch(peer, slug, uri, headers, body, true).await
+    dispatch(peer, slug, request, true).await
 }
 
-async fn dispatch(
-    peer: SocketAddr,
-    slug: String,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-    import: bool,
-) -> Response {
-    let request = activity_http::request_id(&headers);
+async fn dispatch(peer: SocketAddr, slug: String, request: HttpRequest, import: bool) -> Response {
+    let id = activity_http::request_id(request.headers());
     let command = if import {
         "database:import"
     } else {
         "database:query"
     };
-    let id = request.clone();
+    let request_id = id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
         // PHP drops the whole query input because even apparently harmless fields may carry SQL.
-        let fields = if import { input.fields } else { json!([]) };
-        let audit = match CommandAudit::start(command, &id, peer, &uri, &fields).await {
+        let fields = if import { json!({}) } else { json!([]) };
+        let mut audit = match CommandAudit::start(command, &id, peer, request.uri(), &fields).await
+        {
             Ok(audit) => audit,
             Err(error) => return activity_http::gateway_response(command, &id, Err(error)),
         };
-        let (status, body, _) = prepare(peer, slug, &headers, &input.bytes, &id, import)
+        let headers = request.headers().clone();
+        let uri = request.uri().clone();
+        let bytes = match Bytes::from_request(request, &()).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let response = error.into_response();
+                if audit
+                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!("Database SQL Activity completion failed");
+                }
+                return response;
+            }
+        };
+        if import {
+            let input = PublicInput::from_http(&headers, &uri, bytes.clone());
+            audit.record_input(&input.fields);
+        }
+        let (status, body, _) = prepare(peer, slug, &headers, &bytes, &id, import)
             .await
             .unwrap_or_else(|_| internal());
         if audit.finish(None, status.as_u16(), &body).await.is_err() {
@@ -119,7 +128,7 @@ async fn dispatch(
     .await
     .unwrap_or_else(|_| {
         let (status, body, _) = internal();
-        activity_http::respond(status, &request, body)
+        activity_http::respond(status, &request_id, body)
     })
 }
 
