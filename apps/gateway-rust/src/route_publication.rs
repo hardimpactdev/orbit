@@ -2,7 +2,9 @@
 pub mod caddy;
 pub mod catalog;
 mod catalog_app;
+mod catalog_container;
 mod catalog_proxy;
+mod catalog_router;
 mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;

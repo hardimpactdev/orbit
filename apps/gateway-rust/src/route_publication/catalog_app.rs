@@ -78,13 +78,6 @@ pub(super) async fn capture(
     if handover {
         return Err(unsupported());
     }
-    let topology_change = tx.query(
-        "select id from node_roles where role='router' and cluster_id=?
-         and (status='removing' or (status in ('provisioning','failed') and failed_step is not null)) limit 1",
-    ).bind(stored.cluster_id).scalar::<i64>().await?;
-    if topology_change.is_some() {
-        return Err(unsupported());
-    }
     project(tx, stored, node).await
 }
 
@@ -155,6 +148,36 @@ async fn project(
             sites.push(site);
         }
     }
+    if !sites.iter().any(|site| !site.public_listener) {
+        for secondary in super::catalog_router::secondary(tx, route.cluster_id)
+            .await?
+            .into_iter()
+            .filter(|secondary| secondary.node == node)
+        {
+            let alternative = AppRoute {
+                router: Some(Router {
+                    node,
+                    wireguard: Some(secondary.wireguard),
+                }),
+                ..placement
+            };
+            for site in topology::project(&alternative) {
+                if !matches!(site,
+                    Site::Router { node: host, public: false, .. }
+                    | Site::Pool { node: host, .. }
+                    | Site::Unavailable { node: host } if host == node)
+                {
+                    continue;
+                }
+                if let Some(site) = materialize(tx, &route, &targets, None, node, site).await? {
+                    sites.push(site);
+                }
+            }
+            if sites.iter().any(|site| !site.public_listener) {
+                break;
+            }
+        }
+    }
     Ok(sites)
 }
 
@@ -184,6 +207,10 @@ async fn materialize(
                 site.public_listener = true;
                 site.preserve_forwarded_identity = true;
                 site.vite_port = None;
+                site.local_http_upstream = None;
+                site.dev_upstream = None;
+                site.vite_upstream = None;
+                site.asleep_marker = None;
             }
             site
         }
@@ -212,7 +239,7 @@ async fn materialize(
             let mut site = checkout::placed(tx, route.id, first.instance)
                 .await?
                 .ok_or_else(unsupported)?;
-            if site.certificate_scope.is_some() {
+            if site.certificate_scope.is_some() || site.local_http_upstream.is_some() {
                 return Err(unsupported());
             }
             site.scope = router_scope();
