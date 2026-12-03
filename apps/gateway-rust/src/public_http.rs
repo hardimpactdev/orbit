@@ -397,6 +397,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn caller_bound_fingerprint_matches_php_field_order() {
+        use sha2::Digest as _;
+        assert_eq!(
+            super::operation_fingerprint(Some((7, "websocket:app:rotate")), r#"{"websocket_app":"demo"}"#, b"{}"),
+            hex::encode(sha2::Sha256::digest(br#"{"caller_node_id":7,"command":"websocket:app:rotate","target":{"websocket_app":"demo"},"input":"{}"}"#)),
+        );
+    }
+
+    #[test]
     fn strict_body_distinguishes_invalid_shape_duplicate_and_unknown_keys() {
         for (input, message) in [
             (
