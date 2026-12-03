@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "family": "metrics",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03",
+  "commit": "1200819afe6fb47f4d4ae87e6193a534b4f1b626",
+  "blocking_findings": [],
+  "notes": [
+    "Prior blocker at 1d60ab0e75 is resolved. MetricsFootprint now defines ZfsTimer, ZfsService, ZfsScript, ZfsSamples, ZfsFiles and ExporterUnits in one place. MetricsFleetCapture, RustMetricsDisableAdmission and NodeRemovalResources all read from it, so the old string matching in the Rust disable plan is gone.",
+    "Ansible deselection path (swamp/ansible/tasks/exporter.yml): service_facts is replaced by `systemctl show --property=LoadState --value` on each disabled unit. A not-found unit is skipped, and any other failure fails the task. Timers are now stopped and disabled. The timer is listed before its service, so it stops first. Retired files are removed, then a daemon-reload runs when anything changed.",
+    "Forced Metrics role removal (NativeNodeRoleRemovalInput): stop_units now comes from NodeRemovalResources::footprints()['units'], which includes orbit-zfs-pools.timer and .service. The files list includes the timer unit, service unit, script and samples file. In workflow-node-role-remove.yaml, units stop in phases 7 and 8, before files are removed in phase 9 and units reload in phase 10.",
+    "Node removal (workflow-operation-node-remove.yaml): phases 7 and 8 now stop the units in inputs.intent.footprints.units. NodeRemovalInput fills that list from footprints(observer: true), which puts orbit-agent.service first. The ZFS paths are added to footprints.files.",
+    "Regression tests: MetricsFleetCaptureTest checks the units and four paths for both the plain and observer footprints, plus the disabled units and absent files on the deselect path. NodeRoleRemoveAdmissionLockTest checks that stop_units and files for a forced Metrics removal contain the ZFS timer, service and four paths. Both would fail on 1d60ab0e75.",
+    "Evidence recall-outage-zfs-teardown-paired.json: run b7f07821 succeeded with php_vs_rust_parity true. The stock and candidate Gateway commits are both 4ee5c6df94, and the later commits change only tests, docs and evidence. Both owners succeeded on enable and disable with same_receipt and fences_released. Engine steps are 0 for stock-php and 64/55 for rust. Both report zfs_pool_alerts and zfs_collector_removed true. Leftovers and remaining outer/product fixtures are both 0. observe.php checks the timer is not enabled and not active, and that all four paths are absent (links included). The marker that turns this check on is set by nested/stage for scenario zfs.",
+    "Non-blocking: the only timing threshold the paired workflow asserts is terminal_ms > 0. No latency bound is checked.",
+    "Non-blocking follow-up: the node-remove forEach falls back to the old hard-coded four-unit list when footprints has no 'units' key. That compatibility branch goes against the quality bar. NodeRemovalInput now always sends 'units', so the fallback can be dropped.",
+    "Non-blocking: the ZFS teardown in the two Node-removal workflows is proven by capture-level Pest tests and the shape gate, not by a live run. The live paired evidence covers Metrics disable only."
+  ]
+}
