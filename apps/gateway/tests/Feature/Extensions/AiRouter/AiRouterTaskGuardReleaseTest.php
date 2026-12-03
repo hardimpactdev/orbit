@@ -194,11 +194,7 @@ it('reapplies installed forwarders whose routes changed even when the guard is c
     foreach ([$beast, $sabre, $shark] as $node) {
         $forwarder = $admit->execute($node, 'incusbr0', '10.253.0.1');
         if ($node->id !== $shark->id) {
-            $input = $forwarder->input;
-            $input['intent']['forwarder']['caddyfile'] = preg_replace(
-                '~\thandle /orbit/v1/github/token \{\n.*?\n\t\}\n~s', '', $input['intent']['forwarder']['caddyfile'],
-            );
-            $forwarder->forceFill(['input' => $input]);
+            guardReleaseWithoutGitHubRoute($forwarder);
         }
         guardReleaseEnd($forwarder);
     }
@@ -220,6 +216,45 @@ it('reapplies installed forwarders whose routes changed even when the guard is c
         ->and(GatewayRelease::query()->sole()->phases[AiRouterTaskGuardRelease::Phase]['status'])->toBe('current')
         ->and(Operation::query()->where('triggered_by', 'like', 'release:%')->count())->toBe(2);
 });
+
+it('reapplies later forwarders after a Node fails and alerts once the release has attempted them all', function (bool $beastSucceeds): void {
+    $sabre = guardReleaseForwarderNode('sabre');
+    $beast = guardReleaseNode('beast', '10.44.0.8');
+    guardReleaseRun(OperationStatus::Succeeded, null);
+    $admit = app(AdmitAiRouterModelForwarderAction::class);
+    foreach ([$sabre, $beast] as $node) {
+        guardReleaseEnd(guardReleaseWithoutGitHubRoute($admit->execute($node, 'incusbr0', '10.253.0.1')));
+    }
+
+    expect(guardReleasePass())->toBe(60);
+    $first = Operation::query()->where('triggered_by', 'like', 'release:%')->sole();
+    expect($first->target_id)->toBe($sabre->id);
+    $first->forceFill(['status' => OperationStatus::Failed, 'error_code' => 'ssh.unreachable', 'lock_key' => null, 'finished_at' => now()])->save();
+
+    expect(guardReleasePass())->toBe(60);
+    $phase = GatewayRelease::query()->sole()->phases[AiRouterTaskGuardRelease::Phase];
+    $second = Operation::query()->findOrFail($phase['operation_id']);
+    expect($phase)->toMatchArray(['status' => 'pending', 'failed_node_ids' => [$sabre->id]])
+        ->and($second->target_id)->toBe($beast->id)
+        ->and($second->input['intent']['forwarder']['caddyfile'])->toContain('handle /orbit/v1/github/token')
+        ->and($this->alerts->sent)->toBe([]);
+
+    if ($beastSucceeds) {
+        guardReleaseEnd($second);
+    } else {
+        $second->forceFill(['status' => OperationStatus::Failed, 'error_code' => 'ai_router.forwarder_failed', 'lock_key' => null, 'finished_at' => now()])->save();
+    }
+
+    expect(guardReleasePass())->toBeNull()
+        ->and(GatewayRelease::query()->sole()->phases[AiRouterTaskGuardRelease::Phase])->toMatchArray([
+            'status' => 'failed', 'operation_id' => $first->id, 'error_code' => 'ssh.unreachable',
+            'failed_node_ids' => $beastSucceeds ? [$sabre->id] : [$sabre->id, $beast->id],
+        ])
+        ->and(guardReleasePass())->toBeNull()
+        ->and(Operation::query()->where('triggered_by', 'like', 'release:%')->count())->toBe(2)
+        ->and(array_map(static fn (ReleaseAlert $alert): string => $alert->incident->key($alert->kind), $this->alerts->sent))
+        ->toBe(['release_follow_up_failed|release-phase:ai_router_guard|'.GuardReleaseCommit.'|ssh.unreachable']);
+})->with(['the next Node succeeds' => true, 'the next Node also fails' => false]);
 
 it('never brings back a guard that was taken off or never applied', function (?string $state): void {
     if ($state !== null) {
@@ -328,6 +363,17 @@ function guardReleaseUndigested(Operation $run): Operation
     $run->forceFill(['input' => [...$run->input, 'guard_digest' => null]])->save();
 
     return $run;
+}
+
+/** Records the forwarder Caddyfile from before the GitHub token route was added. */
+function guardReleaseWithoutGitHubRoute(Operation $run): Operation
+{
+    $input = $run->input;
+    $input['intent']['forwarder']['caddyfile'] = preg_replace(
+        '~\thandle /orbit/v1/github/token \{\n.*?\n\t\}\n~s', '', $input['intent']['forwarder']['caddyfile'],
+    );
+
+    return $run->forceFill(['input' => $input]);
 }
 
 /** An agent Node and an active Gateway, so a forwarder run can be admitted for the Node. */
