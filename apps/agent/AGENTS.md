@@ -17,6 +17,6 @@ scripts/check-crates test --locked
 cargo build --release --locked
 ```
 
-This moves to agent PR CI (musl delivery target) in a follow-up; until then build release locally only for agent changes, then clean per the ownership rule.
+This moves to agent PR CI (musl delivery target) in a follow-up; until then build release locally only for agent changes, then run the [Cargo ownership check](../../AGENTS.md#rust-builds-and-disk-use) from this directory (`apps/agent`) with the same Cargo configuration before cleaning release artifacts.
 
 Run `cargo test` as a normal user, not as root. The agent refuses to tail a log file that root owns, and one log stream test fails when root creates its fixture. CI additionally builds the static `x86_64-unknown-linux-musl` release target with `scripts/build-delivery`, which needs `musl-tools`. Orbit builds no Linux ARM agent. Commit `Cargo.lock` with dependency changes.

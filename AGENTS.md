@@ -24,11 +24,11 @@ Build and prove every feature end to end in one Orbit container, a task copy wit
 
 ## Rust builds and disk use
 
-Follow these practices wherever you build the Rust Gateway, including Nick's Mac, Beast, Sabre and Shark.
+Follow these practices wherever you build a Rust workspace in this repo, including Nick's Mac, Beast, Sabre and Shark.
 
 - Set `CARGO_BUILD_JOBS=2` for builds and tests. Keep a separate `target/` for each checkout or Instance so worktrees cannot reuse stale crates. Enable only the features you use. Build locally with `--release` only when the task needs a release binary.
-- On Beast, Sabre and Shark, migration agents clean their Orbit Instance's `target/` when their branch or Instance is finished. Before teardown or cleanup after `rustup update`, run `cargo metadata --no-deps --format-version 1` from the Gateway crate. Its `target_directory` and `build_directory` include environment and Cargo config overrides.
-- Use `cargo clean --workspace` or `cargo clean --release` only if both directories belong exclusively to the checkout or Instance being cleaned up. If either is shared, remove only checkout-owned output, such as the checkout's own `target/`. Leave shared caches to their owner.
+- On Beast, Sabre and Shark, migration agents clean their Orbit Instance's `target/` when their branch or Instance is finished. Before any Cargo cleanup (teardown, local release-build cleanup, or cleanup after `rustup update`), run `cargo metadata --no-deps --format-version 1` from the same workspace directory and with the same Cargo configuration (environment and `--config` flags) as the cleanup command. Its `target_directory` and `build_directory` include environment and Cargo config overrides for that workspace.
+- Run `cargo clean --workspace` or `cargo clean --release` from that same directory and configuration only if both reported directories belong exclusively to the checkout or Instance being cleaned up. If either is shared, remove only checkout-owned output, such as that workspace's own `target/`. Leave shared caches to their owner.
 - After `rustup update`, uninstall unused toolchains with `rustup toolchain uninstall <toolchain>`. See [Managing Cargo build artifacts and disk space](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space).
 
 ## Quality bar
