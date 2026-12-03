@@ -16,6 +16,8 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Orbit\Extensions\AiRouter\Actions\AdmitAiRouterTaskGuardAction;
 use Orbit\Extensions\AiRouter\Domain\AiRouterSecrets;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
+use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuardProjection;
+use Symfony\Component\Yaml\Yaml;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -184,4 +186,35 @@ it('refuses a guard API call that is not a boolean removal, from a caller withou
     $call($caller, [])->assertStatus(409)->assertJsonPath('error.code', 'extension.disabled');
 
     expect(Operation::query()->count())->toBe(0);
+});
+
+it('installs the same task guard service as the stock apply phase', function (): void {
+    $play = Yaml::parseFile(base_path('../../swamp/ansible/ai-router-task-guard.yml'));
+    $phase = collect($play)->firstWhere('name', 'Apply the guard');
+    $step = collect($phase['tasks'])->firstWhere('name', 'Write the unit');
+    $stock = str_replace('{{ guard }}', '/etc/orbit/ai-router-guard', $step['ansible.builtin.copy']['content']);
+
+    expect(file_get_contents(base_path('extensions/ai-router/resources/task-guard.service')))->toBe($stock);
+});
+
+it('projects the Rust guard receipt through the stock result and releases its fence', function (): void {
+    guardRouter();
+    $operation = app(AdmitAiRouterTaskGuardAction::class)->execute(triggeredBy: 'test');
+    $now = now()->getTimestampMs();
+    $operation->forceFill(['state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => [
+            'owner' => 'rust',
+            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key],
+            'started_ms' => $now,
+            'finished_ms' => $now + 10,
+            'receipt_outcome' => ['status' => 'succeeded', 'timed_out' => false],
+        ],
+    ]])->save();
+
+    app(AiRouterTaskGuardProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['origin' => 'http://10.44.0.3:8318'])
+        ->and($operation->lock_key)->toBeNull();
 });

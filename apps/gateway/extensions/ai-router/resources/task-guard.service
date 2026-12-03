@@ -1,0 +1,35 @@
+[Unit]
+Description=Orbit ai-router task VM guard
+After=network-online.target wg-quick@orbit.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=task.key:/etc/orbit/ai-router-guard/task.key
+LoadCredential=anchor.key:/etc/orbit/ai-router-guard/anchor.key
+ExecStart=/usr/bin/caddy run --adapter caddyfile --config /etc/orbit/ai-router-guard/Caddyfile
+Restart=always
+RestartSec=2
+StateDirectory=orbit-ai-router-guard
+Environment=XDG_DATA_HOME=/var/lib/orbit-ai-router-guard XDG_CONFIG_HOME=/var/lib/orbit-ai-router-guard
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

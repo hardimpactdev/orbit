@@ -6,11 +6,13 @@ namespace Orbit\Extensions\AiRouter\Actions;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
+use Orbit\Extensions\AiRouter\Domain\RustAiRouterTaskGuardAdmission;
 
 /**
  * Records the intent of the task VM guard on the router's Node (docs/cli/ai-router/task-guard.mmd): its Caddyfile, its UFW rules and
@@ -30,9 +32,8 @@ final readonly class AdmitAiRouterTaskGuardAction
             $this->state->assertEnabled();
         }
         $node = $this->guard->node() ?? throw new ResourceOperationException('ai_router.disabled', 'The ai-router has no Node.', 409);
-        $secrets = $this->guard->executionSecrets($node);
 
-        return DB::transaction(fn (): Operation => $this->admit($node, $remove, $secrets, $triggeredBy, $requestId));
+        return DB::transaction(fn (): Operation => $this->admit($node, $remove, null, $triggeredBy, $requestId));
     }
 
     /**
@@ -68,16 +69,22 @@ final readonly class AdmitAiRouterTaskGuardAction
         return ['status' => $this->guard->appliedDigest($node) === $digest ? 'current' : 'pending', 'digest' => $digest];
     }
 
-    /** @param array<string, mixed> $secrets */
-    private function admit(Node $node, bool $remove, array $secrets, ?string $triggeredBy, ?string $requestId): Operation
+    /** @param array<string, mixed>|null $secrets */
+    private function admit(Node $node, bool $remove, ?array $secrets, ?string $triggeredBy, ?string $requestId): Operation
     {
         $intent = $this->guard->intent($node, $this->guard->forwarders($node), $remove);
 
-        return $this->start->execute('ai_router.task_guard', 'node', $node->id, $node->id, [
+        $plan = $secrets === null ? app(RustAiRouterTaskGuardAdmission::class)->plan($node, $intent, $remove) : null;
+        $operation = $this->start->execute(RustAiRouterTaskGuardAdmission::Kind, 'node', $node->id, $node->id, [
             'intent' => $intent,
-            'execution_secrets' => $secrets,
+            ...($plan === null ? ['execution_secrets' => $secrets ?? $this->guard->executionSecrets($node)] : []),
             // The Gateway keeps it; Swamp gets the intent and the secrets only.
             'guard_digest' => $this->guard->digest($intent),
-        ], $triggeredBy, $requestId, lockKey: $this->guard->lock($node));
+        ], $triggeredBy, $requestId, lockKey: $this->guard->lock($node), start: $plan === null);
+        if ($plan !== null) {
+            app(RustReceiptPlan::class)->bindAcrossNodes($operation, $plan['steps'], [$plan['witness']]);
+        }
+
+        return $operation;
     }
 }

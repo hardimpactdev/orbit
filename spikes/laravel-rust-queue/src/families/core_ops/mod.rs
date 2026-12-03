@@ -99,7 +99,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
     super::EngineHandler {
-        supports: |kind| kind == "analytics.update",
+        supports: |kind| matches!(kind, "analytics.update" | "ai_router.task_guard"),
         advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
         on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
     },
