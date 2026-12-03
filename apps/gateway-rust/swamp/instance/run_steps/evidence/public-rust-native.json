@@ -1,0 +1,58 @@
+{
+  "scenario_id": "empty-project-setup",
+  "run_id": "11d88935-a739-49b9-aa56-1ddff3acf2be",
+  "php_build": "9e5789bbab7728b5e884551da9e485aeb9518ac6",
+  "owner": "rust",
+  "rust_source": "9e5789bbab7728b5e884551da9e485aeb9518ac6",
+  "rust_binary_sha256": "615ebb7f2e3ac4f0ad9b3e702887bec4f373980d4a17dfbe838a4a08ef3d3695",
+  "status": "succeeded",
+  "steps": {
+    "empty-setup": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "b5e8cfa9-59ca-4c67-b63b-6f8443a6c545",
+  "http_status": 202,
+  "result": {
+    "instance_id": 1,
+    "outcome": "succeeded",
+    "no_op": false
+  },
+  "accepted_to_terminal_ms": 6010,
+  "checks": {
+    "public_identity_and_status": true,
+    "public_result_matches": true,
+    "setup_state_cleared": true,
+    "checkout_unchanged": true,
+    "no_machine_steps": true,
+    "setup_steps_match": true,
+    "owner_matches": true,
+    "mcp_replays_same_operation": true,
+    "request_id_unknown": true,
+    "unknown_error": true,
+    "request_id_inactive": true,
+    "inactive_error": true,
+    "request_id_no_access": true,
+    "no_access_error": true,
+    "request_id_invalid": true,
+    "invalid_error": true,
+    "request_id_outage": true,
+    "outage_error": true,
+    "request_id_rollback": true,
+    "php_switchback_replays_same_operation": true,
+    "one_activity_per_request": true,
+    "rust_served_http_and_mcp": true,
+    "owner_bound_at_public_admission": true
+  },
+  "leftovers": 0
+}
