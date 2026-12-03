@@ -879,6 +879,27 @@ fn validate_app(
     Ok(())
 }
 
+fn random_alphanumeric(length: usize) -> laravel::Result<String> {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut output = String::with_capacity(length);
+    while output.len() < length {
+        let mut bytes = [0; 40];
+        getrandom::fill(&mut bytes).map_err(|_| inconsistent())?;
+        output.extend(
+            bytes
+                .into_iter()
+                .filter(|byte| *byte < 248)
+                .map(|byte| ALPHABET[usize::from(byte % 62)] as char)
+                .take(length - output.len()),
+        );
+    }
+    Ok(output)
+}
+
+fn seal_credential() -> laravel::Result<String> {
+    laravel::crypt::encrypt_string(&random_alphanumeric(40)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,25 +925,4 @@ mod tests {
             assert!(!error.to_string().contains("private-material"));
         }
     }
-}
-
-fn random_alphanumeric(length: usize) -> laravel::Result<String> {
-    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut output = String::with_capacity(length);
-    while output.len() < length {
-        let mut bytes = [0; 40];
-        getrandom::fill(&mut bytes).map_err(|_| inconsistent())?;
-        output.extend(
-            bytes
-                .into_iter()
-                .filter(|byte| *byte < 248)
-                .map(|byte| ALPHABET[usize::from(byte % 62)] as char)
-                .take(length - output.len()),
-        );
-    }
-    Ok(output)
-}
-
-fn seal_credential() -> laravel::Result<String> {
-    laravel::crypt::encrypt_string(&random_alphanumeric(40)?)
 }

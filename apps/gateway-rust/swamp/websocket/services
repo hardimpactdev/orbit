@@ -26,6 +26,8 @@ case $action in
         printf 'http: 127.0.0.1:18222\n' >>"$dir/nats.conf"
         launch nats "$bundle/nats-server" -c "$dir/nats.conf"
         timeout 12 bash -c 'until curl -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done'
+        launch consumer php artisan orbit:engine-consume
+        timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
         if [[ $backend == rust ]]; then
             export ORBIT_RUST_FAMILIES=websocket ORBIT_RUST_SOCKET="$dir/ws.sock" ORBIT_RUST_ENGINE_SOCKET="$dir/engine.sock"
             export SPIKE_NATIVE_DB="$dir/native.sqlite" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET"
@@ -42,7 +44,6 @@ case $action in
             launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_LISTEN_SOCKET ]]; do sleep .1; done' || { tail -n 8 "$dir/rust.log"; exit 1; }
         fi
-        launch consumer php artisan orbit:engine-consume
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
             -addext 'subjectAltName=DNS:gateway.orbit,DNS:reverb.orbit' -keyout "$dir/ca/key" -out "$dir/ca/root.pem" 2>/dev/null
         cat >"$dir/Gatewayfile" <<CADDY
@@ -70,7 +71,6 @@ clear_env=no
 FPM
         launch fpm /usr/sbin/php-fpm8.5 -F -y "$dir/fpm.conf"
         launch gateway-caddy /usr/bin/caddy run --config "$dir/Gatewayfile" --adapter caddyfile
-        timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
         ;;
     reverb)
         cd "$bundle/reverb"
