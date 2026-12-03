@@ -47,6 +47,7 @@ use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\TestOrbitHome;
+use Tests\Support\TimeBudget;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -1167,6 +1168,10 @@ it('projects explicit branch result additions and keeps failed Instances for ret
 })->with([['new', 'release'], ['existing', null]]);
 
 it('serializes two simultaneous explicit branch admissions before reserving an Instance', function (): void {
+    // Two forked admissions boot and race: about 1.3 s idle, several seconds on a loaded CI host. Both readiness waits share one
+    // deadline 10 s from here, leaving the rest of the 15 s budget for the admissions and the assertions.
+    TimeBudget::seconds(15);
+    $deadline = hrtime(true) / 1e9 + 10;
     $default = threadDefault($this->beast, 'tool');
     $database = tempnam(sys_get_temp_dir(), 'branch-race-');
     $copy = new PDO('sqlite:'.$database);
@@ -1210,8 +1215,8 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
                         }
                     }
                     $socket = $pairs[$index][1];
-                    // The barrier waits for the other admission to boot and read: a loaded host delays that by seconds, not by the 1 s of an idle one.
-                    stream_set_timeout($socket, 4);
+                    // The barrier waits for the other admission to boot and read, up to the shared deadline.
+                    stream_set_timeout($socket, max(1, (int) ceil($deadline - hrtime(true) / 1e9)));
                     config(['database.connections.sqlite.database' => $database]);
                     DB::purge('sqlite');
                     // Both reads see an unoccupied target before either create takes the writer lock.
@@ -1240,7 +1245,7 @@ it('serializes two simultaneous explicit branch admissions before reserving an I
         }
         foreach ($pairs as $pair) {
             fclose($pair[1]);
-            stream_set_timeout($pair[0], 4);
+            stream_set_timeout($pair[0], max(1, (int) ceil($deadline - hrtime(true) / 1e9)));
             expect(fread($pair[0], 1))->toBe('R');
         }
         foreach ($pairs as $pair) {
