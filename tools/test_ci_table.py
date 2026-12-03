@@ -30,7 +30,7 @@ class CheckTableTest(unittest.TestCase):
                 self.assertIsInstance(check['cost'], int)
                 self.assertGreater(check['cost'], 0)
                 self.assertLessEqual(check['cost'], check['ceiling'])
-                expected = {'docs': 900, 'gateway-tests': 180, 'gateway-real-clients': 240,
+                expected = {'docs': 300, 'gateway-tests': 180, 'gateway-real-clients': 240,
                             'cli-tests': 240, 'agent': 240, 'web': 240}
                 self.assertEqual(expected.get(name, 120), check['ceiling'])
         for root in self.table['roots'].values():
@@ -40,7 +40,7 @@ class CheckTableTest(unittest.TestCase):
     def test_docs_contract_selection_has_a_budget_for_the_full_suite(self):
         docs = self.table['check']['docs']
         self.assertTrue({'apps/docs/**', 'docs/**', 'bin/check-*'} <= set(docs['inputs']))
-        self.assertEqual((720, 900), (docs['cost'], docs['ceiling']))
+        self.assertEqual((180, 300), (docs['cost'], docs['ceiling']))
 
     def test_every_input_that_names_one_file_names_a_tracked_file(self):
         inputs = [self.table['all-checks'], self.table['ignored'],
@@ -167,7 +167,7 @@ def budget_errors(workflows, checks, fixture_budget):
             elif type(limit) is not int:
                 reject(label, 'timeout-minutes must be an integer')
             else:
-                cap = 15 if label == 'docs' else 4
+                cap = 5 if label == 'docs' else 4
                 if label not in UNGATED_LIMITS and limit > cap:
                     reject(label, f'timeout-minutes exceeds {cap} minutes')
                 if expected is not None and limit != expected:
@@ -196,7 +196,7 @@ class CiBudgetTest(unittest.TestCase):
     def test_budget_rejects_missing_excessive_and_different_timeouts_in_both_workflow_levels(self):
         for file, job, label in (('ci.yml', 'docs', 'docs'), ('ci.yml', 'fixtures', 'fixtures'), ('orbit-cli-binary.yml', 'build', 'cli/build'),
                                  ('swamp-shape.yml', 'tests', 'swamp/tests')):
-            cap = 15 if label == 'docs' else 4
+            cap = 5 if label == 'docs' else 4
             for limit, rule in ((None, 'missing timeout'), (cap + 1, f'exceeds {cap}'), (2 if label == 'docs' else 3, 'must equal ceiling')):
                 with self.subTest(job=label, timeout=limit):
                     changed = copy.deepcopy(self.workflows)

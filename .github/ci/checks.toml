@@ -266,10 +266,10 @@ inputs = [
   ".github/workflows/docs-site.yml",
   "!bin/docs-openapi",
 ]
-# Hosted setup took about 90s. The integration diff took nearly five minutes
-# to scan locally, in addition to the index checks and the complete Docs Pest suite.
-cost = 720
-ceiling = 900
+# Hosted setup took about 90s. With the split coverage glob, local index and
+# lint took 9s, impact took 3s, and Docs Pest took 67s.
+cost = 180
+ceiling = 300
 
 [check.api-reference]
 inputs = [

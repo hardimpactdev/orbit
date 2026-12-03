@@ -14,7 +14,7 @@ class DocsTestsPolicyTest(unittest.TestCase):
         self.assertEqual('changes', JOB['needs'])
         self.assertIn("toJSON(fromJSON(needs.changes.outputs.jobs)['docs']) != 'false'", JOB['if'])
         self.assertEqual('ubuntu-26.04', JOB['runs-on'])
-        self.assertEqual(15, JOB['timeout-minutes'])
+        self.assertEqual(5, JOB['timeout-minutes'])
         self.assertNotIn('continue-on-error', JOB)
         steps = JOB['steps']
         install = next(i for i, step in enumerate(steps) if step.get('name') == 'Install Docs dependencies')
