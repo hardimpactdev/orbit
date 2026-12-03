@@ -72,7 +72,7 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if ($family === 'route' && $route->named('route:target:set')) {
+        if ($family === 'route') {
             return app(HandleOperationIdempotency::class)->handle($request, fn (Request $request): Response => $this->forward($request, $family, $socket));
         }
 

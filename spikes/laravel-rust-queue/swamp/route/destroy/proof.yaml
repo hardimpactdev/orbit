@@ -52,14 +52,27 @@ jobs:
             tar -C "$dir/published" -cf - . | fx target -- bash -c "$(cat "$BUNDLE/route/publish-prior")"
             before=$(site secondary.parity.test)
             sibling_before=$(site sibling.parity.test)
-            response=$(request -w '\n%{http_code}' -X DELETE -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
-              -d '{}' "$url/routes/2")
+            submit() {
+              request -w '\n%{http_code}' -X DELETE -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
+                -d '{}' "$url/routes/2"
+            }
+            response=$(submit)
             status=$(tail -n1 <<<"$response")
             test "$status" = 202 || { jq -c '{status: $status, error: .error.code}' --arg status "$status" <<<"$(sed '$d' <<<"$response")"; exit 1; }
             admitted=$(sed '$d' <<<"$response")
             id=$(jq -er '.data.id' <<<"$admitted")
             [[ $id =~ ^[0-9]+$ ]]
             admission=$(jq -c --argjson status "$status" '[$status,.data.status,.data.kind]' <<<"$admitted")
+            assert_replay() {
+              local response expected=$1
+              response=$(submit)
+              test "$(tail -n1 <<<"$response")" = 202
+              sed '$d' <<<"$response" | jq -e --argjson id "$id" --arg expected "$expected" '
+                .data.id == $id and
+                (if $expected == "open" then (.data.status | IN("queued","running")) else .data.status == "succeeded" end)
+              ' >/dev/null
+            }
+            assert_replay open
             deadline=$((SECONDS + 120))
             while (( SECONDS < deadline )); do
               show=$(request "$url/operations/$id")
@@ -70,8 +83,9 @@ jobs:
             if [[ $owner != "$BACKEND" ]]; then echo "engine owner: ${owner:-unbound}" >&2; exit 1; fi
             terminal=$(jq -c '.data | {kind,status,result,error_code}' <<<"$show")
             if ! jq -e '.status == "succeeded"' <<<"$terminal" >/dev/null; then
-              sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code,substr(error_detail,1,160) FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
+              sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
             fi
+            assert_replay terminal
             after=$(site secondary.parity.test)
             sibling_after=$(site sibling.parity.test)
             catalog=$(sqlite3 -cmd '.timeout 5000' -json "$db" 'SELECT domain, publication, status FROM routes ORDER BY domain')
