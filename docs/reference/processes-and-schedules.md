@@ -8,6 +8,7 @@ covers:
   - apps/gateway/{app/Infrastructure/Processes/{RemoteProcessRuntimeManager,SystemdProcessRenderer,DockerProcessRenderer,NativeProcessAdmissionLock,NativeProcessRuntimeLease,SshProcessUserResolver,ContainerProcessInspection}.php,resources/processes/container-process-read.py}
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
   - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
+  - apps/gateway/app/Console/Commands/EngineProcessRemovalGuardCommand.php
   - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
   - apps/gateway-rust/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
@@ -27,6 +28,12 @@ Each Process belongs to either an Instance or a Node:
 Instance transfer captures the Process batch for both placements. It checks the recorded source and prospective destination against the frozen batch before rendering the destination service definition. The source and destination retain the same Process IDs. [Instance transfer](/reference/instance-transfer)
 
 `process:create` and `process:list` take one owner (`--instance`, `--node`, or `--project` for a definition). Update, start, stop, restart, logs, and destroy take the Process ID.
+
+### Process removal guards
+
+Core features and extensions can register a removal guard for Processes they own. Destroy checks those guards before recording an Operation. For example, an enabled AI Router protects its collector Process until AI Router is disabled.
+
+The private Gateway command `orbit:engine-process-removal-guard` evaluates the same installed guards for a Process ID. It returns an allow decision or the HTTP denial status and body. It does not record an Activity or start an Operation.
 
 ### Node account
 
