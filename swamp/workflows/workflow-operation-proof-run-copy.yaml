@@ -87,7 +87,7 @@ jobs:
       behaviorName: '${{ ("proof-copy-checkout-" + string(inputs.intent.checkout.container.instance_id)).split(".").join("-") }}'
       methodName: execute
       inputs:
-        run: timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags proof_checkout "$ORBIT_ANSIBLE/instance-container.yml"
+        run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags proof_checkout "$ORBIT_ANSIBLE/instance-container.yml"
         env:
           ANSIBLE_DISPLAY_FAILED_STDERR: '1'
           ANSIBLE_FORCE_COLOR: '0'

@@ -547,6 +547,20 @@ Task copies start from the clean default seed commit with no leftover untracked 
 
 Each task copy receives `ORBIT_COPY_KEY` and `ORBIT_COPY_API` so it can call the three exact [Orbit copy routes](/reference/ai-router#orbit-routes-for-task-copies) on the model forwarder (`/orbit/v1/copy/{whoami,pull-request,handoff}`).
 
+### When a play cannot say why it ended
+
+Each run of `instance-container.yml` writes `result.json` in its run folder, and the Gateway reads the failure's code and detail from it. The play's own `rescue` writes it for a failed task. An unreachable Node is no failed task: nothing rescues it, Ansible ends with exit 4, and a swamp step that exits nonzero keeps no output. Before this was handled, the Gateway could say only that the result could not be read.
+
+Every Swamp step that runs the play now runs it through `files/play_record.py`, shipped with the playbooks (`python -I play_record.py -- timeout N ansible-playbook ...`). The command's output and exit code pass through unchanged. After a nonzero exit that left no `result.json` written during the run, it writes one.
+
+For exit 4 the code is `instance.host_unavailable` and the detail names the host, the last task and Ansible's own message, such as an SSH banner timeout. For the `timeout` exit 124 it names the last task and the time limit, and for any other exit the failed task's message.
+
+An earlier step's other fields, such as the phases that passed, stay. It writes nothing for another play or without `ORBIT_RUN`, and Ansible itself hides the output of a task with `no_log`. The Gateway redacts the detail again before it records it.
+
+A loaded Node can take longer than Ansible's default of 10 seconds to open an SSH session, which ended a deployment with exit 4. The shipped `ansible.cfg` sets `timeout = 25`, the SSH connect timeout. It stays below 30 seconds, the shortest `timeout` of a step that runs a play, so a Node that does not answer is reported before the step's bound kills the run. The seven play steps of a deployment set `ANSIBLE_TIMEOUT` to 60. Ansible's SSH `retries` stay off: they run a command again when SSH exits 255, which is wrong for a command that is not safe to repeat.
+
+A callback plugin would see more, but a plugin folder in the playbook bundle is code that the converge digest and the phase bundles cannot follow, and they refuse it.
+
 ## Sleep and wake
 
 Idle development containers sleep by freezing and reclaiming memory to swap (via either the [Rust executor](/reference/executor#rust-sleep-and-discard) when signed power is enabled or the [Python power helper](/reference/prepared-restore)).

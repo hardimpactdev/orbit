@@ -88,7 +88,7 @@ jobs:
           behaviorName: '${{ "im-node-runtime-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 150 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags node-runtime "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 150 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags node-runtime "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               <<: *phase
               ORBIT_PROCESS_ENVIRONMENTS: '${{ vault.get(inputs.execution_secrets.process_environments.vault, inputs.execution_secrets.process_environments.key) }}'
@@ -117,7 +117,7 @@ jobs:
           behaviorName: '${{ "im-workspace-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags workspace "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags workspace "$ORBIT_ANSIBLE/instance-container.yml"
             env: *phase
       # Copy the files: every file that differs from the commit, every untracked and every ignored file, .env among them; the
       # T3 proxy device of a non-default Instance.
@@ -160,7 +160,7 @@ jobs:
           behaviorName: '${{ "im-agent-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags agent "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags agent "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               <<: *phase
               ORBIT_MODEL_ENVIRONMENT: '${{ vault.get(inputs.execution_secrets.model_environment.vault, inputs.execution_secrets.model_environment.key) }}'
@@ -178,7 +178,7 @@ jobs:
           behaviorName: '${{ "im-processes-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags processes "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags processes "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               <<: *phase
               ORBIT_PROCESS_ENVIRONMENTS: '${{ vault.get(inputs.execution_secrets.process_environments.vault, inputs.execution_secrets.process_environments.key) }}'
@@ -194,7 +194,7 @@ jobs:
           behaviorName: '${{ "im-seed-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags seed "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags seed "$ORBIT_ANSIBLE/instance-container.yml"
             env: *phase
       # T3: a non-default Instance's T3 starts for the first time, with its own identity, and the workspace becomes its project.
       - name: t3
@@ -208,7 +208,7 @@ jobs:
           behaviorName: '${{ "im-t3-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags t3 "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags t3 "$ORBIT_ANSIBLE/instance-container.yml"
             env: *phase
       # Register (docs/reference/development-containers.md#t3-registration-and-pairing): `agent` issues the Gateway's and Swamp's sessions; the reply waits
       # in the run folder for the next step, which never lets a session into the run's outputs.
@@ -223,7 +223,7 @@ jobs:
           behaviorName: '${{ "im-register-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 60 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags register "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 60 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags register "$ORBIT_ANSIBLE/instance-container.yml"
             env: *phase
       - name: t3-register
         labels: {role: swamp}
