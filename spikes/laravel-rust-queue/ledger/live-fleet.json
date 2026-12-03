@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:51:29Z",
+  "updated_at": "2026-12-03T05:52:27Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 126,
-    "proven_operations": 123,
-    "passed_swamp_baselines": 126,
+    "implemented_operations": 127,
+    "proven_operations": 124,
+    "passed_swamp_baselines": 127,
     "active_instances": 1,
     "running_subagents": 0,
     "in_progress_families_count": 1,
-    "in_progress_operations_count": 3,
+    "in_progress_operations_count": 2,
     "reviewed_families_approved": 25
   },
   "instances": [
@@ -93,14 +93,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "d67389ad1e",
+      "head_sha": "46b4b7b8a4",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "instance"
       ],
@@ -230,18 +230,11 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:51:29Z"
+      "updated_at": "2026-12-03T05:52:27Z"
     }
   },
   "in_progress_operations": {
     "instance.complete": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
-    },
-    "instance.finalize": {
       "instance": "mig-instance-shark",
       "family": "instance",
       "branch": "migration/instance",

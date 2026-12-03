@@ -1,0 +1,42 @@
+id: 117109b9-21f1-435f-8268-c5fcab758da2
+name: instance-finalize-reservation
+version: 1
+description: Verify the selected Gateway owner finalizes a real Conn reservation and preserves its guest, commit, and live session.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-f0-9]{24}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: finalization
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "finalize-reservation-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-worker-"$FIXTURE"/finalize-observe "$FIXTURE"'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"owner":"' + inputs.owner + '"') &&
+        steps.observe.outputs.stdout.contains('"guard_applied":true') &&
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"reservation_links_operation":true') &&
+        steps.observe.outputs.stdout.contains('"same_guest":true') &&
+        steps.observe.outputs.stdout.contains('"same_commit":true') &&
+        steps.observe.outputs.stdout.contains('"final_branch":true') &&
+        steps.observe.outputs.stdout.contains('"guest_name_files_match":true') &&
+        steps.observe.outputs.stdout.contains('"label_live_reloaded":true') &&
+        steps.observe.outputs.stdout.contains('"original_session_live":true') &&
+        steps.observe.outputs.stdout.contains('"completion_ready":true')
+      message: Finalize must settle through the selected owner and preserve the original Conn session.
+      severity: high
