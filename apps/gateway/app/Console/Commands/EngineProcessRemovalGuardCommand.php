@@ -43,7 +43,7 @@ final class EngineProcessRemovalGuardCommand extends Command
         $this->line(json_encode([
             'allowed' => false,
             'status' => $response->getStatusCode(),
-            'body' => $response->getData(assoc: true),
+            'body' => $response->getData(),
         ], JSON_THROW_ON_ERROR));
 
         return self::SUCCESS;
