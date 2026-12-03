@@ -31,16 +31,29 @@ mkdir -p "$fixture/tmp"
 tar -xf "$bundle/source.tar" -C "$fixture"
 suite=ProjectRustProviderTest
 pest_groups=()
+worker_env=()
 if [[ "$mode" == forge ]]; then
   suite=ProjectForgePairTest
   pest_groups=(--group=project-forge-pair)
   export PATH="$bundle:$PATH"
-  export DENO_DIR="${DENO_DIR:-$HOME/.cache/deno}"
+  export DENO_DIR="$bundle/deno-cache"
   cp "$bundle/forge-fixture.py" "$fixture/"
   cp "$bundle/forge-captures.ts" "$fixture/swamp/"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.github.com \
-    -addext subjectAltName=DNS:api.github.com -keyout "$fixture/forge.key" -out "$fixture/forge.crt" >/dev/null 2>&1
+  install -D -m 600 "$bundle/mcp-tools.json" "$fixture/apps/gateway/resources/mcp/tools.json"
+  # Both clients verify the same CA-signed leaf through the fixture proxy.
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Orbit-Project-Proof-CA \
+    -addext basicConstraints=critical,CA:TRUE -keyout "$fixture/ca.key" -out "$fixture/ca.crt" >/dev/null 2>&1
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=api.github.com \
+    -keyout "$fixture/forge.key" -out "$fixture/forge.csr" >/dev/null 2>&1
+  printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'subjectAltName=DNS:api.github.com' \
+    'extendedKeyUsage=serverAuth' > "$fixture/forge.ext"
+  openssl x509 -req -days 1 -in "$fixture/forge.csr" -CA "$fixture/ca.crt" -CAkey "$fixture/ca.key" \
+    -CAcreateserial -extfile "$fixture/forge.ext" -out "$fixture/forge.crt" >/dev/null 2>&1
   export PROJECT_PROOF_FORGE="$fixture"
+  export PROJECT_PROOF_FORGE_PORT
+  PROJECT_PROOF_FORGE_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  export APP_KEY="base64:$(openssl rand -base64 32)"
+  worker_env=("HTTPS_PROXY=http://127.0.0.1:$PROJECT_PROOF_FORGE_PORT" "SSL_CERT_FILE=$fixture/ca.crt")
 elif [[ "$mode" == routine ]]; then
   suite=ProjectRustRoutineTest
   export DENO_DIR="$bundle/deno-cache"
@@ -80,7 +93,7 @@ php artisan migrate --force > "$fixture/migrate.log" 2>&1 ||
 php -r 'require "vendor/autoload.php"; $nats = new Basis\Nats\Client(new Basis\Nats\Configuration(
   host: "127.0.0.1", port: (int) $argv[1], nkey: trim(file_get_contents($argv[2])), reconnect: false, timeout: 2));
   $nats->api("STREAM.CREATE.ENGINE", ["name" => "ENGINE", "subjects" => ["orbit.engine.>"], "storage" => "file"]);' "${nats_url##*:}" "$seed"
-ORBIT_RUST_ENGINE_SOCKET="$socket" SPIKE_NATIVE_DB="$fixture/native.sqlite" \
+env "${worker_env[@]}" ORBIT_RUST_ENGINE_SOCKET="$socket" SPIKE_NATIVE_DB="$fixture/native.sqlite" \
   "$bundle/rust-gateway" engine:worker > "$fixture/worker.log" 2>&1 &
 worker=$!
 for (( attempt=0; attempt<100; attempt++ )); do
@@ -91,7 +104,7 @@ done
 [[ -S "$socket" ]] || { printf 'rust_worker=failed\n'; exit 1; }
 public_socket="$fixture/public.sock"
 env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$public_socket" \
-  ORBIT_RUST_ENGINE_SOCKET="$socket" ORBIT_ENGINE_KINDS=project.detect,project.routine \
+  ORBIT_RUST_ENGINE_SOCKET="$socket" ORBIT_ENGINE_KINDS=project.detect,project.routine,project.pr_merge \
   SPIKE_NATIVE_DB="$fixture/public.sqlite" "$bundle/rust-gateway" serve > "$fixture/listener.log" 2>&1 &
 listener=$!
 for (( attempt=0; attempt<100; attempt++ )); do
@@ -105,6 +118,8 @@ if ! timeout -k 5s 100s env -i HOME="$fixture" PATH="$PATH" TMPDIR="$fixture/tmp
   PROJECT_PROOF_WORKER_SOCKET="$socket" PROJECT_PROOF_PUBLIC_SOCKET="$public_socket" PROJECT_PROOF_STOCK_CAPTURE="$fixture/routine.json" \
   PROJECT_PROOF_NATS_PORT="${nats_url##*:}" PROJECT_PROOF_NATS_SEED_FILE="$seed" \
   ${PROJECT_PROOF_FORGE:+PROJECT_PROOF_FORGE=$PROJECT_PROOF_FORGE} \
+  ${PROJECT_PROOF_FORGE_PORT:+PROJECT_PROOF_FORGE_PORT=$PROJECT_PROOF_FORGE_PORT} \
+  ${APP_KEY:+APP_KEY=$APP_KEY} \
   ${DENO_DIR:+DENO_DIR=$DENO_DIR} \
   php vendor/bin/pest --colors=never --no-progress --default-time-limit 60 \
   "${pest_groups[@]}" \

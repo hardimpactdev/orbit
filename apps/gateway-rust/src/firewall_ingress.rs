@@ -217,7 +217,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
-            ("/api/v1/projects/", &["maintenance/inspect", "maintenance/routine"][..]),
+            ("/api/v1/projects/", &["maintenance/inspect", "maintenance/routine", "pr-merge"][..]),
         ]
         .iter()
         .any(|(prefix, actions)| {
