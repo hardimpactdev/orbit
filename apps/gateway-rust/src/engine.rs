@@ -1818,9 +1818,12 @@ async fn reconcile_graph_runs() -> laravel::Result<()> {
          and (kind in ('route.create','route.update','route.destroy',?,?)
               or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable')
               or (kind = 'analytics.update' and json_extract(state,'$.engine.receipt_plan.kind') = kind)
-              or (kind = 'metrics.credentials_reset' and json_extract(state,'$.engine.local_plan') = kind))
+              or (kind = 'metrics.credentials_reset' and json_extract(state,'$.engine.local_plan') = kind)
+              or (json_extract(state,'$.engine.plan')=? and json_type(state,'$.engine.admitted_ms')='integer'))
          and updated_at <= datetime('now','-5 seconds')",
-    ).bind(route_caddy::KIND).bind(route_target_set::KIND).select_as::<Run>().await?;
+    ).bind(route_caddy::KIND).bind(route_target_set::KIND)
+        .bind(crate::families::instance_fleet::instance_destroy::PLAN)
+        .select_as::<Run>().await?;
     for run in runs {
         if run.kind == "metrics.credentials_reset" {
             let id = run.id;

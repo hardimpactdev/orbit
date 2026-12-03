@@ -710,7 +710,8 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             };
             let mut state = engine::state_of(&row);
-            if row.status != "running" || !state["engine"]["finished_ms"].is_null() {
+            let pending = row.status == "queued" && state["engine"]["start_pending"] == true;
+            if (!pending && row.status != "running") || !state["engine"]["finished_ms"].is_null() {
                 return Ok(());
             }
 
@@ -723,6 +724,21 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Err(engine::fail("engine.instance_plan_mismatch"));
             }
             let now = engine::now_ms();
+            if pending {
+                state["engine"]["started_ms"] = json!(now);
+                state["engine"]["start_pending"] = json!(false);
+                let timestamp = json!(engine::now());
+                engine::change(
+                    &mut tx,
+                    id,
+                    false,
+                    "status='running', started_at=?, dispatched_at=?, state=?",
+                    vec![timestamp.clone(), timestamp, state.clone()],
+                )
+                .await?;
+                tx.commit().await?;
+                continue;
+            }
             let failed = steps.iter().any(|step| step.status == "failed");
             let cancelled = row.cancel_requested_at.is_some();
             let sent = steps.iter().find(|step| {
@@ -979,6 +995,62 @@ mod tests {
                 "key": "root", "origin": "instance", "pool": "orbit-instances", "source": null
             }],
         })
+    }
+
+    #[tokio::test]
+    async fn queued_prepared_removal_starts_and_preserves_a_pending_cancel() -> laravel::Result<()>
+    {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = gateway_db()?;
+            for schema in [
+                "create table operations (id integer primary key, kind text, input text,
+                 state text, status text, current_step text, cancel_requested_at text, lock_key text,
+                 operation_version integer, target_type text, target_id integer, node_id integer,
+                 parent_operation_id integer, sequence integer, started_at text, dispatched_at text, updated_at text)",
+                "create table operation_engine_steps (id integer primary key, operation_id integer,
+                 name text, node_id integer, action text, target text, after text, status text,
+                 sends integer, budget_ms integer, resend_ms integer, first_sent_ms integer,
+                 resend_at_ms integer, done_ms integer, output text, error_code text,
+                 first_order_expires_ms integer, optional integer, on_failure integer, success text)",
+                "create table rust_firewall_notices (type text, fleet integer, notice text)",
+            ] {
+                db.query(schema).statement().await?;
+            }
+            db.query("insert into operations values (1,'instance.destroy',?,?,'queued',null,
+                '2026-01-01 00:00:00','instance:41',1,'instance',41,3,null,1,null,null,null)")
+                .bind(admitted().to_string())
+                .bind(json!({"swamp_run_id":"engine-1","engine":{
+                    "owner":"rust","plan":PLAN,"start_pending":true
+                }}).to_string())
+                .statement().await?;
+            db.query("insert into operation_engine_steps values (1,1,'read',3,
+                'incus.instance.read','3','[]','pending',0,600000,15000,null,null,null,null,null,null,0,0,'output')")
+                .statement().await?;
+
+            advance(1, false).await?;
+            advance(1, true).await?;
+
+            let mut tx = db.begin().await?;
+            let row = engine::operation(&mut tx, 1).await?.unwrap();
+            let state = engine::state_of(&row);
+            assert_eq!(row.status, "running");
+            assert!(row.cancel_requested_at.is_some());
+            assert_eq!(state["engine"]["start_pending"], false);
+            assert!(state["engine"]["started_ms"].is_number());
+            assert!(state["engine"]["finished_ms"].is_number());
+            assert_eq!(engine::steps(&mut tx, 1).await?[0].sends, 0);
+            Ok(())
+        }).await
     }
 
     #[test]
