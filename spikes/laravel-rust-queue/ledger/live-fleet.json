@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T05:23:27Z",
+  "updated_at": "2026-12-03T05:31:20Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -93,14 +93,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "8201e166ce",
+      "head_sha": "4400c4805c",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -230,7 +230,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T05:23:27Z"
+      "updated_at": "2026-12-03T05:31:20Z"
     }
   },
   "in_progress_operations": {
