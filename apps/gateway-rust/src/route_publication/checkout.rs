@@ -374,6 +374,10 @@ mod tests {
             assert_eq!(container[0].local_http_upstream.as_deref(), Some("10.150.1.5:8080"));
             assert_eq!(container[0].vite_upstream.as_deref(), Some("10.150.1.5:5174"));
             assert_eq!(container[0].asleep_marker.as_deref(), Some("/data/caddy/orbit/hibernation/app-instance-4.asleep"));
+            assert!(container[0].shared_php.is_none());
+            let tagged = crate::route_publication::catalog_routes::capture_tagged(&mut tx, 2).await?;
+            assert_eq!(tagged[0].0, 6);
+            assert_eq!(tagged[0].1.local_http_upstream, container[0].local_http_upstream);
             tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
             assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())
