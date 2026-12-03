@@ -97,31 +97,9 @@ async fn prepare(
     if let Some(answer) = activity_http::gateway_access(&caller).await? {
         return Ok(answer);
     }
-    let replay = if headers.contains_key("idempotency-key") {
-        let keys = headers.get_all("idempotency-key");
-        let Some(key) = keys
-            .iter()
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .filter(|key| {
-                keys.iter().count() == 1
-                    && (1..=128).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            })
-        else {
-            return Ok(invalid(
-                "Idempotency-Key",
-                "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-            ));
-        };
-        Some(Replay {
-            key: key.to_owned(),
-            fingerprint: fingerprint(connection, body),
-        })
-    } else {
-        None
+    let replay = match Replay::from_headers(headers, false, || fingerprint(connection, body)) {
+        Ok(replay) => replay,
+        Err(answer) => return Ok(answer),
     };
     if let Some(identity) = &replay {
         let mut tx = gateway_db()?.begin().await?;

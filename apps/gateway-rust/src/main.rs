@@ -25,7 +25,7 @@ mod engine;
 mod engine_worker;
 mod extension_read;
 mod extension_write;
-mod families;
+pub mod families;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;

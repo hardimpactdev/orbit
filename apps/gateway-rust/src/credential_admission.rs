@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use laravel::axum::{
-    Json, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+    Json,
+    extract::rejection::JsonRejection,
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +31,47 @@ pub(crate) struct Request {
 pub(crate) struct Replay {
     pub(crate) key: String,
     pub(crate) fingerprint: String,
+}
+
+impl Replay {
+    fn valid_key(key: &str) -> bool {
+        (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+    }
+
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        required: bool,
+        fingerprint: impl FnOnce() -> String,
+    ) -> Result<Option<Self>, Answer> {
+        let values = headers.get_all("idempotency-key");
+        let mut values = values.iter();
+        let message = match values.next() {
+            None if !required => return Ok(None),
+            None => "Idempotency-Key is required.",
+            Some(value) => {
+                if let Some(key) = value
+                    .to_str()
+                    .ok()
+                    .filter(|key| Self::valid_key(key) && values.next().is_none())
+                {
+                    return Ok(Some(Self {
+                        key: key.to_owned(),
+                        fingerprint: fingerprint(),
+                    }));
+                }
+                "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."
+            }
+        };
+        Err(activity_http::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key": [message]}),
+        ))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,11 +143,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
     let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
         && request.caller > 0
         && request.replay.as_ref().is_none_or(|value| {
-            (1..=128).contains(&value.key.len())
-                && value
-                    .key
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+            Replay::valid_key(&value.key)
                 && value.fingerprint.len() == 64
                 && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
         });
@@ -186,4 +226,39 @@ fn unavailable() -> Answer {
         "The Gateway could not reach the handler for this family.",
         json!({}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_headers_distinguish_optional_required_and_duplicate_keys() {
+        let mut headers = HeaderMap::new();
+        assert!(
+            Replay::from_headers(&headers, false, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        let missing = Replay::from_headers(&headers, true, || unreachable!())
+            .err()
+            .unwrap();
+        assert_eq!(missing.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            missing.1["error"]["details"]["Idempotency-Key"][0],
+            "Idempotency-Key is required."
+        );
+
+        headers.append("idempotency-key", "task:check.2".parse().unwrap());
+        let replay = Replay::from_headers(&headers, true, || "fingerprint".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.key, "task:check.2");
+        assert_eq!(replay.fingerprint, "fingerprint");
+        headers.append("idempotency-key", "task:check.2".parse().unwrap());
+        let duplicate = Replay::from_headers(&headers, true, || unreachable!())
+            .err()
+            .unwrap();
+        assert_eq!(duplicate.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }

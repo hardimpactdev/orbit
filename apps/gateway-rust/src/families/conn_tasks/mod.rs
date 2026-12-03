@@ -4,6 +4,7 @@ mod conn_launch_receipts;
 mod environment_renew;
 pub(crate) mod environment_restart;
 pub(crate) mod executor;
+pub mod instance_admission;
 pub(crate) mod project;
 pub(crate) mod proof;
 pub(crate) mod tasks_check;

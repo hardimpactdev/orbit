@@ -5,7 +5,7 @@ use laravel::routing::Routing;
 use serde_json::Value;
 
 mod cluster;
-pub(crate) mod conn_tasks;
+pub mod conn_tasks;
 pub(crate) mod core_ops;
 pub(crate) mod database;
 pub(crate) mod fleet;
