@@ -1,0 +1,364 @@
+//! Own the public Gateway release request and freeze a native workflow's intent.
+use std::{net::SocketAddr, path::PathBuf, process::Stdio};
+
+use laravel::axum::{
+    body::Bytes,
+    extract::{ConnectInfo, Path},
+    http::{HeaderMap, StatusCode, Uri},
+    response::Response,
+};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
+
+use super::{
+    release_artifact::{self, SelectionError},
+    release_layout::Layout,
+    release_lock,
+    release_records::{self, NativeRelease},
+    release_request::ReleaseRequest,
+};
+use crate::{
+    activity_http::{
+        Answer, active_peer, error, gateway_access, gateway_db, gateway_response, request_id,
+    },
+    engine,
+    public_http::{CommandAudit, PublicInput},
+};
+
+pub(super) async fn deploy(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    handle(peer, uri, headers, bytes, None).await
+}
+
+pub(super) async fn rollback(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(release): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    handle(peer, uri, headers, bytes, Some(release)).await
+}
+
+async fn handle(
+    peer: SocketAddr,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+    release: Option<String>,
+) -> Response {
+    let command = if release.is_some() {
+        "gateway:release:rollback"
+    } else {
+        "gateway:release:deploy"
+    };
+    let id = request_id(&headers);
+    let response_id = id.clone();
+    let task = laravel::task::spawn(async move {
+        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let audit = CommandAudit::start(command, &id, peer, &uri, &input.fields).await?;
+        let result = admit(peer, release.as_deref(), &input.bytes, &id).await;
+        let (status, body, _) = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                crate::public_http::report_failure(
+                    &id,
+                    command,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("gateway.unhandled"),
+                    Some(&error),
+                );
+                crate::activity_http::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gateway.unhandled",
+                    "The gateway could not complete the request.",
+                    json!({}),
+                )
+            }
+        };
+        audit.finish(None, status.as_u16(), &body).await?;
+        Ok((status, body, None))
+    });
+    let outcome = task
+        .await
+        .unwrap_or_else(|_| Err(engine::fail("Gateway release task did not complete")));
+    gateway_response(command, &response_id, outcome)
+}
+
+async fn admit(
+    peer: SocketAddr,
+    release: Option<&str>,
+    body: &[u8],
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let caller = match active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(answer) = gateway_access(&caller).await? {
+        return Ok(answer);
+    }
+    let request = match ReleaseRequest::parse(release, body) {
+        Ok(request) => request,
+        Err(answer) => return Ok(answer),
+    };
+    let checkout: PathBuf = std::env::var_os("ORBIT_GATEWAY_RELEASE_CHECKOUT")
+        .ok_or_else(|| engine::fail("Gateway checkout is unavailable"))?
+        .into();
+    let layout = Layout::new(&checkout, crate::unix_descriptor::owner())
+        .map_err(|_| engine::fail("Gateway checkout is invalid"))?;
+    let inventory = layout
+        .observe()
+        .map_err(|_| engine::fail("Gateway release inventory is unavailable"))?;
+    let commit = match request.revision(&inventory) {
+        Ok(commit) => commit,
+        Err(answer) => return Ok(answer),
+    };
+    let previous = match request.previous(&inventory, commit) {
+        Ok(previous) => previous,
+        Err(answer) => return Ok(answer),
+    };
+    let gateway = gateway_db()?
+        .query(
+            "select n.id from nodes n join node_roles r on r.node_id = n.id
+        where n.status = 'active' and r.role = 'gateway' and r.status = 'active' limit 1",
+        )
+        .select_one_as::<(i64,)>()
+        .await?
+        .ok_or_else(|| engine::fail("Serving Gateway Node disappeared"))?
+        .0;
+    let rollback = release.is_some();
+    let retained = rollback && inventory.containers;
+    let reconcile = matches!(
+        request,
+        ReleaseRequest::Deploy {
+            reconcile: true,
+            ..
+        }
+    );
+    let publication = if retained {
+        json!({"retained": true})
+    } else if reconcile {
+        let root = checkout
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| engine::fail("Gateway checkout is invalid"))?;
+        if tokio::fs::read_to_string(root.join("REVISION"))
+            .await
+            .unwrap_or_default()
+            .trim()
+            != commit
+        {
+            return Ok(error(
+                StatusCode::CONFLICT,
+                "gateway.release_reconcile_not_live",
+                "This Gateway process is running another commit.",
+                json!({}),
+            ));
+        }
+        json!({"reconcile": true, "grants": super::release_grants::capture(root).await?})
+    } else {
+        match artifacts(commit, gateway).await {
+            Ok(publication) => publication,
+            Err(answer) => return Ok(answer),
+        }
+    };
+    let home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/orbit"));
+    let _fence = match release_lock::acquire(&home) {
+        Ok(fence) => fence,
+        Err(answer) => return Ok(answer),
+    };
+    if layout.observe().ok().as_ref() != Some(&inventory) {
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "gateway.release_in_progress",
+            "The current release changed during admission.",
+            json!({}),
+        ));
+    }
+    let mut tx = gateway_db()?.begin().await?;
+    tx.query("update gateway_releases set id = id where 0")
+        .statement()
+        .await?;
+    if let Err(answer) = release_records::idle(&mut tx).await? {
+        return Ok(answer);
+    }
+    let receipt_node =
+        if retained && std::env::var("ORBIT_RUST_RETAINED_RELEASE_SHA").as_deref() == Ok(commit) {
+            Some(gateway)
+        } else {
+            None
+        };
+    let (swamp, input) = if let Some(node) = receipt_node {
+        let facts = match super::release_retained::qualify(&checkout, commit, previous, node).await
+        {
+            Ok(facts) => facts,
+            Err(answer) => return Ok(answer),
+        };
+        (
+            node,
+            json!({
+                "sha": commit, "id": &commit[..12], "target": "gateway", "retained": true, "force": true,
+                "previous": previous, "retained_refusal": facts,
+            }),
+        )
+    } else {
+        let ssh = match crate::firewall_swamp::capture_ssh(&mut tx, gateway).await? {
+            Ok(ssh) => ssh,
+            Err(answer) => return Ok(answer),
+        };
+        let swamp = ssh["control_node_id"]
+            .as_i64()
+            .ok_or_else(|| engine::fail("Swamp Node disappeared"))?;
+        let swamp_ssh = match crate::firewall_swamp::capture_ssh(&mut tx, swamp).await? {
+            Ok(ssh) => ssh,
+            Err(answer) => return Ok(answer),
+        };
+        let horizon =
+            super::release_grants::horizon(&mut tx, gateway, inventory.containers).await?;
+        let integer = |key| {
+            std::env::var(key)
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+        };
+        let mut input = json!({
+            "sha": commit, "id": &commit[..12], "previous": previous, "force": rollback,
+            "horizon_unit": horizon, "horizon_drain_seconds": integer("ORBIT_GATEWAY_HORIZON_DRAIN").unwrap_or(30),
+            "keep": integer("ORBIT_GATEWAY_RELEASE_KEEP").unwrap_or(2).max(2), "ssh": ssh, "swamp_ssh": swamp_ssh,
+        });
+        if inventory.containers {
+            input["target"] = json!("gateway");
+        }
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(publication.as_object().unwrap().clone());
+        (swamp, input)
+    };
+    let (operation, data) = release_records::admit(
+        &mut tx,
+        NativeRelease {
+            commit,
+            trigger: if rollback {
+                "rollback"
+            } else if reconcile {
+                "reconcile"
+            } else {
+                "deploy"
+            },
+            force: rollback,
+            swamp,
+            input: &input,
+            receipt_node,
+            workflow: if reconcile {
+                "operation-gateway-reconcile"
+            } else if inventory.containers {
+                "production-release"
+            } else {
+                "operation-gateway-release"
+            },
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    if receipt_node.is_some()
+        && let Err(error) = engine::publish_start(operation).await
+    {
+        crate::public_http::report_failure(
+            request_id,
+            "gateway:release:rollback",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("engine.start_unconfirmed"),
+            Some(&error),
+        );
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    ))
+}
+
+async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
+    let unavailable = || {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gateway.release_web_build_unavailable",
+            "Cannot read the web build from GitHub Actions. Install the Gateway GitHub App on the repository with Actions read permission.",
+            json!({}),
+        )
+    };
+    let delivery = facts(json!({"kind":"delivery", "commit": commit, "gateway": gateway}))
+        .await
+        .ok_or_else(unavailable)?;
+    let Some(manifest) = delivery["data"]["manifest"].as_str() else {
+        let status = delivery["status"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .and_then(|value| StatusCode::from_u16(value).ok());
+        if let (Some(status), Some(code), Some(message)) = (
+            status,
+            delivery["code"].as_str(),
+            delivery["message"].as_str(),
+        ) {
+            return Err((
+                status,
+                json!({"error":{"code":code,"message":message,"details":{}}}),
+                None,
+            ));
+        }
+        return Err(unavailable());
+    };
+    let listed = facts(json!({"kind":"listing","commit":commit}))
+        .await
+        .ok_or_else(unavailable)?;
+    let repository = listed["data"]["repository"]
+        .as_str()
+        .ok_or_else(unavailable)?;
+    let web = release_artifact::select(commit, &listed["data"]["listing"], |id| async move {
+        facts(json!({"kind":"run","id":id})).await.and_then(|mut response| response.as_object_mut()?.remove("data"))
+            .ok_or(SelectionError::Unavailable)
+    }).await.map_err(|failure| {
+        let name = format!("web-dist-{commit}");
+        let (code, message) = match failure {
+            SelectionError::Unavailable => return unavailable(),
+            SelectionError::Missing { expired: true } => ("gateway.release_web_build_missing", format!("The CI artifact [{name}] has expired. Release a newer commit.")),
+            SelectionError::Missing { expired: false } => ("gateway.release_web_build_missing", format!("CI published no artifact [{name}] from a run of .github/workflows/ci.yml on main for this commit. Release a commit whose CI run uploaded its web build.")),
+            SelectionError::InvalidDigest => ("gateway.release_web_build_invalid", format!("The web build artifact [{name}] has no SHA-256 digest, so its download cannot be checked.")),
+            SelectionError::InvalidSize(size) => ("gateway.release_web_build_invalid", format!("The web build artifact [{name}] has {size} bytes; at most 134217728 are accepted.")),
+        };
+        error(StatusCode::UNPROCESSABLE_ENTITY, code, &message, json!({}))
+    })?;
+    Ok(json!({"manifest": manifest, "repository": repository, "web": web}))
+}
+
+async fn facts(input: Value) -> Option<Value> {
+    let php = std::env::var_os("ORBIT_RUST_RELEASE_FACTS_PHP")?;
+    let script = std::env::var_os("ORBIT_RUST_RELEASE_FACTS_SCRIPT")?;
+    let mut child = tokio::process::Command::new(php)
+        .arg(script)
+        .arg("release-facts")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child
+        .stdin
+        .take()?
+        .write_all(input.to_string().as_bytes())
+        .await
+        .ok()?;
+    let output = child.wait_with_output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}

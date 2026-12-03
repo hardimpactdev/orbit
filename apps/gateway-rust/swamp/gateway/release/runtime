@@ -78,6 +78,10 @@ if [[ $owner == rust ]]; then
     runtime_pids+=("$!")
     export CONSUMER_LOG="$base/consumer.log"
     timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+    export ORBIT_RUST_FAMILIES=gateway ORBIT_RUST_SOCKET="$base/gateway.sock"
+    ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" "$base/worker" serve >"$base/rust-gateway.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     touch "$base/bus-ready"
     php "$base/audit.php" ready "$base" >"$base/receipt-ready.log" 2>&1
 fi

@@ -62,6 +62,9 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
 
+            'gateway:release:deploy' => ['gateway', 'gateway.release'],
+            'gateway:release:rollback' => ['gateway', 'gateway.release'],
+
             'node:executor:proof' => ['executor', 'executor.proof'],
 
             'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],

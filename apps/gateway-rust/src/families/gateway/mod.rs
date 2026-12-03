@@ -1,18 +1,21 @@
+mod public_release;
 pub(crate) mod release;
-#[allow(
-    dead_code,
-    reason = "artifact provenance is staged ahead of public admission"
-)]
 mod release_artifact;
-#[allow(
-    dead_code,
-    reason = "release layout is staged ahead of public admission"
-)]
+mod release_grants;
 mod release_layout;
-#[allow(
-    dead_code,
-    reason = "release request is staged ahead of public admission"
-)]
+mod release_lock;
+mod release_records;
 mod release_request;
+mod release_retained;
+
+pub(super) fn register(routing: &mut laravel::routing::Routing) {
+    routing.api(|route| {
+        route.post("/v1/gateway/releases", public_release::deploy);
+        route.post(
+            "/v1/gateway/releases/{release}/rollback",
+            public_release::rollback,
+        );
+    });
+}
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[release::HANDLER];

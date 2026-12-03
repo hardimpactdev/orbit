@@ -263,6 +263,17 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .path()
             .strip_prefix("/api/v1/apt-repositories/")
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
+    let public_release = request.method() == laravel::axum::http::Method::POST
+        && (path == "/api/v1/gateway/releases"
+            || path
+                .strip_prefix("/api/v1/gateway/releases/")
+                .and_then(|path| path.strip_suffix("/rollback"))
+                .is_some_and(|release| {
+                    release.len() == 12
+                        && release
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }));
     let public_websocket = match *request.method() {
         laravel::axum::http::Method::POST => {
             let path = request.uri().path();
@@ -284,7 +295,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
-    if !public_write && !public_websocket && !public_tool && !public_analytics_metrics {
+    if !public_write && !public_websocket && !public_tool && !public_analytics_metrics && !public_release {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

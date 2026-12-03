@@ -6,19 +6,22 @@ use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Executor\ExecutorProofOperation;
+use App\Domain\GatewayReleases\GatewayReleaseException;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Models\Node;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\GatewayReleases\RustReleaseFacts;
+use App\Infrastructure\GitHub\GitHubActionsUnavailable;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -34,6 +37,25 @@ try {
 
         $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
         echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'release-facts') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 2048), true, flags: JSON_THROW_ON_ERROR));
+        $facts = $app->make(RustReleaseFacts::class);
+        try {
+            $data = match ($request['kind'] ?? '') {
+                'listing' => $facts->listing(ValidatedData::string($request['commit'])),
+                'run' => $facts->run(ValidatedData::integer($request['id'])),
+                'delivery' => $facts->delivery(ValidatedData::string($request['commit']), ValidatedData::integer($request['gateway'])),
+                default => throw new RuntimeException('Invalid release fact kind.'),
+            };
+            echo json_encode(['data' => $data], JSON_THROW_ON_ERROR);
+        } catch (GitHubActionsUnavailable) {
+            echo '{"unavailable":true}';
+        } catch (GatewayReleaseException $error) {
+            echo json_encode(['status' => $error->status, 'code' => $error->errorCode, 'message' => $error->getMessage()], JSON_THROW_ON_ERROR);
+        }
         exit(0);
     }
 
@@ -172,6 +194,12 @@ try {
             $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] = __FILE__;
             $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'] = PHP_BINARY;
         }
+        $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'] = __FILE__;
+        $environment['ORBIT_RUST_RELEASE_FACTS_PHP'] = PHP_BINARY;
+        $environment['ORBIT_GATEWAY_RELEASE_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+        $environment['ORBIT_GATEWAY_RELEASE_KEEP'] = (string) config()->integer('orbit.gateway_releases.keep');
+        $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) \App\Infrastructure\Gateway\GatewayHorizon::drainSeconds();
+        $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = \App\Infrastructure\Gateway\GatewayQueueRedis::configured() ? '1' : '0';
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
